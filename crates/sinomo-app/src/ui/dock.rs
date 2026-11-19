@@ -1278,6 +1278,38 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn a_compact_window_shows_one_surface_at_a_time_and_widening_restores_the_panels()
+    -> sui::Result<()> {
+        let shared = docked_shared();
+        let app = shell_app(&shared)?;
+        let window = app.main_window()?;
+        assert!(shared.borrow().dock.is_some());
+
+        window
+            .root()
+            .dispatch_event(Event::Window(WindowEvent::Resized(Size::new(480.0, 760.0))))?;
+        app.run_until_idle()?;
+        assert_eq!(
+            shared.signals().workspace_mode.get(),
+            WorkspaceMode::Tabs,
+            "the chosen workspace is unchanged; only its presentation is"
+        );
+        assert_eq!(shared.borrow().workspace_mode, WorkspaceMode::Docked);
+        assert!(shared.borrow().dock.is_none());
+        assert_eq!(shared.borrow().visible_surfaces, None);
+
+        window
+            .root()
+            .dispatch_event(Event::Window(WindowEvent::Resized(Size::new(
+                1280.0, 760.0,
+            ))))?;
+        app.run_until_idle()?;
+        assert!(shared.borrow().dock.is_some());
+        assert_eq!(visible(&shared), [WorkspaceSelection::Pinned(Tab::Sinomo)]);
+        Ok(())
+    }
+
     /// Writes the docked workspace to `$SINOMO_APP_SHOTS` (default: the temp directory).
     #[test]
     #[ignore = "writes screenshots for visual inspection"]

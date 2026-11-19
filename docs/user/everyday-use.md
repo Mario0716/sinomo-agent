@@ -32,11 +32,9 @@ See [desktop app rollout](rollout-operations.md#desktop-app-rollout).
 
 ### Docked panels in the graphical app
 
-By default the graphical app shows one surface at a time, chosen from the title
-bar. To see several at once, set **Settings → Appearance → Workspace** to
-**Docked panels**, or run **Workspace: Docked panels** from the command search.
-Chat, Cluster, Evolution, Files, Settings and every open tab then become panels
-with their own tabs:
+The graphical app arranges its surfaces as panels. Chat, Cluster, Evolution,
+Files, Settings and every open tab each have a tab, and several can be on screen
+at once:
 
 - Drag a tab to the edge of an area to split it, onto another group to join it,
   or away from every group to float the panel inside the window.
@@ -47,7 +45,7 @@ with their own tabs:
 - Closing an open tab closes it as before, including the prompt for a document
   with unsaved changes.
 
-In this mode the parts you navigate with are panels of their own:
+The parts you navigate with are panels of their own:
 **Conversations** (a chat's agents and conversation list), and the file
 browser's **Locations** and **Selection info**. Conversations and Locations start
 as two tabs of one group at the left, and the one that matches the surface you
@@ -59,16 +57,23 @@ Locations** and **Panels: Selection info** in the command search.
 **Panels: Cluster logs** opens the cluster's logs as a panel along the bottom, so
 they stay in view beside a conversation or the file browser. It is the same log
 view as Cluster's **Logs** section, with one shared filter and node choice, and
+live logs keep collecting while the panel is on screen.
+
 The **Panels** button in the title bar lists the same panels with **Show** or
 **Hide** for each, and **Reset panel arrangement**, which returns to the starting
 arrangement without closing any open tab.
-
-live logs keep collecting while the panel is on screen.
 
 The title-bar icons, shortcuts and commands show a surface's panel and bring it
 forward. The app restores the arrangement the next time it starts. Live views,
 such as Cluster metrics and logs, keep updating while their panel is on screen,
 not only while it is the selected one.
+
+A window narrower than 620 pixels shows one surface at a time, chosen from the
+title bar, because panels need room side by side; widening it brings the panels
+back. To always work that way, set **Settings → Appearance → Workspace** to
+**Tabs**, or run **Workspace: Tabs** from the command search. Open tabs then
+appear in the title bar, and Chat and Files keep their side panes inside the
+surface.
 
 ### Commands and shortcuts in the graphical app
 

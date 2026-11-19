@@ -355,6 +355,9 @@ pub struct AppState {
     pub(crate) next_workspace_tab_id: u64,
     /// Whether surfaces are shown one at a time or as docked panels.
     pub workspace_mode: WorkspaceMode,
+    /// Whether the window is too narrow for panels side by side. A compact window shows one
+    /// surface at a time whatever the chosen workspace.
+    pub(crate) compact_window: bool,
     /// The surfaces on screen in the docked workspace. `None` in the tabbed workspace, where
     /// exactly the selected surface is on screen.
     pub(crate) visible_surfaces: Option<Vec<WorkspaceSelection>>,
@@ -415,6 +418,7 @@ impl AppState {
             last_chat_tab: None,
             next_workspace_tab_id: 1,
             workspace_mode: app_config::load_workspace_mode(&data_dir),
+            compact_window: false,
             visible_surfaces: None,
             visible_tools: Vec::new(),
             dock_layout: None,
@@ -454,6 +458,7 @@ impl AppState {
             last_chat_tab: None,
             next_workspace_tab_id: 1,
             workspace_mode: app_config::load_workspace_mode(&data_dir),
+            compact_window: false,
             visible_surfaces: None,
             visible_tools: Vec::new(),
             dock_layout: None,
@@ -471,6 +476,16 @@ impl AppState {
             connect_rx: None,
             connection_probe_rx: None,
             waker: None,
+        }
+    }
+
+    /// The workspace on screen. Docked panels need room side by side, so a compact window
+    /// shows one surface at a time whatever was chosen.
+    pub fn presented_workspace_mode(&self) -> WorkspaceMode {
+        if self.compact_window {
+            WorkspaceMode::Tabs
+        } else {
+            self.workspace_mode
         }
     }
 
@@ -513,6 +528,7 @@ pub struct AppSignals {
     pub(crate) workspace_selection: Signal<WorkspaceSelection>,
     pub(crate) workspace_tabs: Signal<Vec<WorkspaceTabId>>,
     pub(crate) workspace_titles: Signal<Vec<String>>,
+    /// The workspace being presented: the chosen one, or tabs in a compact window.
     pub(crate) workspace_mode: Signal<WorkspaceMode>,
     /// Changes whenever a different set of panels is on screen in the docked workspace.
     pub(crate) workspace_visibility: Signal<u64>,
@@ -542,7 +558,7 @@ impl AppSignals {
             ),
             workspace_tabs: Signal::named("workspace tabs", Vec::new()),
             workspace_titles: Signal::named("workspace titles", Vec::new()),
-            workspace_mode: Signal::named("workspace mode", state.workspace_mode),
+            workspace_mode: Signal::named("workspace mode", state.presented_workspace_mode()),
             workspace_visibility: Signal::named("workspace panels on screen", 0),
             ready: Signal::named("app ready", state.is_ready()),
             status_text: Signal::named("app status text", status_text_for(state)),
@@ -1104,7 +1120,7 @@ impl Shared {
         };
         self.signals.active_tab.set(active_tab);
         self.publish_workspace_signals();
-        let workspace_mode = self.state.borrow().workspace_mode;
+        let workspace_mode = self.state.borrow().presented_workspace_mode();
         self.signals.workspace_mode.set(workspace_mode);
         self.signals.ready.set(ready);
         self.signals.status_text.set(status_text);
@@ -1509,7 +1525,21 @@ impl Shared {
         if let Err(error) = app_config::save_workspace_mode(&data_dir, mode) {
             tracing::warn!(%error, "failed to persist the workspace mode");
         }
-        self.signals.workspace_mode.set(mode);
+        let presented = self.state.borrow().presented_workspace_mode();
+        self.signals.workspace_mode.set(presented);
+    }
+
+    /// Record whether the window is compact, which presents the tabbed workspace.
+    pub(crate) fn set_compact_window(&self, compact: bool) {
+        let presented = {
+            let mut state = self.state.borrow_mut();
+            if state.compact_window == compact {
+                return;
+            }
+            state.compact_window = compact;
+            state.presented_workspace_mode()
+        };
+        self.signals.workspace_mode.set(presented);
     }
 
     /// The surface commands and the title bar act on.

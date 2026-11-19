@@ -541,6 +541,8 @@ mod tests {
     #[test]
     fn workspace_tabs_menu_opens_independent_tabs_and_closes_them() -> sui::Result<()> {
         let shared = Shared::new(AppState::ready(Backend::local_fallback()));
+        // This test is about the tabbed workspace's title-bar strip.
+        shared.set_workspace_mode(crate::backend::app_config::WorkspaceMode::Tabs);
         let app = sui_testing::TestApp::from_runtime(crate::build_runtime(shared.clone())?)?;
         let window = app.main_window()?;
         window
@@ -605,6 +607,8 @@ mod tests {
     fn workspace_tabs_overflow_keeps_pinned_icons_and_add_button_fixed() -> sui::Result<()> {
         for width in [1100.0, 620.0, 360.0, 320.0] {
             let shared = Shared::new(AppState::ready(Backend::local_fallback()));
+            // This test is about the tabbed workspace's title-bar strip.
+            shared.set_workspace_mode(crate::backend::app_config::WorkspaceMode::Tabs);
             for index in 0..8 {
                 let id = shared.new_workspace_tab(WorkspaceTabKind::Files).unwrap();
                 shared.workspace_scope(id).unwrap().files_mut().path = format!("/Folder {index}");

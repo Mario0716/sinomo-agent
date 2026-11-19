@@ -25683,8 +25683,9 @@ impl FilesView {
         let places_scroll_state = ScrollState::new();
         let inspector_scroll_state = ScrollState::new();
         let narrow = narrow_pod(&shared, &theme_reader, &scroll_state);
-        let docked = shared.borrow().workspace_mode
-            == crate::backend::app_config::WorkspaceMode::Docked;
+        // Inside the docked workspace the side panes are panels of their own. Anywhere else
+        // the browser carries them itself.
+        let docked = shared.borrow().dock.is_some();
         let wide = if docked {
             widgets::Boxed::new(detached_pod(&shared, &theme_reader, &scroll_state))
         } else {
@@ -25825,6 +25826,8 @@ mod tests {
     #[test]
     fn workspace_tabs_document_activation_preserves_edits_and_confirms_close() -> sui::Result<()> {
         let shared = Shared::new(AppState::ready(Backend::local_fallback()));
+        // This test is about the tabbed workspace's title-bar strip.
+        shared.set_workspace_mode(crate::backend::app_config::WorkspaceMode::Tabs);
         {
             let mut files = shared.files_mut();
             files.loaded = true;

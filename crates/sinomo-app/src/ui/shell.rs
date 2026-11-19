@@ -866,6 +866,7 @@ impl Widget for Shell {
         let safe_size = crate::platform_safe_area_insets().inset(size);
         let compact = compact_chrome(safe_size.width);
         self.compact_tabs.set(compact);
+        self.shared.set_compact_window(compact);
 
         self.titlebar.measure(
             ctx,
@@ -2678,6 +2679,8 @@ mod tests {
         let mut state = AppState::ready(backend);
         state.active_tab = Tab::Sinomo;
         let shared = Shared::new(state);
+        // This test is about the tabbed workspace's title-bar strip.
+        shared.set_workspace_mode(crate::backend::app_config::WorkspaceMode::Tabs);
         let first = shared
             .new_workspace_tab(crate::state::WorkspaceTabKind::Chat)
             .unwrap();
@@ -3183,6 +3186,8 @@ mod tests {
         use crate::theme::{AppTextScale, AppThemeMode};
 
         let shared = Shared::new(AppState::ready(Backend::local_fallback()));
+        // This test is about the tabbed workspace's title-bar strip.
+        shared.set_workspace_mode(crate::backend::app_config::WorkspaceMode::Tabs);
         shared.set_theme_mode(AppThemeMode::Dark);
         // Chat's daemonless session load never settles headlessly; a quiet surface keeps the
         // harness idle-able.

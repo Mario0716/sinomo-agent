@@ -59,14 +59,14 @@ pub struct FilesViewPreferences {
 #[serde(rename_all = "kebab-case")]
 pub enum WorkspaceMode {
     /// One surface at a time, chosen from the title bar.
-    #[default]
     Tabs,
     /// Every surface is a panel that can be split, grouped, floated, and closed.
+    #[default]
     Docked,
 }
 
 impl WorkspaceMode {
-    pub const ALL: [Self; 2] = [Self::Tabs, Self::Docked];
+    pub const ALL: [Self; 2] = [Self::Docked, Self::Tabs];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -313,15 +313,15 @@ mod tests {
     }
 
     #[test]
-    fn workspace_mode_defaults_to_tabs_and_round_trips() {
+    fn workspace_mode_defaults_to_docked_and_round_trips() {
         let data = temp_data_dir("workspace-mode");
-        assert_eq!(load_workspace_mode(&data), WorkspaceMode::Tabs);
-
-        save_workspace_mode(&data, WorkspaceMode::Docked).unwrap();
-
         assert_eq!(load_workspace_mode(&data), WorkspaceMode::Docked);
+
+        save_workspace_mode(&data, WorkspaceMode::Tabs).unwrap();
+
+        assert_eq!(load_workspace_mode(&data), WorkspaceMode::Tabs);
         let saved = fs::read_to_string(ui_config_file(&data)).unwrap();
-        assert!(saved.contains("\"workspace\": \"docked\""));
+        assert!(saved.contains("\"workspace\": \"tabs\""));
         fs::remove_dir_all(data.root()).unwrap();
     }
 

@@ -20374,8 +20374,9 @@ impl ChatView {
         // transcript replace each other's selection through it, and the
         // context menus read it for enabled state.
         let selection = SelectionScope::new();
-        let docked = shared.borrow().workspace_mode
-            == crate::backend::app_config::WorkspaceMode::Docked;
+        // Inside the docked workspace the agents and conversation list are a panel of their
+        // own. Anywhere else the chat carries them itself.
+        let docked = shared.borrow().dock.is_some();
         let wide = if docked {
             detached_pod(&shared, &theme_reader, &selection)
         } else {
