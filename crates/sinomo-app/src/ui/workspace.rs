@@ -1,5 +1,4 @@
 //! Retained tab bodies and the document-style navigation strip.
-use super::{chat, cluster, evolution, files, settings};
 use crate::state::{Shared, Tab, WorkspaceSelection, WorkspaceTabKind};
 use std::{cell::Cell, rc::Rc};
 use sui::{
@@ -177,7 +176,19 @@ impl TabStrip {
         let content = sui::Flex::horizontal()
             .align_items(sui::Alignment::Center)
             .with_child(Padding::symmetric(4.0, 4.0, destinations))
-            .with_item(scroll, sui::FlexItem::flex(1.0).min_width(0.0));
+            .with_item(
+                // The docked workspace shows each open tab on its own panel instead.
+                sui::SwitchView::new()
+                    .selected_from(shared.signals().workspace_mode.select_named(
+                        "title bar tab strip",
+                        |mode| {
+                            usize::from(*mode == crate::backend::app_config::WorkspaceMode::Docked)
+                        },
+                    ))
+                    .with_child(scroll)
+                    .with_child(sui::SizedBox::new()),
+                sui::FlexItem::flex(1.0).min_width(0.0),
+            );
         let child = WidgetPod::new(
             TrailingSlotRow::new(content, Padding::symmetric(2.0, 4.0, add))
                 .trailing_width(36.0)
@@ -324,27 +335,8 @@ impl Widget for TabContents {
             WorkspaceSelection::Open(id) => ids.contains(id),
         });
         if self.active().is_none() {
-            let shared = self.shared.root_scope();
-            let child = match self.selected {
-                WorkspaceSelection::Pinned(Tab::Sinomo) => WidgetPod::new(chat::view(shared)),
-                WorkspaceSelection::Pinned(Tab::Files) => WidgetPod::new(files::view(shared)),
-                WorkspaceSelection::Pinned(Tab::Cluster) => WidgetPod::new(cluster::view(shared)),
-                WorkspaceSelection::Pinned(Tab::Evolution) => {
-                    WidgetPod::new(evolution::view(shared))
-                }
-                WorkspaceSelection::Pinned(Tab::Settings) => WidgetPod::new(settings::view(shared)),
-                WorkspaceSelection::Open(id) => {
-                    let Some(shared) = shared.workspace_scope(id) else {
-                        return constraints.clamp(Size::ZERO);
-                    };
-                    match shared.workspace_kind() {
-                        Some(WorkspaceTabKind::Chat) => WidgetPod::new(chat::view(shared)),
-                        Some(WorkspaceTabKind::Document) => {
-                            WidgetPod::new(files::document_view(shared))
-                        }
-                        _ => WidgetPod::new(files::view(shared)),
-                    }
-                }
+            let Some(child) = super::dock::build_surface(&self.shared, self.selected) else {
+                return constraints.clamp(Size::ZERO);
             };
             self.children.push((self.selected, child));
         }
@@ -394,7 +386,7 @@ mod tests {
         let name = "mobile-smoke-with-a-long-document-name.txt";
         shared
             .open_document_tab(
-                super::files::FilesSourceKind::Sifs,
+                crate::ui::files::FilesSourceKind::Sifs,
                 format!("/{name}"),
                 name.into(),
             )

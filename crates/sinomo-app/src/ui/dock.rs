@@ -1,0 +1,716 @@
+//! The docked workspace: every surface is a panel the user arranges.
+//!
+//! The five destinations and each open tab are panels of one [`DockWorkspace`]. Dragging a tab
+//! splits an area, joins another group, or floats the panel; a destination's close button hides
+//! it, and its title-bar icon or command brings it back.
+//!
+//! Application state still names one surface as *selected*: the one commands and the title bar
+//! act on. [`DockHost`] keeps the two in step. Selecting a surface shows and activates its panel,
+//! and activating a panel by its tab selects that surface. Several panels can be on screen at
+//! once, so the host also publishes which surfaces are visible; background work that only
+//! matters while a surface is on screen follows that instead of the selection.
+//!
+//! The arrangement is restored with the workspace. Open tabs get new identities on each launch,
+//! so a saved layout names them by position.
+
+use sui::{
+    ArrangeCtx, Constraints, DockCloseAction, DockNode, DockPanelId, DockPanelOptions,
+    DockPlacement, DockWorkspace, DockWorkspaceSnapshot, DockWorkspaceState, DockZone, IconGlyph,
+    MeasureCtx, PaintCtx, Rect, SemanticsCtx, Size, Widget, WidgetPod, WidgetPodMutVisitor,
+    WidgetPodVisitor,
+};
+
+use super::{chat, cluster, evolution, files, settings};
+use crate::state::{Shared, Tab, WorkspaceSelection, WorkspaceTabId, WorkspaceTabKind};
+
+/// Open tabs take panel identities above every destination.
+const OPEN_PANEL_BASE: u64 = 1_000;
+/// The smallest area a surface is given before its neighbors shrink instead.
+const PANEL_MIN_SIZE: Size = Size::new(280.0, 200.0);
+
+fn panel_id(selection: WorkspaceSelection) -> DockPanelId {
+    match selection {
+        WorkspaceSelection::Pinned(tab) => DockPanelId::new(tab.index() as u64 + 1),
+        WorkspaceSelection::Open(id) => DockPanelId::new(OPEN_PANEL_BASE + id.0),
+    }
+}
+
+fn selection_of(panel: DockPanelId) -> Option<WorkspaceSelection> {
+    let id = panel.get();
+    if id >= OPEN_PANEL_BASE {
+        return Some(WorkspaceSelection::Open(WorkspaceTabId(
+            id - OPEN_PANEL_BASE,
+        )));
+    }
+    let index = usize::try_from(id.checked_sub(1)?).ok()?;
+    Tab::ALL.get(index).copied().map(WorkspaceSelection::Pinned)
+}
+
+fn tab_glyph(tab: Tab) -> IconGlyph {
+    match tab {
+        Tab::Sinomo => IconGlyph::Chat,
+        Tab::Cluster => IconGlyph::Storage,
+        Tab::Evolution => IconGlyph::Workflow,
+        Tab::Files => IconGlyph::Folder,
+        Tab::Settings => IconGlyph::Palette,
+    }
+}
+
+fn pinned_options(tab: Tab) -> DockPanelOptions {
+    DockPanelOptions::new(tab.title())
+        .icon(tab_glyph(tab))
+        .closable(true)
+        .min_size(PANEL_MIN_SIZE)
+}
+
+fn open_options(shared: &Shared, id: WorkspaceTabId, title: String) -> DockPanelOptions {
+    let glyph = match shared
+        .workspace_scope(id)
+        .and_then(|scope| scope.workspace_kind())
+    {
+        Some(WorkspaceTabKind::Chat) => IconGlyph::Chat,
+        Some(WorkspaceTabKind::Document) => IconGlyph::FileText,
+        _ => IconGlyph::Folder,
+    };
+    DockPanelOptions::new(title)
+        .icon(glyph)
+        .closable(true)
+        .min_size(PANEL_MIN_SIZE)
+}
+
+/// Build the view of one surface. `None` when an open tab no longer exists.
+pub(super) fn build_surface(shared: &Shared, selection: WorkspaceSelection) -> Option<WidgetPod> {
+    let shared = shared.root_scope();
+    Some(match selection {
+        WorkspaceSelection::Pinned(Tab::Sinomo) => WidgetPod::new(chat::view(shared)),
+        WorkspaceSelection::Pinned(Tab::Files) => WidgetPod::new(files::view(shared)),
+        WorkspaceSelection::Pinned(Tab::Cluster) => WidgetPod::new(cluster::view(shared)),
+        WorkspaceSelection::Pinned(Tab::Evolution) => WidgetPod::new(evolution::view(shared)),
+        WorkspaceSelection::Pinned(Tab::Settings) => WidgetPod::new(settings::view(shared)),
+        WorkspaceSelection::Open(id) => {
+            let shared = shared.workspace_scope(id)?;
+            match shared.workspace_kind() {
+                Some(WorkspaceTabKind::Chat) => WidgetPod::new(chat::view(shared)),
+                Some(WorkspaceTabKind::Document) => WidgetPod::new(files::document_view(shared)),
+                _ => WidgetPod::new(files::view(shared)),
+            }
+        }
+    })
+}
+
+/// A panel body that builds its surface the first time it is laid out, so a surface that is
+/// registered but never shown costs nothing.
+struct LazySurface {
+    shared: Shared,
+    selection: WorkspaceSelection,
+    child: Option<WidgetPod>,
+}
+
+impl LazySurface {
+    fn new(shared: &Shared, selection: WorkspaceSelection) -> Self {
+        Self {
+            shared: shared.clone(),
+            selection,
+            child: None,
+        }
+    }
+}
+
+impl Widget for LazySurface {
+    fn measure(&mut self, ctx: &mut MeasureCtx, constraints: Constraints) -> Size {
+        if self.child.is_none() {
+            self.child = build_surface(&self.shared, self.selection);
+        }
+        match &mut self.child {
+            Some(child) => child.measure(ctx, constraints),
+            None => constraints.clamp(Size::ZERO),
+        }
+    }
+
+    fn arrange(&mut self, ctx: &mut ArrangeCtx, bounds: Rect) {
+        if let Some(child) = &mut self.child {
+            child.arrange(ctx, bounds);
+        }
+    }
+
+    fn paint(&self, ctx: &mut PaintCtx) {
+        if let Some(child) = &self.child {
+            child.paint(ctx);
+        }
+    }
+
+    fn semantics(&self, ctx: &mut SemanticsCtx) {
+        if let Some(child) = &self.child {
+            child.semantics(ctx);
+        }
+    }
+
+    fn visit_children(&self, visitor: &mut dyn WidgetPodVisitor) {
+        if let Some(child) = &self.child {
+            visitor.visit(child);
+        }
+    }
+
+    fn visit_children_mut(&mut self, visitor: &mut dyn WidgetPodMutVisitor) {
+        if let Some(child) = &mut self.child {
+            visitor.visit(child);
+        }
+    }
+}
+
+fn collect_docked(node: &DockNode, panels: &mut Vec<DockPanelId>, active: &mut Vec<DockPanelId>) {
+    match node {
+        DockNode::Empty => {}
+        DockNode::Tabs {
+            panels: group,
+            active: shown,
+        } => {
+            panels.extend(group.iter().copied());
+            active.push(*shown);
+        }
+        DockNode::Split { first, second, .. } => {
+            collect_docked(first, panels, active);
+            collect_docked(second, panels, active);
+        }
+    }
+}
+
+/// The panels docked in the split tree, and the panel on screen in each docked or floating
+/// group.
+fn layout_panels(layout: &DockWorkspaceSnapshot) -> (Vec<DockPanelId>, Vec<DockPanelId>) {
+    let mut docked = Vec::new();
+    let mut active = Vec::new();
+    collect_docked(&layout.root, &mut docked, &mut active);
+    active.extend(layout.floating.iter().map(|group| group.active));
+    (docked, active)
+}
+
+fn placed(layout: &DockWorkspaceSnapshot, panel: DockPanelId) -> bool {
+    let (docked, _) = layout_panels(layout);
+    docked.contains(&panel)
+        || layout.hidden.contains(&panel)
+        || layout
+            .floating
+            .iter()
+            .any(|group| group.panels.contains(&panel))
+}
+
+fn rewrite_node(node: &mut DockNode, map: &dyn Fn(DockPanelId) -> DockPanelId) {
+    match node {
+        DockNode::Empty => {}
+        DockNode::Tabs { panels, active } => {
+            for panel in panels.iter_mut() {
+                *panel = map(*panel);
+            }
+            *active = map(*active);
+        }
+        DockNode::Split { first, second, .. } => {
+            rewrite_node(first, map);
+            rewrite_node(second, map);
+        }
+    }
+}
+
+/// Keep the panels `map` knows and give each the identity it returns.
+fn rewrite_layout(
+    mut layout: DockWorkspaceSnapshot,
+    map: impl Fn(DockPanelId) -> Option<DockPanelId>,
+) -> DockWorkspaceSnapshot {
+    layout.retain_panels(|panel| map(panel).is_some());
+    let map = |panel| map(panel).unwrap_or(panel);
+    rewrite_node(&mut layout.root, &map);
+    for group in &mut layout.floating {
+        for panel in group.panels.iter_mut() {
+            *panel = map(*panel);
+        }
+        group.active = map(group.active);
+    }
+    for panel in layout.hidden.iter_mut() {
+        *panel = map(*panel);
+    }
+    layout
+}
+
+/// The layout as it is saved: open tabs are named by their position among the open tabs.
+pub(crate) fn layout_to_saved(
+    layout: &DockWorkspaceSnapshot,
+    tabs: &[WorkspaceTabId],
+) -> DockWorkspaceSnapshot {
+    rewrite_layout(layout.clone(), |panel| match selection_of(panel)? {
+        WorkspaceSelection::Pinned(_) => Some(panel),
+        WorkspaceSelection::Open(id) => tabs
+            .iter()
+            .position(|tab| *tab == id)
+            .map(|index| DockPanelId::new(OPEN_PANEL_BASE + index as u64)),
+    })
+}
+
+/// A saved layout for the open tabs of this launch, in their restored order.
+pub(crate) fn layout_from_saved(
+    saved: DockWorkspaceSnapshot,
+    tabs: &[WorkspaceTabId],
+) -> DockWorkspaceSnapshot {
+    rewrite_layout(saved, |panel| {
+        let id = panel.get();
+        if id < OPEN_PANEL_BASE {
+            return selection_of(panel).map(|_| panel);
+        }
+        let index = usize::try_from(id - OPEN_PANEL_BASE).ok()?;
+        tabs.get(index)
+            .map(|tab| panel_id(WorkspaceSelection::Open(*tab)))
+    })
+}
+
+/// Hosts the dock workspace and keeps it in step with application state.
+pub(super) struct DockHost {
+    shared: Shared,
+    state: DockWorkspaceState,
+    dock: WidgetPod,
+    /// The open tabs that have panels, with the titles their tabs show.
+    open: Vec<(WorkspaceTabId, String)>,
+    /// The selection the dock was last brought in step with.
+    selection: WorkspaceSelection,
+    /// The layout application state was last brought in step with.
+    layout: Option<DockWorkspaceSnapshot>,
+}
+
+impl DockHost {
+    pub(super) fn new(shared: Shared) -> Self {
+        let selection = shared.signals().workspace_selection.get();
+        let tabs = shared.signals().workspace_tabs.get();
+        let titles = shared.signals().workspace_titles.get();
+        let open: Vec<(WorkspaceTabId, String)> = tabs
+            .iter()
+            .copied()
+            .zip(titles.into_iter().chain(std::iter::repeat(String::new())))
+            .collect();
+
+        let known = |panel: DockPanelId| match selection_of(panel) {
+            Some(WorkspaceSelection::Pinned(_)) => true,
+            Some(WorkspaceSelection::Open(id)) => tabs.contains(&id),
+            None => false,
+        };
+        let restored = shared.borrow().dock_layout.clone();
+        let mut layout = restored.unwrap_or_default();
+        layout.retain_panels(known);
+        let state = DockWorkspaceState::new(layout).unwrap_or_else(|error| {
+            tracing::warn!(%error, "ignoring an invalid saved workspace layout");
+            DockWorkspaceState::empty()
+        });
+        // Every panel has a place: an open tab is on screen, a destination waits hidden.
+        for (id, _) in &open {
+            let panel = panel_id(WorkspaceSelection::Open(*id));
+            if !placed(&state.snapshot(), panel) {
+                let _ = state.show(panel);
+            }
+        }
+        for tab in Tab::ALL {
+            let panel = panel_id(WorkspaceSelection::Pinned(tab));
+            if !placed(&state.snapshot(), panel) {
+                let _ = state.hide(panel);
+            }
+        }
+        let _ = state.show(panel_id(selection));
+
+        let theme = shared.clone();
+        let mut dock = DockWorkspace::new(state.clone())
+            .name("Workspace panels")
+            .theme_when(move || theme.theme());
+        for tab in Tab::ALL {
+            let selection = WorkspaceSelection::Pinned(tab);
+            dock = dock.with_panel(
+                panel_id(selection),
+                pinned_options(tab),
+                LazySurface::new(&shared, selection),
+            );
+        }
+        for (id, title) in &open {
+            let selection = WorkspaceSelection::Open(*id);
+            dock = dock.with_panel(
+                panel_id(selection),
+                open_options(&shared, *id, title.clone()),
+                LazySurface::new(&shared, selection),
+            );
+        }
+        let build = shared.clone();
+        let close = shared.clone();
+        let close_state = state.clone();
+        let dock = dock
+            .panel_builder(move |panel| -> Box<dyn Widget> {
+                match selection_of(panel) {
+                    Some(selection) => Box::new(LazySurface::new(&build, selection)),
+                    None => Box::new(sui::SizedBox::new()),
+                }
+            })
+            .on_close_request(move |panel| match selection_of(panel) {
+                Some(WorkspaceSelection::Open(id)) => {
+                    if close.close_workspace_tab(id) {
+                        DockCloseAction::Remove
+                    } else {
+                        // A document with unsaved changes asks first and stays open.
+                        DockCloseAction::Keep
+                    }
+                }
+                Some(WorkspaceSelection::Pinned(_)) => {
+                    let (_, on_screen) = layout_panels(&close_state.snapshot());
+                    if on_screen == [panel] {
+                        // The last panel on screen stays, so the workspace is never empty.
+                        DockCloseAction::Keep
+                    } else {
+                        DockCloseAction::Hide
+                    }
+                }
+                None => DockCloseAction::Remove,
+            });
+
+        Self {
+            shared,
+            state,
+            dock: WidgetPod::new(dock),
+            open,
+            selection,
+            layout: None,
+        }
+    }
+
+    /// Bring the dock in step with the open tabs and the selected surface.
+    fn sync_from_app(&mut self, ctx: &mut MeasureCtx) {
+        let tabs = ctx.observe(&self.shared.signals().workspace_tabs);
+        let titles = ctx.observe(&self.shared.signals().workspace_titles);
+        let selection = ctx.observe(&self.shared.signals().workspace_selection);
+
+        self.open.retain(|(id, _)| {
+            let keep = tabs.contains(id);
+            if !keep {
+                let _ = self
+                    .state
+                    .remove_panel(panel_id(WorkspaceSelection::Open(*id)));
+            }
+            keep
+        });
+        for (index, id) in tabs.iter().enumerate() {
+            let title = titles.get(index).cloned().unwrap_or_default();
+            let panel = panel_id(WorkspaceSelection::Open(*id));
+            match self.open.iter_mut().find(|(open, _)| open == id) {
+                Some((_, shown)) if *shown == title => {}
+                Some((_, shown)) => {
+                    *shown = title.clone();
+                    let _ = self
+                        .state
+                        .update_panel(panel, move |options| options.title = title);
+                }
+                None => {
+                    // A new tab joins the group of the surface it was opened from.
+                    let anchor = panel_id(self.selection);
+                    let (docked, _) = layout_panels(&self.state.snapshot());
+                    let placement = if docked.contains(&anchor) {
+                        DockPlacement::Beside {
+                            target: anchor,
+                            zone: DockZone::Center,
+                        }
+                    } else {
+                        DockPlacement::Root(DockZone::Center)
+                    };
+                    let options = open_options(&self.shared, *id, title.clone());
+                    match self.state.add_panel(panel, options, placement) {
+                        Ok(()) => self.open.push((*id, title)),
+                        Err(error) => tracing::warn!(%error, "failed to add a workspace panel"),
+                    }
+                }
+            }
+        }
+        if selection != self.selection {
+            self.selection = selection;
+            let _ = self.state.show(panel_id(selection));
+        }
+    }
+
+    /// Bring application state in step with the arrangement on screen.
+    fn sync_to_app(&mut self) {
+        let layout = self.state.snapshot();
+        if self.layout.as_ref() == Some(&layout) {
+            return;
+        }
+        let (_, on_screen) = layout_panels(&layout);
+        let before = self
+            .layout
+            .as_ref()
+            .map(|layout| layout_panels(layout).1)
+            .unwrap_or_default();
+        let selected = panel_id(self.selection);
+        // A tab the user just brought forward becomes the selected surface. If the selected
+        // surface left the screen, the selection moves to one that is still there.
+        let brought_forward = on_screen
+            .iter()
+            .copied()
+            .find(|panel| self.layout.is_some() && !before.contains(panel));
+        let next = match brought_forward {
+            Some(panel) => Some(panel),
+            None if !on_screen.contains(&selected) => on_screen.first().copied(),
+            None => None,
+        };
+        let visible: Vec<WorkspaceSelection> =
+            on_screen.iter().copied().filter_map(selection_of).collect();
+        self.shared
+            .set_docked_surfaces(Some(visible), Some(layout.clone()));
+        self.layout = Some(layout);
+        if let Some(selection) = next.and_then(selection_of)
+            && selection != self.selection
+        {
+            self.selection = selection;
+            match selection {
+                WorkspaceSelection::Pinned(tab) => {
+                    self.shared.set_active_tab(tab);
+                }
+                WorkspaceSelection::Open(id) => {
+                    self.shared.select_workspace_tab(id);
+                }
+            }
+        }
+    }
+}
+
+impl Drop for DockHost {
+    fn drop(&mut self) {
+        // The tabbed workspace shows exactly the selected surface again.
+        self.shared.set_docked_surfaces(None, None);
+    }
+}
+
+impl Widget for DockHost {
+    fn measure(&mut self, ctx: &mut MeasureCtx, constraints: Constraints) -> Size {
+        self.sync_from_app(ctx);
+        let size = self.dock.measure(ctx, constraints);
+        self.sync_to_app();
+        size
+    }
+
+    fn arrange(&mut self, ctx: &mut ArrangeCtx, bounds: Rect) {
+        self.dock.arrange(ctx, bounds);
+    }
+
+    fn paint(&self, ctx: &mut PaintCtx) {
+        self.dock.paint(ctx);
+    }
+
+    fn semantics(&self, ctx: &mut SemanticsCtx) {
+        self.dock.semantics(ctx);
+    }
+
+    fn visit_children(&self, visitor: &mut dyn WidgetPodVisitor) {
+        visitor.visit(&self.dock);
+    }
+
+    fn visit_children_mut(&mut self, visitor: &mut dyn WidgetPodMutVisitor) {
+        visitor.visit(&mut self.dock);
+    }
+}
+
+/// The workspace body for the current workspace mode, rebuilt when the mode changes.
+pub(super) fn workspace_body(shared: &Shared) -> impl Widget + use<> {
+    let shared = shared.clone();
+    let mode = shared.signals().workspace_mode.clone();
+    sui::RebuildOnChange::key_from(mode, move |mode| match mode {
+        crate::backend::app_config::WorkspaceMode::Tabs => {
+            WidgetPod::new(super::workspace::TabContents::new(shared.clone()))
+        }
+        crate::backend::app_config::WorkspaceMode::Docked => {
+            WidgetPod::new(DockHost::new(shared.clone()))
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sui::Axis;
+
+    fn open(id: u64) -> DockPanelId {
+        panel_id(WorkspaceSelection::Open(WorkspaceTabId(id)))
+    }
+
+    fn pinned(tab: Tab) -> DockPanelId {
+        panel_id(WorkspaceSelection::Pinned(tab))
+    }
+
+    #[test]
+    fn panel_identities_round_trip() {
+        for tab in Tab::ALL {
+            let selection = WorkspaceSelection::Pinned(tab);
+            assert_eq!(selection_of(panel_id(selection)), Some(selection));
+        }
+        let selection = WorkspaceSelection::Open(WorkspaceTabId(42));
+        assert_eq!(selection_of(panel_id(selection)), Some(selection));
+        assert_eq!(selection_of(DockPanelId::new(900)), None);
+    }
+
+    #[test]
+    fn saved_layouts_name_open_tabs_by_position() {
+        let chat = pinned(Tab::Sinomo);
+        let layout = DockWorkspaceSnapshot::new(DockNode::split(
+            Axis::Horizontal,
+            0.4,
+            DockNode::tabs([chat, open(7)], open(7)),
+            DockNode::tabs([open(9)], open(9)),
+        ))
+        .with_hidden(pinned(Tab::Settings));
+        let tabs = [WorkspaceTabId(7), WorkspaceTabId(9)];
+
+        let saved = layout_to_saved(&layout, &tabs);
+        let first = DockPanelId::new(OPEN_PANEL_BASE);
+        let second = DockPanelId::new(OPEN_PANEL_BASE + 1);
+        assert_eq!(
+            saved.root,
+            DockNode::split(
+                Axis::Horizontal,
+                0.4,
+                DockNode::tabs([chat, first], first),
+                DockNode::tabs([second], second),
+            )
+        );
+
+        // The next launch gives the same two tabs new identities.
+        let relaunched = [WorkspaceTabId(1), WorkspaceTabId(2)];
+        let restored = layout_from_saved(saved.clone(), &relaunched);
+        assert_eq!(
+            restored.root,
+            DockNode::split(
+                Axis::Horizontal,
+                0.4,
+                DockNode::tabs([chat, open(1)], open(1)),
+                DockNode::tabs([open(2)], open(2)),
+            )
+        );
+        assert_eq!(restored.hidden, vec![pinned(Tab::Settings)]);
+
+        // A tab that was not restored leaves the layout, and its group collapses.
+        let fewer = layout_from_saved(saved, &relaunched[..1]);
+        assert_eq!(fewer.root, DockNode::tabs([chat, open(1)], open(1)));
+    }
+
+    use crate::backend::Backend;
+    use crate::backend::app_config::WorkspaceMode;
+    use crate::state::AppState;
+    use sui::{Event, SemanticsRole, WindowEvent};
+
+    fn docked_shared() -> Shared {
+        let shared = Shared::new(AppState::ready(Backend::local_fallback()));
+        shared.set_workspace_mode(WorkspaceMode::Docked);
+        shared
+    }
+
+    fn shell_app(shared: &Shared) -> sui::Result<sui_testing::TestApp> {
+        let app = sui_testing::TestApp::from_runtime(crate::build_runtime(shared.clone())?)?;
+        app.main_window()?
+            .root()
+            .dispatch_event(Event::Window(WindowEvent::Resized(Size::new(
+                1280.0, 760.0,
+            ))))?;
+        app.run_until_idle()?;
+        Ok(app)
+    }
+
+    fn visible(shared: &Shared) -> Vec<WorkspaceSelection> {
+        shared.borrow().visible_surfaces.clone().unwrap_or_default()
+    }
+
+    #[test]
+    fn selecting_a_surface_shows_its_panel_and_a_panel_tab_selects_its_surface() -> sui::Result<()>
+    {
+        let shared = docked_shared();
+        let app = shell_app(&shared)?;
+        let window = app.main_window()?;
+        assert_eq!(visible(&shared), [WorkspaceSelection::Pinned(Tab::Sinomo)]);
+
+        shared.set_active_tab(Tab::Files);
+        app.run_until_idle()?;
+        assert_eq!(visible(&shared), [WorkspaceSelection::Pinned(Tab::Files)]);
+        assert!(shared.tab_visible(Tab::Files));
+        assert!(!shared.tab_visible(Tab::Sinomo));
+
+        // Both destinations now share one group; the Chat tab brings Chat forward again.
+        window
+            .get_by_role(SemanticsRole::TabBar)
+            .with_name("Docked panel tabs")
+            .get_by_role(SemanticsRole::Button)
+            .with_name("Chat")
+            .click()?;
+        app.run_until_idle()?;
+        assert_eq!(shared.active_tab(), Tab::Sinomo);
+        assert_eq!(visible(&shared), [WorkspaceSelection::Pinned(Tab::Sinomo)]);
+        Ok(())
+    }
+
+    #[test]
+    fn open_tabs_become_panels_and_leave_with_their_tab() -> sui::Result<()> {
+        let shared = docked_shared();
+        let app = shell_app(&shared)?;
+        let id = shared
+            .new_workspace_tab(WorkspaceTabKind::Files)
+            .expect("open a file browser tab");
+        app.run_until_idle()?;
+        let surface = WorkspaceSelection::Open(id);
+        assert_eq!(visible(&shared), [surface]);
+        let layout = shared.borrow().dock_layout.clone().expect("layout");
+        assert!(layout_panels(&layout).0.contains(&panel_id(surface)));
+
+        assert!(shared.close_workspace_tab(id));
+        app.run_until_idle()?;
+        let layout = shared.borrow().dock_layout.clone().expect("layout");
+        assert!(!placed(&layout, panel_id(surface)));
+        assert_eq!(visible(&shared).len(), 1, "another surface took its place");
+        Ok(())
+    }
+
+    #[test]
+    fn a_restored_split_shows_both_surfaces_and_leaving_docked_mode_shows_one() -> sui::Result<()> {
+        let shared = docked_shared();
+        shared.borrow_mut().dock_layout = Some(DockWorkspaceSnapshot::new(DockNode::split(
+            Axis::Horizontal,
+            0.5,
+            DockNode::tabs([pinned(Tab::Sinomo)], pinned(Tab::Sinomo)),
+            DockNode::tabs([pinned(Tab::Settings)], pinned(Tab::Settings)),
+        )));
+        let app = shell_app(&shared)?;
+        assert!(shared.tab_visible(Tab::Sinomo));
+        assert!(shared.tab_visible(Tab::Settings));
+        assert!(!shared.tab_visible(Tab::Cluster));
+
+        shared.set_workspace_mode(WorkspaceMode::Tabs);
+        app.run_until_idle()?;
+        assert_eq!(shared.borrow().visible_surfaces, None);
+        assert!(shared.tab_visible(Tab::Sinomo));
+        assert!(!shared.tab_visible(Tab::Settings));
+        Ok(())
+    }
+
+    /// Writes the docked workspace to `$SINOMO_APP_SHOTS` (default: the temp directory).
+    #[test]
+    #[ignore = "writes screenshots for visual inspection"]
+    fn capture_docked_workspace() -> sui::Result<()> {
+        let dir = std::env::var("SINOMO_APP_SHOTS")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| std::env::temp_dir());
+        let shared = docked_shared();
+        shared.set_theme_mode(crate::theme::AppThemeMode::Dark);
+        shared.borrow_mut().dock_layout = Some(DockWorkspaceSnapshot::new(DockNode::split(
+            Axis::Horizontal,
+            0.58,
+            DockNode::tabs(
+                [pinned(Tab::Sinomo), pinned(Tab::Cluster)],
+                pinned(Tab::Sinomo),
+            ),
+            DockNode::split(
+                Axis::Vertical,
+                0.55,
+                DockNode::tabs([pinned(Tab::Files)], pinned(Tab::Files)),
+                DockNode::tabs([pinned(Tab::Settings)], pinned(Tab::Settings)),
+            ),
+        )));
+        let app = shell_app(&shared)?;
+        let path = dir.join("sinomo-app-docked-workspace.png");
+        app.main_window()?.capture_screenshot()?.write_png(&path)?;
+        println!("wrote {}", path.display());
+        Ok(())
+    }
+}

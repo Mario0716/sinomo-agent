@@ -21,6 +21,7 @@ use sinomo_runtime::local::SinomoDataDir;
 
 use crate::backend::{Backend, Connection, app_config, probe_runtime_connection};
 use crate::rendering::{AppRenderMode, resolve_render_options};
+use crate::backend::app_config::WorkspaceMode;
 use crate::system_appearance::SystemAppearance;
 use crate::theme::{AppTextScale, AppThemeMode, resolve_theme_with_preferences};
 use crate::ui::chat::{ChatState, ChatStructureKey};
@@ -352,6 +353,13 @@ pub struct AppState {
     pub(crate) active_workspace_tab: Option<WorkspaceTabId>,
     pub(crate) last_chat_tab: Option<WorkspaceTabId>,
     pub(crate) next_workspace_tab_id: u64,
+    /// Whether surfaces are shown one at a time or as docked panels.
+    pub workspace_mode: WorkspaceMode,
+    /// The surfaces on screen in the docked workspace. `None` in the tabbed workspace, where
+    /// exactly the selected surface is on screen.
+    pub(crate) visible_surfaces: Option<Vec<WorkspaceSelection>>,
+    /// The docked arrangement, kept here so it is saved with the workspace.
+    pub(crate) dock_layout: Option<sui::DockWorkspaceSnapshot>,
     pub theme_mode: AppThemeMode,
     /// The operating system's light or dark preference, which the System theme follows. `None`
     /// where the platform reports none and in headless rendering, which stays deterministic.
@@ -402,6 +410,9 @@ impl AppState {
             active_workspace_tab: None,
             last_chat_tab: None,
             next_workspace_tab_id: 1,
+            workspace_mode: app_config::load_workspace_mode(&data_dir),
+            visible_surfaces: None,
+            dock_layout: None,
             theme_mode,
             system_appearance: crate::system_appearance::detect(),
             system_appearance_rx: None,
@@ -436,6 +447,9 @@ impl AppState {
             active_workspace_tab: None,
             last_chat_tab: None,
             next_workspace_tab_id: 1,
+            workspace_mode: app_config::load_workspace_mode(&data_dir),
+            visible_surfaces: None,
+            dock_layout: None,
             theme_mode,
             system_appearance: None,
             system_appearance_rx: None,
@@ -491,6 +505,7 @@ pub struct AppSignals {
     pub(crate) workspace_selection: Signal<WorkspaceSelection>,
     pub(crate) workspace_tabs: Signal<Vec<WorkspaceTabId>>,
     pub(crate) workspace_titles: Signal<Vec<String>>,
+    pub(crate) workspace_mode: Signal<WorkspaceMode>,
     pub ready: Signal<bool>,
     pub status_text: Signal<String>,
     pub connection: Signal<ConnectionHealthView>,
@@ -517,6 +532,7 @@ impl AppSignals {
             ),
             workspace_tabs: Signal::named("workspace tabs", Vec::new()),
             workspace_titles: Signal::named("workspace titles", Vec::new()),
+            workspace_mode: Signal::named("workspace mode", state.workspace_mode),
             ready: Signal::named("app ready", state.is_ready()),
             status_text: Signal::named("app status text", status_text_for(state)),
             connection: Signal::named(
@@ -1077,6 +1093,8 @@ impl Shared {
         };
         self.signals.active_tab.set(active_tab);
         self.publish_workspace_signals();
+        let workspace_mode = self.state.borrow().workspace_mode;
+        self.signals.workspace_mode.set(workspace_mode);
         self.signals.ready.set(ready);
         self.signals.status_text.set(status_text);
         self.signals.connection.set(connection);
@@ -1138,7 +1156,9 @@ impl Shared {
                     let text_scale = app_config::load_text_scale(&data_dir);
                     let render_mode = app_config::load_render_mode(&data_dir);
                     let connection_health = ConnectionHealth::from_backend(&ready.backend);
+                    let workspace_mode = app_config::load_workspace_mode(&data_dir);
                     let mut state = self.state.borrow_mut();
+                    state.workspace_mode = workspace_mode;
                     state.theme_mode = theme_mode;
                     state.text_scale = text_scale;
                     state.render_mode = render_mode;
@@ -1463,6 +1483,66 @@ impl Shared {
         }
         self.signals.theme.set(self.theme());
         self.publish_all_surface_signals();
+    }
+
+    /// Switch between the tabbed and the docked workspace, and remember the choice.
+    pub fn set_workspace_mode(&self, mode: WorkspaceMode) {
+        let data_dir = {
+            let mut state = self.state.borrow_mut();
+            if state.workspace_mode == mode {
+                return;
+            }
+            state.workspace_mode = mode;
+            state.data_dir.clone()
+        };
+        if let Err(error) = app_config::save_workspace_mode(&data_dir, mode) {
+            tracing::warn!(%error, "failed to persist the workspace mode");
+        }
+        self.signals.workspace_mode.set(mode);
+    }
+
+    /// The surface commands and the title bar act on.
+    pub(crate) fn current_selection(&self) -> WorkspaceSelection {
+        let state = self.state.borrow();
+        state
+            .active_workspace_tab
+            .map(WorkspaceSelection::Open)
+            .unwrap_or(WorkspaceSelection::Pinned(state.active_tab))
+    }
+
+    /// Whether a surface is on screen. In the tabbed workspace that is the selected surface;
+    /// in the docked workspace it is every surface showing in a group.
+    pub(crate) fn surface_visible(&self, surface: WorkspaceSelection) -> bool {
+        if let Some(visible) = &self.state.borrow().visible_surfaces {
+            return visible.contains(&surface);
+        }
+        self.current_selection() == surface
+    }
+
+    /// Whether one of the five destinations is on screen.
+    pub(crate) fn tab_visible(&self, tab: Tab) -> bool {
+        self.surface_visible(WorkspaceSelection::Pinned(tab))
+    }
+
+    /// Record what the docked workspace shows and how it is arranged. `None` returns to the
+    /// tabbed workspace's rule that only the selected surface is on screen.
+    pub(crate) fn set_docked_surfaces(
+        &self,
+        visible: Option<Vec<WorkspaceSelection>>,
+        layout: Option<sui::DockWorkspaceSnapshot>,
+    ) {
+        let changed = {
+            let mut state = self.state.borrow_mut();
+            let changed = state.visible_surfaces != visible;
+            state.visible_surfaces = visible;
+            if layout.is_some() || state.workspace_mode == WorkspaceMode::Tabs {
+                state.dock_layout = layout.or(state.dock_layout.take());
+            }
+            changed
+        };
+        if changed && self.is_ready() {
+            self.sync_chat_tab_visibility();
+        }
     }
 
     /// Adopt a new OS light or dark preference. Only the System theme draws differently.

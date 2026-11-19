@@ -6765,7 +6765,35 @@ fn section_appearance(shared: &Shared, reader: &ThemeReader) -> impl Widget + us
         )
         .row(SettingRow::new("Preview").control(preview).build(shared))
         .build(shared, reader);
+    let workspace_select = {
+        use crate::backend::app_config::WorkspaceMode;
+        let s = shared.clone();
+        let selected = shared.clone();
+        Select::new("workspace-layout")
+            .options(WorkspaceMode::ALL.map(WorkspaceMode::label))
+            .selected_when(move || {
+                let mode = selected.borrow().workspace_mode;
+                WorkspaceMode::ALL
+                    .iter()
+                    .position(|candidate| *candidate == mode)
+            })
+            .theme_when(clone_reader(reader))
+            .on_change(move |index, _| {
+                if let Some(mode) = WorkspaceMode::ALL.get(index).copied() {
+                    s.set_workspace_mode(mode);
+                }
+            })
+    };
     let display = SectionCard::new("Display")
+        .row(
+            SettingRow::new("Workspace")
+                .help(
+                    "Docked panels let you split, group, float, and close every surface by \
+                     dragging its tab.",
+                )
+                .control(workspace_select)
+                .build(shared),
+        )
         .row(
             SettingRow::new("Color output")
                 .help(render_mode_hint(shared.render_mode()))

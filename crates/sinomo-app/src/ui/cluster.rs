@@ -816,7 +816,7 @@ pub fn observation_visible(shared: &Shared) -> bool {
         return true;
     }
     shared.is_ready()
-        && shared.active_tab() == Tab::Cluster
+        && shared.tab_visible(Tab::Cluster)
         && shared.cluster().observation.paused_at.is_none()
         && matches!(
             shared.cluster().subview,

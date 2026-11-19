@@ -79,7 +79,7 @@ impl BackgroundWorkController {
                 chat.start_agent_list_load(waker.clone());
                 chat.start_session_list_load(waker.clone());
             }
-            if self.shared.active_tab() == Tab::Cluster {
+            if self.shared.tab_visible(Tab::Cluster) {
                 cluster::request_refresh(&self.shared);
                 cluster::request_observation(&self.shared);
             }
@@ -442,7 +442,7 @@ impl Shell {
     fn schedule_evolution_refresh_timer(&self, ctx: &mut EventCtx) {
         if !crate::mobile_runtime::interactive()
             || self.window_occluded.get()
-            || self.shared.active_tab() != Tab::Evolution
+            || !self.shared.tab_visible(Tab::Evolution)
             || self.evolution_refresh_timer.get().is_some()
             || self.shared.borrow().waker.is_none()
         {
@@ -734,7 +734,7 @@ fn build_shell_body(shared: Shared, ready: bool) -> WidgetPod {
         .signals()
         .app_update
         .select_named("app update restart surface", |v| usize::from(v.busy));
-    let tabs = super::workspace::TabContents::new(shared.clone());
+    let tabs = super::dock::workspace_body(&shared);
     WidgetPod::new(
         Flex::vertical()
             .with_child(crate::updates::banner(shared))
@@ -1153,7 +1153,7 @@ impl Widget for Shell {
             self.evolution_refresh_timer.set(None);
             if crate::mobile_runtime::interactive()
                 && !self.window_occluded.get()
-                && self.shared.active_tab() == Tab::Evolution
+                && self.shared.tab_visible(Tab::Evolution)
             {
                 evolution::request_refresh(&self.shared);
             }

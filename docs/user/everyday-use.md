@@ -30,6 +30,28 @@ the chosen application directory. An existing active release in the selected
 data directory is preserved. A source-checkout or CLI-only install is headless.
 See [desktop app rollout](rollout-operations.md#desktop-app-rollout).
 
+### Docked panels in the graphical app
+
+By default the graphical app shows one surface at a time, chosen from the title
+bar. To see several at once, set **Settings → Appearance → Workspace** to
+**Docked panels**, or run **Workspace: Docked panels** from the command search.
+Chat, Cluster, Evolution, Files, Settings and every open tab then become panels
+with their own tabs:
+
+- Drag a tab to the edge of an area to split it, onto another group to join it,
+  or away from every group to float the panel inside the window.
+- Drag a tab along its header to reorder it, and drag the divider between two
+  areas to resize them.
+- Close a destination's tab to hide its panel; its title-bar icon, shortcut or
+  command brings it back. The last panel on screen stays open.
+- Closing an open tab closes it as before, including the prompt for a document
+  with unsaved changes.
+
+The title-bar icons, shortcuts and commands show a surface's panel and bring it
+forward. The app restores the arrangement the next time it starts. Live views,
+such as Cluster metrics and logs, keep updating while their panel is on screen,
+not only while it is the selected one.
+
 ### Commands and shortcuts in the graphical app
 
 Press Ctrl+K (Cmd+K on macOS) to search every command the app offers: opening a

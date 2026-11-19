@@ -54,8 +54,32 @@ pub struct FilesViewPreferences {
     pub sort: FileSortMode,
 }
 
+/// How the window arranges its surfaces.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WorkspaceMode {
+    /// One surface at a time, chosen from the title bar.
+    #[default]
+    Tabs,
+    /// Every surface is a panel that can be split, grouped, floated, and closed.
+    Docked,
+}
+
+impl WorkspaceMode {
+    pub const ALL: [Self; 2] = [Self::Tabs, Self::Docked];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Tabs => "Tabs",
+            Self::Docked => "Docked panels",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppUiConfig {
+    #[serde(default)]
+    pub workspace: WorkspaceMode,
     #[serde(default)]
     pub file_open_action: FileOpenAction,
     #[serde(default)]
@@ -75,6 +99,7 @@ pub struct AppUiConfig {
 impl Default for AppUiConfig {
     fn default() -> Self {
         Self {
+            workspace: WorkspaceMode::default(),
             file_open_action: FileOpenAction::default(),
             files: FilesViewPreferences::default(),
             theme: AppThemeMode::System,
@@ -153,6 +178,16 @@ pub fn save_file_open_action(
 ) -> Result<(), String> {
     let mut config = load_ui_config(data_dir);
     config.file_open_action = action;
+    save_ui_config(data_dir, &config)
+}
+
+pub fn load_workspace_mode(data_dir: &SinomoDataDir) -> WorkspaceMode {
+    load_ui_config(data_dir).workspace
+}
+
+pub fn save_workspace_mode(data_dir: &SinomoDataDir, mode: WorkspaceMode) -> Result<(), String> {
+    let mut config = load_ui_config(data_dir);
+    config.workspace = mode;
     save_ui_config(data_dir, &config)
 }
 
@@ -274,6 +309,19 @@ mod tests {
         let saved = fs::read_to_string(&path).unwrap();
         assert!(saved.contains("\"view\": \"large-icons\""));
         assert!(saved.contains("\"sort\": \"size-desc\""));
+        fs::remove_dir_all(data.root()).unwrap();
+    }
+
+    #[test]
+    fn workspace_mode_defaults_to_tabs_and_round_trips() {
+        let data = temp_data_dir("workspace-mode");
+        assert_eq!(load_workspace_mode(&data), WorkspaceMode::Tabs);
+
+        save_workspace_mode(&data, WorkspaceMode::Docked).unwrap();
+
+        assert_eq!(load_workspace_mode(&data), WorkspaceMode::Docked);
+        let saved = fs::read_to_string(ui_config_file(&data)).unwrap();
+        assert!(saved.contains("\"workspace\": \"docked\""));
         fs::remove_dir_all(data.root()).unwrap();
     }
 

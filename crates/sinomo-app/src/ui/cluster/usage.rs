@@ -25,7 +25,7 @@ pub(super) struct UsageState {
 }
 pub(super) fn visible(shared: &Shared) -> bool {
     shared.is_ready()
-        && shared.active_tab() == Tab::Cluster
+        && shared.tab_visible(Tab::Cluster)
         && shared.cluster().subview == ClusterSubview::Usage
 }
 pub(super) fn request(shared: &Shared, explicit: bool) -> bool {

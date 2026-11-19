@@ -28,7 +28,7 @@ use sui::{
     Signal, Size, TextInput, Widget, WidgetId, WidgetPod, WidgetPodMutVisitor, WidgetPodVisitor,
 };
 
-use crate::backend::app_config::{FilesViewMode, ui_config_file};
+use crate::backend::app_config::{FilesViewMode, WorkspaceMode, ui_config_file};
 use crate::state::{Shared, Tab, WorkspaceTabKind};
 use crate::theme::{AppTextScale, AppThemeMode};
 use crate::ui::cluster::{self, ClusterSubview};
@@ -381,6 +381,17 @@ impl CommandRegistry {
                     move |shared| shared.set_theme_mode(mode),
                 )
                 .keywords("appearance color"),
+            );
+        }
+        for mode in WorkspaceMode::ALL {
+            commands.push(
+                Command::new(
+                    format!("workspace.{}", slug(mode.label())),
+                    "Workspace",
+                    mode.label(),
+                    move |shared| shared.set_workspace_mode(mode),
+                )
+                .keywords("layout arrange split panels docking"),
             );
         }
         for scale in AppTextScale::ALL {

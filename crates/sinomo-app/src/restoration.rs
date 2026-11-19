@@ -30,6 +30,9 @@ pub(crate) struct WorkspaceSnapshot {
     /// The Cluster section that was open.
     #[serde(default)]
     pub cluster_subview: Option<crate::ui::cluster::ClusterSubview>,
+    /// The docked arrangement, with open tabs named by their position in `tabs`.
+    #[serde(default)]
+    pub dock_layout: Option<sui::DockWorkspaceSnapshot>,
 }
 
 #[derive(Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
@@ -97,6 +100,10 @@ pub(crate) fn capture(shared: &Shared) -> Result<(SinomoDataDir, WorkspaceSnapsh
         window: app.window_placement,
         settings_section: ready.settings.selected,
         cluster_subview: Some(ready.cluster.subview),
+        dock_layout: app.dock_layout.as_ref().map(|layout| {
+            let tabs: Vec<_> = app.workspace_tabs.iter().map(|tab| tab.id).collect();
+            crate::ui::dock::layout_to_saved(layout, &tabs)
+        }),
     };
     Ok(((*app.data_dir).clone(), snapshot))
 }
@@ -150,6 +157,7 @@ mod tests {
         let fields = value.as_object_mut().expect("snapshot object");
         assert!(fields.remove("settings_section").is_some());
         assert!(fields.remove("cluster_subview").is_some());
+        assert!(fields.remove("dock_layout").is_some());
 
         let older: WorkspaceSnapshot = serde_json::from_value(value).expect("deserialize");
 

@@ -119,6 +119,9 @@ impl Shared {
             };
             ids.push(self.insert_workspace_tab(kind, content));
         }
+        self.state.borrow_mut().dock_layout = snapshot
+            .dock_layout
+            .map(|saved| crate::ui::dock::layout_from_saved(saved, &ids));
         let current_chat = snapshot
             .current_open_chat
             .and_then(|index| ids.get(index))
@@ -225,7 +228,11 @@ impl Shared {
                 .workspace_kind()
                 .is_none_or(|kind| kind == WorkspaceTabKind::Chat)
             {
-                let visible = shared.is_active_scope() && shared.active_tab() == Tab::Sinomo;
+                let surface = shared
+                    .workspace_id()
+                    .map(WorkspaceSelection::Open)
+                    .unwrap_or(WorkspaceSelection::Pinned(Tab::Sinomo));
+                let visible = self.surface_visible(surface);
                 shared.chat_mut().sync_media_setup_visibility(visible);
             }
         }
@@ -486,6 +493,7 @@ mod tests {
             window: Default::default(),
             settings_section: None,
             cluster_subview: None,
+            dock_layout: None,
         };
         let bytes = serde_json::to_vec(&snapshot).unwrap();
         let restored = Shared::new(AppState::ready(Backend::local_fallback()));
