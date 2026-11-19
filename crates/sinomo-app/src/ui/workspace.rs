@@ -1,5 +1,5 @@
-//! Retained tab bodies and the document-style navigation strip.
-use crate::state::{Shared, Tab, WorkspaceSelection, WorkspaceTabKind};
+//! Retained tab bodies and the title bar's destinations, layout tabs, and tools.
+use crate::state::{LayoutId, Shared, Tab, WorkspaceSelection, WorkspaceTabKind};
 use std::{cell::Cell, rc::Rc};
 use sui::{
     ArrangeCtx, BrowserTabBar, Constraints, ContextMenu, EventCtx, IconButton, IconGlyph,
@@ -14,12 +14,7 @@ pub(super) struct TabStrip {
     scroll: ScrollState,
     selected_bounds: Rc<Cell<Option<Rect>>>,
     tab_width_limit: Rc<Cell<f32>>,
-    last_selection: Option<(
-        WorkspaceSelection,
-        Vec<crate::state::WorkspaceTabId>,
-        Size,
-        Option<Rect>,
-    )>,
+    last_selection: Option<((LayoutId, u64), Vec<(u64, String)>, Size, Option<Rect>)>,
 }
 
 fn relayout(ctx: &mut EventCtx) {
@@ -45,15 +40,25 @@ impl TabStrip {
         let tabs = BrowserTabBar::new("shell-tabs")
             .max_tab_width(220.0)
             .text_overflow(sui::TextOverflow::Ellipsis)
-            .tabs_when(move || labels.signals().workspace_titles.get())
-            .selected_when(move || match selected.signals().workspace_selection.get() {
-                WorkspaceSelection::Pinned(_) => None,
-                WorkspaceSelection::Open(id) => selected
+            // One tab per custom layout. A layout that holds a single panel reads as that
+            // panel's tab.
+            .tabs_when(move || {
+                labels
                     .signals()
-                    .workspace_tabs
+                    .layout_tabs
+                    .get()
+                    .into_iter()
+                    .map(|(_, title)| title)
+                    .collect::<Vec<_>>()
+            })
+            .selected_when(move || match selected.signals().active_layout.get().0 {
+                LayoutId::Builtin(_) => None,
+                LayoutId::Custom(id) => selected
+                    .signals()
+                    .layout_tabs
                     .get()
                     .iter()
-                    .position(|tab| *tab == id),
+                    .position(|(layout, _)| *layout == id),
             })
             .theme_when(move || {
                 // Narrow viewports may not fit the stock minimum tab width.
@@ -63,14 +68,15 @@ impl TabStrip {
                 theme
             })
             .on_change_with_ctx(move |ctx, index, _| {
-                if let Some(id) = select.signals().workspace_tabs.get().get(index) {
-                    select.select_workspace_tab(*id);
+                if let Some((id, _)) = select.signals().layout_tabs.get().get(index) {
+                    select.open_layout(LayoutId::Custom(*id));
                 }
                 relayout(ctx);
             })
+            // Closing a layout closes every tab opened in it.
             .on_close_with_ctx(move |ctx, index, _| {
-                if let Some(id) = close.signals().workspace_tabs.get().get(index) {
-                    close.close_workspace_tab(*id);
+                if let Some((id, _)) = close.signals().layout_tabs.get().get(index) {
+                    close.close_layout(*id);
                 }
                 relayout(ctx);
             });
@@ -175,31 +181,6 @@ impl TabStrip {
         }
         let tools = title_bar_tools(&shared, &commands);
         let tools_compact = compact.clone();
-        // In the docked workspace the zone the open-tab strip held is the command search.
-        let search_field = {
-            let theme = shared.clone();
-            let open = Rc::clone(&commands);
-            let field_compact = compact.clone();
-            let label = match commands.shortcut_label(super::commands::PALETTE_COMMAND) {
-                Some(shortcut) => format!("Search commands   {shortcut}"),
-                None => "Search commands".to_string(),
-            };
-            let button = sui::Button::new(label)
-                .semantic_name("Search commands")
-                .icon(IconGlyph::Search)
-                .appearance(sui::ButtonAppearance::Tonal)
-                .tone(sui::SemanticTone::Neutral)
-                .theme_when(move || theme.theme())
-                .on_press(move || open.request_open());
-            sui::SwitchView::new()
-                .selected_when(move || usize::from(field_compact.get()))
-                .with_child(sui::Align::new(
-                    sui::Alignment::Center,
-                    sui::Alignment::Center,
-                    sui::SizedBox::new().width(320.0).child(button),
-                ))
-                .with_child(sui::SizedBox::new())
-        };
         // The compact title bar has no room for them; the shortcut and the palette remain.
         let tools = sui::SwitchView::new()
             .selected_when(move || usize::from(tools_compact.get()))
@@ -212,19 +193,7 @@ impl TabStrip {
         let content = sui::Flex::horizontal()
             .align_items(sui::Alignment::Center)
             .with_child(Padding::symmetric(4.0, 4.0, destinations))
-            .with_item(
-                // The docked workspace shows each open tab on its own panel instead.
-                sui::SwitchView::new()
-                    .selected_from(shared.signals().workspace_mode.select_named(
-                        "title bar tab strip",
-                        |mode| {
-                            usize::from(*mode == crate::backend::app_config::WorkspaceMode::Docked)
-                        },
-                    ))
-                    .with_child(scroll)
-                    .with_child(search_field),
-                sui::FlexItem::flex(1.0).min_width(0.0),
-            )
+            .with_item(scroll, sui::FlexItem::flex(1.0).min_width(0.0))
             .with_child(tools);
         let child = WidgetPod::new(
             TrailingSlotRow::new(content, Padding::symmetric(2.0, 4.0, add))
@@ -242,14 +211,11 @@ impl TabStrip {
     }
 }
 
-/// Command search, and in the docked workspace the Panels menu, beside the New tab button.
+/// Command search, beside the New tab button.
 fn title_bar_tools(
     shared: &Shared,
     commands: &Rc<super::commands::CommandCenter>,
 ) -> impl Widget + use<> {
-    use super::dock::{self, ToolPanel};
-    use crate::backend::app_config::WorkspaceMode;
-
     let search_theme = shared.clone();
     let tooltip_theme = shared.clone();
     let open = Rc::clone(commands);
@@ -262,61 +228,55 @@ fn title_bar_tools(
     )
     .placement(sui::TooltipPlacement::Below)
     .theme_when(move || tooltip_theme.theme());
+    Padding::symmetric(2.0, 4.0, search)
+}
+
+/// The panel drawer: every panel the app has, opened from the brand icon. Choosing one adds it
+/// to the layout on screen and brings it forward.
+pub(super) fn panel_drawer(shared: &Shared, trigger: impl Widget + 'static) -> ContextMenu {
+    use super::dock::{self, DrawerPanel};
 
     let items = shared.clone();
     let activate = shared.clone();
-    let button_theme = shared.clone();
-    let menu_theme = shared.clone();
-    let panels = ContextMenu::new(
-        "Panels menu",
-        IconButton::new(IconGlyph::LayoutDashboard, "Panels")
-            .appearance(sui::ButtonAppearance::Ghost)
-            .theme_when(move || button_theme.theme()),
+    let theme = shared.clone();
+    ContextMenu::new(
+        "Panel drawer",
+        sui::SemanticRegion::new("Panels", trigger)
+            .description("Open the panel drawer")
+            .role(sui::SemanticsRole::Button),
     )
     .items_when(move || {
-        let mut menu: Vec<MenuItem> = ToolPanel::ALL
+        // The drawer needs the docked workspace to put a panel into.
+        let available = items.borrow().dock.is_some();
+        let mut tools_started = false;
+        DrawerPanel::all()
             .into_iter()
-            .map(|tool| {
-                MenuItem::new(if dock::tool_shown(&items, tool) {
-                    format!("Hide {}", tool.title())
-                } else {
-                    format!("Show {}", tool.title())
-                })
+            .map(|panel| {
+                let separate = matches!(panel, DrawerPanel::Tool(_)) && !tools_started;
+                tools_started |= separate;
+                MenuItem::new(panel.title())
+                    .enabled(available)
+                    .separator_before(separate)
             })
-            .collect();
-        menu.push(MenuItem::new("Reset panel arrangement").separator_before(true));
-        menu
+            .collect()
     })
     .activation_button(PointerButton::Primary)
     .anchor_to_pointer(false)
-    .theme_when(move || menu_theme.theme())
+    .theme_when(move || theme.theme())
     .on_activate_path_with_ctx(move |ctx, path, _| {
-        if let [index] = path.as_slice() {
-            match ToolPanel::ALL.get(*index) {
-                Some(tool) => dock::toggle_tool(&activate, *tool),
-                None => dock::reset_arrangement(&activate),
-            }
+        if let [index] = path.as_slice()
+            && let Some(panel) = DrawerPanel::all().get(*index)
+        {
+            dock::show_panel(&activate, *panel);
         }
         relayout(ctx);
-    });
-    let docked = shared
-        .signals()
-        .workspace_mode
-        .select_named("title bar panels menu", |mode| {
-            usize::from(*mode != WorkspaceMode::Docked)
-        });
-    // The docked workspace has the search field in the bar instead of this button.
-    sui::SwitchView::new()
-        .selected_from(docked)
-        .with_child(Padding::symmetric(2.0, 4.0, panels))
-        .with_child(Padding::symmetric(2.0, 4.0, search))
+    })
 }
 
 impl Widget for TabStrip {
     fn measure(&mut self, ctx: &mut MeasureCtx, constraints: Constraints) -> Size {
-        let ids = ctx.observe(&self.shared.signals().workspace_tabs);
-        ctx.observe(&self.shared.signals().workspace_titles);
-        let selected = ctx.observe(&self.shared.signals().workspace_selection);
+        let ids = ctx.observe(&self.shared.signals().layout_tabs);
+        let selected = ctx.observe(&self.shared.signals().active_layout);
         let size = self.child.measure(ctx, constraints);
         // The horizontal scroller measures its content without a width bound.
         // Cap each tab to the actual viewport so revealing Close cannot scroll

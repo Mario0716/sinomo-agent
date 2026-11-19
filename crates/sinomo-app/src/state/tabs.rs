@@ -119,9 +119,9 @@ impl Shared {
             };
             ids.push(self.insert_workspace_tab(kind, content));
         }
-        self.state.borrow_mut().dock_layout = snapshot
-            .dock_layout
-            .map(|saved| crate::ui::dock::layout_from_saved(saved, &ids));
+        if let Some(saved) = snapshot.layouts {
+            self.restore_layouts(saved, &ids);
+        }
         let current_chat = snapshot
             .current_open_chat
             .and_then(|index| ids.get(index))
@@ -219,6 +219,12 @@ impl Shared {
             .map(|tab| tab.title())
             .collect();
         self.signals.workspace_titles.set(titles);
+        let layout = {
+            let state = self.state.borrow();
+            (state.layouts.active, state.layouts.revision)
+        };
+        self.signals.layout_tabs.set(self.layout_tabs());
+        self.signals.active_layout.set(layout);
     }
 
     pub(crate) fn sync_chat_tab_visibility(&self) {
@@ -239,6 +245,16 @@ impl Shared {
     }
 
     pub fn select_workspace_tab(&self, id: WorkspaceTabId) -> bool {
+        if self.workspace_scope(id).is_none() {
+            return false;
+        }
+        // Going to an open tab opens the layout that holds it.
+        self.open_layout_of(id);
+        self.focus_workspace_tab(id)
+    }
+
+    /// Select an open tab's surface in the active layout.
+    pub(crate) fn focus_workspace_tab(&self, id: WorkspaceTabId) -> bool {
         let Some(scope) = self.workspace_scope(id) else {
             return false;
         };
@@ -254,6 +270,7 @@ impl Shared {
                 state.last_chat_tab = Some(id);
             }
         }
+        self.remember_layout_selection();
         self.sync_chat_tab_visibility();
         self.publish_shell_signals();
         true
@@ -325,7 +342,9 @@ impl Shared {
             WorkspaceTabKind::Chat => scope.publish_chat_signals(),
             _ => scope.publish_files_signals(),
         }
-        self.select_workspace_tab(id);
+        // A new tab opens in a layout of its own.
+        self.create_layout_for(id, kind);
+        self.focus_workspace_tab(id);
         id
     }
 
@@ -409,7 +428,7 @@ impl Shared {
         if scope.workspace_kind() == Some(WorkspaceTabKind::Chat) {
             scope.chat_mut().close_media_call();
         }
-        let next = {
+        let was_selected = {
             let mut state = self.state.borrow_mut();
             let Some(index) = state.workspace_tabs.iter().position(|tab| tab.id == id) else {
                 return false;
@@ -418,27 +437,37 @@ impl Shared {
             if state.last_chat_tab == Some(id) {
                 state.last_chat_tab = None;
             }
-            if state.active_workspace_tab == Some(id) {
-                state.active_workspace_tab = None;
+            let was_selected = state.active_workspace_tab == Some(id);
+            if was_selected {
+                // Where the selection goes if nothing else in the layout takes it.
                 state.active_tab = if removed.kind == WorkspaceTabKind::Chat {
                     Tab::Sinomo
                 } else {
                     Tab::Files
                 };
-                state
-                    .workspace_tabs
-                    .get(index)
-                    .or_else(|| state.workspace_tabs.last())
-                    .map(|tab| tab.id)
-            } else {
-                None
             }
+            was_selected
         };
-        if let Some(next) = next {
-            self.select_workspace_tab(next);
-        } else {
-            self.sync_chat_tab_visibility();
+        // A layout left with no panel closes, and a neighboring layout takes its place.
+        let layout_open = self.forget_layout_tab(id);
+        if was_selected && layout_open {
+            // The layout still has panels: select one of its remaining surfaces.
+            let next = self
+                .layout_arrangement(self.active_layout())
+                .map(|arrangement| crate::ui::dock::surfaces_in(&arrangement))
+                .and_then(|surfaces| surfaces.first().copied());
+            self.state.borrow_mut().active_workspace_tab = None;
+            match next {
+                Some(WorkspaceSelection::Open(next)) => {
+                    self.focus_workspace_tab(next);
+                }
+                Some(WorkspaceSelection::Pinned(tab)) => {
+                    self.state.borrow_mut().active_tab = tab;
+                }
+                None => {}
+            }
         }
+        self.sync_chat_tab_visibility();
         self.publish_shell_signals();
         true
     }
@@ -493,7 +522,7 @@ mod tests {
             window: Default::default(),
             settings_section: None,
             cluster_subview: None,
-            dock_layout: None,
+            layouts: None,
         };
         let bytes = serde_json::to_vec(&snapshot).unwrap();
         let restored = Shared::new(AppState::ready(Backend::local_fallback()));

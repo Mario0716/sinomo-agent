@@ -1,0 +1,432 @@
+//! Layouts: named arrangements of panels.
+//!
+//! Each of the five destinations has a built-in layout, opened from its title-bar button, and
+//! every other layout is a custom one with a tab in the title bar. A layout owns an arrangement
+//! of panels. Opening a chat, a file browser, or a document creates a custom layout around it,
+//! so a layout that holds one panel behaves like a tab for that panel.
+//!
+//! Exactly one layout is active, and the docked workspace shows its arrangement. While a layout
+//! is active the workspace is the source of truth for its arrangement and reports each change
+//! back here, so a layout is found as it was left.
+
+use super::*;
+use crate::ui::dock;
+use sui::DockWorkspaceSnapshot;
+
+/// Which layout: a destination's built-in one, or a custom one by identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LayoutId {
+    Builtin(Tab),
+    Custom(u64),
+}
+
+/// A layout the user created, with a tab in the title bar.
+pub(crate) struct CustomLayout {
+    pub id: u64,
+    pub arrangement: DockWorkspaceSnapshot,
+    /// The surface that was selected when the layout was last left.
+    pub selection: Option<WorkspaceSelection>,
+}
+
+/// Every layout and which one is active.
+pub(crate) struct LayoutSet {
+    pub active: LayoutId,
+    /// A built-in layout's arrangement once it differs from its default.
+    pub builtin: [Option<DockWorkspaceSnapshot>; 5],
+    pub custom: Vec<CustomLayout>,
+    next_id: u64,
+    /// Bumped when the active layout's arrangement is replaced from outside the workspace.
+    pub revision: u64,
+}
+
+impl Default for LayoutSet {
+    fn default() -> Self {
+        Self {
+            active: LayoutId::Builtin(Tab::Sinomo),
+            builtin: Default::default(),
+            custom: Vec::new(),
+            next_id: 1,
+            revision: 0,
+        }
+    }
+}
+
+impl LayoutSet {
+    pub(crate) fn custom(&self, id: u64) -> Option<&CustomLayout> {
+        self.custom.iter().find(|layout| layout.id == id)
+    }
+
+    fn custom_mut(&mut self, id: u64) -> Option<&mut CustomLayout> {
+        self.custom.iter_mut().find(|layout| layout.id == id)
+    }
+
+    fn exists(&self, id: LayoutId) -> bool {
+        match id {
+            LayoutId::Builtin(_) => true,
+            LayoutId::Custom(id) => self.custom(id).is_some(),
+        }
+    }
+
+    /// Add a custom layout and return its identity.
+    pub(crate) fn push(&mut self, arrangement: DockWorkspaceSnapshot) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.custom.push(CustomLayout {
+            id,
+            arrangement,
+            selection: None,
+        });
+        id
+    }
+
+    /// The custom layout that holds an open tab's panel.
+    pub(crate) fn layout_of(&self, tab: WorkspaceTabId) -> Option<u64> {
+        let surface = WorkspaceSelection::Open(tab);
+        self.custom
+            .iter()
+            .find(|layout| dock::surfaces_in(&layout.arrangement).contains(&surface))
+            .map(|layout| layout.id)
+    }
+}
+
+impl Shared {
+    pub(crate) fn active_layout(&self) -> LayoutId {
+        self.state.borrow().layouts.active
+    }
+
+    /// The arrangement a layout was left in. `None` means its default.
+    pub(crate) fn layout_arrangement(&self, id: LayoutId) -> Option<DockWorkspaceSnapshot> {
+        let state = self.state.borrow();
+        match id {
+            LayoutId::Builtin(tab) => state.layouts.builtin[tab.index()].clone(),
+            LayoutId::Custom(id) => state
+                .layouts
+                .custom(id)
+                .map(|layout| layout.arrangement.clone()),
+        }
+    }
+
+    /// The custom layouts in title-bar order, each with the title its tab shows: the title of
+    /// the surface it was left on, or of its first surface.
+    pub(crate) fn layout_tabs(&self) -> Vec<(u64, String)> {
+        let state = self.state.borrow();
+        state
+            .layouts
+            .custom
+            .iter()
+            .map(|layout| {
+                let surfaces = dock::surfaces_in(&layout.arrangement);
+                let surface = layout
+                    .selection
+                    .filter(|selection| surfaces.contains(selection))
+                    .or_else(|| {
+                        surfaces
+                            .iter()
+                            .copied()
+                            .find(|surface| matches!(surface, WorkspaceSelection::Open(_)))
+                    })
+                    .or_else(|| surfaces.first().copied());
+                let title = match surface {
+                    Some(WorkspaceSelection::Open(id)) => state
+                        .workspace_tabs
+                        .iter()
+                        .find(|tab| tab.id == id)
+                        .map(|tab| tab.title()),
+                    Some(WorkspaceSelection::Pinned(tab)) => Some(tab.title().to_string()),
+                    None => dock::tools_in(&layout.arrangement)
+                        .first()
+                        .map(|tool| tool.title().to_string()),
+                };
+                (layout.id, title.unwrap_or_else(|| "Layout".to_string()))
+            })
+            .collect()
+    }
+
+    /// Make `id` the active layout without choosing a surface. Returns whether it changed.
+    fn activate_layout(&self, id: LayoutId) -> bool {
+        let mut state = self.state.borrow_mut();
+        if state.layouts.active == id || !state.layouts.exists(id) {
+            return false;
+        }
+        // Remember where the layout being left was.
+        let selection = state
+            .active_workspace_tab
+            .map(WorkspaceSelection::Open)
+            .unwrap_or(WorkspaceSelection::Pinned(state.active_tab));
+        if let LayoutId::Custom(leaving) = state.layouts.active
+            && let Some(layout) = state.layouts.custom_mut(leaving)
+        {
+            layout.selection = Some(selection);
+        }
+        state.layouts.active = id;
+        true
+    }
+
+    /// Select the surface a layout was left on: a built-in layout's destination, or a custom
+    /// layout's remembered or first surface.
+    fn focus_layout_surface(&self, id: LayoutId) -> bool {
+        let surface = match id {
+            LayoutId::Builtin(tab) => Some(WorkspaceSelection::Pinned(tab)),
+            LayoutId::Custom(custom) => {
+                let state = self.state.borrow();
+                state.layouts.custom(custom).and_then(|layout| {
+                    let surfaces = dock::surfaces_in(&layout.arrangement);
+                    layout
+                        .selection
+                        .filter(|selection| surfaces.contains(selection))
+                        .or_else(|| surfaces.first().copied())
+                })
+            }
+        };
+        match surface {
+            Some(WorkspaceSelection::Open(tab)) => self.focus_workspace_tab(tab),
+            Some(WorkspaceSelection::Pinned(tab)) => self.focus_tab(tab),
+            None => false,
+        }
+    }
+
+    /// Open a layout: make it active and select the surface it was left on.
+    pub(crate) fn open_layout(&self, id: LayoutId) -> bool {
+        let changed = self.activate_layout(id);
+        let focused = self.active_layout() == id && self.focus_layout_surface(id);
+        if changed && !focused {
+            self.publish_shell_signals();
+        }
+        changed || focused
+    }
+
+    /// Navigate to a destination: open its built-in layout and select its surface.
+    pub(crate) fn open_builtin_layout(&self, tab: Tab) -> bool {
+        self.activate_layout(LayoutId::Builtin(tab))
+    }
+
+    /// Open the layout that holds an open tab, if any does.
+    pub(crate) fn open_layout_of(&self, tab: WorkspaceTabId) -> bool {
+        let layout = self.state.borrow().layouts.layout_of(tab);
+        layout.is_some_and(|layout| self.activate_layout(LayoutId::Custom(layout)))
+    }
+
+    /// Give a newly opened tab a layout of its own, and make it the active one.
+    pub(crate) fn create_layout_for(&self, tab: WorkspaceTabId, kind: WorkspaceTabKind) {
+        let arrangement = dock::default_tab_arrangement(tab, kind);
+        let id = self.state.borrow_mut().layouts.push(arrangement);
+        self.activate_layout(LayoutId::Custom(id));
+    }
+
+    /// Record the active layout's arrangement as the workspace reports it.
+    pub(crate) fn store_active_arrangement(&self, arrangement: DockWorkspaceSnapshot) {
+        let mut state = self.state.borrow_mut();
+        match state.layouts.active {
+            LayoutId::Builtin(tab) => state.layouts.builtin[tab.index()] = Some(arrangement),
+            LayoutId::Custom(id) => {
+                if let Some(layout) = state.layouts.custom_mut(id) {
+                    layout.arrangement = arrangement;
+                }
+            }
+        }
+    }
+
+    /// Return a layout to its default arrangement. A custom layout is rebuilt around its
+    /// first open tab; one without any is left as it is.
+    pub(crate) fn reset_layout(&self, id: LayoutId) {
+        {
+            let mut state = self.state.borrow_mut();
+            match id {
+                LayoutId::Builtin(tab) => state.layouts.builtin[tab.index()] = None,
+                LayoutId::Custom(custom) => {
+                    let Some(layout) = state.layouts.custom(custom) else {
+                        return;
+                    };
+                    let tab =
+                        dock::surfaces_in(&layout.arrangement)
+                            .into_iter()
+                            .find_map(|surface| match surface {
+                                WorkspaceSelection::Open(tab) => Some(tab),
+                                WorkspaceSelection::Pinned(_) => None,
+                            });
+                    let kind = tab.and_then(|tab| {
+                        state
+                            .workspace_tabs
+                            .iter()
+                            .find(|open| open.id == tab)
+                            .map(|open| open.kind)
+                    });
+                    let (Some(tab), Some(kind)) = (tab, kind) else {
+                        return;
+                    };
+                    let arrangement = dock::default_tab_arrangement(tab, kind);
+                    if let Some(layout) = state.layouts.custom_mut(custom) {
+                        layout.arrangement = arrangement;
+                    }
+                }
+            }
+            state.layouts.revision = state.layouts.revision.wrapping_add(1);
+        }
+        self.publish_workspace_signals();
+    }
+
+    /// Close a custom layout and every open tab in it. A document with unsaved changes asks
+    /// first; the layout then stays open, showing that document.
+    pub(crate) fn close_layout(&self, id: u64) -> bool {
+        let tabs: Vec<WorkspaceTabId> = {
+            let state = self.state.borrow();
+            let Some(layout) = state.layouts.custom(id) else {
+                return false;
+            };
+            dock::surfaces_in(&layout.arrangement)
+                .into_iter()
+                .filter_map(|surface| match surface {
+                    WorkspaceSelection::Open(tab) => Some(tab),
+                    WorkspaceSelection::Pinned(_) => None,
+                })
+                .collect()
+        };
+        for tab in tabs {
+            if self.workspace_scope(tab).is_some() && !self.close_workspace_tab(tab) {
+                return false;
+            }
+        }
+        // Closing its last tab may already have removed the layout.
+        self.remove_layout(id);
+        self.publish_shell_signals();
+        true
+    }
+
+    /// Drop a custom layout. If it was active, a neighboring layout becomes active.
+    fn remove_layout(&self, id: u64) {
+        let next = {
+            let mut state = self.state.borrow_mut();
+            let Some(index) = state
+                .layouts
+                .custom
+                .iter()
+                .position(|layout| layout.id == id)
+            else {
+                return;
+            };
+            state.layouts.custom.remove(index);
+            if state.layouts.active != LayoutId::Custom(id) {
+                return;
+            }
+            let next = state
+                .layouts
+                .custom
+                .get(index)
+                .or_else(|| state.layouts.custom.last())
+                .map(|layout| LayoutId::Custom(layout.id))
+                .unwrap_or(LayoutId::Builtin(state.active_tab));
+            // The removed layout must not be recorded as the one being left.
+            state.layouts.active = next;
+            next
+        };
+        if !self.focus_layout_surface(next) {
+            self.sync_chat_tab_visibility();
+        }
+    }
+
+    /// Forget an open tab that was closed: it leaves every arrangement, and a custom layout
+    /// left with no surface closes, since tool panels alone describe nothing. Returns whether the active layout is still open.
+    pub(crate) fn forget_layout_tab(&self, tab: WorkspaceTabId) -> bool {
+        let panel = dock::panel_id(WorkspaceSelection::Open(tab));
+        let (emptied, active) = {
+            let mut state = self.state.borrow_mut();
+            for arrangement in state.layouts.builtin.iter_mut().flatten() {
+                arrangement.retain_panels(|candidate| candidate != panel);
+            }
+            let mut emptied = Vec::new();
+            for layout in &mut state.layouts.custom {
+                layout
+                    .arrangement
+                    .retain_panels(|candidate| candidate != panel);
+                if layout.selection == Some(WorkspaceSelection::Open(tab)) {
+                    layout.selection = None;
+                }
+                if dock::surfaces_in(&layout.arrangement).is_empty() {
+                    emptied.push(layout.id);
+                }
+            }
+            (emptied, state.layouts.active)
+        };
+        let closes_active = matches!(active, LayoutId::Custom(id) if emptied.contains(&id));
+        for id in emptied {
+            self.remove_layout(id);
+        }
+        if !closes_active {
+            // The workspace must drop the panel from the arrangement it is showing.
+            let mut state = self.state.borrow_mut();
+            state.layouts.revision = state.layouts.revision.wrapping_add(1);
+        }
+        !closes_active
+    }
+
+    /// Close the active custom layout when the user has closed its last surface.
+    pub(crate) fn close_active_layout_if_empty(&self, arrangement: &DockWorkspaceSnapshot) {
+        let LayoutId::Custom(id) = self.active_layout() else {
+            return;
+        };
+        if dock::surfaces_in(arrangement).is_empty() {
+            self.remove_layout(id);
+            self.publish_shell_signals();
+        }
+    }
+
+    /// Adopt saved layouts for the tabs restored at launch. A tab that no saved layout holds
+    /// keeps the layout it was given when it was restored.
+    pub(crate) fn restore_layouts(
+        &self,
+        saved: crate::restoration::SavedLayouts,
+        tabs: &[WorkspaceTabId],
+    ) {
+        let mut state = self.state.borrow_mut();
+        let restored: Vec<DockWorkspaceSnapshot> = saved
+            .custom
+            .into_iter()
+            .map(|layout| dock::layout_from_saved(layout, tabs))
+            .collect();
+        let held = |tab: &WorkspaceTabId| {
+            restored.iter().any(|arrangement| {
+                dock::surfaces_in(arrangement).contains(&WorkspaceSelection::Open(*tab))
+            })
+        };
+        // Drop the per-tab layouts the saved ones replace, and keep the rest after them.
+        let leftovers: Vec<CustomLayout> = std::mem::take(&mut state.layouts.custom)
+            .into_iter()
+            .filter(|layout| {
+                !dock::surfaces_in(&layout.arrangement)
+                    .iter()
+                    .any(|surface| matches!(surface, WorkspaceSelection::Open(tab) if held(tab)))
+            })
+            .collect();
+        let mut active = None;
+        for (index, arrangement) in restored.into_iter().enumerate() {
+            if dock::surfaces_in(&arrangement).is_empty() {
+                continue;
+            }
+            let id = state.layouts.push(arrangement);
+            if saved.active_custom == Some(index) {
+                active = Some(id);
+            }
+        }
+        state.layouts.custom.extend(leftovers);
+        for (tab, arrangement) in saved.builtin {
+            state.layouts.builtin[tab.index()] = Some(dock::layout_from_saved(arrangement, tabs));
+        }
+        if let Some(id) = active {
+            state.layouts.active = LayoutId::Custom(id);
+        }
+    }
+
+    /// Remember the selected surface in the active custom layout.
+    pub(crate) fn remember_layout_selection(&self) {
+        let mut state = self.state.borrow_mut();
+        let selection = state
+            .active_workspace_tab
+            .map(WorkspaceSelection::Open)
+            .unwrap_or(WorkspaceSelection::Pinned(state.active_tab));
+        if let LayoutId::Custom(id) = state.layouts.active
+            && let Some(layout) = state.layouts.custom_mut(id)
+        {
+            layout.selection = Some(selection);
+        }
+    }
+}

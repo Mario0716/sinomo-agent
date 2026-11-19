@@ -32,7 +32,9 @@ use crate::ui::settings::{
     SettingsSection, SettingsState, SettingsStructureKey, settings_structure_key,
 };
 
+mod layouts;
 mod tabs;
+pub(crate) use layouts::{LayoutId, LayoutSet};
 pub(crate) use tabs::{WorkspaceSelection, WorkspaceTab};
 pub use tabs::{WorkspaceTabId, WorkspaceTabKind};
 
@@ -363,8 +365,8 @@ pub struct AppState {
     pub(crate) visible_surfaces: Option<Vec<WorkspaceSelection>>,
     /// The tool panels on screen in the docked workspace.
     pub(crate) visible_tools: Vec<crate::ui::dock::ToolPanel>,
-    /// The docked arrangement, kept here so it is saved with the workspace.
-    pub(crate) dock_layout: Option<sui::DockWorkspaceSnapshot>,
+    /// Every layout, and which one is active.
+    pub(crate) layouts: LayoutSet,
     /// The mounted docked workspace, for commands that show or hide a panel.
     pub(crate) dock: Option<sui::DockWorkspaceState>,
     pub theme_mode: AppThemeMode,
@@ -421,7 +423,7 @@ impl AppState {
             compact_window: false,
             visible_surfaces: None,
             visible_tools: Vec::new(),
-            dock_layout: None,
+            layouts: LayoutSet::default(),
             dock: None,
             theme_mode,
             system_appearance: crate::system_appearance::detect(),
@@ -461,7 +463,7 @@ impl AppState {
             compact_window: false,
             visible_surfaces: None,
             visible_tools: Vec::new(),
-            dock_layout: None,
+            layouts: LayoutSet::default(),
             dock: None,
             theme_mode,
             system_appearance: None,
@@ -528,6 +530,10 @@ pub struct AppSignals {
     pub(crate) workspace_selection: Signal<WorkspaceSelection>,
     pub(crate) workspace_tabs: Signal<Vec<WorkspaceTabId>>,
     pub(crate) workspace_titles: Signal<Vec<String>>,
+    /// The active layout, with a revision that changes when its arrangement is replaced.
+    pub(crate) active_layout: Signal<(LayoutId, u64)>,
+    /// The custom layouts in title-bar order, with their tab titles.
+    pub(crate) layout_tabs: Signal<Vec<(u64, String)>>,
     /// The workspace being presented: the chosen one, or tabs in a compact window.
     pub(crate) workspace_mode: Signal<WorkspaceMode>,
     /// Changes whenever a different set of panels is on screen in the docked workspace.
@@ -558,6 +564,11 @@ impl AppSignals {
             ),
             workspace_tabs: Signal::named("workspace tabs", Vec::new()),
             workspace_titles: Signal::named("workspace titles", Vec::new()),
+            active_layout: Signal::named(
+                "active layout",
+                (state.layouts.active, state.layouts.revision),
+            ),
+            layout_tabs: Signal::named("layout tabs", Vec::new()),
             workspace_mode: Signal::named("workspace mode", state.presented_workspace_mode()),
             workspace_visibility: Signal::named("workspace panels on screen", 0),
             ready: Signal::named("app ready", state.is_ready()),
@@ -729,7 +740,13 @@ impl<T> Drop for PublishedRefMut<'_, T> {
 }
 
 impl Shared {
-    pub fn new(state: AppState) -> Self {
+    pub fn new(mut state: AppState) -> Self {
+        // A state built on a destination starts in that destination's layout.
+        if state.active_workspace_tab.is_none()
+            && matches!(state.layouts.active, LayoutId::Builtin(_))
+        {
+            state.layouts.active = LayoutId::Builtin(state.active_tab);
+        }
         let signals = Rc::new(AppSignals::from_state(&state));
         let shared = Self {
             state: Rc::new(RefCell::new(state)),
@@ -929,6 +946,19 @@ impl Shared {
     /// action. Signal delivery happens only after every mutable application-state borrow is
     /// released.
     pub fn set_active_tab(&self, tab: Tab) -> bool {
+        // Going to a destination opens its layout; selecting a surface inside the layout that
+        // is already open does not.
+        let opened = self.open_builtin_layout(tab);
+        let focused = self.focus_tab(tab);
+        if opened && !focused {
+            self.publish_shell_signals();
+        }
+        opened || focused
+    }
+
+    /// Select a destination's surface in the active layout and perform its activation side
+    /// effects.
+    pub(crate) fn focus_tab(&self, tab: Tab) -> bool {
         let changed = {
             let mut state = self.state.borrow_mut();
             if state.active_tab == tab && state.active_workspace_tab.is_none() {
@@ -1583,11 +1613,11 @@ impl Shared {
             let changed = state.visible_surfaces != visible || state.visible_tools != tools;
             state.visible_surfaces = visible;
             state.visible_tools = tools;
-            if layout.is_some() || state.workspace_mode == WorkspaceMode::Tabs {
-                state.dock_layout = layout.or(state.dock_layout.take());
-            }
             changed
         };
+        if let Some(layout) = layout {
+            self.store_active_arrangement(layout);
+        }
         if changed {
             // Work that runs only while its panel is on screen starts and stops with it.
             let revision = self.signals.workspace_visibility.get().wrapping_add(1);

@@ -399,7 +399,7 @@ impl CommandRegistry {
             Command::new(
                 "workspace.reset-arrangement",
                 "Workspace",
-                "Reset panel arrangement",
+                "Reset this layout",
                 dock::reset_arrangement,
             )
             .keywords("layout default restore panels docking")
@@ -681,11 +681,6 @@ impl CommandCenter {
             open_requests: Signal::named("command palette open requests", 0),
             open_requests_handled: Cell::new(0),
         })
-    }
-
-    /// The shortcut shown for a command, if it has one.
-    pub(crate) fn shortcut_label(&self, id: &str) -> Option<String> {
-        self.keymap.borrow().label_for(id)
     }
 
     /// Ask the shell to open the palette, from a button rather than a shortcut.

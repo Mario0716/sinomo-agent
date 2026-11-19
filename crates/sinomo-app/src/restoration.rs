@@ -30,9 +30,24 @@ pub(crate) struct WorkspaceSnapshot {
     /// The Cluster section that was open.
     #[serde(default)]
     pub cluster_subview: Option<crate::ui::cluster::ClusterSubview>,
-    /// The docked arrangement, with open tabs named by their position in `tabs`.
+    /// Every layout's arrangement, with open tabs named by their position in `tabs`.
     #[serde(default)]
-    pub dock_layout: Option<sui::DockWorkspaceSnapshot>,
+    pub layouts: Option<SavedLayouts>,
+}
+
+/// The layouts as they are saved.
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct SavedLayouts {
+    /// The active custom layout, by position in `custom`. `None` means a built-in layout,
+    /// which `active_tab` names.
+    #[serde(default)]
+    pub active_custom: Option<usize>,
+    /// Built-in layouts that differ from their defaults.
+    #[serde(default)]
+    pub builtin: Vec<(Tab, sui::DockWorkspaceSnapshot)>,
+    /// Custom layouts in title-bar order.
+    #[serde(default)]
+    pub custom: Vec<sui::DockWorkspaceSnapshot>,
 }
 
 #[derive(Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
@@ -100,9 +115,31 @@ pub(crate) fn capture(shared: &Shared) -> Result<(SinomoDataDir, WorkspaceSnapsh
         window: app.window_placement,
         settings_section: ready.settings.selected,
         cluster_subview: Some(ready.cluster.subview),
-        dock_layout: app.dock_layout.as_ref().map(|layout| {
+        layouts: Some({
             let tabs: Vec<_> = app.workspace_tabs.iter().map(|tab| tab.id).collect();
-            crate::ui::dock::layout_to_saved(layout, &tabs)
+            let saved = |layout| crate::ui::dock::layout_to_saved(layout, &tabs);
+            SavedLayouts {
+                active_custom: match app.layouts.active {
+                    crate::state::LayoutId::Custom(id) => {
+                        app.layouts.custom.iter().position(|layout| layout.id == id)
+                    }
+                    crate::state::LayoutId::Builtin(_) => None,
+                },
+                builtin: Tab::ALL
+                    .into_iter()
+                    .filter_map(|tab| {
+                        app.layouts.builtin[tab.index()]
+                            .as_ref()
+                            .map(|layout| (tab, saved(layout)))
+                    })
+                    .collect(),
+                custom: app
+                    .layouts
+                    .custom
+                    .iter()
+                    .map(|layout| saved(&layout.arrangement))
+                    .collect(),
+            }
         }),
     };
     Ok(((*app.data_dir).clone(), snapshot))
@@ -157,7 +194,7 @@ mod tests {
         let fields = value.as_object_mut().expect("snapshot object");
         assert!(fields.remove("settings_section").is_some());
         assert!(fields.remove("cluster_subview").is_some());
-        assert!(fields.remove("dock_layout").is_some());
+        assert!(fields.remove("layouts").is_some());
 
         let older: WorkspaceSnapshot = serde_json::from_value(value).expect("deserialize");
 

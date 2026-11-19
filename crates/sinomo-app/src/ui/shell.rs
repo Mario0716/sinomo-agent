@@ -266,7 +266,8 @@ pub struct Shell {
     shared: Shared,
     /// Stock title-bar surface owns the background, border, and theme response.
     titlebar: WidgetPod,
-    logo: SingleChild,
+    /// The brand icon, which opens the panel drawer.
+    logo: WidgetPod,
     /// Stock text widget for the product wordmark. Hidden at the compact breakpoint.
     wordmark: WidgetPod,
     /// Fixed application icons, retained closable workspace tabs, and the new-tab menu.
@@ -310,13 +311,14 @@ pub struct Shell {
 impl Shell {
     pub fn new(shared: Shared) -> Self {
         let titlebar = WidgetPod::new(build_titlebar_surface(&shared));
-        let logo = SingleChild::new(
+        let logo = WidgetPod::new(super::workspace::panel_drawer(
+            &shared,
             Image::new(logo_image_handle())
                 .fit(ImageFit::Contain)
                 .size(Size::new(LOGO_SIZE, LOGO_SIZE))
                 .show_border(false)
                 .corner_radius(0.0),
-        );
+        ));
         let wordmark = WidgetPod::new(build_wordmark(&shared));
 
         let commands = CommandCenter::new(&shared);
@@ -1210,7 +1212,7 @@ impl Widget for Shell {
     fn visit_children(&self, visitor: &mut dyn WidgetPodVisitor) {
         visitor.visit(&self.titlebar);
         if !self.compact_tabs.get() {
-            self.logo.visit_children(visitor);
+            visitor.visit(&self.logo);
         }
         visitor.visit(&self.wordmark);
         visitor.visit(&self.tabs);
@@ -1225,7 +1227,7 @@ impl Widget for Shell {
     fn visit_children_mut(&mut self, visitor: &mut dyn WidgetPodMutVisitor) {
         visitor.visit(&mut self.titlebar);
         if !self.compact_tabs.get() {
-            self.logo.visit_children_mut(visitor);
+            visitor.visit(&mut self.logo);
         }
         visitor.visit(&mut self.wordmark);
         // Forward to the tab strip so pointer / keyboard / focus reach the tabs.

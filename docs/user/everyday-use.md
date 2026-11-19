@@ -30,50 +30,50 @@ the chosen application directory. An existing active release in the selected
 data directory is preserved. A source-checkout or CLI-only install is headless.
 See [desktop app rollout](rollout-operations.md#desktop-app-rollout).
 
-### Docked panels in the graphical app
+### Layouts and panels in the graphical app
 
-The graphical app arranges its surfaces as panels. Chat, Cluster, Evolution,
-Files, Settings and every open tab each have a tab, and several can be on screen
-at once:
+The graphical app shows its surfaces as panels, and a layout is an arrangement
+of panels. One layout is on screen at a time.
 
-- Drag a tab to the edge of an area to split it, onto another group to join it,
-  or away from every group to float the panel inside the window.
+- **Destinations.** The Chat, Cluster, Evolution, Files and Settings buttons in
+  the title bar each open that destination's own layout. Chat has its
+  **Conversations** panel (agents and the conversation list) at the left; Files
+  has **Locations** at the left and **Selection info** at the right; the others
+  are a single panel.
+- **Layout tabs.** **New tab** opens a chat or a file browser in a layout of its
+  own, with a tab in the title bar, and so does opening a document. Select the
+  tab to return to that layout. Closing the tab closes the layout and
+  everything opened in it, after the usual prompt for a document with unsaved
+  changes.
+- **The panel drawer.** The Sinomo icon lists every panel. Choose one to add it
+  to the layout on screen: for example **Cluster logs**, which then stays in
+  view along the bottom beside a conversation and keeps collecting while it is
+  on screen.
+
+Inside a layout:
+
+- Drag a panel's tab to the edge of an area to split it, onto another group to
+  join it, or away from every group to float the panel inside the window.
 - Drag a tab along its header to reorder it, and drag the divider between two
   areas to resize them.
-- Close a destination's tab to hide its panel; its title-bar icon, shortcut or
-  command brings it back. The last panel on screen stays open.
-- Closing an open tab closes it as before, including the prompt for a document
-  with unsaved changes.
+- Close a panel's tab to take it out of the layout; the panel drawer brings it
+  back. A destination's layout keeps its last surface, and a layout tab closes
+  when its last surface does.
 
-The parts you navigate with are panels of their own:
-**Conversations** (a chat's agents and conversation list), and the file
-browser's **Locations** and **Selection info**. Conversations and Locations start
-as two tabs of one group at the left, and the one that matches the surface you
-select comes forward. Selection info starts closed. Each describes the chat or
-file browser you selected last, so one set serves every tab. Close any of them
-for more room, and show or hide them with **Panels: Conversations**, **Panels:
-Locations** and **Panels: Selection info** in the command search.
+Each layout is found as you left it, including after a restart. To return a
+destination's layout to its starting arrangement, right-click its title-bar
+button (touch and hold on a touch screen) and choose **Reset layout**, or run
+**Workspace: Reset this layout** for the layout on screen.
 
-**Panels: Cluster logs** opens the cluster's logs as a panel along the bottom, so
-they stay in view beside a conversation or the file browser. It is the same log
-view as Cluster's **Logs** section, with one shared filter and node choice, and
-live logs keep collecting while the panel is on screen.
+Conversations, Locations and Selection info describe the chat or file browser
+you selected last, so the same panels serve every layout. Live views, such as
+Cluster metrics and logs, keep updating while their panel is on screen.
 
-The **Panels** button in the title bar lists the same panels with **Show** or
-**Hide** for each, and **Reset panel arrangement**, which returns to the starting
-arrangement without closing any open tab.
-
-The title-bar icons, shortcuts and commands show a surface's panel and bring it
-forward. The app restores the arrangement the next time it starts. Live views,
-such as Cluster metrics and logs, keep updating while their panel is on screen,
-not only while it is the selected one.
-
-A window narrower than 620 pixels shows one surface at a time, chosen from the
-title bar, because panels need room side by side; widening it brings the panels
-back. To always work that way, set **Settings → Appearance → Workspace** to
-**Tabs**, or run **Workspace: Tabs** from the command search. Open tabs then
-appear in the title bar, and Chat and Files keep their side panes inside the
-surface.
+A window narrower than 620 pixels shows one surface at a time, because panels
+need room side by side; widening it brings the panels back. To always work that
+way, set **Settings → Appearance → Workspace** to **Tabs**, or run **Workspace:
+Tabs** from the command search. Chat and Files then keep their side panes
+inside the surface.
 
 ### Commands and shortcuts in the graphical app
 
