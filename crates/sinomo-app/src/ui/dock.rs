@@ -18,14 +18,19 @@
 //! Selection info; Cluster has its logs. A tool panel follows the chat or file browser that was
 //! selected last, so one set serves every layout. Tool panels are never the selected surface.
 //!
+//! A layout that shows a single panel gives it the whole workspace without a tab header: the
+//! layout's own tab or destination button already names it. A panel can be dragged into another
+//! layout by holding it over that layout's tab or button until the layout opens, and out of the
+//! panel drawer into the layout on screen.
+//!
 //! Arrangements are restored with the workspace. Open tabs get new identities on each launch,
 //! so a saved arrangement names them by position.
 
 use sui::{
     ArrangeCtx, Constraints, DockCloseAction, DockNode, DockPanelId, DockPanelOptions,
     DockPlacement, DockWorkspace, DockWorkspaceSnapshot, DockWorkspaceState, DockZone, IconGlyph,
-    MeasureCtx, PaintCtx, Rect, SemanticsCtx, Signal, Size, Widget, WidgetPod, WidgetPodMutVisitor,
-    WidgetPodVisitor,
+    MeasureCtx, PaintCtx, Point, Rect, SemanticsCtx, Signal, Size, Widget, WidgetPod,
+    WidgetPodMutVisitor, WidgetPodVisitor,
 };
 
 use super::{chat, cluster, evolution, files, settings};
@@ -505,6 +510,15 @@ fn dock_tool(state: &DockWorkspaceState, tool: ToolPanel) {
     }
 }
 
+/// Put a panel where the layout on screen would put it by default: a surface among the
+/// surfaces, a tool panel at its side.
+fn place_default(state: &DockWorkspaceState, panel: DockPanelId) {
+    match ToolPanel::of(panel) {
+        Some(tool) => dock_tool(state, tool),
+        None => show_surface(state, panel),
+    }
+}
+
 /// The surfaces a layout's arrangement shows or keeps behind another tab, in layout order.
 pub(crate) fn surfaces_in(arrangement: &DockWorkspaceSnapshot) -> Vec<WorkspaceSelection> {
     let mut panels = layout_panels(arrangement).0;
@@ -654,6 +668,29 @@ pub(crate) fn show_panel(shared: &Shared, panel: DrawerPanel) {
     }
 }
 
+/// Start dragging a panel out of the drawer into the layout on screen. `pointer_id` is the
+/// pointer that is down; the workspace takes it over and shows where the panel would go.
+pub(crate) fn drag_panel(
+    shared: &Shared,
+    ctx: &mut sui::EventCtx,
+    panel: DrawerPanel,
+    pointer_id: u64,
+    position: Point,
+) {
+    let Some(workspace) = shared.borrow().dock_widget else {
+        return;
+    };
+    ctx.post_command(
+        workspace,
+        sui::DOCK_BEGIN_TAB_DRAG,
+        sui::DockTabDragRequest {
+            panel: panel.panel(),
+            pointer_id,
+            position,
+        },
+    );
+}
+
 /// Show a tool panel, or hide it when it is already on screen.
 pub(crate) fn toggle_tool(shared: &Shared, tool: ToolPanel) {
     let Some(state) = shared.borrow().dock.clone() else {
@@ -698,6 +735,21 @@ fn arrangement_for(
     arrangement
 }
 
+/// A panel drag in progress, as the host has followed it.
+#[derive(Clone, Copy)]
+struct PanelDrag {
+    panel: DockPanelId,
+    /// The layout that was on screen when the drag began.
+    origin: LayoutId,
+    /// Whether the panel was on screen when the drag began. A panel dragged out of the drawer
+    /// was not.
+    was_placed: bool,
+    /// Whether the layout that opened during the drag already held the panel.
+    held_by_target: bool,
+    /// Where the pointer was last.
+    last: Point,
+}
+
 /// Hosts the dock workspace and keeps it in step with application state.
 pub(super) struct DockHost {
     shared: Shared,
@@ -715,6 +767,9 @@ pub(super) struct DockHost {
     files_focus: Signal<WorkspaceSelection>,
     /// The chat the Conversations panel describes.
     chat_focus: Signal<WorkspaceSelection>,
+    drag: Option<PanelDrag>,
+    /// Where the workspace was last arranged, in window coordinates.
+    bounds: Rect,
 }
 
 impl DockHost {
@@ -756,6 +811,8 @@ impl DockHost {
         let theme = shared.clone();
         let mut dock = DockWorkspace::new(state.clone())
             .name("Workspace panels")
+            // A layout of one panel is named by its tab or button in the title bar.
+            .lone_tab_header(false)
             .theme_when(move || theme.theme());
         for tab in Tab::ALL {
             let selection = WorkspaceSelection::Pinned(tab);
@@ -819,18 +876,25 @@ impl DockHost {
                 }
                 None => DockCloseAction::Hide,
             });
-        shared.borrow_mut().dock = Some(state.clone());
+        let dock = WidgetPod::new(dock);
+        {
+            let mut app = shared.borrow_mut();
+            app.dock = Some(state.clone());
+            app.dock_widget = Some(dock.id());
+        }
 
         Self {
             shared,
             state,
-            dock: WidgetPod::new(dock),
+            dock,
             open,
             selection,
             shown,
             layout: None,
             files_focus,
             chat_focus,
+            drag: None,
+            bounds: Rect::ZERO,
         }
     }
 
@@ -853,6 +917,18 @@ impl DockHost {
         let titles = ctx.observe(&self.shared.signals().workspace_titles);
         let layout = ctx.observe(&self.shared.signals().active_layout);
         let selection = ctx.observe(&self.shared.signals().workspace_selection);
+        let drag = ctx.observe(&self.state.observe_tab_drag());
+        if let Some(drag) = drag
+            && self.drag.is_none()
+        {
+            self.drag = Some(PanelDrag {
+                panel: drag.panel,
+                origin: self.shown.0,
+                was_placed: placed_on_screen(&self.state.snapshot(), drag.panel),
+                held_by_target: false,
+                last: drag.position,
+            });
+        }
 
         self.open.retain(|(id, _)| {
             let keep = tabs.contains(id);
@@ -893,12 +969,42 @@ impl DockHost {
                 &|panel| panels.contains(&panel),
                 &panels,
             );
+            let dragged = self.drag.map(|drag| drag.panel);
+            if let Some(drag) = &mut self.drag {
+                drag.held_by_target = placed_on_screen(&arrangement, drag.panel);
+            }
+            // A destination's layout always holds its own surface, unless it is the panel
+            // being carried through.
+            let home = match layout.0 {
+                LayoutId::Builtin(tab) => Some(panel_id(WorkspaceSelection::Pinned(tab))),
+                LayoutId::Custom(_) => None,
+            }
+            .filter(|home| !placed_on_screen(&arrangement, *home) && dragged != Some(*home));
             if let Err(error) = self.state.apply_snapshot(arrangement) {
                 tracing::warn!(%error, "failed to show a layout");
+            }
+            if let Some(home) = home {
+                show_surface(&self.state, home);
             }
             // The arrangement just shown is not a change the user made in the old layout.
             self.layout = None;
             self.selection = selection;
+        }
+        match (drag, self.drag) {
+            (Some(drag), Some(_)) => {
+                if let Some(followed) = &mut self.drag {
+                    followed.last = drag.position;
+                }
+            }
+            (None, Some(finished)) => {
+                self.drag = None;
+                self.finish_drag(finished);
+            }
+            _ => {}
+        }
+        let position = drag.map(|drag| drag.position);
+        if self.shared.signals().panel_drag.get() != position {
+            self.shared.signals().panel_drag.set(position);
         }
         if selection != self.selection {
             self.selection = selection;
@@ -921,6 +1027,35 @@ impl DockHost {
             self.chat_focus.set(selection);
         } else if !is_chat(&self.shared, self.chat_focus.get()) {
             self.chat_focus.set(WorkspaceSelection::Pinned(Tab::Sinomo));
+        }
+    }
+
+    /// Settle a drag that has ended. The workspace has already docked or floated the panel
+    /// in the layout on screen.
+    fn finish_drag(&mut self, drag: PanelDrag) {
+        let switched = self.shown.0 != drag.origin;
+        // Released on the title bar rather than over the workspace.
+        if !self.bounds.contains(drag.last) {
+            if switched && !drag.held_by_target {
+                // Dropped on a layout's tab: the panel joins that layout where it would by
+                // default.
+                let _ = self.state.hide(drag.panel);
+                place_default(&self.state, drag.panel);
+            } else if (switched || !drag.was_placed)
+                && let Some(before) = self.layout.clone()
+            {
+                // Nothing to add: the layout already had the panel, or the panel never left
+                // the drawer.
+                let _ = self.state.apply_snapshot(before);
+            }
+        }
+        if switched
+            && drag.was_placed
+            && !drag.held_by_target
+            && placed_on_screen(&self.state.snapshot(), drag.panel)
+        {
+            // The panel moved: it leaves the layout it was dragged out of.
+            self.shared.take_panel_from_layout(drag.origin, drag.panel);
         }
     }
 
@@ -993,7 +1128,12 @@ impl DockHost {
 impl Drop for DockHost {
     fn drop(&mut self) {
         // The tabbed workspace shows exactly the selected surface again.
-        self.shared.borrow_mut().dock = None;
+        {
+            let mut app = self.shared.borrow_mut();
+            app.dock = None;
+            app.dock_widget = None;
+        }
+        self.shared.signals().panel_drag.set(None);
         self.shared.set_docked_surfaces(None, Vec::new(), None);
     }
 }
@@ -1007,6 +1147,7 @@ impl Widget for DockHost {
     }
 
     fn arrange(&mut self, ctx: &mut ArrangeCtx, bounds: Rect) {
+        self.bounds = bounds;
         self.dock.arrange(ctx, bounds);
     }
 
@@ -1381,7 +1522,7 @@ mod tests {
             .with_name("Panels")
             .click()?;
         window
-            .get_by_role(SemanticsRole::MenuItem)
+            .get_by_role(SemanticsRole::Button)
             .with_name("Cluster logs")
             .click()?;
         app.run_until_idle()?;
@@ -1432,6 +1573,218 @@ mod tests {
         Ok(())
     }
 
+    /// The bounds of the node a predicate picks, in window coordinates.
+    fn node_bounds(
+        window: &sui_testing::TestWindow,
+        what: &str,
+        pick: impl Fn(&sui::SemanticsNode) -> bool,
+    ) -> sui::Result<Rect> {
+        Ok(window
+            .snapshot()?
+            .accessibility
+            .nodes
+            .iter()
+            .find(|node| pick(node))
+            .unwrap_or_else(|| panic!("no node for {what}"))
+            .bounds)
+    }
+
+    fn center(bounds: Rect) -> sui::Point {
+        sui::Point::new(
+            bounds.x() + bounds.width() / 2.0,
+            bounds.y() + bounds.height() / 2.0,
+        )
+    }
+
+    fn pointer(
+        window: &sui_testing::TestWindow,
+        kind: sui::PointerEventKind,
+        position: sui::Point,
+    ) -> sui::Result<()> {
+        let mut pointer = sui::PointerEvent::new(kind, position);
+        pointer.button = Some(sui::PointerButton::Primary);
+        if kind != sui::PointerEventKind::Up {
+            pointer.buttons.insert(sui::PointerButton::Primary);
+        }
+        window.root().dispatch_event(Event::Pointer(pointer))
+    }
+
+    /// The tab of a docked panel, by its title.
+    fn dock_tab(window: &sui_testing::TestWindow, title: &str) -> sui::Result<Rect> {
+        let bar = node_bounds(window, "the docked panel tabs", |node| {
+            node.name.as_deref() == Some("Docked panel tabs")
+        })?;
+        node_bounds(window, title, |node| {
+            node.role == SemanticsRole::Button
+                && node.name.as_deref() == Some(title)
+                && node.bounds.y() >= bar.y() - 0.5
+        })
+    }
+
+    fn dock_tab_bars(window: &sui_testing::TestWindow) -> sui::Result<usize> {
+        Ok(window
+            .snapshot()?
+            .accessibility
+            .nodes
+            .iter()
+            .filter(|node| node.name.as_deref() == Some("Docked panel tabs"))
+            .count())
+    }
+
+    #[test]
+    fn a_layout_of_one_panel_shows_no_panel_tabs() -> sui::Result<()> {
+        let shared = docked_shared();
+        let app = shell_app(&shared)?;
+        let window = app.main_window()?;
+        // Chat stands beside its Conversations, so both have tabs.
+        assert!(dock_tab_bars(&window)? > 0);
+
+        shared.set_active_tab(Tab::Settings);
+        app.run_until_idle()?;
+        assert_eq!(docked(&shared), [pinned(Tab::Settings)]);
+        assert_eq!(dock_tab_bars(&window)?, 0);
+
+        // A second panel brings the tabs back.
+        show_panel(&shared, DrawerPanel::Tool(ToolPanel::Logs));
+        app.run_until_idle()?;
+        assert!(dock_tab_bars(&window)? > 0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_panel_held_over_another_layout_opens_it_and_moves_there() -> sui::Result<()> {
+        let shared = docked_shared();
+        let app = shell_app(&shared)?;
+        let window = app.main_window()?;
+        let chat_tab = dock_tab(&window, "Chat")?;
+        let files_button = node_bounds(&window, "the Files destination", |node| {
+            node.description.as_deref() == Some("Pinned Files tab")
+        })?;
+
+        pointer(&window, sui::PointerEventKind::Down, center(chat_tab))?;
+        pointer(&window, sui::PointerEventKind::Move, center(files_button))?;
+        app.run_until_idle()?;
+        // Passing over the button is not enough; the panel has to rest there.
+        assert_eq!(shared.active_layout(), LayoutId::Builtin(Tab::Sinomo));
+        app.advance_time(0.5)?;
+        app.run_until_idle()?;
+        assert_eq!(shared.active_layout(), LayoutId::Builtin(Tab::Files));
+        assert!(!docked(&shared).contains(&pinned(Tab::Sinomo)));
+
+        // Dropped at the right edge of the workspace, it docks there.
+        let edge = sui::Point::new(1270.0, 400.0);
+        pointer(&window, sui::PointerEventKind::Move, edge)?;
+        pointer(&window, sui::PointerEventKind::Up, edge)?;
+        app.run_until_idle()?;
+        assert_eq!(docked(&shared).last(), Some(&pinned(Tab::Sinomo)));
+        assert_eq!(shared.signals().panel_drag.get(), None);
+
+        // It left the layout it came from, which shows its own surface again when opened.
+        let left = shared
+            .layout_arrangement(LayoutId::Builtin(Tab::Sinomo))
+            .expect("the Chat layout was rearranged");
+        assert!(surfaces_in(&left).is_empty());
+        shared.set_active_tab(Tab::Sinomo);
+        app.run_until_idle()?;
+        assert!(docked(&shared).contains(&pinned(Tab::Sinomo)));
+        Ok(())
+    }
+
+    #[test]
+    fn a_panel_dropped_on_a_layout_tab_joins_that_layout() -> sui::Result<()> {
+        let shared = docked_shared();
+        shared.new_workspace_tab(WorkspaceTabKind::Files);
+        let app = shell_app(&shared)?;
+        let window = app.main_window()?;
+        let LayoutId::Custom(folder_layout) = shared.active_layout() else {
+            panic!("a new tab opens in a layout of its own");
+        };
+        shared.set_active_tab(Tab::Sinomo);
+        app.run_until_idle()?;
+
+        let conversations = dock_tab(&window, "Conversations")?;
+        let layout_tab = node_bounds(&window, "the layout tab", |node| {
+            // The tab's close button sits inside the tab.
+            node.name
+                .as_deref()
+                .is_some_and(|name| name.starts_with("Close ") && name.ends_with(" tab"))
+        })?;
+        pointer(&window, sui::PointerEventKind::Down, center(conversations))?;
+        pointer(&window, sui::PointerEventKind::Move, center(layout_tab))?;
+        app.run_until_idle()?;
+        app.advance_time(0.5)?;
+        app.run_until_idle()?;
+        assert_eq!(shared.active_layout(), LayoutId::Custom(folder_layout));
+        pointer(&window, sui::PointerEventKind::Up, center(layout_tab))?;
+        app.run_until_idle()?;
+
+        // Docked with the layout's panels rather than left floating under the title bar.
+        assert!(docked(&shared).contains(&tool(ToolPanel::Conversations)));
+        let state = shared.borrow().dock.clone().expect("docked workspace");
+        assert!(state.snapshot().floating.is_empty());
+        let left = shared
+            .layout_arrangement(LayoutId::Builtin(Tab::Sinomo))
+            .expect("the Chat layout was rearranged");
+        assert!(tools_in(&left).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_panel_drags_out_of_the_drawer_into_the_workspace() -> sui::Result<()> {
+        let shared = docked_shared();
+        let app = shell_app(&shared)?;
+        let window = app.main_window()?;
+        window
+            .get_by_role(SemanticsRole::Button)
+            .with_name("Panels")
+            .click()?;
+        app.run_until_idle()?;
+        let row = node_bounds(&window, "the Cluster logs row", |node| {
+            node.role == SemanticsRole::Button && node.name.as_deref() == Some("Cluster logs")
+        })?;
+        let start = center(row);
+
+        pointer(&window, sui::PointerEventKind::Down, start)?;
+        pointer(
+            &window,
+            sui::PointerEventKind::Move,
+            sui::Point::new(start.x + 20.0, start.y + 20.0),
+        )?;
+        app.run_until_idle()?;
+        assert!(shared.signals().panel_drag.get().is_some());
+        let bottom = sui::Point::new(640.0, 700.0);
+        pointer(&window, sui::PointerEventKind::Move, bottom)?;
+        pointer(&window, sui::PointerEventKind::Up, bottom)?;
+        app.run_until_idle()?;
+        assert!(docked(&shared).contains(&tool(ToolPanel::Logs)));
+
+        // A drag that never reaches the workspace leaves the panel in the drawer.
+        window
+            .get_by_role(SemanticsRole::Button)
+            .with_name("Panels")
+            .click()?;
+        app.run_until_idle()?;
+        let row = node_bounds(&window, "the Evolution row", |node| {
+            node.role == SemanticsRole::Button
+                && node.name.as_deref() == Some("Evolution")
+                && node.description.as_deref()
+                    == Some("Show this panel, or drag it into the workspace")
+        })?;
+        let start = center(row);
+        let aside = sui::Point::new(start.x + 20.0, start.y);
+        pointer(&window, sui::PointerEventKind::Down, start)?;
+        pointer(&window, sui::PointerEventKind::Move, aside)?;
+        app.run_until_idle()?;
+        let title_bar = sui::Point::new(640.0, 20.0);
+        pointer(&window, sui::PointerEventKind::Move, title_bar)?;
+        pointer(&window, sui::PointerEventKind::Up, title_bar)?;
+        app.run_until_idle()?;
+        assert!(!docked(&shared).contains(&pinned(Tab::Evolution)));
+        let state = shared.borrow().dock.clone().expect("docked workspace");
+        assert!(state.snapshot().floating.is_empty());
+        Ok(())
+    }
+
     /// Writes the docked workspace to `$SINOMO_APP_SHOTS` (default: the temp directory).
     #[test]
     #[ignore = "writes screenshots for visual inspection"]
@@ -1462,6 +1815,25 @@ mod tests {
         shared.new_workspace_tab(WorkspaceTabKind::Files);
         shared.set_active_tab(Tab::Settings);
         capture(&shared, "settings-with-tabs")?;
+
+        let shared = docked_shared();
+        shared.set_theme_mode(crate::theme::AppThemeMode::Dark);
+        let app = shell_app(&shared)?;
+        let window = app.main_window()?;
+        window
+            .get_by_role(SemanticsRole::Button)
+            .with_name("Panels")
+            .click()?;
+        app.run_until_idle()?;
+        let row = node_bounds(&window, "the Cluster logs row", |node| {
+            node.name.as_deref() == Some("Cluster logs")
+        })?;
+        pointer(&window, sui::PointerEventKind::Move, center(row))?;
+        app.advance_time(0.5)?;
+        app.run_until_idle()?;
+        let path = dir.join("sinomo-app-layout-drawer.png");
+        window.capture_screenshot()?.write_png(&path)?;
+        println!("wrote {}", path.display());
         Ok(())
     }
 }

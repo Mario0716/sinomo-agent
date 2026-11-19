@@ -79,13 +79,22 @@ impl LayoutSet {
         id
     }
 
-    /// The custom layout that holds an open tab's panel.
-    pub(crate) fn layout_of(&self, tab: WorkspaceTabId) -> Option<u64> {
+    /// The layout that holds an open tab's panel: a custom layout, or a built-in one the
+    /// panel was moved into.
+    pub(crate) fn layout_of(&self, tab: WorkspaceTabId) -> Option<LayoutId> {
         let surface = WorkspaceSelection::Open(tab);
+        let holds =
+            |arrangement: &DockWorkspaceSnapshot| dock::surfaces_in(arrangement).contains(&surface);
         self.custom
             .iter()
-            .find(|layout| dock::surfaces_in(&layout.arrangement).contains(&surface))
-            .map(|layout| layout.id)
+            .find(|layout| holds(&layout.arrangement))
+            .map(|layout| LayoutId::Custom(layout.id))
+            .or_else(|| {
+                Tab::ALL
+                    .into_iter()
+                    .find(|tab| self.builtin[tab.index()].as_ref().is_some_and(holds))
+                    .map(LayoutId::Builtin)
+            })
     }
 }
 
@@ -203,7 +212,7 @@ impl Shared {
     /// Open the layout that holds an open tab, if any does.
     pub(crate) fn open_layout_of(&self, tab: WorkspaceTabId) -> bool {
         let layout = self.state.borrow().layouts.layout_of(tab);
-        layout.is_some_and(|layout| self.activate_layout(LayoutId::Custom(layout)))
+        layout.is_some_and(|layout| self.activate_layout(layout))
     }
 
     /// Give a newly opened tab a layout of its own, and make it the active one.
@@ -357,6 +366,46 @@ impl Shared {
             state.layouts.revision = state.layouts.revision.wrapping_add(1);
         }
         !closes_active
+    }
+
+    /// Take a panel out of a layout that is not on screen, after the user dragged it into
+    /// the layout that is. A custom layout left with no surface closes.
+    pub(crate) fn take_panel_from_layout(&self, id: LayoutId, panel: sui::DockPanelId) {
+        if id == self.active_layout() {
+            return;
+        }
+        let emptied = {
+            let mut state = self.state.borrow_mut();
+            match id {
+                LayoutId::Builtin(tab) => {
+                    // A built-in layout restores its own surface when it is next opened.
+                    state.layouts.builtin[tab.index()]
+                        .get_or_insert_with(|| dock::default_builtin_arrangement(tab))
+                        .retain_panels(|candidate| candidate != panel);
+                    None
+                }
+                LayoutId::Custom(custom) => {
+                    let Some(layout) = state.layouts.custom_mut(custom) else {
+                        return;
+                    };
+                    layout
+                        .arrangement
+                        .retain_panels(|candidate| candidate != panel);
+                    let surfaces = dock::surfaces_in(&layout.arrangement);
+                    if layout
+                        .selection
+                        .is_some_and(|selection| !surfaces.contains(&selection))
+                    {
+                        layout.selection = None;
+                    }
+                    surfaces.is_empty().then_some(custom)
+                }
+            }
+        };
+        if let Some(custom) = emptied {
+            self.remove_layout(custom);
+        }
+        self.publish_shell_signals();
     }
 
     /// Close the active custom layout when the user has closed its last surface.

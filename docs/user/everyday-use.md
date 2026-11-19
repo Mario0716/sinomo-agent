@@ -45,10 +45,10 @@ of panels. One layout is on screen at a time.
   tab to return to that layout. Closing the tab closes the layout and
   everything opened in it, after the usual prompt for a document with unsaved
   changes.
-- **The panel drawer.** The Sinomo icon lists every panel. Choose one to add it
-  to the layout on screen: for example **Cluster logs**, which then stays in
-  view along the bottom beside a conversation and keeps collecting while it is
-  on screen.
+- **The panel drawer.** The Sinomo icon lists every panel. Click one to add it
+  to the layout on screen, or drag it out of the drawer and drop it where you
+  want it: for example **Cluster logs**, which then stays in view along the
+  bottom beside a conversation and keeps collecting while it is on screen.
 
 Inside a layout:
 
@@ -59,6 +59,15 @@ Inside a layout:
 - Close a panel's tab to take it out of the layout; the panel drawer brings it
   back. A destination's layout keeps its last surface, and a layout tab closes
   when its last surface does.
+- A layout that holds one panel shows no panel tabs: its title-bar tab or
+  destination button already names it. The panel tabs appear when a second
+  panel joins it.
+
+To move a panel into another layout, drag its tab up to that layout's title-bar
+tab or destination button and hold it there until the layout opens, then drop
+the panel where you want it. Dropping it on the tab or button itself adds it to
+that layout in its usual place. The panel leaves the layout it came from, and a
+layout tab left without a surface closes.
 
 Each layout is found as you left it, including after a restart. To return a
 destination's layout to its starting arrangement, right-click its title-bar

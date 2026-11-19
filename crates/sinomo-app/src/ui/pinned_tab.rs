@@ -1,7 +1,7 @@
 //! A destination's title-bar button: it opens the destination's built-in layout, and its
 //! context menu resets that layout.
 use crate::state::{LayoutId, Shared, Tab};
-use std::cell::Cell;
+use std::{cell::Cell, rc::Rc};
 use sui::{
     ArrangeCtx, Constraints, ContextMenu, ContextMenuHandle, Event, EventCtx, IconButton,
     MeasureCtx, MenuItem, PaintCtx, Point, PointerEventKind, PointerKind, Rect, SemanticsCtx, Size,
@@ -19,10 +19,12 @@ pub(super) struct PinnedTab {
     menu: ContextMenuHandle,
     /// A touch that is down on the button, and the timer that turns it into a long press.
     touch: Cell<Option<(Point, TimerToken)>>,
+    /// Where the button is, for a panel drag held over it.
+    bounds: Rc<Cell<Rect>>,
 }
 
 impl PinnedTab {
-    pub fn new(shared: Shared, destination: Tab) -> Self {
+    pub fn new(shared: Shared, destination: Tab, bounds: Rc<Cell<Rect>>) -> Self {
         let selected = shared.clone();
         let activate = shared.clone();
         let theme = shared.clone();
@@ -73,6 +75,7 @@ impl PinnedTab {
             child: WidgetPod::new(layout_menu),
             menu,
             touch: Cell::new(None),
+            bounds,
         }
     }
 
@@ -124,6 +127,7 @@ impl Widget for PinnedTab {
     }
 
     fn arrange(&mut self, ctx: &mut ArrangeCtx, bounds: Rect) {
+        self.bounds.set(bounds);
         self.child.arrange(ctx, bounds);
     }
 

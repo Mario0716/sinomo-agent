@@ -369,6 +369,8 @@ pub struct AppState {
     pub(crate) layouts: LayoutSet,
     /// The mounted docked workspace, for commands that show or hide a panel.
     pub(crate) dock: Option<sui::DockWorkspaceState>,
+    /// The mounted docked workspace's widget, for a panel drag that starts outside it.
+    pub(crate) dock_widget: Option<sui::WidgetId>,
     pub theme_mode: AppThemeMode,
     /// The operating system's light or dark preference, which the System theme follows. `None`
     /// where the platform reports none and in headless rendering, which stays deterministic.
@@ -425,6 +427,7 @@ impl AppState {
             visible_tools: Vec::new(),
             layouts: LayoutSet::default(),
             dock: None,
+            dock_widget: None,
             theme_mode,
             system_appearance: crate::system_appearance::detect(),
             system_appearance_rx: None,
@@ -465,6 +468,7 @@ impl AppState {
             visible_tools: Vec::new(),
             layouts: LayoutSet::default(),
             dock: None,
+            dock_widget: None,
             theme_mode,
             system_appearance: None,
             system_appearance_rx: None,
@@ -538,6 +542,9 @@ pub struct AppSignals {
     pub(crate) workspace_mode: Signal<WorkspaceMode>,
     /// Changes whenever a different set of panels is on screen in the docked workspace.
     pub(crate) workspace_visibility: Signal<u64>,
+    /// Where the pointer is while a panel is dragged in the docked workspace. The workspace
+    /// holds the pointer during a drag, so the title bar follows it through this.
+    pub(crate) panel_drag: Signal<Option<sui::Point>>,
     pub ready: Signal<bool>,
     pub status_text: Signal<String>,
     pub connection: Signal<ConnectionHealthView>,
@@ -571,6 +578,7 @@ impl AppSignals {
             layout_tabs: Signal::named("layout tabs", Vec::new()),
             workspace_mode: Signal::named("workspace mode", state.presented_workspace_mode()),
             workspace_visibility: Signal::named("workspace panels on screen", 0),
+            panel_drag: Signal::named("panel drag position", None),
             ready: Signal::named("app ready", state.is_ready()),
             status_text: Signal::named("app status text", status_text_for(state)),
             connection: Signal::named(
