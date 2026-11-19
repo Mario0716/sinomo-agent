@@ -257,12 +257,12 @@ similar = "2.7.0"
 rfd = "0.17.2"
 serde_json = "1.0.150"
 signal-hook = { version = "0.3.18", default-features = false }
-sui = { package = "sinomo-ui", version = "0.6.1", default-features = false }
-sui-lucide = { package = "sinomo-ui-lucide", version = "1.47.3" }
+sui = { package = "sinomo-ui", version = "0.7.0", default-features = false }
+sui-tabler = { package = "sinomo-ui-tabler", version = "0.7.0" }
 mime_guess = "2.0.5"
 tiny_http = "0.12"
-sui-webview = { package = "sinomo-ui-webview", version = "0.6.1" }
-sui-testing = { package = "sinomo-ui-testing", version = "0.6.1" }
+sui-webview = { package = "sinomo-ui-webview", version = "0.7.0" }
+sui-testing = { package = "sinomo-ui-testing", version = "0.7.0" }
 two-face = { version = "0.5.2", default-features = false, features = ["syntect-fancy"] }
 syntect = { version = "5.3.0", default-features = false, features = ["default-fancy"] }
 sysinfo = { version = "0.39.6", default-features = false, features = ["disk", "network", "system"] }

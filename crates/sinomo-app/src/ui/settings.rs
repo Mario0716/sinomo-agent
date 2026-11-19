@@ -16504,7 +16504,7 @@ fn narrow_pod(
 ) -> impl Widget + use<> {
     let back_button = {
         let s = shared.clone();
-        // A real leading Lucide ChevronLeft (Button's leading-icon slot) replaces the ‹ text rune.
+        // A real leading ChevronLeft icon (Button's leading-icon slot) replaces the ‹ text rune.
         sui::Button::new("Settings")
             .icon(sui::IconGlyph::ChevronLeft)
             .theme_when(clone_reader(reader))

@@ -27,7 +27,7 @@ use sui::{
     StatusBadge, Surface, SurfaceAppearance, SwitchView, TimerToken, Widget, WidgetPod,
     WidgetPodMutVisitor, WidgetPodVisitor, WindowEvent, WindowRenderOptions,
 };
-use sui_lucide::LucideIcon;
+use sui_tabler::TablerIcon;
 
 #[cfg(test)]
 use crate::state::ShellStatus;
@@ -711,17 +711,17 @@ fn build_tab_bar(shared: &Shared, compact: Rc<Cell<bool>>) -> impl Widget + use<
     super::workspace::TabStrip::new(shared.clone(), compact)
 }
 
-pub(crate) fn tab_icons() -> [LucideIcon; 5] {
+pub(crate) fn tab_icons() -> [TablerIcon; 5] {
     Tab::ALL.map(tab_icon)
 }
 
-fn tab_icon(tab: Tab) -> LucideIcon {
+fn tab_icon(tab: Tab) -> TablerIcon {
     match tab {
-        Tab::Sinomo => LucideIcon::MessagesSquare,
-        Tab::Cluster => LucideIcon::Cloudy,
-        Tab::Evolution => LucideIcon::GitBranch,
-        Tab::Files => LucideIcon::Folders,
-        Tab::Settings => LucideIcon::Settings,
+        Tab::Sinomo => TablerIcon::Messages,
+        Tab::Cluster => TablerIcon::Cloud,
+        Tab::Evolution => TablerIcon::GitBranch,
+        Tab::Files => TablerIcon::Folders,
+        Tab::Settings => TablerIcon::Settings,
     }
 }
 
@@ -2459,8 +2459,8 @@ mod tests {
             Tab::ALL.map(Tab::title),
             ["Chat", "Cluster", "Evolution", "Files", "Settings"]
         );
-        assert_eq!(tab_icon(Tab::Sinomo).name(), "messages-square");
-        assert_eq!(tab_icon(Tab::Cluster).name(), "cloudy");
+        assert_eq!(tab_icon(Tab::Sinomo).name(), "messages");
+        assert_eq!(tab_icon(Tab::Cluster).name(), "cloud");
         assert_eq!(tab_icon(Tab::Evolution).name(), "git-branch");
         assert_eq!(tab_icon(Tab::Files).name(), "folders");
         assert_eq!(tab_icon(Tab::Settings).name(), "settings");

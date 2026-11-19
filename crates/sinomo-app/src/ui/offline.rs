@@ -14,7 +14,7 @@ use sui::{
     SemanticsCtx, SemanticsNode, SemanticsRole, Size, Stack, TextAlign, TextStyle, VerticalAlign,
     Widget,
 };
-use sui_lucide::LucideIcon;
+use sui_tabler::TablerIcon;
 
 use crate::state::{DaemonAvailability, Shared, Tab};
 use crate::ui::kit::{ThemeReader, clone_reader};
@@ -249,7 +249,7 @@ impl Widget for OfflineIcon {
 
     fn paint(&self, ctx: &mut PaintCtx) {
         let color = (self.reader)().palette.text_muted;
-        LucideIcon::CloudOff.paint(ctx, ctx.bounds(), color);
+        TablerIcon::CloudOff.paint(ctx, ctx.bounds(), color);
     }
 }
 

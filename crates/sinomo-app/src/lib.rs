@@ -19,7 +19,7 @@ pub mod ui;
 mod updates;
 
 use sui::{App, Window};
-use sui_lucide::LucideIcon;
+use sui_tabler::TablerIcon;
 
 use crate::backend::Backend;
 use crate::state::{AppState, Shared, Tab};
@@ -135,7 +135,7 @@ pub fn build_application(shared: Shared) -> sui::Result<App> {
     App::new()
         .render_options(shared.render_options())
         .with_resources(|resources| {
-            for icon in tab_icons().into_iter().chain([LucideIcon::User]) {
+            for icon in tab_icons().into_iter().chain([TablerIcon::User]) {
                 resources.image(icon.handle(), icon.registered_mask_image()?)?;
             }
             resources.svg_image_at_size_with_handle(logo_image_handle(), 96, 96, LOGO_SVG)

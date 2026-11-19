@@ -72,7 +72,7 @@ use sui::{
     paint_rounded_rect, paint_section_label_detail, paint_text_block, paint_text_cell,
     wrap_text_lines,
 };
-use sui_lucide::LucideIcon;
+use sui_tabler::TablerIcon;
 
 #[cfg(test)]
 use sinomo_agent::{
@@ -13753,7 +13753,7 @@ fn media_call_user_video_column(shared: &Shared, reader: &ThemeReader) -> impl W
     let placeholder = Align::center(
         MediaAvatarWidget::new(
             shared.clone(),
-            LucideIcon::User.handle(),
+            TablerIcon::User.handle(),
             "User avatar placeholder",
             Size::new(58.0, 58.0),
             IconGlyph::Chat,
