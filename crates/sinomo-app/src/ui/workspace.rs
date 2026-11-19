@@ -341,6 +341,8 @@ pub(super) fn panel_drawer(shared: &Shared, trigger: impl Widget + 'static) -> P
     }
     let theme = shared.clone();
     let changed = open.clone();
+    let by_pointer = Rc::new(Cell::new(false));
+    let opened_by_pointer = by_pointer.clone();
     let popover = sui::Popover::new(
         "Panel drawer",
         sui::SemanticRegion::new("Panels", trigger)
@@ -351,7 +353,9 @@ pub(super) fn panel_drawer(shared: &Shared, trigger: impl Widget + 'static) -> P
     .alignment(sui::PopoverAlignment::Start)
     .theme_when(move || theme.theme())
     .open_from(open.clone())
+    // The popover reports the changes it makes itself: a click on the icon, or a dismissal.
     .on_open_change(move |open| {
+        opened_by_pointer.set(open);
         changed.set(open);
     });
     PanelDrawer {
@@ -360,6 +364,7 @@ pub(super) fn panel_drawer(shared: &Shared, trigger: impl Widget + 'static) -> P
         open,
         order,
         host,
+        by_pointer,
         was_open: false,
         focus_pending: false,
         drag: None,
@@ -376,6 +381,8 @@ pub(super) struct PanelDrawer {
     order: Rc<RefCell<Vec<Option<sui::WidgetId>>>>,
     /// This widget, for the rows to send their drag requests to.
     host: Rc<Cell<Option<sui::WidgetId>>>,
+    /// Whether the drawer was opened by a click on its icon rather than by its command.
+    by_pointer: Rc<Cell<bool>>,
     was_open: bool,
     focus_pending: bool,
     /// The drag in progress, and the pointer carrying it.
@@ -445,6 +452,26 @@ impl Widget for PanelDrawer {
                 super::dock::end_panel_drag(&self.shared);
                 relayout(ctx);
             }
+            // Opened with the pointer, the drawer shows no focused row until an arrow key
+            // asks for one.
+            Event::Keyboard(key)
+                if key.state == sui::KeyState::Pressed
+                    && self.open.get()
+                    && ctx.phase() != sui::EventPhase::Capture
+                    && !ctx.is_handled()
+                    && matches!(key.key.as_str(), "ArrowDown" | "ArrowUp") =>
+            {
+                let order = self.order.borrow();
+                let row = if key.key == "ArrowDown" {
+                    order.first()
+                } else {
+                    order.last()
+                };
+                if let Some(Some(row)) = row {
+                    ctx.request_focus_for(*row);
+                    ctx.set_handled();
+                }
+            }
             Event::Pointer(pointer) => {
                 let Some((session, pointer_id)) = self.drag else {
                     return;
@@ -475,10 +502,14 @@ impl Widget for PanelDrawer {
     fn measure(&mut self, ctx: &mut MeasureCtx, constraints: Constraints) -> Size {
         self.host.set(Some(ctx.widget_id()));
         let open = ctx.observe(&self.open);
-        if open && !self.was_open {
-            // Focus moves in an event pass, so ask for one once the rows are laid out.
+        if open && !self.was_open && !self.by_pointer.get() {
+            // Opened from the keyboard: the first row takes focus. Focus moves in an
+            // event pass, so ask for one once the rows are laid out.
             self.focus_pending = true;
             ctx.request_animation_frame();
+        }
+        if !open {
+            self.by_pointer.set(false);
         }
         self.was_open = open;
         self.popover.measure(ctx, constraints)

@@ -16981,6 +16981,12 @@ fn files_places_rail_rebuild(shared: &Shared, reader: &ThemeReader) -> WidgetPod
         )
         .fill_child_height(true),
     );
+    // As a docked panel the pane's tab already names it.
+    let docked = shared.borrow().dock.is_some();
+    let heading = SwitchView::new()
+        .selected_when(move || usize::from(docked))
+        .with_child(heading)
+        .with_child(SizedBox::new());
     let sifs_heading = files_place_section_heading("SIFS", reader);
     let local_heading = files_place_section_heading("This device", reader);
 
@@ -19936,6 +19942,12 @@ fn inspector(
         ),
     )
     .fill_child_height(true);
+    // As a docked panel the pane's tab already names it.
+    let docked = shared.borrow().dock.is_some();
+    let header = SwitchView::new()
+        .selected_when(move || usize::from(docked))
+        .with_child(header)
+        .with_child(SizedBox::new());
     let body = WidgetPadding::new(
         sui::Insets {
             left: 0.0,

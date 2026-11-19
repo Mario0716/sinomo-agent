@@ -2163,6 +2163,143 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn the_drawer_takes_keyboard_focus_only_when_the_keyboard_is_used() -> sui::Result<()> {
+        let shared = docked_shared();
+        let app = shell_app(&shared)?;
+        let window = app.main_window()?;
+        let settle = || -> sui::Result<()> {
+            app.run_until_idle()?;
+            app.pump_frames(2)?;
+            app.run_until_idle()
+        };
+        let key = |name: &str| -> sui::Result<()> {
+            for state in [sui::KeyState::Pressed, sui::KeyState::Released] {
+                window
+                    .root()
+                    .dispatch_event(Event::Keyboard(sui::KeyboardEvent::new(name, state)))?;
+            }
+            settle()
+        };
+        let open_with_pointer = || -> sui::Result<()> {
+            window
+                .get_by_role(SemanticsRole::Button)
+                .with_name("Panels")
+                .click()?;
+            settle()
+        };
+        let before = docked(&shared);
+
+        // Opened with the pointer, no row has focus: Enter acts on the drawer itself and
+        // closes it, adding nothing.
+        open_with_pointer()?;
+        assert!(shared.signals().panel_drawer_open.get());
+        key("Enter")?;
+        assert!(!shared.signals().panel_drawer_open.get());
+        assert_eq!(docked(&shared), before);
+
+        // An arrow key brings focus to the first row, which Enter then shows.
+        open_with_pointer()?;
+        key("ArrowDown")?;
+        key("Enter")?;
+        assert!(!shared.signals().panel_drawer_open.get());
+        assert!(docked(&shared).contains(&pinned(Tab::Cluster)));
+        Ok(())
+    }
+
+    /// Prints where a frame goes while a divider is dragged, per layout. Run with
+    /// `SUI_PROFILE_WIDGET_TIMINGS=1` for the widgets behind each phase.
+    #[test]
+    #[ignore = "prints timings for inspection"]
+    fn probe_divider_drag_cost() -> sui::Result<()> {
+        let probe = |name: &str, prepare: &dyn Fn(&Shared)| -> sui::Result<()> {
+            let shared = docked_shared();
+            let app = sui_testing::TestApp::from_runtime(crate::build_runtime(shared.clone())?)?;
+            let window = app.main_window()?;
+            window
+                .root()
+                .dispatch_event(Event::Window(WindowEvent::Resized(Size::new(
+                    2560.0, 1400.0,
+                ))))?;
+            app.run_until_idle()?;
+            prepare(&shared);
+            app.run_until_idle()?;
+            if name.starts_with("Settings") {
+                // The panel joins once the workspace shows the layout.
+                show_panel(&shared, DrawerPanel::Tool(ToolPanel::Logs));
+                app.run_until_idle()?;
+            }
+            let divider = node_bounds(&window, "a divider", |node| {
+                node.name.as_deref() == Some("Dock divider")
+            })?;
+            let start = center(divider);
+            let mut down = sui::PointerEvent::new(sui::PointerEventKind::Down, start);
+            down.button = Some(sui::PointerButton::Primary);
+            down.buttons.insert(sui::PointerButton::Primary);
+            window.root().dispatch_event(Event::Pointer(down))?;
+            let mut phases: std::collections::BTreeMap<&str, f64> = Default::default();
+            let mut widgets: std::collections::BTreeMap<(&str, &str), (f64, usize)> =
+                Default::default();
+            let mut total = 0.0;
+            let mut frames = 0;
+            let mut last_frame = window.performance_snapshot()?.frame_index;
+            let steps = 40;
+            let begun = std::time::Instant::now();
+            for step in 1..=steps {
+                let mut held = sui::PointerEvent::new(
+                    sui::PointerEventKind::Move,
+                    sui::Point::new(start.x + step as f32 * 6.0, start.y),
+                );
+                held.button = Some(sui::PointerButton::Primary);
+                held.buttons.insert(sui::PointerButton::Primary);
+                window.root().dispatch_event(Event::Pointer(held))?;
+                let frame = window.performance_snapshot()?;
+                frames += frame.frame_index - last_frame;
+                last_frame = frame.frame_index;
+                total += frame.total_time_ms;
+                for sample in &frame.phase_timings {
+                    *phases.entry(sample.phase.label()).or_default() += sample.duration_ms;
+                }
+                for sample in &frame.widget_timings {
+                    let entry = widgets
+                        .entry((sample.widget_name, sample.phase.label()))
+                        .or_default();
+                    entry.0 += sample.duration_ms;
+                    entry.1 += sample.calls;
+                }
+            }
+            let wall = begun.elapsed().as_secs_f64() * 1000.0 / steps as f64;
+            println!(
+                "== {name}: {:.2} ms last frame, {wall:.2} ms/step wall, {:.1} frames/step",
+                total / steps as f64,
+                frames as f64 / steps as f64
+            );
+            let mut phases: Vec<_> = phases.into_iter().collect();
+            phases.sort_by(|a, b| b.1.total_cmp(&a.1));
+            for (label, ms) in phases {
+                println!("   {label:<22} {:>8.3} ms", ms / steps as f64);
+            }
+            let mut widgets: Vec<_> = widgets.into_iter().collect();
+            widgets.sort_by(|a, b| b.1.0.total_cmp(&a.1.0));
+            for ((widget, phase), (ms, calls)) in widgets.into_iter().take(14) {
+                println!(
+                    "     {widget:<34} {phase:<16} {:>8.3} ms x{:.1}",
+                    ms / steps as f64,
+                    calls as f64 / steps as f64
+                );
+            }
+            Ok(())
+        };
+        probe("Chat", &|_| {})?;
+        probe("Files", &|shared| {
+            shared.set_active_tab(Tab::Files);
+        })?;
+        probe("Settings beside Cluster logs", &|shared| {
+            shared.set_active_tab(Tab::Settings);
+        })?;
+        Ok(())
+    }
+
     /// Writes the docked workspace to `$SINOMO_APP_SHOTS` (default: the temp directory).
     #[test]
     #[ignore = "writes screenshots for visual inspection"]
