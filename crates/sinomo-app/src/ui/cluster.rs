@@ -774,11 +774,18 @@ pub fn pump_refresh(shared: &Shared) -> bool {
 }
 
 pub fn request_observation(shared: &Shared) -> bool {
+    // The logs panel of the docked workspace is on screen beside whichever section Cluster
+    // shows, or without Cluster at all.
+    let panel_logs =
+        shared.is_ready() && logs::panel_visible(shared) && logs::request(shared, false);
     if usage::visible(shared) {
-        return usage::request(shared, false);
+        return usage::request(shared, false) || panel_logs;
     }
     if shared.is_ready() && shared.cluster().subview == ClusterSubview::Logs {
-        return logs::request(shared, false);
+        return logs::request(shared, false) || panel_logs;
+    }
+    if shared.is_ready() && logs::panel_visible(shared) && !shared.tab_visible(Tab::Cluster) {
+        return panel_logs;
     }
     let (backend, waker) = {
         let app = shared.borrow();
@@ -1194,6 +1201,18 @@ pub fn view(shared: Shared) -> impl Widget {
         DaemonOfflinePanel::new(&shared, &reader, "Cluster offline", CLUSTER_OFFLINE_SUMMARY)
             .build();
     daemon_gate(&shared, cluster, offline)
+}
+
+/// Cluster logs as a panel of the docked workspace, beside any other surface.
+pub(crate) fn logs_panel(shared: Shared) -> impl Widget {
+    let reader = shared_reader(&shared);
+    let offline =
+        DaemonOfflinePanel::new(&shared, &reader, "Cluster offline", CLUSTER_OFFLINE_SUMMARY)
+            .build();
+    let logs = Surface::window(logs::view(&shared, &reader))
+        .fill()
+        .theme_when(clone_reader(&reader));
+    daemon_gate(&shared, logs, offline)
 }
 
 /// What the cluster tab needs the daemon for, shown on the offline panel.

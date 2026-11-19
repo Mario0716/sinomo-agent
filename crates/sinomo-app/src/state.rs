@@ -358,6 +358,8 @@ pub struct AppState {
     /// The surfaces on screen in the docked workspace. `None` in the tabbed workspace, where
     /// exactly the selected surface is on screen.
     pub(crate) visible_surfaces: Option<Vec<WorkspaceSelection>>,
+    /// The tool panels on screen in the docked workspace.
+    pub(crate) visible_tools: Vec<crate::ui::dock::ToolPanel>,
     /// The docked arrangement, kept here so it is saved with the workspace.
     pub(crate) dock_layout: Option<sui::DockWorkspaceSnapshot>,
     /// The mounted docked workspace, for commands that show or hide a panel.
@@ -414,6 +416,7 @@ impl AppState {
             next_workspace_tab_id: 1,
             workspace_mode: app_config::load_workspace_mode(&data_dir),
             visible_surfaces: None,
+            visible_tools: Vec::new(),
             dock_layout: None,
             dock: None,
             theme_mode,
@@ -452,6 +455,7 @@ impl AppState {
             next_workspace_tab_id: 1,
             workspace_mode: app_config::load_workspace_mode(&data_dir),
             visible_surfaces: None,
+            visible_tools: Vec::new(),
             dock_layout: None,
             dock: None,
             theme_mode,
@@ -510,6 +514,8 @@ pub struct AppSignals {
     pub(crate) workspace_tabs: Signal<Vec<WorkspaceTabId>>,
     pub(crate) workspace_titles: Signal<Vec<String>>,
     pub(crate) workspace_mode: Signal<WorkspaceMode>,
+    /// Changes whenever a different set of panels is on screen in the docked workspace.
+    pub(crate) workspace_visibility: Signal<u64>,
     pub ready: Signal<bool>,
     pub status_text: Signal<String>,
     pub connection: Signal<ConnectionHealthView>,
@@ -537,6 +543,7 @@ impl AppSignals {
             workspace_tabs: Signal::named("workspace tabs", Vec::new()),
             workspace_titles: Signal::named("workspace titles", Vec::new()),
             workspace_mode: Signal::named("workspace mode", state.workspace_mode),
+            workspace_visibility: Signal::named("workspace panels on screen", 0),
             ready: Signal::named("app ready", state.is_ready()),
             status_text: Signal::named("app status text", status_text_for(state)),
             connection: Signal::named(
@@ -1528,24 +1535,37 @@ impl Shared {
         self.surface_visible(WorkspaceSelection::Pinned(tab))
     }
 
+    /// Whether a tool panel is on screen in the docked workspace.
+    pub(crate) fn tool_visible(&self, tool: crate::ui::dock::ToolPanel) -> bool {
+        self.state.borrow().visible_tools.contains(&tool)
+    }
+
     /// Record what the docked workspace shows and how it is arranged. `None` returns to the
     /// tabbed workspace's rule that only the selected surface is on screen.
     pub(crate) fn set_docked_surfaces(
         &self,
         visible: Option<Vec<WorkspaceSelection>>,
+        tools: Vec<crate::ui::dock::ToolPanel>,
         layout: Option<sui::DockWorkspaceSnapshot>,
     ) {
         let changed = {
             let mut state = self.state.borrow_mut();
-            let changed = state.visible_surfaces != visible;
+            let changed = state.visible_surfaces != visible || state.visible_tools != tools;
             state.visible_surfaces = visible;
+            state.visible_tools = tools;
             if layout.is_some() || state.workspace_mode == WorkspaceMode::Tabs {
                 state.dock_layout = layout.or(state.dock_layout.take());
             }
             changed
         };
+        if changed {
+            // Work that runs only while its panel is on screen starts and stops with it.
+            let revision = self.signals.workspace_visibility.get().wrapping_add(1);
+            self.signals.workspace_visibility.set(revision);
+        }
         if changed && self.is_ready() {
             self.sync_chat_tab_visibility();
+            crate::ui::cluster::request_observation(self);
         }
     }
 

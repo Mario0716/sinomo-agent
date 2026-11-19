@@ -173,10 +173,16 @@ fn short_text(text: &str, max: usize) -> String {
     value
 }
 
+/// Logs are on screen as Cluster's Logs section, or as the docked workspace's own panel.
 pub(super) fn visible(shared: &Shared) -> bool {
     shared.is_ready()
-        && shared.tab_visible(Tab::Cluster)
-        && shared.cluster().subview == ClusterSubview::Logs
+        && (panel_visible(shared)
+            || (shared.tab_visible(Tab::Cluster)
+                && shared.cluster().subview == ClusterSubview::Logs))
+}
+
+pub(super) fn panel_visible(shared: &Shared) -> bool {
+    shared.tool_visible(crate::ui::dock::ToolPanel::Logs)
 }
 
 pub(super) fn live(shared: &Shared) -> bool {

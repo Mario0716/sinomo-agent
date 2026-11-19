@@ -839,6 +839,7 @@ impl Widget for Shell {
     fn measure(&mut self, ctx: &mut MeasureCtx, constraints: Constraints) -> Size {
         // Starting/resuming observation must not depend on a platform redraw event.
         ctx.observe(&self.shared.signals().active_tab);
+        ctx.observe(&self.shared.signals().workspace_visibility);
         ctx.observe(self.cluster_schedule.as_ref());
         ctx.observe(&self.shared.signals().theme);
         let size = constraints.max;

@@ -12,7 +12,7 @@
 //!
 //! Besides surfaces there are *tool panels*: parts of a surface that stand on their own. Chat has
 //! Conversations (its agents and conversation list); the file browser has Locations and
-//! Selection info. A tool panel follows the chat or file browser that was selected last, so one
+//! Selection info; Cluster has its logs, which then stay in view beside any other surface. A tool panel follows the chat or file browser that was selected last, so one
 //! set serves every tab, and the navigation panels come forward with their kind of surface.
 //! Tool panels are never the selected surface.
 //!
@@ -20,7 +20,7 @@
 //! so a saved layout names them by position.
 
 use sui::{
-    ArrangeCtx, Axis, Constraints, DockCloseAction, DockNode, DockPanelId, DockPanelOptions,
+    ArrangeCtx, Constraints, DockCloseAction, DockNode, DockPanelId, DockPanelOptions,
     DockPlacement, DockWorkspace, DockWorkspaceSnapshot, DockWorkspaceState, DockZone, IconGlyph,
     MeasureCtx, PaintCtx, Rect, SemanticsCtx, Signal, Size, Widget, WidgetPod, WidgetPodMutVisitor,
     WidgetPodVisitor,
@@ -45,16 +45,24 @@ pub(crate) enum ToolPanel {
     Inspector,
     /// A chat's agents and conversation list.
     Conversations,
+    /// The cluster's logs.
+    Logs,
 }
 
 impl ToolPanel {
-    pub(crate) const ALL: [Self; 3] = [Self::Conversations, Self::Places, Self::Inspector];
+    pub(crate) const ALL: [Self; 4] = [
+        Self::Conversations,
+        Self::Places,
+        Self::Inspector,
+        Self::Logs,
+    ];
 
     pub(crate) fn title(self) -> &'static str {
         match self {
             Self::Places => "Locations",
             Self::Inspector => "Selection info",
             Self::Conversations => "Conversations",
+            Self::Logs => "Cluster logs",
         }
     }
 
@@ -65,6 +73,7 @@ impl ToolPanel {
                     Self::Places => 0,
                     Self::Inspector => 1,
                     Self::Conversations => 2,
+                    Self::Logs => 3,
                 },
         )
     }
@@ -89,6 +98,15 @@ impl ToolPanel {
         match self {
             Self::Places | Self::Conversations => DockZone::Left,
             Self::Inspector => DockZone::Right,
+            Self::Logs => DockZone::Bottom,
+        }
+    }
+
+    /// The share of the workspace the panel takes when it is first docked to its side.
+    fn share(self) -> f32 {
+        match self {
+            Self::Logs => 0.34,
+            _ => TOOL_PANEL_SHARE,
         }
     }
 
@@ -98,6 +116,7 @@ impl ToolPanel {
                 Self::Places => IconGlyph::Storage,
                 Self::Inspector => IconGlyph::FileText,
                 Self::Conversations => IconGlyph::History,
+                Self::Logs => IconGlyph::Newspaper,
             })
             .closable(true)
             .min_size(Size::new(180.0, 160.0))
@@ -220,6 +239,10 @@ fn build_tool(
     focus: &Signal<WorkspaceSelection>,
 ) -> Option<WidgetPod> {
     let shared = shared.clone();
+    if tool == ToolPanel::Logs {
+        // The cluster has one log view; it follows no tab.
+        return Some(WidgetPod::new(cluster::logs_panel(shared.root_scope())));
+    }
     Some(WidgetPod::new(sui::RebuildOnChange::key_from(
         focus.clone(),
         move |focus| {
@@ -228,6 +251,7 @@ fn build_tool(
                 ToolPanel::Places => WidgetPod::new(files::places_panel(scope)),
                 ToolPanel::Inspector => WidgetPod::new(files::inspector_panel(scope)),
                 ToolPanel::Conversations => WidgetPod::new(chat::sidebar_panel(scope)),
+                ToolPanel::Logs => WidgetPod::new(cluster::logs_panel(scope)),
             }
         },
     )))
@@ -463,17 +487,14 @@ fn dock_tool(state: &DockWorkspaceState, tool: ToolPanel) {
     }
     let mut layout = state.snapshot();
     if let DockNode::Split {
-        axis: Axis::Horizontal,
-        fraction,
-        first,
-        ..
+        fraction, first, ..
     } = &mut layout.root
     {
         let tool_first = matches!(&**first, DockNode::Tabs { panels, .. } if *panels == [panel]);
         *fraction = if tool_first {
-            TOOL_PANEL_SHARE
+            tool.share()
         } else {
-            1.0 - TOOL_PANEL_SHARE
+            1.0 - tool.share()
         };
         let _ = state.apply_snapshot(layout);
     }
@@ -769,8 +790,13 @@ impl DockHost {
         };
         let visible: Vec<WorkspaceSelection> =
             on_screen.iter().copied().filter_map(selection_of).collect();
+        let tools: Vec<ToolPanel> = layout_panels(&layout)
+            .1
+            .into_iter()
+            .filter_map(ToolPanel::of)
+            .collect();
         self.shared
-            .set_docked_surfaces(Some(visible), Some(layout.clone()));
+            .set_docked_surfaces(Some(visible), tools, Some(layout.clone()));
         self.layout = Some(layout);
         if let Some(selection) = next.and_then(selection_of)
             && selection != self.selection
@@ -792,7 +818,7 @@ impl Drop for DockHost {
     fn drop(&mut self) {
         // The tabbed workspace shows exactly the selected surface again.
         self.shared.borrow_mut().dock = None;
-        self.shared.set_docked_surfaces(None, None);
+        self.shared.set_docked_surfaces(None, Vec::new(), None);
     }
 }
 
@@ -842,6 +868,7 @@ pub(super) fn workspace_body(shared: &Shared) -> impl Widget + use<> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sui::Axis;
 
     fn open(id: u64) -> DockPanelId {
         panel_id(WorkspaceSelection::Open(WorkspaceTabId(id)))
@@ -1094,6 +1121,44 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn the_logs_panel_keeps_cluster_logs_on_screen_beside_another_surface() -> sui::Result<()> {
+        let shared = docked_shared();
+        let app = shell_app(&shared)?;
+        let logs = ToolPanel::Logs.panel();
+        assert!(!shared.tool_visible(ToolPanel::Logs));
+        assert!(!crate::ui::cluster::observation_visible(&shared));
+
+        toggle_tool(&shared, ToolPanel::Logs);
+        app.run_until_idle()?;
+        assert!(shared.tool_visible(ToolPanel::Logs));
+        assert_eq!(shared.active_tab(), Tab::Sinomo, "Chat stays selected");
+        assert!(
+            crate::ui::cluster::observation_visible(&shared),
+            "live logs keep refreshing while their panel is on screen"
+        );
+        // The panel takes the bottom of the workspace, under everything else.
+        let layout = shared.borrow().dock_layout.clone().expect("layout");
+        let DockNode::Split {
+            axis,
+            fraction,
+            second,
+            ..
+        } = &layout.root
+        else {
+            panic!("the workspace is split");
+        };
+        assert_eq!(*axis, Axis::Vertical);
+        assert_eq!(**second, DockNode::tabs([logs], logs));
+        assert!((fraction - (1.0 - ToolPanel::Logs.share())).abs() < 0.001);
+
+        toggle_tool(&shared, ToolPanel::Logs);
+        app.run_until_idle()?;
+        assert!(!shared.tool_visible(ToolPanel::Logs));
+        assert!(!crate::ui::cluster::observation_visible(&shared));
+        Ok(())
+    }
+
     /// Writes the docked workspace to `$SINOMO_APP_SHOTS` (default: the temp directory).
     #[test]
     #[ignore = "writes screenshots for visual inspection"]
@@ -1133,6 +1198,8 @@ mod tests {
         let shared = docked_shared();
         shared.set_theme_mode(crate::theme::AppThemeMode::Dark);
         let app = shell_app(&shared)?;
+        toggle_tool(&shared, ToolPanel::Logs);
+        app.run_until_idle()?;
         let path = dir.join("sinomo-app-docked-chat.png");
         app.main_window()?.capture_screenshot()?.write_png(&path)?;
         println!("wrote {}", path.display());

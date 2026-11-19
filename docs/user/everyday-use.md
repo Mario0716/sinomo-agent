@@ -56,6 +56,11 @@ file browser you selected last, so one set serves every tab. Close any of them
 for more room, and show or hide them with **Panels: Conversations**, **Panels:
 Locations** and **Panels: Selection info** in the command search.
 
+**Panels: Cluster logs** opens the cluster's logs as a panel along the bottom, so
+they stay in view beside a conversation or the file browser. It is the same log
+view as Cluster's **Logs** section, with one shared filter and node choice, and
+live logs keep collecting while the panel is on screen.
+
 The title-bar icons, shortcuts and commands show a surface's panel and bring it
 forward. The app restores the arrangement the next time it starts. Live views,
 such as Cluster metrics and logs, keep updating while their panel is on screen,
