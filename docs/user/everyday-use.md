@@ -68,9 +68,9 @@ Inside a layout:
 
 To move a panel into another layout, drag its tab up to that layout's title-bar
 tab or destination button and hold it there until the layout opens, then drop
-the panel where you want it. The tab or button is outlined while it waits. A
-layout tab that holds one panel has no panel tab to drag, so drag the layout
-tab itself. Dropping it on the tab or button itself adds it to
+the panel where you want it. The tab or button is highlighted while it waits.
+A layout tab that holds one panel has no panel tab to drag, so drag the layout
+tab itself. Escape cancels a drag. Dropping it on the tab or button itself adds it to
 that layout in its usual place. The panel leaves the layout it came from, and a
 layout tab left without a surface closes.
 

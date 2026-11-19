@@ -1,5 +1,5 @@
-//! A destination's title-bar button: it opens the destination's built-in layout, and its
-//! context menu resets that layout.
+//! A destination's title-bar button: it opens the destination's built-in layout, its context
+//! menu resets that layout, and a panel dragged onto it joins that layout.
 use crate::state::{LayoutId, Shared, Tab};
 use std::{cell::Cell, rc::Rc};
 use sui::{
@@ -19,12 +19,12 @@ pub(super) struct PinnedTab {
     menu: ContextMenuHandle,
     /// A touch that is down on the button, and the timer that turns it into a long press.
     touch: Cell<Option<(Point, TimerToken)>>,
-    /// Where the button is, for a panel drag held over it.
-    bounds: Rc<Cell<Rect>>,
+    /// Whether a dragged panel is over the button, which is then outlined.
+    drop_hover: Rc<Cell<bool>>,
 }
 
 impl PinnedTab {
-    pub fn new(shared: Shared, destination: Tab, bounds: Rc<Cell<Rect>>) -> Self {
+    pub fn new(shared: Shared, destination: Tab) -> Self {
         let selected = shared.clone();
         let activate = shared.clone();
         let theme = shared.clone();
@@ -70,12 +70,36 @@ impl PinnedTab {
                 ctx.request_semantics();
                 ctx.request_paint();
             });
+        // A panel dropped on the button joins the destination's layout, and one held over
+        // it opens the layout so it can be dropped inside.
+        let drop_hover = Rc::new(Cell::new(false));
+        let hovered = drop_hover.clone();
+        let dwell = shared.clone();
+        let drop = shared.clone();
+        let layout = LayoutId::Builtin(destination);
+        let target = sui::DropTarget::new(layout_menu)
+            .scope(shared.borrow().panel_drag_scope.clone())
+            .accept(super::dock::panel_drop_effect)
+            .on_hover_change_with_ctx(move |ctx, over| {
+                hovered.set(over);
+                ctx.request_paint();
+            })
+            .on_hover_dwell(super::dock::DRAG_OPEN_SECONDS, move |ctx, _| {
+                dwell.open_layout(layout);
+                ctx.request_measure();
+                ctx.request_paint();
+            })
+            .on_drop(move |ctx, drag| {
+                super::dock::drop_panel_on_layout(&drop, layout, drag);
+                ctx.request_measure();
+                ctx.request_paint();
+            });
         Self {
             shared,
-            child: WidgetPod::new(layout_menu),
+            child: WidgetPod::new(target),
             menu,
             touch: Cell::new(None),
-            bounds,
+            drop_hover,
         }
     }
 
@@ -127,12 +151,26 @@ impl Widget for PinnedTab {
     }
 
     fn arrange(&mut self, ctx: &mut ArrangeCtx, bounds: Rect) {
-        self.bounds.set(bounds);
         self.child.arrange(ctx, bounds);
     }
 
     fn paint(&self, ctx: &mut PaintCtx) {
         self.child.paint(ctx);
+        if self.drop_hover.get() {
+            let theme = self.shared.theme();
+            let bounds = ctx.bounds();
+            super::widgets::fill_round_rect(
+                ctx,
+                bounds,
+                theme.palette.accent.with_alpha(0.22),
+                theme.radius.md,
+            );
+            ctx.stroke(
+                sui::Path::rounded_rect(bounds.inflate(-0.75, -0.75), theme.radius.md),
+                theme.palette.accent,
+                sui::StrokeStyle::new(1.5),
+            );
+        }
     }
 
     fn semantics(&self, ctx: &mut SemanticsCtx) {

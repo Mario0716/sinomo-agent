@@ -19,9 +19,14 @@
 //! selected last, so one set serves every layout. Tool panels are never the selected surface.
 //!
 //! A layout that shows a single panel gives it the whole workspace without a tab header: the
-//! layout's own tab or destination button already names it. A panel can be dragged into another
-//! layout by holding it over that layout's tab or button until the layout opens, and out of the
-//! panel drawer into the layout on screen.
+//! layout's own tab or destination button already names it.
+//!
+//! Panels travel by ordinary drag and drop in one drag scope shared by the workspace, the panel
+//! drawer, and the title bar. A panel's tab, a drawer row, or the tab of a layout that holds a
+//! single panel starts a drag; the workspace, a layout's tab, and a destination's button take
+//! the drop. A tab or button a drag rests on opens its layout, so the panel can be dropped
+//! inside. [`PanelDrag`] follows one drag so that a panel which ends up in another layout
+//! leaves the one it came from.
 //!
 //! Arrangements are restored with the workspace. Open tabs get new identities on each launch,
 //! so a saved arrangement names them by position.
@@ -29,8 +34,8 @@
 use sui::{
     ArrangeCtx, Constraints, DockCloseAction, DockNode, DockPanelId, DockPanelOptions,
     DockPlacement, DockWorkspace, DockWorkspaceSnapshot, DockWorkspaceState, DockZone, IconGlyph,
-    MeasureCtx, PaintCtx, Point, Rect, SemanticsCtx, Signal, Size, Widget, WidgetPod,
-    WidgetPodMutVisitor, WidgetPodVisitor,
+    MeasureCtx, PaintCtx, Rect, SemanticsCtx, Signal, Size, Widget, WidgetPod, WidgetPodMutVisitor,
+    WidgetPodVisitor,
 };
 
 use super::{chat, cluster, evolution, files, settings};
@@ -639,7 +644,7 @@ impl DrawerPanel {
         }
     }
 
-    fn panel(self) -> DockPanelId {
+    pub(crate) fn panel(self) -> DockPanelId {
         match self {
             Self::Surface(tab) => panel_id(WorkspaceSelection::Pinned(tab)),
             Self::Tool(tool) => tool.panel(),
@@ -676,53 +681,72 @@ pub(crate) fn show_panel(shared: &Shared, panel: DrawerPanel) {
     }
 }
 
-/// Start dragging a panel out of the drawer into the layout on screen. `pointer_id` is the
-/// pointer that is down; the workspace takes it over and shows where the panel would go.
-pub(crate) fn drag_panel(
-    shared: &Shared,
-    ctx: &mut sui::EventCtx,
-    panel: DrawerPanel,
-    pointer_id: u64,
-    position: Point,
-) {
-    let Some(workspace) = shared.borrow().dock_widget else {
-        return;
-    };
-    ctx.post_command(
-        workspace,
-        sui::DOCK_BEGIN_TAB_DRAG,
-        sui::DockTabDragRequest {
-            panel: panel.panel(),
-            pointer_id,
-            position,
-        },
-    );
+/// How long a dragged panel rests on a layout's tab or button before that layout opens.
+pub(crate) const DRAG_OPEN_SECONDS: f64 = 0.4;
+
+/// A panel being dragged: from its tab in the workspace, from the drawer, or by the tab of a
+/// layout that holds only it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PanelDrag {
+    panel: DockPanelId,
+    /// The layout the panel is dragged out of: the one on screen when the drag began, or the
+    /// one whose title-bar tab was dragged.
+    origin: LayoutId,
+    /// Whether `origin` held the panel when the drag began. A panel dragged out of the
+    /// drawer was in no layout.
+    origin_holds: bool,
+    /// Whether the layout on screen held the panel before the drag reached it. Only
+    /// meaningful when that layout is not `origin`.
+    held_by_target: bool,
+    /// The drag is over; the workspace has yet to settle where the panel went.
+    ended: bool,
 }
 
-/// Start dragging the only panel of a layout by that layout's title-bar tab. The panel moves
-/// to wherever it is dropped; `layout` need not be the one on screen.
-pub(crate) fn drag_layout_panel(
-    shared: &Shared,
-    ctx: &mut sui::EventCtx,
-    layout: LayoutId,
-    panel: DockPanelId,
-    pointer_id: u64,
-    position: Point,
-) -> bool {
-    let Some(workspace) = shared.borrow().dock_widget else {
-        return false;
+/// Note that a panel's drag has begun. `origin` names the layout it is dragged out of when
+/// that is not the layout on screen.
+pub(crate) fn begin_panel_drag(shared: &Shared, panel: DockPanelId, origin: Option<LayoutId>) {
+    let active = shared.active_layout();
+    let on_screen = shared
+        .borrow()
+        .dock
+        .as_ref()
+        .is_some_and(|state| placed_on_screen(&state.snapshot(), panel));
+    let from = origin.unwrap_or(active);
+    shared.borrow_mut().panel_drag = Some(PanelDrag {
+        panel,
+        origin: from,
+        origin_holds: origin.is_some() || on_screen,
+        held_by_target: from != active && on_screen,
+        ended: false,
+    });
+}
+
+/// Note that the panel drag is over. The workspace settles it at its next layout pass.
+pub(crate) fn end_panel_drag(shared: &Shared) {
+    if let Some(drag) = &mut shared.borrow_mut().panel_drag {
+        drag.ended = true;
+    }
+    let signal = &shared.signals().panel_drag_ended;
+    signal.set(signal.get().wrapping_add(1));
+}
+
+/// How a layout's tab or a destination's button takes a drag: a panel moves there.
+pub(crate) fn panel_drop_effect(drag: &sui::DragEvent) -> sui::DropEffect {
+    if DockPanelId::from_drag_payload(&drag.payload).is_some() {
+        sui::DropEffect::Move
+    } else {
+        sui::DropEffect::None
+    }
+}
+
+/// A panel was dropped on a layout's tab or a destination's button: open that layout and add
+/// the panel to it where it would go by default.
+pub(crate) fn drop_panel_on_layout(shared: &Shared, layout: LayoutId, drag: &sui::DragEvent) {
+    let Some(panel) = DockPanelId::from_drag_payload(&drag.payload) else {
+        return;
     };
-    shared.borrow_mut().panel_drag_origin = Some(layout);
-    ctx.post_command(
-        workspace,
-        sui::DOCK_BEGIN_TAB_DRAG,
-        sui::DockTabDragRequest {
-            panel,
-            pointer_id,
-            position,
-        },
-    );
-    true
+    shared.open_layout(layout);
+    shared.borrow_mut().pending_panel_drop = Some(panel);
 }
 
 /// Show a tool panel, or hide it when it is already on screen.
@@ -769,27 +793,6 @@ fn arrangement_for(
     arrangement
 }
 
-/// A panel drag in progress, as the host has followed it.
-#[derive(Clone, Copy)]
-struct PanelDrag {
-    panel: DockPanelId,
-    /// The layout the panel is dragged out of: the one on screen when the drag began, or the
-    /// one whose title-bar tab was dragged.
-    origin: LayoutId,
-    /// Whether `origin` held the panel when the drag began. A panel dragged out of the
-    /// drawer was in no layout.
-    origin_holds: bool,
-    /// Whether the panel was on screen when the drag began.
-    from_screen: bool,
-    /// Whether another layout opened during the drag.
-    opened: bool,
-    /// Whether the layout on screen held the panel before the drag reached it. Only
-    /// meaningful when that layout is not `origin`.
-    held_by_target: bool,
-    /// Where the pointer was last.
-    last: Point,
-}
-
 /// Hosts the dock workspace and keeps it in step with application state.
 pub(super) struct DockHost {
     shared: Shared,
@@ -807,9 +810,6 @@ pub(super) struct DockHost {
     files_focus: Signal<WorkspaceSelection>,
     /// The chat the Conversations panel describes.
     chat_focus: Signal<WorkspaceSelection>,
-    drag: Option<PanelDrag>,
-    /// Where the workspace was last arranged, in window coordinates.
-    bounds: Rect,
     /// What an empty layout shows in place of panels.
     empty_hint: WidgetPod,
     hint_size: Size,
@@ -853,10 +853,18 @@ impl DockHost {
         );
 
         let theme = shared.clone();
+        let drag_start = shared.clone();
+        let drag_end = shared.clone();
         let mut dock = DockWorkspace::new(state.clone())
             .name("Workspace panels")
             // A layout of one panel is named by its tab or button in the title bar.
             .lone_tab_header(false)
+            .drag_scope(shared.borrow().panel_drag_scope.clone())
+            .on_tab_drag_start(move |_, panel| begin_panel_drag(&drag_start, panel, None))
+            .on_tab_drag_end(move |ctx, _, _| {
+                end_panel_drag(&drag_end);
+                ctx.request_measure();
+            })
             .theme_when(move || theme.theme());
         for tab in Tab::ALL {
             let selection = WorkspaceSelection::Pinned(tab);
@@ -925,7 +933,6 @@ impl DockHost {
         {
             let mut app = shared.borrow_mut();
             app.dock = Some(state.clone());
-            app.dock_widget = Some(dock.id());
         }
 
         Self {
@@ -938,8 +945,6 @@ impl DockHost {
             layout: None,
             files_focus,
             chat_focus,
-            drag: None,
-            bounds: Rect::ZERO,
             empty_hint: WidgetPod::new(super::kit::muted_text(
                 &hint_shared,
                 sui::Label::new(
@@ -971,23 +976,7 @@ impl DockHost {
         let titles = ctx.observe(&self.shared.signals().workspace_titles);
         let layout = ctx.observe(&self.shared.signals().active_layout);
         let selection = ctx.observe(&self.shared.signals().workspace_selection);
-        let drag = ctx.observe(&self.state.observe_tab_drag());
-        if let Some(drag) = drag
-            && self.drag.is_none()
-        {
-            let declared = self.shared.borrow_mut().panel_drag_origin.take();
-            let from_screen = placed_on_screen(&self.state.snapshot(), drag.panel);
-            let origin = declared.unwrap_or(self.shown.0);
-            self.drag = Some(PanelDrag {
-                panel: drag.panel,
-                origin,
-                origin_holds: declared.is_some() || from_screen,
-                from_screen,
-                opened: false,
-                held_by_target: origin != self.shown.0 && from_screen,
-                last: drag.position,
-            });
-        }
+        ctx.observe(&self.shared.signals().panel_drag_ended);
 
         self.open.retain(|(id, _)| {
             let keep = tabs.contains(id);
@@ -1028,11 +1017,14 @@ impl DockHost {
                 &|panel| panels.contains(&panel),
                 &panels,
             );
-            let dragged = self.drag.map(|drag| drag.panel);
-            if let Some(drag) = &mut self.drag {
-                drag.opened = true;
-                drag.held_by_target = placed_on_screen(&arrangement, drag.panel);
-            }
+            let dragged = {
+                let mut app = self.shared.borrow_mut();
+                app.panel_drag.as_mut().map(|drag| {
+                    drag.held_by_target =
+                        layout.0 != drag.origin && placed_on_screen(&arrangement, drag.panel);
+                    drag.panel
+                })
+            };
             // A destination's layout always holds its own surface, unless it is the panel
             // being carried through.
             let home = match layout.0 {
@@ -1050,22 +1042,7 @@ impl DockHost {
             self.layout = None;
             self.selection = selection;
         }
-        match (drag, self.drag) {
-            (Some(drag), Some(_)) => {
-                if let Some(followed) = &mut self.drag {
-                    followed.last = drag.position;
-                }
-            }
-            (None, Some(finished)) => {
-                self.drag = None;
-                self.finish_drag(finished);
-            }
-            _ => {}
-        }
-        let position = drag.map(|drag| drag.position);
-        if self.shared.signals().panel_drag.get() != position {
-            self.shared.signals().panel_drag.set(position);
-        }
+        self.settle_panel_drag();
         if selection != self.selection {
             self.selection = selection;
             let panel = panel_id(selection);
@@ -1090,31 +1067,24 @@ impl DockHost {
         }
     }
 
-    /// Settle a drag that has ended. The workspace has already docked or floated the panel
-    /// in the layout on screen.
-    fn finish_drag(&mut self, drag: PanelDrag) {
-        let moved = self.shown.0 != drag.origin;
-        // Released on the title bar rather than over the workspace.
-        if !self.bounds.contains(drag.last) {
-            if drag.opened && !(moved && drag.held_by_target) {
-                // Dropped on the tab of the layout that opened for it: the panel joins that
-                // layout where it would by default.
-                if moved {
-                    let _ = self.state.hide(drag.panel);
-                    place_default(&self.state, drag.panel);
-                } else if let Some(before) = self.layout.clone() {
-                    // Carried away and back to its own layout: nothing changes.
-                    let _ = self.state.apply_snapshot(before);
-                }
-            } else if (drag.opened || !drag.from_screen)
-                && let Some(before) = self.layout.clone()
-            {
-                // Nothing to add: the layout already had the panel, or the panel never
-                // reached the workspace.
-                let _ = self.state.apply_snapshot(before);
-            }
+    /// Settle a panel drag that has ended. A drop in the workspace is already applied; a
+    /// drop on a layout's tab or button is placed here, in that layout.
+    fn settle_panel_drag(&mut self) {
+        let (dropped, drag) = {
+            let mut app = self.shared.borrow_mut();
+            let ended = app.panel_drag.is_some_and(|drag| drag.ended);
+            (
+                app.pending_panel_drop.take(),
+                if ended { app.panel_drag.take() } else { None },
+            )
+        };
+        if let Some(panel) = dropped
+            && !placed_on_screen(&self.state.snapshot(), panel)
+        {
+            place_default(&self.state, panel);
         }
-        if moved
+        if let Some(drag) = drag
+            && self.shown.0 != drag.origin
             && drag.origin_holds
             && !drag.held_by_target
             && placed_on_screen(&self.state.snapshot(), drag.panel)
@@ -1201,10 +1171,9 @@ impl Drop for DockHost {
         {
             let mut app = self.shared.borrow_mut();
             app.dock = None;
-            app.dock_widget = None;
-            app.panel_drag_origin = None;
+            app.panel_drag = None;
+            app.pending_panel_drop = None;
         }
-        self.shared.signals().panel_drag.set(None);
         self.shared.set_docked_surfaces(None, Vec::new(), None);
     }
 }
@@ -1223,7 +1192,6 @@ impl Widget for DockHost {
     }
 
     fn arrange(&mut self, ctx: &mut ArrangeCtx, bounds: Rect) {
-        self.bounds = bounds;
         self.dock.arrange(ctx, bounds);
         let hint = self.hint_size;
         self.empty_hint.arrange(
@@ -1700,6 +1668,12 @@ mod tests {
         if kind != sui::PointerEventKind::Up {
             pointer.buttons.insert(sui::PointerButton::Primary);
         }
+        // A move is sent twice: the first may be the one that turns a press into a drag.
+        if kind == sui::PointerEventKind::Move {
+            window
+                .root()
+                .dispatch_event(Event::Pointer(pointer.clone()))?;
+        }
         window.root().dispatch_event(Event::Pointer(pointer))
     }
 
@@ -1771,7 +1745,7 @@ mod tests {
         pointer(&window, sui::PointerEventKind::Up, edge)?;
         app.run_until_idle()?;
         assert_eq!(docked(&shared).last(), Some(&pinned(Tab::Sinomo)));
-        assert_eq!(shared.signals().panel_drag.get(), None);
+        assert!(shared.borrow().panel_drag.is_none());
 
         // It left the layout it came from, which shows its own surface again when opened.
         let left = shared
@@ -1845,7 +1819,7 @@ mod tests {
             sui::Point::new(start.x + 20.0, start.y + 20.0),
         )?;
         app.run_until_idle()?;
-        assert!(shared.signals().panel_drag.get().is_some());
+        assert!(shared.borrow().panel_drag.is_some());
         let bottom = sui::Point::new(640.0, 700.0);
         pointer(&window, sui::PointerEventKind::Move, bottom)?;
         pointer(&window, sui::PointerEventKind::Up, bottom)?;
@@ -1912,7 +1886,7 @@ mod tests {
             sui::Point::new(label.x, label.y + 30.0),
         )?;
         app.run_until_idle()?;
-        assert!(shared.signals().panel_drag.get().is_some());
+        assert!(shared.borrow().panel_drag.is_some());
         let edge = sui::Point::new(1270.0, 400.0);
         pointer(&window, sui::PointerEventKind::Move, edge)?;
         pointer(&window, sui::PointerEventKind::Up, edge)?;
@@ -1966,7 +1940,7 @@ mod tests {
             app.run_until_idle()
         };
 
-        // Opened by its command, the drawer takes the keyboard.
+        // Opened by its command, the drawer puts keyboard focus on its first row.
         shared.signals().panel_drawer_open.set(true);
         app.run_until_idle()?;
         app.pump_frames(2)?;
@@ -1980,8 +1954,6 @@ mod tests {
         app.run_until_idle()?;
         app.pump_frames(2)?;
         app.run_until_idle()?;
-        // The first press chooses the first row.
-        key("ArrowDown")?;
         key("ArrowDown")?;
         key("ArrowDown")?;
         key(" ")?;
