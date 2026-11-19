@@ -116,27 +116,30 @@ impl TabStrip {
                 .theme_when(move || button_theme.theme()),
         )
         .items_when(move || {
-            ["Chat", "Files"]
-                .map(|label| {
-                    let item = MenuItem::new(label);
-                    if menu_enabled.borrow().updates.view.busy {
-                        item.enabled(false)
-                    } else {
-                        item
-                    }
-                })
-                .to_vec()
+            let app = menu_enabled.borrow();
+            let busy = app.updates.view.busy;
+            vec![
+                MenuItem::new("Chat").enabled(!busy),
+                MenuItem::new("Files").enabled(!busy),
+                // A layout to fill from the panel drawer, which needs the docked workspace.
+                MenuItem::new("Empty layout")
+                    .enabled(app.dock.is_some())
+                    .separator_before(true),
+            ]
         })
         .activation_button(PointerButton::Primary)
         .anchor_to_pointer(false)
         .theme_when(move || menu_theme.theme())
         .on_activate_path_with_ctx(move |ctx, path, _| {
-            if let Some(kind) = match path.as_slice() {
-                [0] => Some(WorkspaceTabKind::Chat),
-                [1] => Some(WorkspaceTabKind::Files),
-                _ => None,
-            } {
-                menu_shared.new_workspace_tab(kind);
+            match path.as_slice() {
+                [0] => {
+                    menu_shared.new_workspace_tab(WorkspaceTabKind::Chat);
+                }
+                [1] => {
+                    menu_shared.new_workspace_tab(WorkspaceTabKind::Files);
+                }
+                [2] => menu_shared.new_empty_layout(),
+                _ => {}
             }
             relayout(ctx);
         });

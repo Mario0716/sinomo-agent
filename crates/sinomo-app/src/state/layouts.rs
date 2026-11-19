@@ -3,7 +3,10 @@
 //! Each of the five destinations has a built-in layout, opened from its title-bar button, and
 //! every other layout is a custom one with a tab in the title bar. A layout owns an arrangement
 //! of panels. Opening a chat, a file browser, or a document creates a custom layout around it,
-//! so a layout that holds one panel behaves like a tab for that panel.
+//! so a layout that holds one panel behaves like a tab for that panel. A custom layout can
+//! also start empty and be filled from the panel drawer or by dragging panels into it. It
+//! closes when its last surface leaves it, or its last panel if it never held a surface; see
+//! [`dock::emptied_by`].
 //!
 //! Exactly one layout is active, and the docked workspace shows its arrangement. While a layout
 //! is active the workspace is the source of truth for its arrangement and reports each change
@@ -146,7 +149,7 @@ impl Shared {
                         .first()
                         .map(|tool| tool.title().to_string()),
                 };
-                (layout.id, title.unwrap_or_else(|| "Layout".to_string()))
+                (layout.id, title.unwrap_or_else(|| "New layout".to_string()))
             })
             .collect()
     }
@@ -220,6 +223,17 @@ impl Shared {
         let arrangement = dock::default_tab_arrangement(tab, kind);
         let id = self.state.borrow_mut().layouts.push(arrangement);
         self.activate_layout(LayoutId::Custom(id));
+    }
+
+    /// Open a new custom layout with no panels in it.
+    pub(crate) fn new_empty_layout(&self) {
+        let id = self
+            .state
+            .borrow_mut()
+            .layouts
+            .push(DockWorkspaceSnapshot::default());
+        self.activate_layout(LayoutId::Custom(id));
+        self.publish_shell_signals();
     }
 
     /// Record the active layout's arrangement as the workspace reports it.
@@ -334,7 +348,7 @@ impl Shared {
     }
 
     /// Forget an open tab that was closed: it leaves every arrangement, and a custom layout
-    /// left with no surface closes, since tool panels alone describe nothing. Returns whether the active layout is still open.
+    /// it was the last surface of closes. Returns whether the active layout is still open.
     pub(crate) fn forget_layout_tab(&self, tab: WorkspaceTabId) -> bool {
         let panel = dock::panel_id(WorkspaceSelection::Open(tab));
         let (emptied, active) = {
@@ -344,13 +358,14 @@ impl Shared {
             }
             let mut emptied = Vec::new();
             for layout in &mut state.layouts.custom {
+                let before = layout.arrangement.clone();
                 layout
                     .arrangement
                     .retain_panels(|candidate| candidate != panel);
                 if layout.selection == Some(WorkspaceSelection::Open(tab)) {
                     layout.selection = None;
                 }
-                if dock::surfaces_in(&layout.arrangement).is_empty() {
+                if dock::emptied_by(&before, &layout.arrangement) {
                     emptied.push(layout.id);
                 }
             }
@@ -399,6 +414,7 @@ impl Shared {
                     let Some(layout) = state.layouts.custom_mut(custom) else {
                         return;
                     };
+                    let before = layout.arrangement.clone();
                     layout
                         .arrangement
                         .retain_panels(|candidate| candidate != panel);
@@ -409,7 +425,7 @@ impl Shared {
                     {
                         layout.selection = None;
                     }
-                    surfaces.is_empty().then_some(custom)
+                    dock::emptied_by(&before, &layout.arrangement).then_some(custom)
                 }
             }
         };
@@ -419,15 +435,13 @@ impl Shared {
         self.publish_shell_signals();
     }
 
-    /// Close the active custom layout when the user has closed its last surface.
-    pub(crate) fn close_active_layout_if_empty(&self, arrangement: &DockWorkspaceSnapshot) {
+    /// Close the active custom layout, after the user closed the panel that kept it open.
+    pub(crate) fn close_active_custom_layout(&self) {
         let LayoutId::Custom(id) = self.active_layout() else {
             return;
         };
-        if dock::surfaces_in(arrangement).is_empty() {
-            self.remove_layout(id);
-            self.publish_shell_signals();
-        }
+        self.remove_layout(id);
+        self.publish_shell_signals();
     }
 
     /// Adopt saved layouts for the tabs restored at launch. A tab that no saved layout holds
@@ -438,10 +452,19 @@ impl Shared {
         tabs: &[WorkspaceTabId],
     ) {
         let mut state = self.state.borrow_mut();
+        // A layout that was saved around tabs that did not come back is dropped rather than
+        // kept as its leftover side panels.
         let restored: Vec<DockWorkspaceSnapshot> = saved
             .custom
             .into_iter()
-            .map(|layout| dock::layout_from_saved(layout, tabs))
+            .map(|layout| {
+                let restored = dock::layout_from_saved(layout.clone(), tabs);
+                if dock::emptied_by(&layout, &restored) {
+                    DockWorkspaceSnapshot::default()
+                } else {
+                    restored
+                }
+            })
             .collect();
         let held = |tab: &WorkspaceTabId| {
             restored.iter().any(|arrangement| {
@@ -459,7 +482,7 @@ impl Shared {
             .collect();
         let mut active = None;
         for (index, arrangement) in restored.into_iter().enumerate() {
-            if dock::surfaces_in(&arrangement).is_empty() {
+            if dock::is_empty(&arrangement) {
                 continue;
             }
             let id = state.layouts.push(arrangement);

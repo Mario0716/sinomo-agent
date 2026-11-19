@@ -548,6 +548,14 @@ pub(crate) fn is_empty(arrangement: &DockWorkspaceSnapshot) -> bool {
     layout_panels(arrangement).0.is_empty() && arrangement.floating.is_empty()
 }
 
+/// Whether a change left a custom layout with nothing to keep it open: its last surface is
+/// gone, since the side panels of a chat or file browser describe nothing without it, or its
+/// last panel is gone. A layout that starts empty is not emptied by anything.
+pub(crate) fn emptied_by(before: &DockWorkspaceSnapshot, after: &DockWorkspaceSnapshot) -> bool {
+    (!surfaces_in(before).is_empty() && surfaces_in(after).is_empty())
+        || (!is_empty(before) && is_empty(after))
+}
+
 fn single(panel: DockPanelId) -> DockNode {
     DockNode::tabs([panel], panel)
 }
@@ -802,6 +810,10 @@ pub(super) struct DockHost {
     drag: Option<PanelDrag>,
     /// Where the workspace was last arranged, in window coordinates.
     bounds: Rect,
+    /// What an empty layout shows in place of panels.
+    empty_hint: WidgetPod,
+    hint_size: Size,
+    empty: bool,
 }
 
 impl DockHost {
@@ -909,6 +921,7 @@ impl DockHost {
                 None => DockCloseAction::Hide,
             });
         let dock = WidgetPod::new(dock);
+        let hint_shared = shared.clone();
         {
             let mut app = shared.borrow_mut();
             app.dock = Some(state.clone());
@@ -927,6 +940,15 @@ impl DockHost {
             chat_focus,
             drag: None,
             bounds: Rect::ZERO,
+            empty_hint: WidgetPod::new(super::kit::muted_text(
+                &hint_shared,
+                sui::Label::new(
+                    "This layout is empty. Add panels from the panel drawer, or drag them here.",
+                ),
+                super::kit::TextSize::Base,
+            )),
+            hint_size: Size::ZERO,
+            empty: false,
         }
     }
 
@@ -1144,11 +1166,16 @@ impl DockHost {
             .collect();
         self.shared
             .set_docked_surfaces(Some(visible), tools, Some(layout.clone()));
-        let emptied = on_screen.is_empty() && surfaces_in(&layout).is_empty();
+        // The arrangement first shown for a layout is not a change the user made.
+        let emptied = self
+            .layout
+            .as_ref()
+            .is_some_and(|before| emptied_by(before, &layout));
         self.layout = Some(layout.clone());
         if emptied {
-            // The user closed a custom layout's last surface: the layout closes with it.
-            self.shared.close_active_layout_if_empty(&layout);
+            // The user closed the panel that kept a custom layout open: the layout closes
+            // with it.
+            self.shared.close_active_custom_layout();
             return;
         }
         if let Some(selection) = next.and_then(selection_of)
@@ -1187,28 +1214,51 @@ impl Widget for DockHost {
         self.sync_from_app(ctx);
         let size = self.dock.measure(ctx, constraints);
         self.sync_to_app();
+        self.empty = is_empty(&self.state.snapshot());
+        self.hint_size = self.empty_hint.measure(
+            ctx,
+            Constraints::new(Size::ZERO, if self.empty { size } else { Size::ZERO }),
+        );
         size
     }
 
     fn arrange(&mut self, ctx: &mut ArrangeCtx, bounds: Rect) {
         self.bounds = bounds;
         self.dock.arrange(ctx, bounds);
+        let hint = self.hint_size;
+        self.empty_hint.arrange(
+            ctx,
+            Rect::new(
+                bounds.x() + ((bounds.width() - hint.width) / 2.0).max(0.0),
+                bounds.y() + ((bounds.height() - hint.height) / 2.0).max(0.0),
+                hint.width,
+                hint.height,
+            ),
+        );
     }
 
     fn paint(&self, ctx: &mut PaintCtx) {
         self.dock.paint(ctx);
+        if self.empty {
+            self.empty_hint.paint(ctx);
+        }
     }
 
     fn semantics(&self, ctx: &mut SemanticsCtx) {
         self.dock.semantics(ctx);
+        if self.empty {
+            self.empty_hint.semantics(ctx);
+        }
     }
 
     fn visit_children(&self, visitor: &mut dyn WidgetPodVisitor) {
         visitor.visit(&self.dock);
+        visitor.visit(&self.empty_hint);
     }
 
     fn visit_children_mut(&mut self, visitor: &mut dyn WidgetPodMutVisitor) {
         visitor.visit(&mut self.dock);
+        visitor.visit(&mut self.empty_hint);
     }
 }
 
@@ -1939,6 +1989,58 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn an_empty_layout_stays_open_until_its_last_panel_is_closed() -> sui::Result<()> {
+        let shared = docked_shared();
+        let app = shell_app(&shared)?;
+        let window = app.main_window()?;
+        window
+            .get_by_role(SemanticsRole::Button)
+            .with_name("New tab")
+            .click()?;
+        window
+            .get_by_role(SemanticsRole::MenuItem)
+            .with_name("Empty layout")
+            .click()?;
+        app.run_until_idle()?;
+
+        let layout = shared.active_layout();
+        assert!(matches!(layout, LayoutId::Custom(_)));
+        assert!(docked(&shared).is_empty());
+        assert_eq!(
+            shared
+                .layout_tabs()
+                .iter()
+                .map(|(_, title)| title.as_str())
+                .collect::<Vec<_>>(),
+            ["New layout"]
+        );
+        let hint = "This layout is empty. Add panels from the panel drawer, or drag them here.";
+        assert!(window.get_by_text(hint).count()? > 0);
+
+        // It is filled from the drawer, and a tool panel alone is enough to keep it.
+        show_panel(&shared, DrawerPanel::Tool(ToolPanel::Logs));
+        app.run_until_idle()?;
+        assert_eq!(docked(&shared), [tool(ToolPanel::Logs)]);
+        assert_eq!(shared.layout_tabs()[0].1, "Cluster logs");
+        assert_eq!(window.get_by_text(hint).count()?, 0);
+
+        // It is found as it was left.
+        shared.set_active_tab(Tab::Settings);
+        app.run_until_idle()?;
+        shared.open_layout(layout);
+        app.run_until_idle()?;
+        assert_eq!(shared.active_layout(), layout);
+        assert_eq!(docked(&shared), [tool(ToolPanel::Logs)]);
+
+        // Closing its last panel closes it.
+        toggle_tool(&shared, ToolPanel::Logs);
+        app.run_until_idle()?;
+        assert!(shared.layout_tabs().is_empty());
+        assert!(matches!(shared.active_layout(), LayoutId::Builtin(_)));
+        Ok(())
+    }
+
     /// Writes the docked workspace to `$SINOMO_APP_SHOTS` (default: the temp directory).
     #[test]
     #[ignore = "writes screenshots for visual inspection"]
@@ -1987,6 +2089,15 @@ mod tests {
         app.run_until_idle()?;
         let path = dir.join("sinomo-app-layout-drawer.png");
         window.capture_screenshot()?.write_png(&path)?;
+        println!("wrote {}", path.display());
+
+        let shared = docked_shared();
+        shared.set_theme_mode(crate::theme::AppThemeMode::Dark);
+        let app = shell_app(&shared)?;
+        shared.new_empty_layout();
+        app.run_until_idle()?;
+        let path = dir.join("sinomo-app-layout-empty.png");
+        app.main_window()?.capture_screenshot()?.write_png(&path)?;
         println!("wrote {}", path.display());
 
         // A panel held over another layout's button, before that layout opens.

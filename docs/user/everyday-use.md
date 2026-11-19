@@ -44,7 +44,8 @@ of panels. One layout is on screen at a time.
   own, with a tab in the title bar, and so does opening a document. Select the
   tab to return to that layout. Closing the tab closes the layout and
   everything opened in it, after the usual prompt for a document with unsaved
-  changes.
+  changes. **New tab** also offers **Empty layout**: a layout with no panels,
+  to fill from the panel drawer or by dragging panels into it.
 - **The panel drawer.** The Sinomo icon lists every panel. Click one to add it
   to the layout on screen, or drag it out of the drawer and drop it where you
   want it: for example **Cluster logs**, which then stays in view along the
@@ -59,8 +60,8 @@ Inside a layout:
 - Drag a tab along its header to reorder it, and drag the divider between two
   areas to resize them.
 - Close a panel's tab to take it out of the layout; the panel drawer brings it
-  back. A destination's layout keeps its last surface, and a layout tab closes
-  when its last surface does.
+  back. A destination's layout keeps its last surface. A layout tab closes
+  when its last surface does, or its last panel if it never held a surface.
 - A layout that holds one panel shows no panel tabs: its title-bar tab or
   destination button already names it. The panel tabs appear when a second
   panel joins it.
