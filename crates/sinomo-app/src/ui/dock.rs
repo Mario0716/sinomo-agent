@@ -129,10 +129,15 @@ impl ToolPanel {
     }
 }
 
-/// Whether a panel identity below the open tabs names a destination or a tool panel.
+/// Whether a panel identity below the open tabs names a destination or a tool panel. Chat is
+/// not one: a layout saved when it had a surface of its own drops that panel, and the Chat
+/// layout takes a chat tab in its place.
 fn fixed_panel(panel: DockPanelId) -> bool {
     ToolPanel::of(panel).is_some()
-        || matches!(selection_of(panel), Some(WorkspaceSelection::Pinned(_)))
+        || matches!(
+            selection_of(panel),
+            Some(WorkspaceSelection::Pinned(tab)) if tab != Tab::Sinomo
+        )
 }
 /// The smallest area a surface is given before its neighbors shrink instead.
 const PANEL_MIN_SIZE: Size = Size::new(280.0, 200.0);
@@ -229,9 +234,19 @@ fn is_file_browser(shared: &Shared, surface: WorkspaceSelection) -> bool {
     }
 }
 
+/// The current chat's surface, which the Conversations panel describes when no chat is
+/// selected.
+fn current_chat(shared: &Shared) -> WorkspaceSelection {
+    shared
+        .borrow()
+        .current_chat_id()
+        .map(WorkspaceSelection::Open)
+        .unwrap_or(WorkspaceSelection::Pinned(Tab::Sinomo))
+}
+
 fn is_chat(shared: &Shared, surface: WorkspaceSelection) -> bool {
     match surface {
-        WorkspaceSelection::Pinned(tab) => tab == Tab::Sinomo,
+        WorkspaceSelection::Pinned(_) => false,
         WorkspaceSelection::Open(id) => shared
             .workspace_scope(id)
             .is_some_and(|scope| scope.workspace_kind() == Some(WorkspaceTabKind::Chat)),
@@ -548,6 +563,48 @@ pub(crate) fn tools_in(arrangement: &DockWorkspaceSnapshot) -> Vec<ToolPanel> {
     panels.into_iter().filter_map(ToolPanel::of).collect()
 }
 
+/// Add a surface to an arrangement that is not on screen: beside its first surface, or at
+/// the right of whatever else it holds.
+pub(crate) fn add_surface(arrangement: &mut DockWorkspaceSnapshot, panel: DockPanelId) {
+    arrangement.hidden.retain(|hidden| *hidden != panel);
+    let neighbor = layout_panels(arrangement)
+        .0
+        .into_iter()
+        .find(|other| selection_of(*other).is_some());
+    let root = std::mem::take(&mut arrangement.root);
+    arrangement.root = match neighbor {
+        Some(neighbor) => join_group(root, neighbor, panel),
+        None if root.is_empty() => single(panel),
+        None => DockNode::split(sui::Axis::Horizontal, TOOL_PANEL_SHARE, root, single(panel)),
+    };
+}
+
+/// Add `panel` as the active tab of the group that holds `neighbor`.
+fn join_group(node: DockNode, neighbor: DockPanelId, panel: DockPanelId) -> DockNode {
+    match node {
+        DockNode::Tabs { mut panels, active } => {
+            if panels.contains(&neighbor) {
+                panels.push(panel);
+                DockNode::tabs(panels, panel)
+            } else {
+                DockNode::Tabs { panels, active }
+            }
+        }
+        DockNode::Split {
+            axis,
+            fraction,
+            first,
+            second,
+        } => DockNode::Split {
+            axis,
+            fraction,
+            first: Box::new(join_group(*first, neighbor, panel)),
+            second: Box::new(join_group(*second, neighbor, panel)),
+        },
+        DockNode::Empty => DockNode::Empty,
+    }
+}
+
 /// Whether an arrangement has no panel docked or floating.
 pub(crate) fn is_empty(arrangement: &DockWorkspaceSnapshot) -> bool {
     layout_panels(arrangement).0.is_empty() && arrangement.floating.is_empty()
@@ -595,9 +652,14 @@ fn arrangement_around(surface: DockPanelId, chat: bool, files: bool) -> DockWork
 
 /// The arrangement a destination's built-in layout starts with, and returns to when reset.
 pub(crate) fn default_builtin_arrangement(tab: Tab) -> DockWorkspaceSnapshot {
+    // Chat has no surface of its own: its layout holds chat tabs, which
+    // `Shared::ensure_chat_layout` arranges.
+    if tab == Tab::Sinomo {
+        return DockWorkspaceSnapshot::default();
+    }
     arrangement_around(
         panel_id(WorkspaceSelection::Pinned(tab)),
-        tab == Tab::Sinomo,
+        false,
         tab == Tab::Files,
     )
 }
@@ -632,6 +694,8 @@ impl DrawerPanel {
     pub(crate) fn all() -> Vec<Self> {
         Tab::ALL
             .into_iter()
+            // Chats are opened from the Conversations panel and the New tab menu.
+            .filter(|tab| *tab != Tab::Sinomo)
             .map(Self::Surface)
             .chain(ToolPanel::ALL.into_iter().map(Self::Tool))
             .collect()
@@ -810,6 +874,8 @@ pub(super) struct DockHost {
     files_focus: Signal<WorkspaceSelection>,
     /// The chat the Conversations panel describes.
     chat_focus: Signal<WorkspaceSelection>,
+    /// The chat tab drawn without a close button: the Chat layout's only chat, which stays.
+    kept_chat: Option<WorkspaceTabId>,
     /// What an empty layout shows in place of panels.
     empty_hint: WidgetPod,
     hint_size: Size,
@@ -848,7 +914,7 @@ impl DockHost {
             if is_chat(&shared, selection) {
                 selection
             } else {
-                WorkspaceSelection::Pinned(Tab::Sinomo)
+                current_chat(&shared)
             },
         );
 
@@ -866,7 +932,7 @@ impl DockHost {
                 ctx.request_measure();
             })
             .theme_when(move || theme.theme());
-        for tab in Tab::ALL {
+        for tab in Tab::ALL.into_iter().filter(|tab| *tab != Tab::Sinomo) {
             let selection = WorkspaceSelection::Pinned(tab);
             dock = dock.with_panel(
                 panel_id(selection),
@@ -952,6 +1018,7 @@ impl DockHost {
                 ),
                 super::kit::TextSize::Base,
             )),
+            kept_chat: None,
             hint_size: Size::ZERO,
             empty: false,
         }
@@ -961,6 +1028,7 @@ impl DockHost {
     fn panels(open: &[(WorkspaceTabId, String)]) -> Vec<DockPanelId> {
         Tab::ALL
             .into_iter()
+            .filter(|tab| *tab != Tab::Sinomo)
             .map(|tab| panel_id(WorkspaceSelection::Pinned(tab)))
             .chain(ToolPanel::ALL.into_iter().map(ToolPanel::panel))
             .chain(
@@ -1008,6 +1076,23 @@ impl DockHost {
                 }
             }
         }
+        let kept = self
+            .shared
+            .chat_layout_chat()
+            .filter(|id| self.shared.is_chat_layouts_only_chat(*id));
+        if kept != self.kept_chat {
+            for (id, closable) in [(self.kept_chat, true), (kept, false)] {
+                if let Some(id) = id {
+                    let _ = self.state.update_panel(
+                        panel_id(WorkspaceSelection::Open(id)),
+                        move |options| {
+                            options.closable = closable;
+                        },
+                    );
+                }
+            }
+            self.kept_chat = kept;
+        }
         if layout != self.shown {
             self.shown = layout;
             let panels = Self::panels(&self.open);
@@ -1028,8 +1113,9 @@ impl DockHost {
             // A destination's layout always holds its own surface, unless it is the panel
             // being carried through.
             let home = match layout.0 {
+                // The Chat layout's chat is kept by `Shared::ensure_chat_layout`.
+                LayoutId::Builtin(Tab::Sinomo) | LayoutId::Custom(_) => None,
                 LayoutId::Builtin(tab) => Some(panel_id(WorkspaceSelection::Pinned(tab))),
-                LayoutId::Custom(_) => None,
             }
             .filter(|home| !placed_on_screen(&arrangement, *home) && dragged != Some(*home));
             if let Err(error) = self.state.apply_snapshot(arrangement) {
@@ -1063,7 +1149,7 @@ impl DockHost {
         if is_chat(&self.shared, selection) {
             self.chat_focus.set(selection);
         } else if !is_chat(&self.shared, self.chat_focus.get()) {
-            self.chat_focus.set(WorkspaceSelection::Pinned(Tab::Sinomo));
+            self.chat_focus.set(current_chat(&self.shared));
         }
     }
 
@@ -1270,7 +1356,7 @@ mod tests {
 
     #[test]
     fn saved_layouts_name_open_tabs_by_position() {
-        let chat = pinned(Tab::Sinomo);
+        let chat = pinned(Tab::Files);
         let layout = DockWorkspaceSnapshot::new(DockNode::split(
             Axis::Horizontal,
             0.4,
@@ -1348,6 +1434,15 @@ mod tests {
         tool.panel()
     }
 
+    /// The panel of the Chat destination's chat tab.
+    fn home_chat(shared: &Shared) -> DockPanelId {
+        panel_id(WorkspaceSelection::Open(
+            shared
+                .chat_layout_chat()
+                .expect("the Chat layout holds a chat"),
+        ))
+    }
+
     #[test]
     fn each_destination_opens_its_own_layout() -> sui::Result<()> {
         let shared = docked_shared();
@@ -1355,7 +1450,7 @@ mod tests {
         assert_eq!(shared.active_layout(), LayoutId::Builtin(Tab::Sinomo));
         assert_eq!(
             docked(&shared),
-            [tool(ToolPanel::Conversations), pinned(Tab::Sinomo)]
+            [tool(ToolPanel::Conversations), home_chat(&shared)]
         );
 
         shared.set_active_tab(Tab::Files);
@@ -1386,7 +1481,7 @@ mod tests {
         show_panel(&shared, DrawerPanel::Tool(ToolPanel::Logs));
         toggle_tool(&shared, ToolPanel::Conversations);
         app.run_until_idle()?;
-        let changed = [pinned(Tab::Sinomo), tool(ToolPanel::Logs)];
+        let changed = [home_chat(&shared), tool(ToolPanel::Logs)];
         assert_eq!(docked(&shared), changed);
 
         shared.set_active_tab(Tab::Cluster);
@@ -1400,7 +1495,7 @@ mod tests {
         app.run_until_idle()?;
         assert_eq!(
             docked(&shared),
-            [tool(ToolPanel::Conversations), pinned(Tab::Sinomo)]
+            [tool(ToolPanel::Conversations), home_chat(&shared)]
         );
         Ok(())
     }
@@ -1475,12 +1570,16 @@ mod tests {
             .get_by_role(SemanticsRole::TabBar)
             .with_name("Docked panel tabs")
             .get_by_role(SemanticsRole::Button)
-            .with_name("Chat")
+            .with_name("New chat")
             .click()?;
         app.run_until_idle()?;
         assert_eq!(shared.active_tab(), Tab::Sinomo);
         assert_eq!(shared.active_layout(), LayoutId::Builtin(Tab::Sinomo));
-        assert_eq!(visible(&shared), [WorkspaceSelection::Pinned(Tab::Sinomo)]);
+        assert_eq!(
+            selection_of(home_chat(&shared)),
+            visible(&shared).first().copied()
+        );
+        assert_eq!(visible(&shared).len(), 1);
         Ok(())
     }
 
@@ -1504,13 +1603,18 @@ mod tests {
         let restored_app = shell_app(&restored)?;
         restored_app.run_until_idle()?;
 
+        // The restored state opened a chat of its own before the saved tabs came back; the
+        // saved ones follow it, in their saved order.
         let tabs = restored.signals().workspace_tabs.get();
-        assert_eq!(tabs.len(), 1);
+        assert_eq!(tabs.len(), 3);
+        let saved = shared.signals().workspace_tabs.get();
+        assert_eq!(saved.len(), 2);
+        assert_eq!(saved[1], tab);
         let expected: Vec<DockPanelId> = arranged
             .iter()
             .map(|panel| {
                 if *panel == open(tab.0) {
-                    open(tabs[0].0)
+                    open(tabs[2].0)
                 } else {
                     *panel
                 }
@@ -1568,7 +1672,10 @@ mod tests {
             ))))?;
         app.run_until_idle()?;
         assert!(shared.borrow().dock.is_some());
-        assert_eq!(visible(&shared), [WorkspaceSelection::Pinned(Tab::Sinomo)]);
+        assert_eq!(
+            visible(&shared).first().copied(),
+            selection_of(home_chat(&shared))
+        );
         Ok(())
     }
 
@@ -1618,7 +1725,7 @@ mod tests {
         app.run_until_idle()?;
         assert_eq!(
             docked(&shared),
-            [tool(ToolPanel::Conversations), pinned(Tab::Sinomo)]
+            [tool(ToolPanel::Conversations), home_chat(&shared)]
         );
 
         // A layout's title-bar tab closes the layout and the tab opened in it.
@@ -1631,7 +1738,8 @@ mod tests {
             .click()?;
         app.run_until_idle()?;
         assert!(shared.layout_tabs().is_empty());
-        assert!(shared.workspace_scopes().is_empty());
+        // Only the Chat destination's own chat is left.
+        assert_eq!(shared.workspace_scopes().len(), 1);
         Ok(())
     }
 
@@ -1683,9 +1791,12 @@ mod tests {
             node.name.as_deref() == Some("Docked panel tabs")
         })?;
         node_bounds(window, title, |node| {
+            // In the band the tab bars share, so a button of the same name inside a panel
+            // is not taken for the tab.
             node.role == SemanticsRole::Button
                 && node.name.as_deref() == Some(title)
                 && node.bounds.y() >= bar.y() - 0.5
+                && node.bounds.max_y() <= bar.max_y() + 0.5
         })
     }
 
@@ -1724,7 +1835,8 @@ mod tests {
         let shared = docked_shared();
         let app = shell_app(&shared)?;
         let window = app.main_window()?;
-        let chat_tab = dock_tab(&window, "Chat")?;
+        let chat = home_chat(&shared);
+        let chat_tab = dock_tab(&window, "New chat")?;
         let files_button = node_bounds(&window, "the Files destination", |node| {
             node.description.as_deref() == Some("Pinned Files tab")
         })?;
@@ -1737,24 +1849,28 @@ mod tests {
         app.advance_time(0.5)?;
         app.run_until_idle()?;
         assert_eq!(shared.active_layout(), LayoutId::Builtin(Tab::Files));
-        assert!(!docked(&shared).contains(&pinned(Tab::Sinomo)));
+        assert!(!docked(&shared).contains(&chat));
 
         // Dropped at the right edge of the workspace, it docks there.
         let edge = sui::Point::new(1270.0, 400.0);
         pointer(&window, sui::PointerEventKind::Move, edge)?;
         pointer(&window, sui::PointerEventKind::Up, edge)?;
         app.run_until_idle()?;
-        assert_eq!(docked(&shared).last(), Some(&pinned(Tab::Sinomo)));
+        assert_eq!(docked(&shared).last(), Some(&chat));
         assert!(shared.borrow().panel_drag.is_none());
 
-        // It left the layout it came from, which shows its own surface again when opened.
+        // It left the layout it came from. The Chat destination opens a chat of its own
+        // when it is next visited, and the one that moved stays where it was put.
         let left = shared
             .layout_arrangement(LayoutId::Builtin(Tab::Sinomo))
             .expect("the Chat layout was rearranged");
         assert!(surfaces_in(&left).is_empty());
         shared.set_active_tab(Tab::Sinomo);
         app.run_until_idle()?;
-        assert!(docked(&shared).contains(&pinned(Tab::Sinomo)));
+        let fresh = home_chat(&shared);
+        assert_ne!(fresh, chat);
+        assert!(docked(&shared).contains(&fresh));
+        assert_eq!(shared.chat_scopes().len(), 2);
         Ok(())
     }
 
@@ -1899,7 +2015,8 @@ mod tests {
             Some(WorkspaceSelection::Open(_))
         )));
         assert!(shared.layout_tabs().is_empty());
-        assert_eq!(shared.workspace_scopes().len(), 1);
+        // The folder and the Chat destination's chat.
+        assert_eq!(shared.workspace_scopes().len(), 2);
         Ok(())
     }
 
@@ -1955,7 +2072,6 @@ mod tests {
         app.pump_frames(2)?;
         app.run_until_idle()?;
         key("ArrowDown")?;
-        key("ArrowDown")?;
         key(" ")?;
         assert!(docked(&shared).contains(&pinned(Tab::Evolution)));
         Ok(())
@@ -2010,6 +2126,40 @@ mod tests {
         app.run_until_idle()?;
         assert!(shared.layout_tabs().is_empty());
         assert!(matches!(shared.active_layout(), LayoutId::Builtin(_)));
+        Ok(())
+    }
+
+    #[test]
+    fn a_conversation_opened_in_a_new_tab_joins_the_chats_on_screen() -> sui::Result<()> {
+        let shared = docked_shared();
+        let app = shell_app(&shared)?;
+        let home = home_chat(&shared);
+        assert_eq!(docked(&shared), [tool(ToolPanel::Conversations), home]);
+
+        let opened = shared
+            .open_conversation_in_new_tab("another-conversation")
+            .expect("a chat tab opens");
+        app.run_until_idle()?;
+        // It is a panel tab beside the chat that was there, in the same layout, with no
+        // layout of its own.
+        let panel = panel_id(WorkspaceSelection::Open(opened));
+        assert_eq!(
+            docked(&shared),
+            [tool(ToolPanel::Conversations), home, panel]
+        );
+        assert_eq!(shared.active_layout(), LayoutId::Builtin(Tab::Sinomo));
+        assert!(shared.layout_tabs().is_empty());
+        assert_eq!(visible(&shared), [WorkspaceSelection::Open(opened)]);
+        assert_eq!(shared.borrow().current_chat_id(), Some(opened));
+
+        // With two chats in the Chat layout either can be closed, but not the last.
+        assert!(shared.close_workspace_tab(opened));
+        app.run_until_idle()?;
+        assert_eq!(docked(&shared), [tool(ToolPanel::Conversations), home]);
+        let last = shared
+            .chat_layout_chat()
+            .expect("the Chat layout keeps a chat");
+        assert!(!shared.close_workspace_tab(last));
         Ok(())
     }
 
@@ -2077,7 +2227,7 @@ mod tests {
         shared.set_theme_mode(crate::theme::AppThemeMode::Dark);
         let app = shell_app(&shared)?;
         let window = app.main_window()?;
-        let chat_tab = dock_tab(&window, "Chat")?;
+        let chat_tab = dock_tab(&window, "New chat")?;
         let files_button = node_bounds(&window, "the Files destination", |node| {
             node.description.as_deref() == Some("Pinned Files tab")
         })?;

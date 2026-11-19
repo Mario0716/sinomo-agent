@@ -467,8 +467,12 @@ pub(super) fn view(shared: &Shared, reader: &ThemeReader) -> impl Widget + use<>
                         .theme_when(clone_reader(&row_reader))
                         .on_press_with_ctx(move |ctx| {
                             if let Some(chat) = &chat {
-                                if action.chat_mut().open_usage_chat(chat) {
-                                    action.set_active_tab(Tab::Sinomo);
+                                // A conversation that is already open is gone to; otherwise
+                                // the current chat opens it.
+                                if let Some(open) = action.chat_tab_showing(chat) {
+                                    action.select_workspace_tab(open);
+                                } else if action.chat_mut().open_usage_chat(chat) {
+                                    action.show_current_chat();
                                 } else {
                                     action.cluster_mut().usage.key.error =
                                         Some("Reconnect to open this conversation".into());

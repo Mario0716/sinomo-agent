@@ -265,7 +265,10 @@ impl HealthIssue {
 /// Everything that requires a resolved backend — populated once connected.
 pub struct ReadyState {
     pub backend: Backend,
-    pub chat: ChatState,
+    /// The chat built while connecting, so the chat engine is running by the time the
+    /// window is ready. The UI thread opens it as the first chat tab. `None` when the
+    /// restored workspace brings its own chat tabs.
+    pub(crate) initial_chat: Option<ChatState>,
     pub cluster: ClusterState,
     pub evolution: EvolutionState,
     pub files: FilesState,
@@ -311,7 +314,16 @@ impl ReadyState {
         let restored = crate::restoration::load(&backend.data_dir);
         let restored_workspace = restored.as_ref().ok().cloned().flatten();
         progress("Starting the chat engine…");
-        let chat = ChatState::new_with_restoration(&backend, waker, restored);
+        // A workspace saved with its chats as tabs restores them on the UI thread.
+        let restores_chat_tabs = restored_workspace.as_ref().is_some_and(|snapshot| {
+            snapshot.chat.is_none()
+                && snapshot
+                    .tabs
+                    .iter()
+                    .any(|tab| matches!(tab, crate::restoration::OpenTabSnapshot::Chat(_)))
+        });
+        let initial_chat = (!restores_chat_tabs)
+            .then(|| ChatState::new_with_restoration(&backend, waker, restored));
         progress("Reading cluster status…");
         let mut cluster = ClusterState::new(&backend);
         progress("Preparing the file browser…");
@@ -334,7 +346,7 @@ impl ReadyState {
         }
         Self {
             backend,
-            chat,
+            initial_chat,
             cluster,
             evolution,
             files,
@@ -352,7 +364,11 @@ pub struct AppState {
     pub(crate) updates: crate::updates::AppUpdates,
     pub active_tab: Tab,
     pub(crate) workspace_tabs: Vec<Rc<WorkspaceTab>>,
+    /// The state of every chat tab. Chats live here rather than inside their tabs so a
+    /// handle with no chat of its own can reach the current chat through one borrow.
+    pub(crate) chats: Vec<ChatSlot>,
     pub(crate) active_workspace_tab: Option<WorkspaceTabId>,
+    /// The chat tab that was selected last: the current chat.
     pub(crate) last_chat_tab: Option<WorkspaceTabId>,
     pub(crate) next_workspace_tab_id: u64,
     /// Whether surfaces are shown one at a time or as docked panels.
@@ -425,6 +441,7 @@ impl AppState {
                 .unwrap_or_default(),
             active_tab: Tab::Sinomo,
             workspace_tabs: Vec::new(),
+            chats: Vec::new(),
             active_workspace_tab: None,
             last_chat_tab: None,
             next_workspace_tab_id: 1,
@@ -468,6 +485,7 @@ impl AppState {
             window_placement: crate::restoration::WindowPlacement::default(),
             active_tab: Tab::Sinomo,
             workspace_tabs: Vec::new(),
+            chats: Vec::new(),
             active_workspace_tab: None,
             last_chat_tab: None,
             next_workspace_tab_id: 1,
@@ -523,6 +541,40 @@ impl AppState {
     pub fn is_ready(&self) -> bool {
         self.ready.is_some()
     }
+
+    /// The current chat's tab: the chat selected last, or the first one open.
+    pub(crate) fn current_chat_id(&self) -> Option<WorkspaceTabId> {
+        self.last_chat_tab
+            .filter(|id| self.chats.iter().any(|slot| slot.id == *id))
+            .or_else(|| self.chats.first().map(|slot| slot.id))
+    }
+
+    /// The chat of tab `id`, or the current chat when `id` names none.
+    pub(crate) fn chat_slot(&self, id: Option<WorkspaceTabId>) -> Option<&ChatState> {
+        let id = id
+            .filter(|id| self.chats.iter().any(|slot| slot.id == *id))
+            .or_else(|| self.current_chat_id())?;
+        self.chats
+            .iter()
+            .find(|slot| slot.id == id)
+            .map(|slot| &slot.state)
+    }
+
+    pub(crate) fn chat_slot_mut(&mut self, id: Option<WorkspaceTabId>) -> Option<&mut ChatState> {
+        let id = id
+            .filter(|id| self.chats.iter().any(|slot| slot.id == *id))
+            .or_else(|| self.current_chat_id())?;
+        self.chats
+            .iter_mut()
+            .find(|slot| slot.id == id)
+            .map(|slot| &mut slot.state)
+    }
+}
+
+/// One chat tab's state.
+pub(crate) struct ChatSlot {
+    pub id: WorkspaceTabId,
+    pub state: ChatState,
 }
 
 /// Cheap, cloneable handle to the shared application state.
@@ -640,11 +692,7 @@ impl AppSignals {
             settings_structure: Signal::named("settings structure", SettingsStructureKey::empty()),
             chat_structure: Signal::named(
                 "chat structure",
-                ChatStructureKey::new(
-                    state.theme_mode,
-                    state.text_scale,
-                    state.ready.as_ref().map(|ready| &ready.chat),
-                ),
+                ChatStructureKey::new(state.theme_mode, state.text_scale, state.chat_slot(None)),
             ),
         }
     }
@@ -775,6 +823,8 @@ impl Shared {
             scope: None,
         };
         if shared.is_ready() {
+            shared.open_initial_chat();
+            shared.ensure_chat_layout();
             shared.publish_all_surface_signals();
         }
         shared.publish_health_signals();
@@ -851,26 +901,36 @@ impl Shared {
         }
     }
 
-    /// Borrow the chat sub-state directly. Only valid once [`is_ready`](Self::is_ready) — the
-    /// shell builds the tab views only after the connection resolves, so callers (the views)
-    /// never run before then.
+    /// This handle's chat tab, if it is scoped to one.
+    fn chat_tab_id(&self) -> Option<WorkspaceTabId> {
+        self.scope
+            .as_ref()
+            .filter(|tab| tab.kind == WorkspaceTabKind::Chat)
+            .map(|tab| tab.id)
+    }
+
+    /// Borrow a chat: this handle's own if it is scoped to a chat tab, otherwise the
+    /// current chat. Only valid once [`is_ready`](Self::is_ready), from when a chat is
+    /// always open; the shell builds the views only after the connection resolves, so
+    /// callers (the views) never run before then.
     pub fn chat(&self) -> Ref<'_, ChatState> {
-        if let Some(chat) = self.scope.as_ref().and_then(|tab| tab.chat()) {
-            return chat.borrow();
-        }
+        let id = self.chat_tab_id();
         Ref::map(self.state.borrow(), |s| {
-            &s.ready.as_ref().expect("app is ready").chat
+            s.chat_slot(id).expect("a chat is open")
         })
     }
 
     pub fn chat_mut(&self) -> PublishedRefMut<'_, ChatState> {
-        let shared = self.clone();
-        if let Some(chat) = self.scope.as_ref().and_then(|tab| tab.chat()) {
-            return PublishedRefMut::new(chat.borrow_mut(), move || shared.publish_chat_signals());
-        }
+        // A handle with no chat of its own writes to the current chat, and the change is
+        // published where that chat's views listen.
+        let shared = match self.chat_tab_id() {
+            Some(_) => self.clone(),
+            None => self.current_chat_scope(),
+        };
+        let id = shared.chat_tab_id();
         PublishedRefMut::new(
             RefMut::map(self.state.borrow_mut(), |s| {
-                &mut s.ready.as_mut().expect("app is ready").chat
+                s.chat_slot_mut(id).expect("a chat is open")
             }),
             move || shared.publish_chat_signals(),
         )
@@ -980,6 +1040,12 @@ impl Shared {
     /// Select a destination's surface in the active layout and perform its activation side
     /// effects.
     pub(crate) fn focus_tab(&self, tab: Tab) -> bool {
+        // Chat has no surface of its own: it is its layout's chat tab.
+        if tab == Tab::Sinomo
+            && let Some(chat) = self.chat_layout_chat()
+        {
+            return self.focus_workspace_tab(chat);
+        }
         let changed = {
             let mut state = self.state.borrow_mut();
             if state.active_tab == tab && state.active_workspace_tab.is_none() {
@@ -987,9 +1053,6 @@ impl Shared {
             } else {
                 state.active_tab = tab;
                 state.active_workspace_tab = None;
-                if tab == Tab::Sinomo {
-                    state.last_chat_tab = None;
-                }
                 true
             }
         };
@@ -1085,10 +1148,17 @@ impl Shared {
     pub fn publish_chat_signals(&self) {
         let key = {
             let state = self.state.borrow();
-            let chat = self.is_ready().then(|| self.chat());
-            ChatStructureKey::new(state.theme_mode, state.text_scale, chat.as_deref())
+            let chat = state.chat_slot(self.chat_tab_id());
+            ChatStructureKey::new(state.theme_mode, state.text_scale, chat)
         };
-        if self.signals().chat_structure.set(key) {
+        let mut changed = self.signals().chat_structure.set(key.clone());
+        // Views that follow the current chat rather than one tab listen on the app's own
+        // signal.
+        let current = self.state.borrow().current_chat_id();
+        if self.chat_tab_id().is_some() && self.chat_tab_id() == current {
+            changed |= self.signals.chat_structure.set(key);
+        }
+        if changed {
             self.publish_health_signals();
         }
         self.publish_workspace_signals();
@@ -1256,9 +1326,11 @@ impl Shared {
             }
         }
         if became_ready {
+            self.open_initial_chat();
             if let Some(snapshot) = restored_workspace {
                 self.restore_workspace_tabs(snapshot);
             }
+            self.ensure_chat_layout();
             self.publish_all_surface_signals();
         }
         if loading_step_changed {
@@ -1401,7 +1473,6 @@ impl Shared {
                                 .begin_initial_load(backend.clone(), waker.clone());
                             ready.cluster.rebind_backend(backend.clone(), waker.clone());
                         }
-                        ready.chat.rebind_backend(&backend);
                         ready.files.rebind_backend(&backend, waker);
                         // These labels are server-owned summary fields. Drafts and in-progress
                         // Settings actions stay untouched while the live connection summary
@@ -1411,10 +1482,10 @@ impl Shared {
                         (label, detail)
                     };
                     let backend = state.ready.as_ref().expect("ready").backend.clone();
+                    for slot in &mut state.chats {
+                        slot.state.rebind_backend(&backend);
+                    }
                     for tab in &state.workspace_tabs {
-                        if let Some(chat) = tab.chat() {
-                            chat.borrow_mut().rebind_backend(&backend);
-                        }
                         if let Some(files) = tab.files() {
                             files
                                 .borrow_mut()
@@ -1477,7 +1548,11 @@ impl Shared {
                 state.connection_health.detail.clone(),
             ));
         }
-        if !daemon_down && let Some(detail) = ready.chat.connection_attention_detail_full() {
+        if !daemon_down
+            && let Some(detail) = state
+                .chat_slot(None)
+                .and_then(ChatState::connection_attention_detail_full)
+        {
             issues.push(HealthIssue::new(HealthSurface::Chat, detail));
         }
         let files_need_daemon = ready.files.source == crate::ui::files::FilesSourceKind::Sifs;

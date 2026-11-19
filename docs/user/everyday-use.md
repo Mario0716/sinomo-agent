@@ -37,16 +37,23 @@ of panels. One layout is on screen at a time.
 
 - **Destinations.** The Chat, Cluster, Evolution, Files and Settings buttons in
   the title bar each open that destination's own layout. Chat has its
-  **Conversations** panel (agents and the conversation list) at the left; Files
-  has **Locations** at the left and **Selection info** at the right; the others
-  are a single panel.
+  **Conversations** panel (agents and the conversation list) at the left of a
+  chat; Files has **Locations** at the left and **Selection info** at the
+  right; the others are a single panel.
+- **Chats.** Every chat is a tab, named after its conversation, and the Chat
+  layout always holds at least one. Picking a conversation in **Conversations**
+  shows it in the chat you are in, or takes you to the tab that already has it
+  open. To keep two conversations side by side, Ctrl-click or middle-click one
+  (Command-click on macOS): it opens in a new chat tab beside the current one,
+  which you can drag to split the area.
 - **Layout tabs.** **New tab** opens a chat or a file browser in a layout of its
   own, with a tab in the title bar, and so does opening a document. Select the
   tab to return to that layout. Closing the tab closes the layout and
   everything opened in it, after the usual prompt for a document with unsaved
   changes. **New tab** also offers **Empty layout**: a layout with no panels,
   to fill from the panel drawer or by dragging panels into it.
-- **The panel drawer.** The Sinomo icon lists every panel. Click one to add it
+- **The panel drawer.** The Sinomo icon lists the other destinations' surfaces
+  and the side panels. Click one to add it
   to the layout on screen, or drag it out of the drawer and drop it where you
   want it: for example **Cluster logs**, which then stays in view along the
   bottom beside a conversation and keeps collecting while it is on screen.

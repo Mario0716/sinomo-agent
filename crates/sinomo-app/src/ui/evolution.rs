@@ -14,7 +14,7 @@ use sui::{
 };
 
 use crate::backend::Backend;
-use crate::state::{Shared, Tab};
+use crate::state::Shared;
 use crate::ui::kit::{ThemeReader, clone_reader};
 use crate::ui::offline::{DaemonOfflinePanel, daemon_gate};
 use crate::ui::widgets;
@@ -661,7 +661,7 @@ fn goal_card(
                     .appearance(ButtonAppearance::Ghost)
                     .on_press(move || {
                         chat_shared.chat_mut().start_agent_chat("evolution-agent");
-                        chat_shared.set_active_tab(Tab::Sinomo);
+                        chat_shared.show_current_chat();
                     }),
             )
             .with_child(

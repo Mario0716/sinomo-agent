@@ -13,7 +13,10 @@ use sinomo_runtime::{
 pub(crate) struct WorkspaceSnapshot {
     pub schema_version: u32,
     pub active_tab: Tab,
-    pub chat: ChatWorkspaceSnapshot,
+    /// The chat a workspace saved before chats were tabs kept apart from its tabs. It is
+    /// restored as the first chat tab.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat: Option<ChatWorkspaceSnapshot>,
     #[serde(default)]
     pub files: Option<crate::ui::files::FilesWorkspaceSnapshot>,
     #[serde(default)]
@@ -101,7 +104,7 @@ pub(crate) fn capture(shared: &Shared) -> Result<(SinomoDataDir, WorkspaceSnapsh
     let snapshot = WorkspaceSnapshot {
         schema_version: 1,
         active_tab: app.active_tab,
-        chat: ready.chat.workspace_snapshot(),
+        chat: None,
         files: Some(ready.files.workspace_snapshot()),
         tabs: shared.workspace_snapshots(),
         active_open_tab: app

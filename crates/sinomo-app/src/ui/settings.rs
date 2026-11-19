@@ -6244,7 +6244,10 @@ fn connection_issues(shared: &Shared) -> Vec<ConnectionIssue> {
         });
         return issues;
     }
-    if let Some(detail) = ready.chat.connection_attention_detail_full() {
+    if let Some(detail) = app
+        .chat_slot(None)
+        .and_then(crate::ui::chat::ChatState::connection_attention_detail_full)
+    {
         issues.push(ConnectionIssue {
             title: "Chat sessions",
             detail,
@@ -6612,12 +6615,6 @@ pub(crate) fn pump_background_operations(shared: &Shared) -> bool {
         let Some(ready) = app.ready.as_mut() else {
             return true;
         };
-        if let Some(providers) = effects.chat_providers {
-            ready.chat.refresh_providers(providers);
-        }
-        if let Some(agents) = effects.chat_agents {
-            ready.chat.refresh_agents(agents);
-        }
         if let Some(snapshot) = effects.cluster_snapshot {
             ready.cluster.snapshot = snapshot;
         }

@@ -25867,7 +25867,7 @@ mod tests {
             ),
             Some(id)
         );
-        assert_eq!(shared.workspace_scopes().len(), 1);
+        assert_eq!(shared.layout_tabs().len(), 1);
         assert_eq!(
             viewer.files().document.as_ref().unwrap().text,
             "Unsaved edits"
@@ -25949,7 +25949,7 @@ mod tests {
             .get_by_role(sui::SemanticsRole::Button)
             .with_name("Discard changes")
             .click()?;
-        assert!(shared.workspace_scopes().is_empty());
+        assert!(shared.layout_tabs().is_empty());
         assert_eq!(shared.active_tab(), Tab::Files);
         Ok(())
     }

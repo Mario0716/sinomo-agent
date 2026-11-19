@@ -2503,7 +2503,8 @@ impl ChatState {
         restored: Result<Option<crate::restoration::WorkspaceSnapshot>, String>,
     ) -> Self {
         let restoration_error = restored.as_ref().err().cloned();
-        let mut state = Self::new_tab(backend, waker, restored.ok().flatten().map(|s| s.chat));
+        let mut state =
+            Self::new_tab(backend, waker, restored.ok().flatten().and_then(|s| s.chat));
         if let Some(error) = restoration_error {
             state.notice = Some(format!("Workspace restoration failed: {error}"));
             state.restoration_error = Some(error);
@@ -11819,7 +11820,22 @@ impl RetainedSessionRow {
         }
     }
 
-    fn activate(&self) {
+    /// Show the row's conversation. One that is already open in a chat tab is gone to
+    /// rather than opened twice. Otherwise it replaces the conversation of the chat this
+    /// list belongs to, or with `new_tab` opens in a chat tab of its own.
+    fn activate(&self, new_tab: bool) {
+        if let Some(open) = self.shared.chat_tab_showing(&self.session_id) {
+            if Some(open) != self.shared.borrow().current_chat_id()
+                || self.shared.workspace_id().is_some_and(|own| own != open)
+            {
+                self.shared.select_workspace_tab(open);
+            }
+            return;
+        }
+        if new_tab {
+            self.shared.open_conversation_in_new_tab(&self.session_id);
+            return;
+        }
         let index = self
             .shared
             .chat()
@@ -11874,8 +11890,20 @@ impl Widget for RetainedSessionRow {
                 self.pressed = false;
                 ctx.release_pointer_capture(pointer.pointer_id);
                 if activate {
-                    self.activate();
+                    // Control or Command asks for a tab of its own.
+                    self.activate(pointer.modifiers.control || pointer.modifiers.meta);
                 }
+                ctx.request_paint();
+                ctx.request_semantics();
+                ctx.set_handled();
+            }
+            // A middle click opens the conversation in a tab of its own.
+            Event::Pointer(pointer)
+                if pointer.kind == PointerEventKind::Up
+                    && pointer.button == Some(PointerButton::Middle)
+                    && ctx.bounds().contains(pointer.position) =>
+            {
+                self.activate(true);
                 ctx.request_paint();
                 ctx.request_semantics();
                 ctx.set_handled();
@@ -11902,7 +11930,7 @@ impl Widget for RetainedSessionRow {
                     && key.state == KeyState::Pressed
                     && matches!(key.key.as_str(), "Enter" | " ") =>
             {
-                self.activate();
+                self.activate(key.modifiers.control || key.modifiers.meta);
                 ctx.set_handled();
             }
             _ => {}
@@ -20240,8 +20268,10 @@ fn detached_pod(shared: &Shared, reader: &ThemeReader, selection: &SelectionScop
 pub(crate) fn sidebar_panel(shared: Shared) -> impl Widget {
     use crate::state::WorkspaceSelection;
     let reader = shared_reader(&shared);
+    // A list that follows the current chat rather than one tab stands for that chat.
     let surface = shared
         .workspace_id()
+        .or_else(|| shared.borrow().current_chat_id())
         .map(WorkspaceSelection::Open)
         .unwrap_or(WorkspaceSelection::Pinned(Tab::Sinomo));
     let conversation = shared.clone();

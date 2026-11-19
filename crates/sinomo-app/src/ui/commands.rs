@@ -323,7 +323,11 @@ impl CommandRegistry {
                 }
             })
             .chords(&["Mod+W"])
-            .enabled_when(|shared| shared.borrow().active_workspace_tab.is_some()),
+            // The Chat destination's layout keeps its chat.
+            .enabled_when(|shared| {
+                let open = shared.borrow().active_workspace_tab;
+                open.is_some_and(|id| !shared.is_chat_layouts_only_chat(id))
+            }),
         );
         commands.push(
             Command::new("tabs.next", "Tabs", "Next tab", |shared| {
@@ -528,12 +532,16 @@ fn slug(title: &str) -> String {
 
 /// Move to the next or previous tab: the five destinations, then the open workspace tabs.
 fn cycle_tab(shared: &Shared, delta: isize) {
+    // The ring is the destinations, then the open tabs. The Chat destination stands for its
+    // layout's chat, so that chat is not listed a second time among the tabs.
+    let home_chat = shared.chat_layout_chat();
     let (open, active_open, active_tab) = {
         let app = shared.borrow();
         (
             app.workspace_tabs
                 .iter()
                 .map(|tab| tab.id)
+                .filter(|id| Some(*id) != home_chat)
                 .collect::<Vec<_>>(),
             app.active_workspace_tab,
             app.active_tab,
@@ -541,6 +549,7 @@ fn cycle_tab(shared: &Shared, delta: isize) {
     };
     let pinned = Tab::ALL.len();
     let current = match active_open {
+        Some(id) if Some(id) == home_chat => Tab::Sinomo.index(),
         Some(id) => pinned + open.iter().position(|open| *open == id).unwrap_or(0),
         None => active_tab.index(),
     };
@@ -1115,10 +1124,17 @@ mod tests {
         assert_eq!(shared.borrow().theme_mode, AppThemeMode::Light);
 
         assert!(!registry.run(&shared, "tabs.close"), "no open tab to close");
+        shared.set_active_tab(Tab::Sinomo);
+        let home = shared.borrow().active_workspace_tab;
+        assert!(home.is_some(), "the Chat destination shows its chat tab");
+        assert!(
+            !registry.run(&shared, "tabs.close"),
+            "the Chat destination keeps its chat"
+        );
         assert!(registry.run(&shared, "tabs.new-chat"));
-        assert!(shared.borrow().active_workspace_tab.is_some());
+        assert_ne!(shared.borrow().active_workspace_tab, home);
         assert!(registry.run(&shared, "tabs.close"));
-        assert!(shared.borrow().active_workspace_tab.is_none());
+        assert_eq!(shared.borrow().active_workspace_tab, home);
 
         assert!(!registry.run(&shared, "no.such-command"));
     }
@@ -1133,10 +1149,14 @@ mod tests {
             .expect("open a tab");
         shared.set_active_tab(Tab::Settings);
 
+        let home = shared.chat_layout_chat();
+        assert!(home.is_some());
+
         registry.run(&shared, "tabs.next");
         assert_eq!(shared.borrow().active_workspace_tab, Some(open));
+        // Past the last tab the ring comes round to Chat, which shows its own chat.
         registry.run(&shared, "tabs.next");
-        assert_eq!(shared.borrow().active_workspace_tab, None);
+        assert_eq!(shared.borrow().active_workspace_tab, home);
         assert_eq!(shared.active_tab(), Tab::Sinomo);
         registry.run(&shared, "tabs.previous");
         assert_eq!(shared.borrow().active_workspace_tab, Some(open));

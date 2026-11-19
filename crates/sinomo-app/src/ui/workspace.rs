@@ -996,7 +996,7 @@ mod tests {
             .get_by_role(SemanticsRole::MenuItem)
             .with_name("Chat")
             .click()?;
-        assert_eq!(shared.workspace_scopes().len(), 1);
+        assert_eq!(shared.layout_tabs().len(), 1);
         shared.active_scope().chat_mut().input = "tab draft".into();
         window
             .get_by_role(SemanticsRole::Button)
@@ -1006,7 +1006,7 @@ mod tests {
             .get_by_role(SemanticsRole::MenuItem)
             .with_name("Files")
             .click()?;
-        assert_eq!(shared.workspace_scopes().len(), 2);
+        assert_eq!(shared.layout_tabs().len(), 2);
         assert_eq!(
             shared.active_scope().workspace_kind(),
             Some(WorkspaceTabKind::Files)
@@ -1023,13 +1023,13 @@ mod tests {
             .get_by_role(SemanticsRole::Button)
             .with_name("Close Files tab")
             .click()?;
-        assert_eq!(shared.workspace_scopes().len(), 1);
+        assert_eq!(shared.layout_tabs().len(), 1);
         assert_eq!(shared.active_scope().chat().input, "tab draft");
         window
             .get_by_role(SemanticsRole::Button)
             .with_name("Close New chat tab")
             .click()?;
-        assert!(shared.workspace_scopes().is_empty());
+        assert!(shared.layout_tabs().is_empty());
         Ok(())
     }
 

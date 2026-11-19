@@ -143,7 +143,7 @@ impl Shared {
                         .workspace_tabs
                         .iter()
                         .find(|tab| tab.id == id)
-                        .map(|tab| tab.title()),
+                        .map(|tab| tab.title(&state)),
                     Some(WorkspaceSelection::Pinned(tab)) => Some(tab.title().to_string()),
                     None => dock::tools_in(&layout.arrangement)
                         .first()
@@ -154,8 +154,126 @@ impl Shared {
             .collect()
     }
 
+    /// The chat tab the Chat destination's layout shows: the one it was left on, or its
+    /// first.
+    pub(crate) fn chat_layout_chat(&self) -> Option<WorkspaceTabId> {
+        let state = self.state.borrow();
+        let arrangement = state.layouts.builtin[Tab::Sinomo.index()].as_ref()?;
+        let chats: Vec<WorkspaceTabId> = dock::surfaces_in(arrangement)
+            .into_iter()
+            .filter_map(|surface| match surface {
+                WorkspaceSelection::Open(id) if state.chats.iter().any(|slot| slot.id == id) => {
+                    Some(id)
+                }
+                _ => None,
+            })
+            .collect();
+        state
+            .last_chat_tab
+            .filter(|id| chats.contains(id))
+            .or_else(|| chats.first().copied())
+    }
+
+    /// Whether `tab` is the only chat in the Chat destination's layout.
+    pub(crate) fn is_chat_layouts_only_chat(&self, tab: WorkspaceTabId) -> bool {
+        let state = self.state.borrow();
+        let Some(arrangement) = state.layouts.builtin[Tab::Sinomo.index()].as_ref() else {
+            return false;
+        };
+        let mut chats = dock::surfaces_in(arrangement)
+            .into_iter()
+            .filter_map(|surface| match surface {
+                WorkspaceSelection::Open(id) if state.chats.iter().any(|slot| slot.id == id) => {
+                    Some(id)
+                }
+                _ => None,
+            });
+        chats.next() == Some(tab) && chats.next().is_none()
+    }
+
+    /// Make sure the Chat destination's layout holds a chat. It takes a chat that is in no
+    /// layout, such as the one opened at launch, or opens a new one, and puts it beside the
+    /// Conversations panel when the layout has nothing else.
+    pub(crate) fn ensure_chat_layout(&self) {
+        if !self.is_ready() || self.chat_layout_chat().is_some() {
+            return;
+        }
+        let unplaced = {
+            let state = self.state.borrow();
+            let placed = |id: WorkspaceTabId| {
+                let surface = WorkspaceSelection::Open(id);
+                state
+                    .layouts
+                    .builtin
+                    .iter()
+                    .flatten()
+                    .chain(
+                        state
+                            .layouts
+                            .custom
+                            .iter()
+                            .map(|layout| &layout.arrangement),
+                    )
+                    .any(|arrangement| dock::surfaces_in(arrangement).contains(&surface))
+            };
+            state
+                .chats
+                .iter()
+                .map(|slot| slot.id)
+                .find(|id| !placed(*id))
+        };
+        let selection = {
+            let state = self.state.borrow();
+            (
+                state.active_tab,
+                state.active_workspace_tab,
+                state.current_chat_id(),
+            )
+        };
+        let Some(chat) = unplaced.or_else(|| self.new_unplaced_chat_tab()) else {
+            return;
+        };
+        {
+            let mut state = self.state.borrow_mut();
+            let panel = dock::panel_id(WorkspaceSelection::Open(chat));
+            let slot = &mut state.layouts.builtin[Tab::Sinomo.index()];
+            match slot {
+                Some(arrangement) if !dock::is_empty(arrangement) => {
+                    dock::add_surface(arrangement, panel);
+                }
+                _ => {
+                    *slot = Some(dock::default_tab_arrangement(chat, WorkspaceTabKind::Chat));
+                }
+            }
+            if state.layouts.active == LayoutId::Builtin(Tab::Sinomo) {
+                // The workspace is showing this layout: have it take the new arrangement.
+                state.layouts.revision = state.layouts.revision.wrapping_add(1);
+                if selection.0 == Tab::Sinomo && selection.1.is_none() {
+                    // Chat was selected with no chat to show: this one is it.
+                    state.active_workspace_tab = Some(chat);
+                    state.last_chat_tab = Some(chat);
+                } else {
+                    state.active_tab = selection.0;
+                    state.active_workspace_tab = selection.1;
+                }
+            } else {
+                // Opening a chat for a layout that is not on screen selects nothing.
+                state.active_tab = selection.0;
+                state.active_workspace_tab = selection.1;
+                if selection.2.is_some() {
+                    state.last_chat_tab = selection.2;
+                }
+            }
+        }
+        self.signals.active_tab.set(self.state.borrow().active_tab);
+        self.publish_workspace_signals();
+    }
+
     /// Make `id` the active layout without choosing a surface. Returns whether it changed.
     fn activate_layout(&self, id: LayoutId) -> bool {
+        if id == LayoutId::Builtin(Tab::Sinomo) {
+            self.ensure_chat_layout();
+        }
         let mut state = self.state.borrow_mut();
         if state.layouts.active == id || !state.layouts.exists(id) {
             return false;
@@ -178,6 +296,7 @@ impl Shared {
     /// layout's remembered or first surface.
     fn focus_layout_surface(&self, id: LayoutId) -> bool {
         let surface = match id {
+            LayoutId::Builtin(Tab::Sinomo) => self.chat_layout_chat().map(WorkspaceSelection::Open),
             LayoutId::Builtin(tab) => Some(WorkspaceSelection::Pinned(tab)),
             LayoutId::Custom(custom) => {
                 let state = self.state.borrow();
@@ -255,6 +374,24 @@ impl Shared {
         {
             let mut state = self.state.borrow_mut();
             match id {
+                LayoutId::Builtin(Tab::Sinomo) => {
+                    // The Chat layout goes back to Conversations beside the chat it holds.
+                    let chat = state.layouts.builtin[Tab::Sinomo.index()]
+                        .as_ref()
+                        .map(dock::surfaces_in)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .find_map(|surface| match surface {
+                            WorkspaceSelection::Open(id)
+                                if state.chats.iter().any(|slot| slot.id == id) =>
+                            {
+                                Some(id)
+                            }
+                            _ => None,
+                        });
+                    state.layouts.builtin[Tab::Sinomo.index()] = chat
+                        .map(|chat| dock::default_tab_arrangement(chat, WorkspaceTabKind::Chat));
+                }
                 LayoutId::Builtin(tab) => state.layouts.builtin[tab.index()] = None,
                 LayoutId::Custom(custom) => {
                     let Some(layout) = state.layouts.custom(custom) else {
@@ -284,6 +421,9 @@ impl Shared {
                 }
             }
             state.layouts.revision = state.layouts.revision.wrapping_add(1);
+        }
+        if id == LayoutId::Builtin(Tab::Sinomo) {
+            self.ensure_chat_layout();
         }
         self.publish_workspace_signals();
     }
@@ -342,6 +482,9 @@ impl Shared {
             state.layouts.active = next;
             next
         };
+        if next == LayoutId::Builtin(Tab::Sinomo) {
+            self.ensure_chat_layout();
+        }
         if !self.focus_layout_surface(next) {
             self.sync_chat_tab_visibility();
         }
@@ -466,10 +609,20 @@ impl Shared {
                 }
             })
             .collect();
+        let builtin: Vec<(Tab, DockWorkspaceSnapshot)> = saved
+            .builtin
+            .into_iter()
+            .map(|(tab, arrangement)| (tab, dock::layout_from_saved(arrangement, tabs)))
+            .collect();
+        // A tab a saved layout holds, a destination's layout included, needs no layout of
+        // its own.
         let held = |tab: &WorkspaceTabId| {
-            restored.iter().any(|arrangement| {
-                dock::surfaces_in(arrangement).contains(&WorkspaceSelection::Open(*tab))
-            })
+            restored
+                .iter()
+                .chain(builtin.iter().map(|(_, arrangement)| arrangement))
+                .any(|arrangement| {
+                    dock::surfaces_in(arrangement).contains(&WorkspaceSelection::Open(*tab))
+                })
         };
         // Drop the per-tab layouts the saved ones replace, and keep the rest after them.
         let leftovers: Vec<CustomLayout> = std::mem::take(&mut state.layouts.custom)
@@ -491,8 +644,8 @@ impl Shared {
             }
         }
         state.layouts.custom.extend(leftovers);
-        for (tab, arrangement) in saved.builtin {
-            state.layouts.builtin[tab.index()] = Some(dock::layout_from_saved(arrangement, tabs));
+        for (tab, arrangement) in builtin {
+            state.layouts.builtin[tab.index()] = Some(arrangement);
         }
         if let Some(id) = active {
             state.layouts.active = LayoutId::Custom(id);
