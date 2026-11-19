@@ -241,7 +241,7 @@ enum FileActionPromptKind {
 }
 
 impl FilesViewMode {
-    const OPTIONS: [&'static str; 5] = [
+    pub(crate) const OPTIONS: [&'static str; 5] = [
         "Details",
         "Small icons",
         "Medium icons",
@@ -259,7 +259,7 @@ impl FilesViewMode {
         }
     }
 
-    const fn from_selected_index(index: usize) -> Self {
+    pub(crate) const fn from_selected_index(index: usize) -> Self {
         match index {
             1 => Self::SmallIcons,
             2 => Self::MediumIcons,
@@ -6334,7 +6334,7 @@ impl FilesState {
         self.set_sort_mode(mode);
     }
 
-    fn set_view_mode(&mut self, mode: FilesViewMode) {
+    pub(crate) fn set_view_mode(&mut self, mode: FilesViewMode) {
         if self.view_mode == mode {
             return;
         }

@@ -32,6 +32,7 @@ use sui_lucide::LucideIcon;
 #[cfg(test)]
 use crate::state::ShellStatus;
 use crate::state::{ConnectionPhase, HealthIssue, HealthStructureKey, HealthSurface, Shared, Tab};
+use crate::ui::commands::{self, CommandCenter, PALETTE_COMMAND};
 use crate::ui::{chat, cluster, evolution, files, settings, widgets};
 
 pub const TOPBAR_HEIGHT: f32 = if cfg!(target_os = "android") {
@@ -296,6 +297,14 @@ pub struct Shell {
     evolution_refresh_timer: Cell<Option<TimerToken>>,
     window_occluded: Cell<bool>,
     body_rect: Rect,
+    /// The command registry, the keymap, and the palette's state.
+    commands: Rc<CommandCenter>,
+    /// The command palette overlay, above every other child.
+    palette: WidgetPod,
+    /// Focuses the palette's search field once the opened palette has been laid out.
+    palette_focus_timer: Cell<Option<TimerToken>>,
+    /// Whether the keymap was read from the connected data directory.
+    keymap_loaded: Cell<bool>,
 }
 
 impl Shell {
@@ -322,12 +331,16 @@ impl Shell {
             }))
         };
 
+        let commands = CommandCenter::new(&shared);
+        let palette = WidgetPod::new(commands::palette(&shared, &commands));
+
         let applied_theme = Cell::new(shared.signals().theme.get());
         let cluster_schedule =
             std::sync::Arc::new(shared.signals().cluster_structure.select_named(
                 "shell cluster observation schedule",
                 cluster::ClusterStructureKey::observation_schedule,
             ));
+        let shared_ready = shared.is_ready();
         let shell = Self {
             shared,
             titlebar,
@@ -347,12 +360,39 @@ impl Shell {
             evolution_refresh_timer: Cell::new(None),
             window_occluded: Cell::new(false),
             body_rect: Rect::ZERO,
+            keymap_loaded: Cell::new(shared_ready),
+            commands,
+            palette,
+            palette_focus_timer: Cell::new(None),
         };
         if shell.shared.is_ready() {
             let waker = { shell.shared.borrow().waker.clone() };
             shell.shared.chat_mut().start_session_list_load(waker);
         }
         shell
+    }
+
+    /// Run the command bound to a key press. While the palette is open only its own shortcut
+    /// applies, so a chord typed into the search field does not act on the app behind it.
+    fn handle_shortcut(&self, ctx: &mut EventCtx, key: &sui::KeyboardEvent) -> bool {
+        if !self.keymap_loaded.get() && self.shared.is_ready() {
+            self.keymap_loaded.set(true);
+            self.commands.reload_keymap(&self.shared);
+        }
+        let Some(id) = self.commands.command_for(key) else {
+            return false;
+        };
+        if id == PALETTE_COMMAND {
+            let open = !self.commands.is_open();
+            self.commands.set_open(open);
+            if open {
+                // The search field mounts on the next layout; focus it right after.
+                self.palette_focus_timer
+                    .set(Some(ctx.schedule_timer_after(0.0)));
+            }
+            return true;
+        }
+        !self.commands.is_open() && self.commands.registry.run(&self.shared, &id)
     }
 
     fn schedule_connect_status_timer(&self, ctx: &mut EventCtx) {
@@ -857,6 +897,7 @@ impl Widget for Shell {
         let body_h = (safe_size.height - TOPBAR_HEIGHT).max(0.0);
         self.body
             .measure(ctx, Constraints::tight(Size::new(safe_size.width, body_h)));
+        self.palette.measure(ctx, Constraints::tight(safe_size));
 
         size
     }
@@ -929,6 +970,15 @@ impl Widget for Shell {
         let body_h = (bounds.height() - TOPBAR_HEIGHT).max(0.0);
         self.body_rect = Rect::new(bounds.x(), body_y, bounds.width(), body_h);
         self.body.arrange(ctx, self.body_rect);
+        // A closed palette takes no area, so it is never hit instead of the chrome under it.
+        self.palette.arrange(
+            ctx,
+            if self.commands.is_open() {
+                bounds
+            } else {
+                Rect::ZERO
+            },
+        );
     }
 
     fn paint(&self, ctx: &mut PaintCtx) {
@@ -949,6 +999,7 @@ impl Widget for Shell {
         self.tabs.paint(ctx);
 
         self.health_center.paint(ctx);
+        self.palette.paint(ctx);
         if self.shared.is_ready() {
             let app = self.shared.borrow();
             if !app
@@ -983,6 +1034,28 @@ impl Widget for Shell {
                     scope.chat_mut().sync_media_setup_visibility(false);
                 }
             }
+        }
+        if let Event::Keyboard(key) = event
+            && matches!(ctx.phase(), EventPhase::Target | EventPhase::Bubble)
+            && !key.repeat
+            && self.handle_shortcut(ctx, key)
+        {
+            ctx.request_measure();
+            ctx.request_arrange();
+            ctx.request_semantics();
+            ctx.request_paint();
+            ctx.set_handled();
+            return;
+        }
+        if let Event::Wake(sui::WakeEvent::Timer { token, .. }) = event
+            && ctx.phase() == EventPhase::Target
+            && self.palette_focus_timer.get() == Some(*token)
+        {
+            self.palette_focus_timer.set(None);
+            if let Some(input) = self.commands.set_open(true) {
+                ctx.request_focus_for(input);
+            }
+            return;
         }
         if let Event::Keyboard(key) = event
             && matches!(ctx.phase(), EventPhase::Target | EventPhase::Bubble)
@@ -1111,6 +1184,7 @@ impl Widget for Shell {
         self.tabs.semantics(ctx);
         self.health_center.semantics(ctx);
         self.body.semantics(ctx);
+        self.palette.semantics(ctx);
     }
 
     fn visit_children(&self, visitor: &mut dyn WidgetPodVisitor) {
@@ -1121,9 +1195,11 @@ impl Widget for Shell {
         visitor.visit(&self.wordmark);
         visitor.visit(&self.tabs);
         visitor.visit(&self.body);
-        // Health is painted last and must also be hit-tested last so its open popover receives
-        // actions instead of the tab content visually underneath it.
+        // Health is painted after the content and must also be hit-tested after it so its open
+        // popover receives actions instead of the tab content visually underneath it.
         visitor.visit(&self.health_center);
+        // The command palette covers everything while it is open.
+        visitor.visit(&self.palette);
     }
 
     fn visit_children_mut(&mut self, visitor: &mut dyn WidgetPodMutVisitor) {
@@ -1137,6 +1213,7 @@ impl Widget for Shell {
         // CRITICAL: forward to the body pod so events/focus reach the active surface.
         visitor.visit(&mut self.body);
         visitor.visit(&mut self.health_center);
+        visitor.visit(&mut self.palette);
     }
 }
 

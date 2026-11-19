@@ -15,6 +15,7 @@ pub(crate) mod reports;
 
 pub mod chat;
 pub mod cluster;
+mod commands;
 pub mod evolution;
 pub mod files;
 pub mod media_setup;

@@ -30,6 +30,49 @@ the chosen application directory. An existing active release in the selected
 data directory is preserved. A source-checkout or CLI-only install is headless.
 See [desktop app rollout](rollout-operations.md#desktop-app-rollout).
 
+### Commands and shortcuts in the graphical app
+
+Press Ctrl+K (Cmd+K on macOS) to search every command the app offers: opening a
+destination, a Settings page or a Cluster section, opening and closing tabs, and
+changing the theme, text size or file view. Type a few words, choose with the
+arrow keys, and press Enter. A command that cannot run in the current state,
+such as **Close tab** with no tab open, is not listed. Each result shows its
+shortcut when it has one.
+
+| Action | Shortcut |
+|---|---|
+| Show all commands | Ctrl+K or Ctrl+Shift+P |
+| Go to Chat, Cluster, Evolution, Files, Settings | Ctrl+1 to Ctrl+5 |
+| Open Settings | Ctrl+, |
+| New conversation tab | Ctrl+T |
+| Close tab | Ctrl+W |
+| Next or previous tab | Ctrl+Tab, Ctrl+Shift+Tab |
+
+On macOS, Cmd replaces Ctrl in every shortcut except the two tab-switching ones.
+
+To change a shortcut, create `$SINOMO_DATA_DIR/configs/app/keymap.json` and
+restart the app. The file maps a command ID to a shortcut, or to `null` to
+leave the command without one:
+
+```json
+{
+  "bindings": {
+    "tabs.close": "Ctrl+F4",
+    "theme.dark": "Mod+Alt+D",
+    "view.files": null
+  }
+}
+```
+
+`Mod` means Cmd on macOS and Ctrl elsewhere. A shortcut needs Ctrl, Alt or Cmd
+unless it is a function key, so it never takes a character you are typing.
+Command IDs follow the palette's wording in lowercase with hyphens:
+`view.<destination>`, `settings.<page>`, `cluster.<section>`, `tabs.new-chat`,
+`tabs.new-files`, `tabs.close`, `tabs.next`, `tabs.previous`, `theme.<name>`,
+`text-size.<size>`, `files.view.<view>`, `app.check-connection` and
+`palette.toggle`. The app ignores an entry it cannot use and keeps that
+command's default shortcut.
+
 ## Settings
 
 Graphical Settings groups its pages by task:

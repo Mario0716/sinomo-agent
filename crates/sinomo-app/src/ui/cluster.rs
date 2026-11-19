@@ -68,7 +68,7 @@ pub enum ClusterSubview {
 }
 
 impl ClusterSubview {
-    const ALL: [Self; 6] = [
+    pub(crate) const ALL: [Self; 6] = [
         Self::Overview,
         Self::Explore,
         Self::Topology,
@@ -88,7 +88,7 @@ impl ClusterSubview {
         }
     }
 
-    fn title(self) -> &'static str {
+    pub(crate) fn title(self) -> &'static str {
         match self {
             Self::Overview => "Overview",
             Self::Explore => "Explore",
@@ -1234,9 +1234,13 @@ fn build_cluster_section_bar(
 }
 
 fn select_cluster_subview(change_shared: &Shared, index: usize) {
-    let Some(subview) = ClusterSubview::ALL.get(index).copied() else {
-        return;
-    };
+    if let Some(subview) = ClusterSubview::ALL.get(index).copied() {
+        show_subview(change_shared, subview);
+    }
+}
+
+/// Show one Cluster section and start the loading it needs.
+pub(crate) fn show_subview(change_shared: &Shared, subview: ClusterSubview) {
     if change_shared.cluster().subview == subview {
         return;
     }
