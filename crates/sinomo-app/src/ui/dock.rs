@@ -2207,6 +2207,36 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn a_destination_clicked_while_the_drawer_is_open_is_gone_to() -> sui::Result<()> {
+        let shared = docked_shared();
+        let app = shell_app(&shared)?;
+        let window = app.main_window()?;
+        // Let the drawer finish opening or closing, as it has by the time a person acts.
+        let settle = || -> sui::Result<()> {
+            app.run_until_idle()?;
+            app.advance_time(1.0)?;
+            app.run_until_idle()
+        };
+        window
+            .get_by_role(SemanticsRole::Button)
+            .with_name("Panels")
+            .click()?;
+        settle()?;
+        assert!(shared.signals().panel_drawer_open.get());
+
+        let cluster = node_bounds(&window, "the Cluster destination", |node| {
+            node.description.as_deref() == Some("Pinned Cluster tab")
+        })?;
+        pointer(&window, sui::PointerEventKind::Move, center(cluster))?;
+        pointer(&window, sui::PointerEventKind::Down, center(cluster))?;
+        pointer(&window, sui::PointerEventKind::Up, center(cluster))?;
+        settle()?;
+        assert!(!shared.signals().panel_drawer_open.get());
+        assert_eq!(shared.active_layout(), LayoutId::Builtin(Tab::Cluster));
+        Ok(())
+    }
+
     /// Prints where a frame goes while a divider is dragged, per layout. Run with
     /// `SUI_PROFILE_WIDGET_TIMINGS=1` for the widgets behind each phase.
     #[test]
