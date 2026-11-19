@@ -868,7 +868,7 @@ mod tests {
     fn mobile_filters_collapse_without_losing_the_query() -> sui::Result<()> {
         let shared = Shared::new(AppState::ready(Backend::local_fallback()));
         shared.cluster_mut().usage.key.query.filter.provider = Some("openai".into());
-        let reader = cluster_theme_reader(&shared);
+        let reader = shared_reader(&shared);
         let app = sui_testing::TestApp::from_runtime(
             sui::Application::new()
                 .window(sui::WindowBuilder::new().root(view(&shared, &reader)))
@@ -922,7 +922,7 @@ mod tests {
     #[test]
     fn mobile_cluster_navigation_exposes_every_section() -> sui::Result<()> {
         let shared = Shared::new(AppState::ready(Backend::local_fallback()));
-        let reader = cluster_theme_reader(&shared);
+        let reader = shared_reader(&shared);
         let selected = shared
             .signals()
             .cluster_structure
@@ -1011,7 +1011,7 @@ mod tests {
                     }
                     cluster.usage.key.response = Some(response);
                 }
-                let reader = cluster_theme_reader(&shared);
+                let reader = shared_reader(&shared);
                 let app = sui_testing::TestApp::from_runtime(
                     sui::Application::new()
                         .window(sui::WindowBuilder::new().root(view(&shared, &reader)))
@@ -1276,7 +1276,7 @@ mod presentation_tests {
                     c.usage.key.section = section;
                     c.usage.key.response = Some(sample());
                 }
-                let reader = cluster_theme_reader(&shared);
+                let reader = shared_reader(&shared);
                 let app = sui_testing::TestApp::from_runtime(
                     sui::Application::new()
                         .window(sui::WindowBuilder::new().root(view(&shared, &reader)))

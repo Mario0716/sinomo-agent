@@ -21,6 +21,7 @@ use sinomo_runtime::local::SinomoDataDir;
 
 use crate::backend::{Backend, Connection, app_config, probe_runtime_connection};
 use crate::rendering::{AppRenderMode, resolve_render_options};
+use crate::system_appearance::SystemAppearance;
 use crate::theme::{AppTextScale, AppThemeMode, resolve_theme_with_preferences};
 use crate::ui::chat::{ChatState, ChatStructureKey};
 use crate::ui::cluster::{ClusterState, ClusterStructureKey};
@@ -309,17 +310,25 @@ impl ReadyState {
         progress("Starting the chat engine…");
         let chat = ChatState::new_with_restoration(&backend, waker, restored);
         progress("Reading cluster status…");
-        let cluster = ClusterState::new(&backend);
+        let mut cluster = ClusterState::new(&backend);
         progress("Preparing the file browser…");
         let files = FilesState::new(&backend);
         progress("Reading evolution goals…");
         let evolution = EvolutionState::new(&backend);
         progress("Reading settings…");
-        let settings = if interactive {
+        let mut settings = if interactive {
             SettingsState::new_lightweight(&backend)
         } else {
             SettingsState::new(&backend)
         };
+        if let Some(snapshot) = restored_workspace.as_ref() {
+            if let Some(subview) = snapshot.cluster_subview {
+                cluster.subview = subview;
+            }
+            if let Some(section) = snapshot.settings_section {
+                settings.open(section);
+            }
+        }
         Self {
             backend,
             chat,
@@ -344,6 +353,11 @@ pub struct AppState {
     pub(crate) last_chat_tab: Option<WorkspaceTabId>,
     pub(crate) next_workspace_tab_id: u64,
     pub theme_mode: AppThemeMode,
+    /// The operating system's light or dark preference, which the System theme follows. `None`
+    /// where the platform reports none and in headless rendering, which stays deterministic.
+    pub system_appearance: Option<SystemAppearance>,
+    /// Changes of the OS preference from the appearance watcher (drained by the shell on wake).
+    pub(crate) system_appearance_rx: Option<Receiver<Option<SystemAppearance>>>,
     pub text_scale: AppTextScale,
     pub render_mode: AppRenderMode,
     pub data_dir: Arc<SinomoDataDir>,
@@ -389,6 +403,8 @@ impl AppState {
             last_chat_tab: None,
             next_workspace_tab_id: 1,
             theme_mode,
+            system_appearance: crate::system_appearance::detect(),
+            system_appearance_rx: None,
             text_scale,
             render_mode,
             data_dir,
@@ -421,6 +437,8 @@ impl AppState {
             last_chat_tab: None,
             next_workspace_tab_id: 1,
             theme_mode,
+            system_appearance: None,
+            system_appearance_rx: None,
             text_scale,
             render_mode,
             data_dir,
@@ -434,9 +452,14 @@ impl AppState {
         }
     }
 
+    /// The appearance being drawn: the chosen mode, with System resolved to the OS preference.
+    pub fn effective_theme_mode(&self) -> AppThemeMode {
+        self.theme_mode.resolved(self.system_appearance)
+    }
+
     /// The resolved widget theme for the current mode.
     pub fn theme(&self) -> DefaultTheme {
-        resolve_theme_with_preferences(self.theme_mode, self.text_scale)
+        resolve_theme_with_preferences(self.effective_theme_mode(), self.text_scale)
     }
 
     pub fn render_options(&self) -> WindowRenderOptions {
@@ -702,7 +725,7 @@ impl Shared {
     /// The current theme at a contextual control size.
     pub fn theme_sized(&self, size: sui::ControlSize) -> DefaultTheme {
         let state = self.state.borrow();
-        crate::theme::resolve_sized_theme(state.theme_mode, state.text_scale, size)
+        crate::theme::resolve_sized_theme(state.effective_theme_mode(), state.text_scale, size)
     }
 
     pub fn render_options(&self) -> WindowRenderOptions {
@@ -1442,6 +1465,37 @@ impl Shared {
         self.publish_all_surface_signals();
     }
 
+    /// Adopt a new OS light or dark preference. Only the System theme draws differently.
+    pub fn set_system_appearance(&self, appearance: Option<SystemAppearance>) -> bool {
+        {
+            let mut state = self.state.borrow_mut();
+            if state.system_appearance == appearance {
+                return false;
+            }
+            let before = state.effective_theme_mode();
+            state.system_appearance = appearance;
+            if state.effective_theme_mode() == before {
+                return false;
+            }
+        }
+        self.signals.theme.set(self.theme());
+        self.publish_all_surface_signals();
+        true
+    }
+
+    /// Drain OS preference changes reported by the appearance watcher. Returns whether the
+    /// drawn theme changed.
+    pub fn pump_system_appearance(&self) -> bool {
+        let latest = {
+            let state = self.state.borrow();
+            match &state.system_appearance_rx {
+                Some(rx) => rx.try_iter().last(),
+                None => None,
+            }
+        };
+        latest.is_some_and(|appearance| self.set_system_appearance(appearance))
+    }
+
     pub fn set_render_mode(&self, mode: AppRenderMode) {
         let data_dir = {
             let mut state = self.state.borrow_mut();
@@ -1799,5 +1853,27 @@ mod tests {
             .expect("provider Settings issue");
         assert!(provider.needs_authorization());
         assert_eq!(provider.title, "Settings · Providers");
+    }
+
+    #[test]
+    fn only_the_system_theme_follows_the_os_preference() {
+        use crate::system_appearance::SystemAppearance;
+
+        let shared = Shared::new(AppState::ready(Backend::local_fallback()));
+        shared.set_theme_mode(AppThemeMode::System);
+        assert!(shared.theme().surfaces.dark, "no OS preference draws dark");
+
+        assert!(shared.set_system_appearance(Some(SystemAppearance::Light)));
+        assert!(!shared.theme().surfaces.dark);
+        assert!(!shared.signals().theme.get().surfaces.dark);
+        assert!(!shared.set_system_appearance(Some(SystemAppearance::Light)));
+
+        shared.set_theme_mode(AppThemeMode::Void);
+        assert!(
+            !shared.set_system_appearance(Some(SystemAppearance::Dark)),
+            "an explicit choice ignores the OS"
+        );
+        assert_eq!(shared.theme().colors.name, "void");
+        assert_eq!(shared.borrow().theme_mode, AppThemeMode::Void);
     }
 }

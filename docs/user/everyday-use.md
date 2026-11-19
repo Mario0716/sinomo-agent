@@ -35,7 +35,9 @@ See [desktop app rollout](rollout-operations.md#desktop-app-rollout).
 Graphical Settings groups its pages by task:
 
 - **General**: **Appearance** and **System** (connection status, app version,
-  and diagnostics).
+  and diagnostics). In **Appearance**, the **System** theme follows your operating
+  system's light or dark setting on Windows, macOS, and Linux desktops, and changes
+  with it while the app is open; it is dark where the system reports no setting.
 - **AI**: **Providers**, **Agents**, and **Skills**.
 - **This device**: **Storage** (SIFS host mounts, natively or over NFS) and
   **Host access**.
@@ -284,6 +286,8 @@ columns, like Pinterest; folders and other files use compact icon cards. JPEG, P
 and WebP previews load as you scroll. Selection, marked files, sorting, and file
 actions work across views. Single-click to select and double-click to open; use the
 arrow keys to move between cards, Space to mark an item, and Enter to open it.
+The app remembers the view and sort order on this device and uses them for every
+file browser you open afterwards.
 
 On desktop, choose **Open externally** from a writable SIFS file’s selection
 menu, or from its document view after saving your edits. Sinomo opens the

@@ -36,13 +36,13 @@ use sui::{
     Align, Alignment, ArrangeCtx, Axis, Checkbox, Command, ConstraintQuery, ConstraintView,
     Constraints, ContextMenu, ControlSize, DefaultTheme, Event, EventCtx, EventPhase, FieldGroup,
     FixedPaneSplit, Flex, FlexItem, FlexWrap, FontWeight, IconButton, IconGlyph, KeyedStack, Label,
-    ListItem, ListView, MeasureCtx, MenuItem, NumberInput, Observable, PaintCtx, PasswordInput,
-    Presence, ProgressBar, RebuildOnChange, Rect, RichText, ScrollState, ScrollView, SectionLabel,
-    Select, SelectionScope, SemanticRegion, SemanticTone, SemanticsCtx, SemanticsRole, Separator,
-    Signal, Size, SizedBox, Spinner, Stack, StatusBadge, Surface, SurfaceRole, Switch, SwitchView,
-    TextArea, TextCommand, TextDocument, TextInput, ThemeTextToken, TimerToken, Tooltip,
-    TooltipPlacement, TrailingSlotRow, VirtualList, Widget, WidgetPod, WidgetPodMutVisitor,
-    WidgetPodVisitor, containers::Padding as WidgetPadding,
+    ListItem, ListView, MeasureCtx, NumberInput, Observable, PaintCtx, PasswordInput, Presence,
+    ProgressBar, RebuildOnChange, Rect, RichText, ScrollState, ScrollView, SectionLabel, Select,
+    SelectionScope, SemanticRegion, SemanticTone, SemanticsCtx, SemanticsRole, Separator, Signal,
+    Size, SizedBox, Spinner, Stack, StatusBadge, Surface, SurfaceRole, Switch, SwitchView,
+    TextArea, TextDocument, TextInput, TimerToken, Tooltip, TooltipPlacement, TrailingSlotRow,
+    VirtualList, Widget, WidgetPod, WidgetPodMutVisitor, WidgetPodVisitor,
+    containers::Padding as WidgetPadding,
 };
 
 use sinomo_runtime::config::{
@@ -106,11 +106,11 @@ const SIFS_MOUNT_LIVE_REFRESH_SECS: f64 = 1.0;
 const SIFS_MOUNT_ATTENTION_DISPLAY_LIMIT: usize = 16;
 
 /// Below this content width the tab collapses to a single drill-down column.
-const WIDE_THRESHOLD: f32 = 700.0;
+const WIDE_THRESHOLD: f32 = breakpoint::MEDIUM;
 const SIDEBAR_W: f32 = 276.0;
 const SIDEBAR_ITEM_H: f32 = 40.0;
 const MENU_ROW_H: f32 = 44.0;
-const CONTENT_PAD: f32 = 22.0;
+const CONTENT_PAD: f32 = space::PAGE;
 const AGENT_MENU_W: f32 = 292.0;
 const AGENT_LIST_ROW_H: f32 = 66.0;
 const AGENT_SPLIT_THRESHOLD: f32 = 820.0;
@@ -158,15 +158,12 @@ struct SettingsGroup {
 
 mod kit;
 mod node;
+use crate::ui::kit::*;
 use kit::*;
 use node::*;
 
-/// A shared closure that resolves the current widget theme — threaded into every control so the
-/// Appearance toggle restyles the whole tab live, with no rebuild.
-type ThemeReader = Rc<dyn Fn() -> DefaultTheme>;
-
 /// A top-level settings destination. Each renders its own detail page.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum SettingsSection {
     Appearance,
     /// Connection status, app version, and diagnostics.
@@ -6058,76 +6055,18 @@ pub fn section_preview(shared: &Shared, section: SettingsSection) -> String {
 // Theme reader + builder helpers
 // ---------------------------------------------------------------------------
 
-/// Clone the shared theme reader into a fresh `Fn() -> DefaultTheme` for one control.
-fn clone_reader(reader: &ThemeReader) -> impl Fn() -> DefaultTheme + 'static {
-    let reader = Rc::clone(reader);
-    move || reader()
-}
-
-/// Resolve the app chrome palette for the current theme.
-fn palette(shared: &Shared) -> SurfacePalette {
-    shared.theme().surfaces
-}
-
-/// A step on the theme's type ramp. Labels resolve it whenever they lay out, so a text-size
-/// change restyles them in place.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TextSize {
-    Xs,
-    Sm,
-    Base,
-    Lg,
-    Xl,
-}
-
-impl TextSize {
-    fn token(self, theme: &DefaultTheme) -> ThemeTextToken {
-        match self {
-            TextSize::Xs => theme.text.xs,
-            TextSize::Sm => theme.text.sm,
-            TextSize::Base => theme.text.base,
-            TextSize::Lg => theme.text.lg,
-            TextSize::Xl => theme.text.xl,
-        }
-    }
-}
-
-/// The settings body text style at `size`, from the current theme.
-fn settings_text_style(shared: &Shared, size: TextSize) -> sui::TextStyle {
-    let theme = shared.theme();
-    let token = size.token(&theme);
-    sui::TextStyle {
-        font_size: token.size,
-        line_height: token.line_height,
-        ..theme.body_text_style()
-    }
-}
-
 /// A `Label` in the settings text style at `size`, in the primary text color.
 fn settings_label(shared: &Shared, text: impl Into<String>, size: TextSize) -> Label {
     let style = shared.clone();
     let color = shared.clone();
     Label::new(text)
-        .text_style_when(move || settings_text_style(&style, size))
+        .text_style_when(move || body_text_style(&style, size))
         .color_when(move || palette(&color).text)
-}
-
-/// Style `label` as muted settings text at `size`.
-fn muted_text(shared: &Shared, label: Label, size: TextSize) -> Label {
-    let style = shared.clone();
-    let color = shared.clone();
-    label
-        .text_style_when(move || settings_text_style(&style, size))
-        .color_when(move || palette(&color).text_muted)
 }
 
 /// A muted `Label` whose style and color track the theme.
 fn muted_label(shared: &Shared, text: impl Into<String>) -> Label {
     muted_label_with_token(shared, text, TextSize::Base)
-}
-
-fn muted_label_with_token(shared: &Shared, text: impl Into<String>, size: TextSize) -> Label {
-    muted_text(shared, Label::new(text), size)
 }
 
 fn muted_meta_label(shared: &Shared, text: impl Into<String>) -> Label {
@@ -6253,7 +6192,7 @@ fn feedback_slot(
         let error = error.clone();
         let s = shared.clone();
         move || {
-            let mut style = settings_text_style(&s, TextSize::Base);
+            let mut style = body_text_style(&s, TextSize::Base);
             style.color = palette(&s).bad_text;
             TextDocument::from_plain_text(error.get(), style)
         }
@@ -6581,55 +6520,6 @@ fn selectable_read_only_area(reader: &ThemeReader, name: &str, value: String) ->
     read_only_text_menu(reader, name, field, selection, has_text)
 }
 
-/// Wrap a SUI text editor in its standard read-only selection menu.
-///
-/// The editor remains authoritative for pointer selection, hotkeys, clipboard
-/// contents, and accessibility actions. Menu activation only posts the same
-/// typed commands understood by `TextInput` and `TextArea`.
-fn read_only_text_menu<W>(
-    reader: &ThemeReader,
-    name: &str,
-    field: W,
-    selection: SelectionScope,
-    has_text: bool,
-) -> ContextMenu
-where
-    W: Widget + 'static,
-{
-    let menu =
-        ContextMenu::new(format!("{name}-context-menu"), field).theme_when(clone_reader(reader));
-    let field_id = menu.trigger_id();
-
-    menu.items_when(move || {
-        let has_selection = selection.has_owner_selection(field_id);
-        let copy = MenuItem::new("Copy").shortcut("Ctrl+C");
-        let select_all = MenuItem::new("Select All")
-            .shortcut("Ctrl+A")
-            .separator_before(true);
-        vec![
-            if has_selection {
-                copy
-            } else {
-                copy.enabled(false)
-            },
-            if has_text {
-                select_all
-            } else {
-                select_all.enabled(false)
-            },
-        ]
-    })
-    .on_activate_with_ctx(move |ctx, _index, item| {
-        let command = match item.label() {
-            "Copy" => Some(TextCommand::Copy),
-            "Select All" => Some(TextCommand::SelectAll),
-            _ => None,
-        };
-        if let Some(command) = command {
-            ctx.post_command(field_id, sui::TEXT_COMMAND, command);
-        }
-    })
-}
 /// A toggle row: `label` + a `Switch` seeded `on`, calling `on_toggle` when flipped.
 fn switch_row<F>(reader: &ThemeReader, label: &str, on: bool, on_toggle: F) -> FormRow
 where
@@ -6860,7 +6750,7 @@ fn section_appearance(shared: &Shared, reader: &ThemeReader) -> impl Widget + us
         TextSize::Lg,
     );
 
-    let theme_and_text = SettingsCard::new("Theme and text")
+    let theme_and_text = SectionCard::new("Theme and text")
         .row(
             SettingRow::new("Theme")
                 .help("Void uses true black for OLED screens. System follows your OS.")
@@ -6875,7 +6765,7 @@ fn section_appearance(shared: &Shared, reader: &ThemeReader) -> impl Widget + us
         )
         .row(SettingRow::new("Preview").control(preview).build(shared))
         .build(shared, reader);
-    let display = SettingsCard::new("Display")
+    let display = SectionCard::new("Display")
         .row(
             SettingRow::new("Color output")
                 .help(render_mode_hint(shared.render_mode()))
@@ -6913,7 +6803,7 @@ fn section_appearance(shared: &Shared, reader: &ThemeReader) -> impl Widget + us
             }
         });
     drop(files);
-    content.with_child(SettingsCard::new("Files").row(SettingRow::new("Default file action")
+    content.with_child(SectionCard::new("Files").row(SettingRow::new("Default file action")
         .help("Double-click a file or press Enter to open it. Right-click for the other option.")
         .control(picker).build(shared)).build(shared, reader))
 }
@@ -7028,7 +6918,7 @@ fn section_system_body(shared: &Shared, reader: &ThemeReader) -> impl Widget + u
         ),
         widgets::Boxed::new(revealed(daemon_node, has_daemon_node)),
     ];
-    let connection = SettingsCard::new("Connection")
+    let connection = SectionCard::new("Connection")
         .row(
             SettingRow::new("Mode")
                 .value_from(shared, mode_label)
@@ -7059,7 +6949,7 @@ fn section_system_body(shared: &Shared, reader: &ThemeReader) -> impl Widget + u
         ))
         .build(shared, reader);
 
-    let app = SettingsCard::new("Sinomo App")
+    let app = SectionCard::new("Sinomo App")
         .row(
             SettingRow::new("Version")
                 .value(shared, format!("v{version}"))
@@ -7117,7 +7007,7 @@ fn section_system_body(shared: &Shared, reader: &ThemeReader) -> impl Widget + u
         })
     };
     let data_directory = shared.settings().data_dir.root().display().to_string();
-    let diagnostics = SettingsCard::new("Diagnostics")
+    let diagnostics = SectionCard::new("Diagnostics")
         .row(
             SettingRow::new("Diagnostic summary")
                 .help("Version, platform, connection, and data directory, for reporting a problem.")
@@ -7156,7 +7046,7 @@ fn section_system_body(shared: &Shared, reader: &ThemeReader) -> impl Widget + u
         )
         .gap(14.0)
     };
-    let attention = SettingsCard::new("Needs attention")
+    let attention = SectionCard::new("Needs attention")
         .description("Each of these needs your action; the daemon itself may still be connected.")
         .row(issue_rows)
         .build(shared, reader);
@@ -7326,7 +7216,7 @@ fn selected_node_card(
     reader: &ThemeReader,
     node: Option<(String, String, String)>,
 ) -> impl Widget + use<> {
-    let mut card = SettingsCard::new("Selected node");
+    let mut card = SectionCard::new("Selected node");
     if let Some((node_id, display_name, availability)) = node {
         card = card
             .row(
@@ -7375,7 +7265,7 @@ fn storage_modules_host(shared: &Shared, reader: &ThemeReader) -> impl Widget + 
     Column::new(reader, |_| 16.0)
         .with_child(module_card_stack(shared, reader, cards))
         .with_child(revealed(
-            SettingsCard::new("NFS mount")
+            SectionCard::new("NFS mount")
                 .row(
                     SettingRow::new("Status")
                         .value(
@@ -7420,7 +7310,7 @@ fn section_configuration_page(shared: &Shared, reader: &ThemeReader) -> impl Wid
                 ctx.request_semantics();
             })
     };
-    let scope_card = SettingsCard::new("Scope")
+    let scope_card = SectionCard::new("Scope")
         .row(
             SettingRow::new("Show settings for")
                 .help("Cluster settings apply to every node; a device setting overrides them on one node.")
@@ -7531,7 +7421,7 @@ fn sifs_mount_runtime_status(shared: &Shared, reader: &ThemeReader) -> impl Widg
             ))
         },
     );
-    let card = SettingsCard::new("SIFS mount")
+    let card = SectionCard::new("SIFS mount")
         .description("What the mount supervisor on this node reports. A saved setting is not a mount until the supervisor confirms it.")
         .header_action(refresh)
         .row(rows)
@@ -7848,7 +7738,7 @@ fn section_sifs_mount_body(shared: &Shared, reader: &ThemeReader) -> impl Widget
         SyncedTextInput::new(field, move || read(&s.settings().sifs_mount_form))
             .observing(revision.clone())
     };
-    let mut card = SettingsCard::new("Mount settings")
+    let mut card = SectionCard::new("Mount settings")
         .description("Applies to the selected node. Sinomo picks the change up after you save.")
         .row(
             SettingRow::new("Enabled")
@@ -8436,7 +8326,7 @@ fn permission_card(
     reader: &ThemeReader,
     card: PermissionCard,
     extra: Vec<widgets::Boxed>,
-) -> SettingsCard {
+) -> SectionCard {
     let view = settings_projection(shared, card.title, card.view);
     let label = derived(
         view.clone(),
@@ -8589,7 +8479,7 @@ fn permission_card(
         })
     };
 
-    let mut result = SettingsCard::new(card.title)
+    let mut result = SectionCard::new(card.title)
         .description(card.description)
         .header_action(status_badge_from(reader, label, tone))
         .row(
@@ -8905,7 +8795,7 @@ fn section_remote_management_body(shared: &Shared, reader: &ThemeReader) -> impl
             )
         },
     );
-    let module = SettingsCard::new("Remote management module")
+    let module = SectionCard::new("Remote management module")
         .description("Turns the module on or off for this node. It does not grant host permission or install a missing module.")
         .row(
             SettingRow::new("Node override")
@@ -8955,7 +8845,7 @@ fn section_remote_management_body(shared: &Shared, reader: &ThemeReader) -> impl
         ));
 
     // ------------------------------------------------------------------ other nodes
-    let commands = SettingsCard::new("Other nodes")
+    let commands = SectionCard::new("Other nodes")
         .description("Run these in a trusted shell on each node, with its normal SINOMO_DATA_DIR. Remote callers cannot grant themselves access.")
         .row(
             SettingRow::new("Allow on a node")
@@ -8988,7 +8878,7 @@ fn section_remote_management_body(shared: &Shared, reader: &ThemeReader) -> impl
             )],
         ));
 
-    let mut devices = SettingsCard::new("Device sharing")
+    let mut devices = SectionCard::new("Device sharing")
         .description("Allow authenticated cluster peers to use this node's default devices. Android permissions and device availability still apply. Turn sharing off to revoke access.");
     for (kind, label) in [
         ("microphone", "Microphone"),
@@ -9106,7 +8996,7 @@ fn section_cluster_body(
         !snapshot.cluster.pending
     });
     let mut this_cluster =
-        SettingsCard::new("This cluster").header_action(cluster_dashboard_button(shared, reader));
+        SectionCard::new("This cluster").header_action(cluster_dashboard_button(shared, reader));
     this_cluster = if clustered {
         let summary = settings_projection(shared, "settings cluster summary", |snapshot| {
             snapshot
@@ -9173,7 +9063,7 @@ fn section_cluster_body(
             })
         };
         page = page.with_child(
-            SettingsCard::new("Invite a device")
+            SectionCard::new("Invite a device")
                 .row(
                     SettingRow::new("Invitation")
                         .help("Creates a one-time link another device uses to join. It expires.")
@@ -9241,7 +9131,7 @@ fn section_cluster_body(
             )
             .selected_from(confirming);
         page = page.with_child(
-            SettingsCard::new("Leave cluster")
+            SectionCard::new("Leave cluster")
                 .row(
                     SettingRow::new("Leave this cluster")
                         .help("This device starts a fresh single-node cluster of its own.")
@@ -9348,7 +9238,7 @@ fn cluster_join_card(
             s.settings_mut().confirm_join_cluster();
         })
     };
-    let card = SettingsCard::new(if clustered {
+    let card = SectionCard::new(if clustered {
         "Join another cluster"
     } else {
         "Join a cluster"
@@ -9817,7 +9707,7 @@ fn provider_card(
         )
     };
 
-    SettingsCard::new(form.display_name.clone())
+    SectionCard::new(form.display_name.clone())
         .description_from(text("settings provider description", |card| {
             provider_card_description(&card.form)
         }))
@@ -10404,7 +10294,7 @@ fn provider_subsection_heading(shared: &Shared, reader: &ThemeReader, title: &st
         .with_child(
             Label::new(title.to_ascii_uppercase())
                 .text_style_when(move || {
-                    let mut style = settings_text_style(&style, TextSize::Xs);
+                    let mut style = body_text_style(&style, TextSize::Xs);
                     style.weight = FontWeight::SEMIBOLD;
                     style
                 })
@@ -11002,7 +10892,7 @@ fn provider_list_view(shared: &Shared, reader: &ThemeReader) -> impl Widget + us
             .build(shared)
     };
 
-    let empty = SettingsCard::new("No provider accounts yet")
+    let empty = SectionCard::new("No provider accounts yet")
         .description(
             "Add an account to start chatting. Providers sign in with an API key or a device login.",
         )
@@ -11033,7 +10923,7 @@ fn provider_list_view(shared: &Shared, reader: &ThemeReader) -> impl Widget + us
             summary(&forms)
         })
     };
-    let overview = SettingsCard::new("Overview")
+    let overview = SectionCard::new("Overview")
         .header_action(add(false))
         .row(
             SettingRow::new("Accounts")
@@ -11285,7 +11175,7 @@ fn provider_add_view(shared: &Shared, reader: &ThemeReader) -> impl Widget + use
             .map(|provider| format!("Add {}", provider_display_name(provider)))
             .unwrap_or_else(|| ADD_PROVIDER_LABEL.to_string())
     });
-    SettingsCard::new(title.get())
+    SectionCard::new(title.get())
         .title_from(title)
         .description(
             "Add an account, then adjust low-level defaults from the provider card when needed.",
@@ -11482,7 +11372,7 @@ fn agent_catalog_section(shared: &Shared, reader: &ThemeReader) -> impl Widget +
             .theme_when(clone_reader(reader))
     };
 
-    SettingsCard::new("Agents")
+    SectionCard::new("Agents")
         .header_action(
             Flex::horizontal()
                 .gap(8.0)
@@ -11573,7 +11463,7 @@ fn agent_detail_body(
             widgets::Boxed::new(agent_readonly_section(shared, reader, *definition))
         }
         SettingsAgentDetail::Empty => widgets::Boxed::new(
-            SettingsCard::new("Select an agent")
+            SectionCard::new("Select an agent")
                 .description("Choose an agent from the list, or create a custom agent.")
                 .build(shared, reader),
         ),
@@ -11670,7 +11560,7 @@ fn agent_package_management_section(shared: &Shared, reader: &ThemeReader) -> im
             .with_item(input, FlexItem::new().shrink(1.0))
             .with_item(button, FlexItem::new().no_shrink())
     };
-    SettingsCard::new("Package management")
+    SectionCard::new("Package management")
         .description("Move agents between Sinomo installs as JSON packages.")
         .row(
             SettingRow::new("Import")
@@ -12041,7 +11931,7 @@ fn agent_editor_section(shared: &Shared, reader: &ThemeReader) -> impl Widget + 
         .gap(14.0)
         .alignment(Alignment::Stretch)
         .with_child(
-            SettingsCard::new(if form.previous_id.is_some() {
+            SectionCard::new(if form.previous_id.is_some() {
                     format!("Edit {}", short_one_line(&form.id, 48))
                 } else {
                     "New custom agent".to_string()
@@ -12051,26 +11941,26 @@ fn agent_editor_section(shared: &Shared, reader: &ThemeReader) -> impl Widget + 
                 .build(shared, reader),
         )
         .with_child(
-            SettingsCard::new("Default model")
+            SectionCard::new("Default model")
                 .description("Leave provider or model blank to inherit the cluster and provider defaults.")
                 .row(model)
                 .build(shared, reader),
         )
         .with_child(
-            SettingsCard::new("Tools and skills")
+            SectionCard::new("Tools and skills")
                 .description("Packaged tools define the base capability set; tool-surface rules can further expose or restrict runtime tools.")
                 .row(tools)
                 .build(shared, reader),
         )
         .with_child(agent_external_integrations_sections(shared, reader))
         .with_child(
-            SettingsCard::new("Runtime")
+            SectionCard::new("Runtime")
                 .description("Default turn limits and preferred placement for sessions and sandboxed tools.")
                 .row(runtime)
                 .build(shared, reader),
         )
         .with_child(
-            SettingsCard::new("Package")
+            SectionCard::new("Package")
                 .description("Saved custom definitions live in SIFS and become available to chats and channels.")
                 .row(package)
                 .build(shared, reader),
@@ -12158,7 +12048,7 @@ fn agent_external_integrations_sections(
     reader: &ThemeReader,
 ) -> impl Widget + use<> {
     let s = shared.clone();
-    let permission_section = SettingsCard::new("Host authorization").row(FieldGroup::new().gap(8.0)
+    let permission_section = SectionCard::new("Host authorization").row(FieldGroup::new().gap(8.0)
         .with_child(muted_label(shared, "MCP server definitions are shared with the cluster. Execution requires consent on the node that runs them."))
         .with_child(sui::Button::new("Host access settings").theme_when(clone_reader(reader))
             .on_press(move || s.settings_mut().open(SettingsSection::RemoteManagement)))).build(shared, reader);
@@ -12190,7 +12080,7 @@ fn agent_external_integrations_sections(
             }
         },
     );
-    let overview = SettingsCard::new("MCP servers").description("Each server is stored in this agent package. Secrets remain node-local environment variables beginning with SINOMO_MCP_. Leave the protocol on automatic unless an endpoint mishandles the stateless probe. Save the agent, then run its readiness test to connect and discover exposed tools.",).row(FieldGroup::new()
+    let overview = SectionCard::new("MCP servers").description("Each server is stored in this agent package. Secrets remain node-local environment variables beginning with SINOMO_MCP_. Leave the protocol on automatic unless an endpoint mishandles the stateless probe. Save the agent, then run its readiness test to connect and discover exposed tools.",).row(FieldGroup::new()
             .gap(8.0)
             .with_child(value_row(
                 shared,
@@ -12391,7 +12281,7 @@ fn agent_mcp_server_section(
     let title = row.select_named("settings agent MCP server title", |row| {
         mcp_server_card_title(&row.name)
     });
-    SettingsCard::new(mcp_server_card_title(&server.name))
+    SectionCard::new(mcp_server_card_title(&server.name))
         .title_from(title)
         .description("The server's discovered tools use the same implementation in regular chat and realtime voice. Non-loopback endpoints must use HTTPS.",)
         .row(body)
@@ -12699,7 +12589,7 @@ fn agent_readonly_section(
             .on_press_with_ctx(move |ctx| ctx.set_clipboard_text(&prompt))
     };
 
-    let mut card = SettingsCard::new(definition.name.clone())
+    let mut card = SectionCard::new(definition.name.clone())
         .description("Supplied by the runtime. Duplicate it to make an editable custom agent.")
         .header_action(readiness_badge)
         .row(
@@ -12962,7 +12852,7 @@ fn agent_validation_report_section(
             .theme_when(clone_reader(reader)),
         );
     }
-    SettingsCard::new(title)
+    SectionCard::new(title)
         .description(summary)
         .row(body)
         .build(shared, reader)
@@ -13346,7 +13236,7 @@ fn section_modules_body(shared: &Shared, reader: &ThemeReader) -> impl Widget + 
         snapshot.modules.warnings.join("; ")
     });
     let not_empty = |text: &String| !text.is_empty();
-    let summary = SettingsCard::new("Modules")
+    let summary = SectionCard::new("Modules")
         .description("Turn modules on or off for the selected node. Cluster-wide defaults are in Configuration.")
         .header_action(refresh)
         .row(
@@ -13391,7 +13281,7 @@ fn section_modules_body(shared: &Shared, reader: &ThemeReader) -> impl Widget + 
         let s = shared.clone();
         let r = Rc::clone(reader);
         RebuildOnChange::key_from(unmatched, move |(unmatched, _)| {
-            let mut card = SettingsCard::new("Additional module settings")
+            let mut card = SectionCard::new("Additional module settings")
                 .description("Settings declared by modules that are not installed on this node.");
             for (index, _) in unmatched {
                 if let Some(item) = s.settings().config_items.get(*index).cloned() {
@@ -13409,7 +13299,7 @@ fn section_modules_body(shared: &Shared, reader: &ThemeReader) -> impl Widget + 
     Column::new(reader, |_| 16.0)
         .with_child(summary.build(shared, reader))
         .with_child(revealed(
-            SettingsCard::new("No modules")
+            SectionCard::new("No modules")
                 .description("No installed or configured modules were found on this node.")
                 .build(shared, reader),
             no_modules,
@@ -13433,7 +13323,7 @@ fn managed_elsewhere_card(
             .theme_when(clone_reader(reader))
             .on_press(move || s.settings_mut().open(section))
     };
-    SettingsCard::new(label.to_string())
+    SectionCard::new(label.to_string())
         .row(
             SettingRow::new(format!("Managed in {}", section.title()))
                 .help("Turn it on, configure it, and check its status there.")
@@ -13529,7 +13419,7 @@ fn module_config_section(
         )
     };
 
-    SettingsCard::new(module.label.clone())
+    SectionCard::new(module.label.clone())
         .description(module.detail.clone())
         .row(
             SettingRow::new("Node override")
@@ -13922,7 +13812,7 @@ fn skills_summary_section(shared: &Shared, reader: &ThemeReader) -> impl Widget 
             skills_sidebar_preview(&snapshot.skills.skills)
         });
 
-    SettingsCard::new("Skills")
+    SectionCard::new("Skills")
         .description(
             "Agent Skills packages that agents can load. Each package is a folder with a SKILL.md.",
         )
@@ -13963,7 +13853,7 @@ fn skills_catalog(shared: &Shared, reader: &ThemeReader) -> impl Widget + use<> 
     });
     SwitchView::new()
         .with_child(
-            SettingsCard::new("No skills yet")
+            SectionCard::new("No skills yet")
                 .description(
                     "Import a folder containing SKILL.md above to make it available to agents.",
                 )
@@ -14042,7 +13932,7 @@ fn skill_virtual_catalog(shared: &Shared, reader: &ThemeReader) -> impl Widget +
             })
         },
     );
-    SettingsCard::new("Catalog")
+    SectionCard::new("Catalog")
         .description("Select a skill version to inspect, activate, or export.")
         .row(list)
         .build(shared, reader)
@@ -14079,7 +13969,7 @@ fn skill_detail_host(
                     WidgetPod::new(SizedBox::new())
                 } else {
                     WidgetPod::new(
-                        SettingsCard::new("Selected skill")
+                        SectionCard::new("Selected skill")
                             .description("Select a skill in the catalog to see its details.")
                             .build(&s, &r),
                     )
@@ -14138,7 +14028,7 @@ fn skill_detail_section(
         ),
         |((active, _), pending)| !active && !pending,
     );
-    let mut card = SettingsCard::new(skill_title(&summary))
+    let mut card = SectionCard::new(skill_title(&summary))
         .description(short_one_line(&summary.description, 160))
         .header_action(status_badge_from(reader, state_label, state_tone))
         .row(
@@ -14352,7 +14242,7 @@ fn configuration_controls(shared: &Shared, reader: &ThemeReader) -> impl Widget 
         SyncedCheckbox::new(checkbox, move || s.settings().advanced_overrides_only)
             .observing(revision)
     };
-    SettingsCard::new("Browse configuration").description("Search catalog metadata without exposing resolved values. Overrides are settings explicitly stored on this device or in the cluster.",).row(FieldGroup::new()
+    SectionCard::new("Browse configuration").description("Search catalog metadata without exposing resolved values. Overrides are settings explicitly stored on this device or in the cluster.",).row(FieldGroup::new()
             .gap(8.0)
             .with_child(
                 FormRow::new("Search", search)
@@ -14474,11 +14364,11 @@ fn configuration_results(
     let error = settings_projection(shared, "settings configuration error", |snapshot| {
         snapshot.configuration.error.clone().unwrap_or_default()
     });
-    let unavailable = SettingsCard::new("Configuration unavailable")
+    let unavailable = SectionCard::new("Configuration unavailable")
         .description("Sinomo could not load the resolved configuration catalog.")
         .row(value_row_from(shared, reader, "Error", error))
         .build(shared, reader);
-    let empty = SettingsCard::new("Configuration values")
+    let empty = SectionCard::new("Configuration values")
         .description("The active runtime did not publish any configurable settings.")
         .row(muted_label(shared, "No configuration keys are available."))
         .build(shared, reader);
@@ -14510,7 +14400,7 @@ fn configuration_results(
                 s.settings_mut().clear_advanced_filters();
             })
     };
-    let no_matches = SettingsCard::new("No matching settings")
+    let no_matches = SectionCard::new("No matching settings")
         .description_from(none_shown)
         .row(
             Stack::vertical()
@@ -14530,7 +14420,7 @@ fn configuration_results(
         (visible, total),
         |(visible, total)| format!("{visible} of {total}"),
     );
-    let summary = SettingsCard::new("Configuration values")
+    let summary = SectionCard::new("Configuration values")
         .description(
             "Resolved values and drafts remain redacted where the catalog marks data as sensitive.",
         )
@@ -14585,7 +14475,7 @@ fn config_group_card(
         )
         .gap(8.0)
     };
-    SettingsCard::new(owner)
+    SectionCard::new(owner)
         .description_from(count)
         .row(rows)
         .build(shared, reader)
@@ -16635,7 +16525,7 @@ fn narrow_pod(
             })
             .text_style_when({
                 let s = shared.clone();
-                move || settings_text_style(&s, TextSize::Base)
+                move || body_text_style(&s, TextSize::Base)
             })
             .color_when(move || palette(&color).text)
     };
@@ -16885,7 +16775,7 @@ fn status_reflector(shared: &Shared, index: usize, reader: &ThemeReader) -> impl
                 primary.as_str()
             })
             .text_style_when(move || {
-                let mut text = settings_text_style(&style, TextSize::Sm);
+                let mut text = body_text_style(&style, TextSize::Sm);
                 let pal = palette(&style);
                 text.weight = FontWeight::MEDIUM;
                 text.color = if is_error { pal.bad_text } else { pal.text };

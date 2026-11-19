@@ -1,11 +1,14 @@
 //! App theming on SUI's built-in presets.
 //!
 //! Each appearance choice selects a stock [`DefaultTheme`] preset unchanged: **Light**, **Dark**,
-//! and **Void** (true black for OLED: borders instead of shadows). The only application
-//! preference applied on top is the reading text scale, which multiplies SUI's own type ramp.
+//! and **Void** (true black for OLED: borders instead of shadows). **System** follows the
+//! operating system's light or dark preference, and is dark where the platform reports none. The
+//! only application preference applied on top is the reading text scale, which multiplies SUI's
+//! own type ramp.
 //! Widgets and custom paint read colors, metrics and type directly from the resolved theme's
 //! token layers (`surfaces`, `palette`, `decorative`, `metrics`, `text`).
 
+use crate::system_appearance::SystemAppearance;
 use sui::{Color, ControlSize, DecorativeHue, DefaultTheme, FontWeight, TextStyle, ThemeTextToken};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -38,13 +41,13 @@ impl AppThemeMode {
         }
     }
 
-    fn is_dark(self) -> bool {
-        match self {
-            AppThemeMode::Light => false,
-            AppThemeMode::Dark | AppThemeMode::Void => true,
-            // No OS hook wired yet; default the "System" choice to dark, which
-            // suits the product's look.
-            AppThemeMode::System => true,
+    /// The mode to draw. **System** becomes the operating system's preference; it stays
+    /// **System**, which draws dark, where the platform reports none.
+    pub fn resolved(self, system: Option<SystemAppearance>) -> Self {
+        match (self, system) {
+            (AppThemeMode::System, Some(SystemAppearance::Light)) => AppThemeMode::Light,
+            (AppThemeMode::System, Some(SystemAppearance::Dark)) => AppThemeMode::Dark,
+            (mode, _) => mode,
         }
     }
 }
@@ -130,13 +133,8 @@ fn build_theme(mode: AppThemeMode, text_scale: AppTextScale) -> DefaultTheme {
     let mut theme = match mode {
         AppThemeMode::Light => DefaultTheme::light(),
         AppThemeMode::Void => DefaultTheme::void(),
-        AppThemeMode::Dark | AppThemeMode::System => {
-            if mode.is_dark() {
-                DefaultTheme::dark()
-            } else {
-                DefaultTheme::light()
-            }
-        }
+        // An unresolved System choice has no OS preference to follow.
+        AppThemeMode::Dark | AppThemeMode::System => DefaultTheme::dark(),
     };
     let factor = text_scale.factor();
     if factor == 1.0 {
@@ -217,6 +215,29 @@ mod tests {
         assert_eq!(AppThemeMode::Dark.next(), AppThemeMode::Void);
         assert_eq!(AppThemeMode::Void.next(), AppThemeMode::System);
         assert_eq!(AppThemeMode::Void.label(), "Void");
+    }
+
+    #[test]
+    fn system_mode_follows_the_os_preference_when_one_is_reported() {
+        let system = AppThemeMode::System;
+        assert_eq!(
+            system.resolved(Some(SystemAppearance::Light)),
+            AppThemeMode::Light
+        );
+        assert_eq!(
+            system.resolved(Some(SystemAppearance::Dark)),
+            AppThemeMode::Dark
+        );
+        assert_eq!(system.resolved(None), AppThemeMode::System);
+        // An explicit choice never follows the OS.
+        assert_eq!(
+            AppThemeMode::Void.resolved(Some(SystemAppearance::Light)),
+            AppThemeMode::Void
+        );
+        assert_eq!(
+            AppThemeMode::Light.resolved(Some(SystemAppearance::Dark)),
+            AppThemeMode::Light
+        );
     }
 
     #[test]

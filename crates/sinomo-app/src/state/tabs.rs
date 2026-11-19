@@ -484,6 +484,8 @@ mod tests {
             active_open_tab: Some(0),
             current_open_chat: Some(0),
             window: Default::default(),
+            settings_section: None,
+            cluster_subview: None,
         };
         let bytes = serde_json::to_vec(&snapshot).unwrap();
         let restored = Shared::new(AppState::ready(Backend::local_fallback()));

@@ -158,7 +158,9 @@ impl BackgroundWorkController {
         }
 
         let update_changed = crate::updates::pump(&self.shared);
+        let appearance_changed = !chat_only && self.shared.pump_system_appearance();
         let layout_changed = update_changed
+            || appearance_changed
             || became_ready
             || device_changed
             || files_changed
@@ -231,7 +233,7 @@ const TAB_SEG_HEIGHT: f32 = TAB_HEIGHT + (TAB_VIEWPORT_PADDING * 2.0);
 const STATUS_GAP: f32 = 12.0;
 const STATUS_PILL_H: f32 = 24.0;
 const STATUS_PILL_W: f32 = 150.0;
-const COMPACT_CHROME_WIDTH: f32 = 620.0;
+const COMPACT_CHROME_WIDTH: f32 = crate::ui::kit::breakpoint::COMPACT;
 /// Stock compact `IconButton` footprint. Keep title-bar allocation in lockstep with the control.
 const COMPACT_STATUS_PILL_W: f32 = if cfg!(target_os = "android") {
     44.0
@@ -801,7 +803,7 @@ impl Widget for Shell {
         ctx.observe(&self.shared.signals().theme);
         let size = constraints.max;
         #[cfg(all(target_os = "android", feature = "mobile"))]
-        crate::sync_android_system_bars(self.shared.borrow().theme_mode);
+        crate::sync_android_system_bars(self.shared.borrow().effective_theme_mode());
         let safe_size = crate::platform_safe_area_insets().inset(size);
         let compact = compact_chrome(safe_size.width);
         self.compact_tabs.set(compact);

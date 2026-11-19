@@ -20,10 +20,46 @@ pub enum FileOpenAction {
     External,
 }
 
+/// How a file listing is ordered.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FileSortMode {
+    #[default]
+    NameAsc,
+    NameDesc,
+    Kind,
+    SizeDesc,
+    SizeAsc,
+}
+
+/// Details, fixed-size icon grids, and a thumbnail-led masonry layout share entries and actions.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FilesViewMode {
+    #[default]
+    Details,
+    SmallIcons,
+    MediumIcons,
+    LargeIcons,
+    Flow,
+}
+
+/// How the file browser presents a folder. The last choice applies to every browser opened
+/// afterwards, on this device.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FilesViewPreferences {
+    #[serde(default)]
+    pub view: FilesViewMode,
+    #[serde(default)]
+    pub sort: FileSortMode,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppUiConfig {
     #[serde(default)]
     pub file_open_action: FileOpenAction,
+    #[serde(default)]
+    pub files: FilesViewPreferences,
     #[serde(default)]
     pub theme: AppThemeMode,
     #[serde(default = "default_render_mode")]
@@ -40,6 +76,7 @@ impl Default for AppUiConfig {
     fn default() -> Self {
         Self {
             file_open_action: FileOpenAction::default(),
+            files: FilesViewPreferences::default(),
             theme: AppThemeMode::System,
             render_mode: default_render_mode(),
             text_scale: AppTextScale::default(),
@@ -116,6 +153,22 @@ pub fn save_file_open_action(
 ) -> Result<(), String> {
     let mut config = load_ui_config(data_dir);
     config.file_open_action = action;
+    save_ui_config(data_dir, &config)
+}
+
+pub fn load_files_view_preferences(data_dir: &SinomoDataDir) -> FilesViewPreferences {
+    load_ui_config(data_dir).files
+}
+
+pub fn save_files_view_preferences(
+    data_dir: &SinomoDataDir,
+    files: FilesViewPreferences,
+) -> Result<(), String> {
+    let mut config = load_ui_config(data_dir);
+    if config.files == files {
+        return Ok(());
+    }
+    config.files = files;
     save_ui_config(data_dir, &config)
 }
 
@@ -196,6 +249,31 @@ mod tests {
         let saved = load_ui_config(&data);
         assert_eq!(saved.file_open_action, FileOpenAction::External);
         assert_eq!(saved.theme, AppThemeMode::Dark);
+        fs::remove_dir_all(data.root()).unwrap();
+    }
+
+    #[test]
+    fn files_view_preferences_round_trip_and_default_for_older_config() {
+        let data = temp_data_dir("files-view");
+        let path = ui_config_file(&data);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, r#"{"theme":"light"}"#).unwrap();
+        assert_eq!(
+            load_files_view_preferences(&data),
+            FilesViewPreferences::default()
+        );
+
+        let chosen = FilesViewPreferences {
+            view: FilesViewMode::LargeIcons,
+            sort: FileSortMode::SizeDesc,
+        };
+        save_files_view_preferences(&data, chosen).unwrap();
+
+        assert_eq!(load_files_view_preferences(&data), chosen);
+        assert_eq!(load_theme(&data), AppThemeMode::Light);
+        let saved = fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("\"view\": \"large-icons\""));
+        assert!(saved.contains("\"sort\": \"size-desc\""));
         fs::remove_dir_all(data.root()).unwrap();
     }
 

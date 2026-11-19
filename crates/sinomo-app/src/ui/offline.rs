@@ -17,10 +17,10 @@ use sui::{
 use sui_lucide::LucideIcon;
 
 use crate::state::{DaemonAvailability, Shared, Tab};
+use crate::ui::kit::{ThemeReader, clone_reader};
 use crate::ui::settings::SettingsSection;
 use crate::ui::widgets::{MaxWidth, Restyle};
 
-type ThemeReader = Rc<dyn Fn() -> DefaultTheme>;
 type ActionFactory = Rc<dyn Fn() -> Button>;
 
 /// Title shared by every surface, so the app names the problem the same way everywhere.
@@ -235,11 +235,6 @@ fn open_connection_settings(shared: &Shared) {
         shared.settings_mut().open(SettingsSection::System);
     }
     shared.set_active_tab(Tab::Settings);
-}
-
-fn clone_reader(reader: &ThemeReader) -> impl Fn() -> DefaultTheme + 'static {
-    let reader = Rc::clone(reader);
-    move || reader()
 }
 
 /// The cloud-off glyph, painted as vector paths so the panel needs no registered image resource.

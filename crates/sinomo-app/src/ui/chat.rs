@@ -113,6 +113,7 @@ use sinomo_runtime::{
     network::{DaemonRpcTimeouts, ObjectRpcRequest},
 };
 
+use crate::ui::kit::{ThemeReader, clone_reader, shared_reader};
 use crate::backend::Backend;
 #[cfg(not(test))]
 use crate::backend::chat_engine::ChatRealtimeHandoff;
@@ -172,7 +173,7 @@ fn chat_event_wake(waker: Option<&sui::UiHandle>) -> Option<ChatEventWake> {
 }
 
 /// Below this content width the sidebar collapses away (transcript + composer only).
-const WIDE_THRESHOLD: f32 = 620.0;
+const WIDE_THRESHOLD: f32 = crate::ui::kit::breakpoint::COMPACT;
 const SIDEBAR_INITIAL_RATIO: f32 = 0.20;
 const SIDEBAR_MIN_W: f32 = 220.0;
 const CHAT_PANE_MIN_W: f32 = 320.0;
@@ -183,7 +184,7 @@ const MEDIA_CALL_H: f32 = 304.0 + MEDIA_CALL_HEADER_H;
 const CHAT_MEDIA_DEVICE_OPEN_TIMEOUT: Duration = Duration::from_secs(65);
 #[cfg(not(test))]
 static CHAT_MEDIA_CAMERA_OPEN_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
-const PAD: f32 = 16.0;
+const PAD: f32 = crate::ui::kit::space::LG;
 // Agent and conversation rows carry two short lines, so they sit one step above a one-line Small
 // data row while remaining denser than a standard content row.
 const SIDEBAR_ROW_H: f32 = 36.0;
@@ -229,10 +230,6 @@ const AGENT_CHANNELS_SIFS_ROOT: &str = "/services/sinomo-agent/channels";
 const TRANSCRIPT_MAX_LOADED_MESSAGES: usize = TRANSCRIPT_PAGE_SIZE * 3;
 const TRANSCRIPT_OLDER_LOAD_THRESHOLD_PX: f32 = 72.0;
 const TRANSCRIPT_PREPEND_ESTIMATED_MESSAGE_H: f32 = 76.0;
-
-/// A shared closure that resolves the current widget theme — threaded into every control so the
-/// Appearance toggle restyles the whole tab live, with no rebuild. (Same pattern as the other tabs.)
-type ThemeReader = Rc<dyn Fn() -> DefaultTheme>;
 
 // ---------------------------------------------------------------------------
 // State (data layer) — the worker, send/stream, provider/model fetch, and the
@@ -9289,22 +9286,10 @@ fn merge_model_lists(existing: &[String], fetched: &[String]) -> Vec<String> {
 // Theme reader + small helpers (mirrors the Settings / Files tabs).
 // ---------------------------------------------------------------------------
 
-/// Clone the shared theme reader into a fresh `Fn() -> DefaultTheme` for one control.
-fn clone_reader(reader: &ThemeReader) -> impl Fn() -> DefaultTheme + 'static {
-    let reader = Rc::clone(reader);
-    move || reader()
-}
-
 /// The theme at the compact control size chat chrome uses (sidebar, composer bar, popups).
 fn small_control_reader(reader: &ThemeReader) -> impl Fn() -> DefaultTheme + 'static {
     let reader = Rc::clone(reader);
     move || reader().with_size(ControlSize::Small)
-}
-
-/// A [`ThemeReader`] over the shared app theme.
-fn shared_reader(shared: &Shared) -> ThemeReader {
-    let shared = shared.clone();
-    Rc::new(move || shared.theme())
 }
 
 /// A projection of the chat structure signal bound to retained widgets.

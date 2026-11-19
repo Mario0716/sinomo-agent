@@ -24,6 +24,12 @@ pub(crate) struct WorkspaceSnapshot {
     pub current_open_chat: Option<usize>,
     #[serde(default)]
     pub window: WindowPlacement,
+    /// The Settings page that was open.
+    #[serde(default)]
+    pub settings_section: Option<crate::ui::settings::SettingsSection>,
+    /// The Cluster section that was open.
+    #[serde(default)]
+    pub cluster_subview: Option<crate::ui::cluster::ClusterSubview>,
 }
 
 #[derive(Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
@@ -89,6 +95,8 @@ pub(crate) fn capture(shared: &Shared) -> Result<(SinomoDataDir, WorkspaceSnapsh
             .iter()
             .position(|tab| Some(tab.id) == app.last_chat_tab),
         window: app.window_placement,
+        settings_section: ready.settings.selected,
+        cluster_subview: Some(ready.cluster.subview),
     };
     Ok(((*app.data_dir).clone(), snapshot))
 }
@@ -110,4 +118,42 @@ pub(crate) fn write(data_dir: &SinomoDataDir, snapshot: &WorkspaceSnapshot) -> R
         DurableAtomicFileOptions::new("workspace", "restore").sync_all(),
     )
     .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::Backend;
+    use crate::state::{AppState, ReadyState};
+    use crate::ui::cluster::ClusterSubview;
+    use crate::ui::settings::SettingsSection;
+
+    #[test]
+    fn the_open_settings_page_and_cluster_section_are_restored() {
+        let shared = Shared::new(AppState::ready(Backend::local_fallback()));
+        shared.settings_mut().open(SettingsSection::Providers);
+        shared.cluster_mut().subview = ClusterSubview::Topology;
+        save(&shared).expect("save the workspace");
+
+        let backend = shared.borrow().ready.as_ref().unwrap().backend.clone();
+        let restored = ReadyState::build(backend);
+
+        assert_eq!(restored.settings.selected, Some(SettingsSection::Providers));
+        assert_eq!(restored.cluster.subview, ClusterSubview::Topology);
+    }
+
+    #[test]
+    fn a_snapshot_without_section_fields_still_loads() {
+        let shared = Shared::new(AppState::ready(Backend::local_fallback()));
+        let (_, snapshot) = capture(&shared).expect("capture the workspace");
+        let mut value = serde_json::to_value(&snapshot).expect("serialize");
+        let fields = value.as_object_mut().expect("snapshot object");
+        assert!(fields.remove("settings_section").is_some());
+        assert!(fields.remove("cluster_subview").is_some());
+
+        let older: WorkspaceSnapshot = serde_json::from_value(value).expect("deserialize");
+
+        assert_eq!(older.settings_section, None);
+        assert_eq!(older.cluster_subview, None);
+    }
 }

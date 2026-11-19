@@ -106,9 +106,12 @@ use sinomo_runtime::{
 };
 use time::format_description::well_known::Rfc3339;
 
+use crate::ui::kit::{ThemeReader, clone_reader};
 use crate::backend::{
     Backend,
-    app_config::{self, FileOpenAction},
+    app_config::{
+        self, FileOpenAction, FileSortMode, FilesViewMode, FilesViewPreferences,
+    },
 };
 use crate::native_picker::{NativePickerKind, NativePickerLane, NativePickerOutcome};
 use crate::state::{Shared, Tab};
@@ -127,7 +130,7 @@ use sui::SurfacePalette;
 /// Below this content width the tab collapses to a list-only column (the inspector is hidden).
 /// The wide branch reserves enough room for Places, the inspector, and the compact file table so
 /// the Availability column never disappears behind horizontal overflow.
-const WIDE_THRESHOLD: f32 = 880.0;
+const WIDE_THRESHOLD: f32 = crate::ui::kit::breakpoint::EXPANDED;
 const UI_EXTENSION_CATALOG_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 #[cfg(test)]
 const INSPECTOR_W: f32 = 340.0;
@@ -137,7 +140,7 @@ const FILE_ICON_GRID_DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(450);
 const COMPLETE_FILE_TABLE_MIN_W: f32 = 560.0;
 const COMPACT_FILE_NAME_MIN_W: f32 = 120.0;
 const COMPACT_FILE_PLACEMENT_W: f32 = 144.0;
-const CONTENT_PAD: f32 = 16.0;
+const CONTENT_PAD: f32 = crate::ui::kit::space::LG;
 const HEADER_H: f32 = 44.0;
 /// A small, task-oriented command row above the listing. Everyday actions live here instead of
 /// depending on a right click, while the full command inventory remains in grouped menus.
@@ -160,7 +163,7 @@ const PLACE_ROW_H: f32 = 46.0;
 const PLACES_HEADER_H: f32 = 42.0;
 const PLACE_SECTION_HEADER_H: f32 = 28.0;
 const PLACE_SECTION_GAP: f32 = 12.0;
-const PLACE_RAIL_BOTTOM_PAD: f32 = 12.0;
+const PLACE_RAIL_BOTTOM_PAD: f32 = crate::ui::kit::space::MD;
 const FILE_PREVIEW_MAX_BYTES: u64 = 32 * 1024;
 /// Custom preview components may inspect a larger, still bounded prefix through
 /// their per-instance content grant. No path or filesystem capability crosses
@@ -186,10 +189,6 @@ const HISTORY_SHEET_MAX_SCAN_PAGES: usize = 24;
 const HISTORY_SHEET_SCAN_BUDGET: Duration = Duration::from_secs(4);
 const HISTORY_PREVIEW_MAX_LINES: usize = 40;
 const HISTORY_PIN_NAME_MAX_CHARS: usize = 120;
-
-/// A shared closure that resolves the current widget theme — threaded into every control so the
-/// Appearance toggle restyles the whole tab live, with no rebuild. (Same pattern as `settings.rs`.)
-type ThemeReader = Rc<dyn Fn() -> DefaultTheme>;
 
 #[derive(
     Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize,
@@ -239,28 +238,6 @@ enum FileActionPromptKind {
     Delete,
     DeleteSelected,
     Placement,
-}
-
-#[allow(dead_code)]
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-enum FileSortMode {
-    #[default]
-    NameAsc,
-    NameDesc,
-    Kind,
-    SizeDesc,
-    SizeAsc,
-}
-
-/// Details, fixed-size icon grids, and a thumbnail-led masonry layout share entries and actions.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-enum FilesViewMode {
-    #[default]
-    Details,
-    SmallIcons,
-    MediumIcons,
-    LargeIcons,
-    Flow,
 }
 
 impl FilesViewMode {
@@ -2146,6 +2123,7 @@ impl FilesState {
         open_files_externally: Arc<AtomicBool>,
     ) -> Self {
         let local_path = default_local_path(backend.data_dir.root());
+        let view_preferences = app_config::load_files_view_preferences(&backend.data_dir);
         Self {
             open_files_externally,
             data_dir: backend.data_dir.clone(),
@@ -2227,8 +2205,8 @@ impl FilesState {
             action_prompt: None,
             action_prompt_revision: 0,
             marked_entries: BTreeSet::new(),
-            sort_mode: FileSortMode::default(),
-            view_mode: FilesViewMode::default(),
+            sort_mode: view_preferences.sort,
+            view_mode: view_preferences.view,
             tasks: Vec::new(),
             pending_select_path: None,
             scroll: 0.0,
@@ -6347,6 +6325,7 @@ impl FilesState {
             return;
         }
         self.sort_mode = mode;
+        self.save_view_preferences();
         self.reload();
     }
 
@@ -6356,10 +6335,23 @@ impl FilesState {
     }
 
     fn set_view_mode(&mut self, mode: FilesViewMode) {
-        if self.view_mode != mode {
-            self.cancel_thumbnail_requests();
+        if self.view_mode == mode {
+            return;
         }
+        self.cancel_thumbnail_requests();
         self.view_mode = mode;
+        self.save_view_preferences();
+    }
+
+    /// Remember the view and sort order for file browsers opened later.
+    fn save_view_preferences(&self) {
+        let preferences = FilesViewPreferences {
+            view: self.view_mode,
+            sort: self.sort_mode,
+        };
+        if let Err(error) = app_config::save_files_view_preferences(&self.data_dir, preferences) {
+            tracing::warn!(%error, "failed to persist file browser view preferences");
+        }
     }
 
     fn submit_action_prompt(&mut self, waker: Option<sui::UiHandle>) {
@@ -11922,12 +11914,6 @@ fn operation_progress_label(
 // ---------------------------------------------------------------------------
 // Theme reader + small helpers (mirrors the Settings tab).
 // ---------------------------------------------------------------------------
-
-/// Clone the shared theme reader into a fresh `Fn() -> DefaultTheme` for one control.
-fn clone_reader(reader: &ThemeReader) -> impl Fn() -> DefaultTheme + 'static {
-    let reader = Rc::clone(reader);
-    move || reader()
-}
 
 /// Keep scroll chrome neutral without muting the app's accent palette for ordinary controls.
 fn gray_scrollbar_theme(mut theme: DefaultTheme) -> DefaultTheme {
