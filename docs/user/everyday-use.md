@@ -49,6 +49,8 @@ of panels. One layout is on screen at a time.
   to the layout on screen, or drag it out of the drawer and drop it where you
   want it: for example **Cluster logs**, which then stays in view along the
   bottom beside a conversation and keeps collecting while it is on screen.
+  **Workspace: Open the panel drawer** opens it from the keyboard: the arrow
+  keys choose a panel, Enter or Space adds it, and Escape closes the drawer.
 
 Inside a layout:
 
@@ -65,7 +67,9 @@ Inside a layout:
 
 To move a panel into another layout, drag its tab up to that layout's title-bar
 tab or destination button and hold it there until the layout opens, then drop
-the panel where you want it. Dropping it on the tab or button itself adds it to
+the panel where you want it. The tab or button is outlined while it waits. A
+layout tab that holds one panel has no panel tab to drag, so drag the layout
+tab itself. Dropping it on the tab or button itself adds it to
 that layout in its usual place. The panel leaves the layout it came from, and a
 layout tab left without a surface closes.
 

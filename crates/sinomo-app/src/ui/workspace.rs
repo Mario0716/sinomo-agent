@@ -15,6 +15,8 @@ use sui::{
 const DRAG_OPEN_SECONDS: f64 = 0.4;
 /// How far a press on a drawer row travels before it becomes a drag.
 const DRAWER_DRAG_SLOP: f32 = 6.0;
+/// How far a press on a layout tab travels before it drags the layout's only panel.
+const LAYOUT_TAB_DRAG_SLOP: f32 = 8.0;
 
 /// Where the title bar's layout tabs and destination buttons are, in window coordinates.
 #[derive(Default)]
@@ -147,6 +149,7 @@ impl TabStrip {
             selected_bounds: selected_bounds.clone(),
             width_limit: tab_width_limit.clone(),
             tab_bounds: targets.tabs.clone(),
+            press: None,
         };
         let scroll = ArrangedBounds {
             child: WidgetPod::new(
@@ -267,16 +270,44 @@ impl TabStrip {
     }
 
     /// Note which other layout a dragged panel is resting on. Returns whether one is.
-    fn follow_panel_drag(&mut self, position: Option<Point>, now: f64) -> bool {
+    fn follow_panel_drag(&mut self, ctx: &mut MeasureCtx, position: Option<Point>) -> bool {
         let target = position
             .and_then(|position| self.layout_at(position))
             .filter(|layout| *layout != self.shared.active_layout());
+        let before = self.drag_hover.map(|(layout, _)| layout);
         self.drag_hover = match (target, self.drag_hover) {
             (Some(target), Some((resting, since))) if target == resting => Some((target, since)),
-            (Some(target), _) => Some((target, now)),
+            (Some(target), _) => Some((target, ctx.frame_time())),
             (None, _) => None,
         };
+        if before != target {
+            // The layout a panel rests on is marked.
+            ctx.request_paint();
+        }
         self.drag_hover.is_some()
+    }
+
+    /// Where a layout's tab or destination button shows in the title bar.
+    fn target_bounds(&self, layout: LayoutId) -> Option<Rect> {
+        match layout {
+            LayoutId::Builtin(tab) => self
+                .targets
+                .destinations
+                .iter()
+                .find(|(destination, _)| *destination == tab)
+                .map(|(_, bounds)| bounds.get()),
+            LayoutId::Custom(id) => {
+                let index = self
+                    .shared
+                    .signals()
+                    .layout_tabs
+                    .get()
+                    .iter()
+                    .position(|(layout, _)| *layout == id)?;
+                let bounds = *self.targets.tabs.borrow().get(index)?;
+                bounds.intersection(self.targets.tab_viewport.get())
+            }
+        }
     }
 }
 
@@ -302,15 +333,17 @@ fn title_bar_tools(
 
 /// The panel drawer: every panel the app has, opened from the brand icon. Clicking a panel
 /// adds it to the layout on screen and brings it forward; dragging one out places it where it
-/// is dropped.
-pub(super) fn panel_drawer(shared: &Shared, trigger: impl Widget + 'static) -> sui::Popover {
+/// is dropped. From the keyboard, the arrow keys choose a panel and Enter or Space shows it.
+pub(super) fn panel_drawer(shared: &Shared, trigger: impl Widget + 'static) -> DrawerKeys {
     use super::dock::DrawerPanel;
 
-    let open = Signal::named("panel drawer open", false);
+    let open = shared.signals().panel_drawer_open.clone();
+    let chosen = Signal::named("panel drawer keyboard choice", None);
     let reader = super::kit::shared_reader(shared);
     let mut rows = super::kit::Column::new(&reader, |_| 2.0);
     let mut tools_started = false;
-    for panel in DrawerPanel::all() {
+    let panels = DrawerPanel::all();
+    for (index, panel) in panels.iter().copied().enumerate() {
         if matches!(panel, DrawerPanel::Tool(_)) && !tools_started {
             tools_started = true;
             let theme = shared.clone();
@@ -320,11 +353,17 @@ pub(super) fn panel_drawer(shared: &Shared, trigger: impl Widget + 'static) -> s
                 sui::Separator::horizontal().theme_when(move || theme.theme()),
             ));
         }
-        rows.push(DrawerRow::new(shared, panel, open.clone()));
+        rows.push(DrawerRow::new(
+            shared,
+            panel,
+            open.clone(),
+            index,
+            chosen.clone(),
+        ));
     }
     let theme = shared.clone();
     let changed = open.clone();
-    sui::Popover::new(
+    let popover = sui::Popover::new(
         "Panel drawer",
         sui::SemanticRegion::new("Panels", trigger)
             .description("Open the panel drawer")
@@ -333,10 +372,110 @@ pub(super) fn panel_drawer(shared: &Shared, trigger: impl Widget + 'static) -> s
     )
     .alignment(sui::PopoverAlignment::Start)
     .theme_when(move || theme.theme())
-    .open_from(open)
+    .open_from(open.clone())
     .on_open_change(move |open| {
         changed.set(open);
-    })
+    });
+    DrawerKeys {
+        shared: shared.clone(),
+        popover: WidgetPod::new(popover),
+        panels,
+        open,
+        chosen,
+        was_open: false,
+        focus_pending: false,
+    }
+}
+
+/// Keyboard control of the panel drawer. The popover closes when keyboard focus leaves it, so
+/// its rows cannot take focus themselves: this widget sits around the popover, reads the keys
+/// on their way to it, and marks the row they choose.
+pub(super) struct DrawerKeys {
+    shared: Shared,
+    popover: WidgetPod,
+    panels: Vec<super::dock::DrawerPanel>,
+    open: Signal<bool>,
+    /// The row the keyboard has chosen.
+    chosen: Signal<Option<usize>>,
+    was_open: bool,
+    /// The popover takes keyboard focus when the drawer is opened by a command.
+    focus_pending: bool,
+}
+
+impl Widget for DrawerKeys {
+    fn event(&mut self, ctx: &mut EventCtx, event: &Event) {
+        match event {
+            Event::Wake(sui::WakeEvent::AnimationFrame { .. }) if self.focus_pending => {
+                self.focus_pending = false;
+                ctx.request_focus_for(self.popover.id());
+            }
+            Event::Keyboard(key)
+                if key.state == sui::KeyState::Pressed
+                    && ctx.phase() == sui::EventPhase::Capture
+                    && self.open.get() =>
+            {
+                let last = self.panels.len().saturating_sub(1);
+                let chosen = self.chosen.get();
+                let next = match key.key.as_str() {
+                    "ArrowDown" => Some(chosen.map_or(0, |row| (row + 1).min(last))),
+                    "ArrowUp" => Some(chosen.map_or(last, |row| row.saturating_sub(1))),
+                    "Home" => Some(0),
+                    "End" => Some(last),
+                    "Enter" | " " => {
+                        // Without a chosen row the popover closes itself on these keys.
+                        let Some(panel) = chosen.and_then(|row| self.panels.get(row)) else {
+                            return;
+                        };
+                        if self.shared.borrow().dock.is_some() {
+                            super::dock::show_panel(&self.shared, *panel);
+                        }
+                        self.open.set(false);
+                        relayout(ctx);
+                        ctx.set_handled();
+                        return;
+                    }
+                    _ => return,
+                };
+                self.chosen.set(next);
+                ctx.set_handled();
+            }
+            _ => {}
+        }
+    }
+
+    fn measure(&mut self, ctx: &mut MeasureCtx, constraints: Constraints) -> Size {
+        let open = ctx.observe(&self.open);
+        if open != self.was_open {
+            self.was_open = open;
+            self.chosen.set(None);
+            if open {
+                // Focus moves in an event pass, so ask for one.
+                self.focus_pending = true;
+                ctx.request_animation_frame();
+            }
+        }
+        self.popover.measure(ctx, constraints)
+    }
+
+    fn arrange(&mut self, ctx: &mut ArrangeCtx, bounds: Rect) {
+        self.popover.arrange(ctx, bounds);
+    }
+
+    fn paint(&self, ctx: &mut PaintCtx) {
+        self.popover.paint(ctx);
+    }
+
+    fn semantics(&self, ctx: &mut SemanticsCtx) {
+        self.popover.semantics(ctx);
+    }
+
+    fn visit_children(&self, visitor: &mut dyn WidgetPodVisitor) {
+        visitor.visit(&self.popover);
+    }
+
+    fn visit_children_mut(&mut self, visitor: &mut dyn WidgetPodMutVisitor) {
+        visitor.visit(&mut self.popover);
+    }
 }
 
 /// One panel in the drawer. A click shows the panel; a press that travels drags it out.
@@ -344,6 +483,9 @@ struct DrawerRow {
     shared: Shared,
     panel: super::dock::DrawerPanel,
     drawer_open: Signal<bool>,
+    index: usize,
+    /// The row the keyboard has chosen, which is outlined.
+    chosen: Signal<Option<usize>>,
     label: WidgetPod,
     hovered: bool,
     /// The pointer that is down on the row, and where it went down.
@@ -351,7 +493,13 @@ struct DrawerRow {
 }
 
 impl DrawerRow {
-    fn new(shared: &Shared, panel: super::dock::DrawerPanel, drawer_open: Signal<bool>) -> Self {
+    fn new(
+        shared: &Shared,
+        panel: super::dock::DrawerPanel,
+        drawer_open: Signal<bool>,
+        index: usize,
+        chosen: Signal<Option<usize>>,
+    ) -> Self {
         let style = shared.clone();
         let color = shared.clone();
         let label = sui::Label::new(panel.title())
@@ -363,6 +511,8 @@ impl DrawerRow {
             shared: shared.clone(),
             panel,
             drawer_open,
+            index,
+            chosen,
             label: WidgetPod::new(
                 sui::SemanticRegion::new(panel.title(), Padding::symmetric(10.0, 6.0, label))
                     .description("Show this panel, or drag it into the workspace")
@@ -473,13 +623,21 @@ impl Widget for DrawerRow {
     }
 
     fn paint(&self, ctx: &mut PaintCtx) {
-        if self.hovered || self.press.is_some() {
-            let theme = self.shared.theme();
+        let theme = self.shared.theme();
+        let chosen = ctx.observe(&self.chosen) == Some(self.index);
+        if self.hovered || self.press.is_some() || chosen {
             super::widgets::fill_round_rect(
                 ctx,
                 ctx.bounds(),
                 theme.palette.control_hover,
                 theme.radius.md,
+            );
+        }
+        if chosen {
+            ctx.stroke(
+                sui::Path::rounded_rect(ctx.bounds().inflate(-1.0, -1.0), theme.radius.md),
+                theme.palette.focus_ring,
+                sui::StrokeStyle::new(theme.metrics.focus_ring_width),
             );
         }
         self.label.paint(ctx);
@@ -518,7 +676,7 @@ impl Widget for TabStrip {
         let ids = ctx.observe(&self.shared.signals().layout_tabs);
         let selected = ctx.observe(&self.shared.signals().active_layout);
         let drag = ctx.observe(&self.shared.signals().panel_drag);
-        if self.follow_panel_drag(drag, ctx.frame_time()) {
+        if self.follow_panel_drag(ctx, drag) {
             ctx.request_animation_frame();
         }
         let size = self.child.measure(ctx, constraints);
@@ -556,6 +714,23 @@ impl Widget for TabStrip {
     }
     fn paint(&self, ctx: &mut PaintCtx) {
         self.child.paint(ctx);
+        // The layout a dragged panel is resting on, which opens if the panel stays.
+        if let Some((layout, _)) = self.drag_hover
+            && let Some(bounds) = self.target_bounds(layout)
+        {
+            let theme = self.shared.theme();
+            super::widgets::fill_round_rect(
+                ctx,
+                bounds,
+                theme.palette.accent.with_alpha(0.22),
+                theme.radius.md,
+            );
+            ctx.stroke(
+                sui::Path::rounded_rect(bounds.inflate(-0.75, -0.75), theme.radius.md),
+                theme.palette.accent,
+                sui::StrokeStyle::new(1.5),
+            );
+        }
     }
     fn semantics(&self, ctx: &mut SemanticsCtx) {
         self.child.semantics(ctx);
@@ -603,10 +778,71 @@ struct MeasuredTabs {
     width_limit: Rc<Cell<f32>>,
     /// Where each tab was arranged, for a panel drag held over one.
     tab_bounds: Rc<RefCell<Vec<Rect>>>,
+    /// A press on a tab: the pointer, where it went down, and the tab.
+    press: Option<(u64, Point, usize)>,
+}
+
+impl MeasuredTabs {
+    /// Turn a press that has travelled into a drag of the layout's only panel. A layout with
+    /// several panels shows their own tabs to drag instead.
+    fn drag_lone_panel(&mut self, ctx: &mut EventCtx, pointer: &sui::PointerEvent, index: usize) {
+        let Some((id, _)) = self.shared.signals().layout_tabs.get().get(index).cloned() else {
+            return;
+        };
+        let Some(panel) = self.shared.lone_layout_panel(id) else {
+            return;
+        };
+        if !super::dock::drag_layout_panel(
+            &self.shared,
+            ctx,
+            LayoutId::Custom(id),
+            panel,
+            pointer.pointer_id,
+            pointer.position,
+        ) {
+            return;
+        }
+        // The workspace holds the pointer from here; the tab bar lets go of its press.
+        let mut cancel = pointer.clone();
+        cancel.kind = PointerEventKind::Cancel;
+        self.tabs
+            .as_mut()
+            .unwrap()
+            .event(ctx, &Event::Pointer(cancel));
+        ctx.set_handled();
+    }
 }
 
 impl Widget for MeasuredTabs {
     fn event(&mut self, ctx: &mut EventCtx, event: &sui::Event) {
+        if let Event::Pointer(pointer) = event {
+            match pointer.kind {
+                PointerEventKind::Down if pointer.button == Some(PointerButton::Primary) => {
+                    self.press = self
+                        .tab_bounds
+                        .borrow()
+                        .iter()
+                        .position(|bounds| bounds.contains(pointer.position))
+                        .map(|index| (pointer.pointer_id, pointer.position, index));
+                }
+                PointerEventKind::Move => {
+                    if let Some((pointer_id, start, index)) = self.press
+                        && pointer_id == pointer.pointer_id
+                    {
+                        let travel = pointer.position - start;
+                        if travel.x.abs() > LAYOUT_TAB_DRAG_SLOP
+                            || travel.y.abs() > LAYOUT_TAB_DRAG_SLOP
+                        {
+                            self.press = None;
+                            self.drag_lone_panel(ctx, pointer, index);
+                            return;
+                        }
+                    }
+                }
+                PointerEventKind::Up | PointerEventKind::Cancel => self.press = None,
+                _ => {}
+            }
+        }
         self.tabs.as_mut().unwrap().event(ctx, event);
     }
     fn measure(&mut self, ctx: &mut MeasureCtx, constraints: Constraints) -> Size {

@@ -397,6 +397,18 @@ impl CommandRegistry {
         }
         commands.push(
             Command::new(
+                "workspace.panel-drawer",
+                "Workspace",
+                "Open the panel drawer",
+                |shared| {
+                    shared.signals().panel_drawer_open.set(true);
+                },
+            )
+            .keywords("panels add show list docking")
+            .enabled_when(|shared| shared.borrow().dock.is_some()),
+        );
+        commands.push(
+            Command::new(
                 "workspace.reset-arrangement",
                 "Workspace",
                 "Reset this layout",

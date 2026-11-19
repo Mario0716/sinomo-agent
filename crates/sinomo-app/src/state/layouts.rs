@@ -368,6 +368,17 @@ impl Shared {
         !closes_active
     }
 
+    /// The panel of a custom layout that holds exactly one. Such a layout shows no panel
+    /// tabs, so its title-bar tab stands in for the panel.
+    pub(crate) fn lone_layout_panel(&self, id: u64) -> Option<sui::DockPanelId> {
+        let state = self.state.borrow();
+        let arrangement = &state.layouts.custom(id)?.arrangement;
+        match (&arrangement.root, arrangement.floating.is_empty()) {
+            (sui::DockNode::Tabs { panels, .. }, true) if panels.len() == 1 => Some(panels[0]),
+            _ => None,
+        }
+    }
+
     /// Take a panel out of a layout that is not on screen, after the user dragged it into
     /// the layout that is. A custom layout left with no surface closes.
     pub(crate) fn take_panel_from_layout(&self, id: LayoutId, panel: sui::DockPanelId) {
