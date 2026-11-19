@@ -395,6 +395,16 @@ impl CommandRegistry {
                 .keywords("layout arrange split panels docking"),
             );
         }
+        commands.push(
+            Command::new(
+                "workspace.reset-arrangement",
+                "Workspace",
+                "Reset panel arrangement",
+                dock::reset_arrangement,
+            )
+            .keywords("layout default restore panels docking")
+            .enabled_when(|shared| shared.borrow().dock.is_some()),
+        );
         for tool in ToolPanel::ALL {
             commands.push(
                 Command::new(
@@ -649,6 +659,10 @@ pub(crate) struct CommandCenter {
     revision: Signal<u64>,
     /// The search field, focused when the palette opens.
     input: Cell<Option<WidgetId>>,
+    /// Counts requests to open the palette from a control. The shell observes it, because
+    /// opening also moves focus, which only the shell can schedule.
+    open_requests: Signal<u64>,
+    open_requests_handled: Cell<u64>,
 }
 
 impl CommandCenter {
@@ -664,7 +678,31 @@ impl CommandCenter {
             first_visible: Cell::new(0),
             revision: Signal::named("command palette results", 0),
             input: Cell::new(None),
+            open_requests: Signal::named("command palette open requests", 0),
+            open_requests_handled: Cell::new(0),
         })
+    }
+
+    /// The shortcut shown for a command, if it has one.
+    pub(crate) fn shortcut_label(&self, id: &str) -> Option<String> {
+        self.keymap.borrow().label_for(id)
+    }
+
+    /// Ask the shell to open the palette, from a button rather than a shortcut.
+    pub(crate) fn request_open(&self) {
+        self.open_requests
+            .set(self.open_requests.get().wrapping_add(1));
+    }
+
+    /// The signal the shell observes for [`Self::request_open`].
+    pub(crate) fn open_requests(&self) -> &Signal<u64> {
+        &self.open_requests
+    }
+
+    /// Whether a control asked for the palette since the last call.
+    pub(crate) fn take_open_request(&self) -> bool {
+        let requested = self.open_requests.get();
+        self.open_requests_handled.replace(requested) != requested
     }
 
     /// Read the overrides again, after the data directory is known or the file changed.

@@ -520,6 +520,63 @@ fn activate_navigation(shared: &Shared, state: &DockWorkspaceState, selection: W
     }
 }
 
+/// Whether a tool panel is docked or floating, on screen or behind another tab of its group.
+pub(crate) fn tool_shown(shared: &Shared, tool: ToolPanel) -> bool {
+    let Some(state) = shared.borrow().dock.clone() else {
+        return false;
+    };
+    let layout = state.snapshot();
+    let panel = tool.panel();
+    layout_panels(&layout).0.contains(&panel)
+        || layout
+            .floating
+            .iter()
+            .any(|group| group.panels.contains(&panel))
+}
+
+/// The arrangement a first use gets: the surfaces in one group, with the navigation panels in
+/// a group at the left and every other panel closed.
+fn first_arrangement(shared: &Shared, state: &DockWorkspaceState, selection: WorkspaceSelection) {
+    let tabs = shared.signals().workspace_tabs.get();
+    let mut surfaces: Vec<DockPanelId> = tabs
+        .iter()
+        .map(|id| panel_id(WorkspaceSelection::Open(*id)))
+        .collect();
+    let selected = panel_id(selection);
+    if !surfaces.contains(&selected) {
+        surfaces.insert(0, selected);
+    }
+    let mut layout = DockWorkspaceSnapshot::new(DockNode::tabs(surfaces.clone(), selected));
+    for tab in Tab::ALL {
+        let panel = panel_id(WorkspaceSelection::Pinned(tab));
+        if !surfaces.contains(&panel) {
+            layout = layout.with_hidden(panel);
+        }
+    }
+    for tool in ToolPanel::ALL {
+        layout = layout.with_hidden(tool.panel());
+    }
+    if let Err(error) = state.apply_snapshot(layout) {
+        tracing::warn!(%error, "failed to arrange the workspace panels");
+        return;
+    }
+    for tool in ToolPanel::ALL {
+        if tool.navigates() {
+            dock_tool(state, tool);
+        }
+    }
+    activate_navigation(shared, state, selection);
+}
+
+/// Return the docked workspace to its first arrangement. Nothing is closed for good: open
+/// tabs stay open, and hidden panels come back from the title bar or the Panels menu.
+pub(crate) fn reset_arrangement(shared: &Shared) {
+    let Some(state) = shared.borrow().dock.clone() else {
+        return;
+    };
+    first_arrangement(shared, &state, shared.current_selection());
+}
+
 /// Show a tool panel, or hide it when it is already on screen.
 pub(crate) fn toggle_tool(shared: &Shared, tool: ToolPanel) {
     let Some(state) = shared.borrow().dock.clone() else {
@@ -1156,6 +1213,68 @@ mod tests {
         app.run_until_idle()?;
         assert!(!shared.tool_visible(ToolPanel::Logs));
         assert!(!crate::ui::cluster::observation_visible(&shared));
+        Ok(())
+    }
+
+    #[test]
+    fn the_title_bar_opens_command_search_and_the_panels_menu() -> sui::Result<()> {
+        let shared = docked_shared();
+        let app = shell_app(&shared)?;
+        let window = app.main_window()?;
+
+        window
+            .get_by_role(SemanticsRole::Button)
+            .with_name("Search commands")
+            .click()?;
+        app.advance_time(0.05)?;
+        app.run_until_idle()?;
+        window
+            .get_by_role(SemanticsRole::TextInput)
+            .with_name("Search commands")
+            .expect()
+            .to_be_focused()?;
+        window.focused().press("Escape")?;
+        app.run_until_idle()?;
+
+        assert!(!tool_shown(&shared, ToolPanel::Logs));
+        window
+            .get_by_role(SemanticsRole::Button)
+            .with_name("Panels")
+            .click()?;
+        window
+            .get_by_role(SemanticsRole::MenuItem)
+            .with_name("Show Cluster logs")
+            .click()?;
+        app.run_until_idle()?;
+        assert!(tool_shown(&shared, ToolPanel::Logs));
+        Ok(())
+    }
+
+    #[test]
+    fn resetting_the_arrangement_restores_the_first_one_and_keeps_open_tabs() -> sui::Result<()> {
+        let shared = docked_shared();
+        let app = shell_app(&shared)?;
+        let tab = shared
+            .new_workspace_tab(WorkspaceTabKind::Files)
+            .expect("open a file browser tab");
+        toggle_tool(&shared, ToolPanel::Logs);
+        toggle_tool(&shared, ToolPanel::Conversations);
+        app.run_until_idle()?;
+        assert!(!tool_shown(&shared, ToolPanel::Conversations));
+
+        reset_arrangement(&shared);
+        app.run_until_idle()?;
+        let layout = shared.borrow().dock_layout.clone().expect("layout");
+        assert_eq!(
+            layout_panels(&layout).0,
+            [
+                ToolPanel::Conversations.panel(),
+                ToolPanel::Places.panel(),
+                open(tab.0),
+            ]
+        );
+        assert!(!tool_shown(&shared, ToolPanel::Logs));
+        assert_eq!(visible(&shared), [WorkspaceSelection::Open(tab)]);
         Ok(())
     }
 

@@ -30,7 +30,11 @@ fn relayout(ctx: &mut EventCtx) {
 }
 
 impl TabStrip {
-    pub fn new(shared: Shared, compact: Rc<Cell<bool>>) -> Self {
+    pub fn new(
+        shared: Shared,
+        compact: Rc<Cell<bool>>,
+        commands: Rc<super::commands::CommandCenter>,
+    ) -> Self {
         let labels = shared.clone();
         let selected = shared.clone();
         let select = shared.clone();
@@ -169,6 +173,38 @@ impl TabStrip {
                 );
             }
         }
+        let tools = title_bar_tools(&shared, &commands);
+        let tools_compact = compact.clone();
+        // In the docked workspace the zone the open-tab strip held is the command search.
+        let search_field = {
+            let theme = shared.clone();
+            let open = Rc::clone(&commands);
+            let field_compact = compact.clone();
+            let label = match commands.shortcut_label(super::commands::PALETTE_COMMAND) {
+                Some(shortcut) => format!("Search commands   {shortcut}"),
+                None => "Search commands".to_string(),
+            };
+            let button = sui::Button::new(label)
+                .semantic_name("Search commands")
+                .icon(IconGlyph::Search)
+                .appearance(sui::ButtonAppearance::Tonal)
+                .tone(sui::SemanticTone::Neutral)
+                .theme_when(move || theme.theme())
+                .on_press(move || open.request_open());
+            sui::SwitchView::new()
+                .selected_when(move || usize::from(field_compact.get()))
+                .with_child(sui::Align::new(
+                    sui::Alignment::Center,
+                    sui::Alignment::Center,
+                    sui::SizedBox::new().width(320.0).child(button),
+                ))
+                .with_child(sui::SizedBox::new())
+        };
+        // The compact title bar has no room for them; the shortcut and the palette remain.
+        let tools = sui::SwitchView::new()
+            .selected_when(move || usize::from(tools_compact.get()))
+            .with_child(tools)
+            .with_child(sui::SizedBox::new());
         let destinations = sui::SwitchView::new()
             .selected_when(move || usize::from(compact.get()))
             .with_child(pinned)
@@ -186,9 +222,10 @@ impl TabStrip {
                         },
                     ))
                     .with_child(scroll)
-                    .with_child(sui::SizedBox::new()),
+                    .with_child(search_field),
                 sui::FlexItem::flex(1.0).min_width(0.0),
-            );
+            )
+            .with_child(tools);
         let child = WidgetPod::new(
             TrailingSlotRow::new(content, Padding::symmetric(2.0, 4.0, add))
                 .trailing_width(36.0)
@@ -203,6 +240,76 @@ impl TabStrip {
             last_selection: None,
         }
     }
+}
+
+/// Command search, and in the docked workspace the Panels menu, beside the New tab button.
+fn title_bar_tools(
+    shared: &Shared,
+    commands: &Rc<super::commands::CommandCenter>,
+) -> impl Widget + use<> {
+    use super::dock::{self, ToolPanel};
+    use crate::backend::app_config::WorkspaceMode;
+
+    let search_theme = shared.clone();
+    let tooltip_theme = shared.clone();
+    let open = Rc::clone(commands);
+    let search = sui::Tooltip::new(
+        "Search commands",
+        IconButton::new(IconGlyph::Search, "Search commands")
+            .appearance(sui::ButtonAppearance::Ghost)
+            .theme_when(move || search_theme.theme())
+            .on_press(move || open.request_open()),
+    )
+    .placement(sui::TooltipPlacement::Below)
+    .theme_when(move || tooltip_theme.theme());
+
+    let items = shared.clone();
+    let activate = shared.clone();
+    let button_theme = shared.clone();
+    let menu_theme = shared.clone();
+    let panels = ContextMenu::new(
+        "Panels menu",
+        IconButton::new(IconGlyph::LayoutDashboard, "Panels")
+            .appearance(sui::ButtonAppearance::Ghost)
+            .theme_when(move || button_theme.theme()),
+    )
+    .items_when(move || {
+        let mut menu: Vec<MenuItem> = ToolPanel::ALL
+            .into_iter()
+            .map(|tool| {
+                MenuItem::new(if dock::tool_shown(&items, tool) {
+                    format!("Hide {}", tool.title())
+                } else {
+                    format!("Show {}", tool.title())
+                })
+            })
+            .collect();
+        menu.push(MenuItem::new("Reset panel arrangement").separator_before(true));
+        menu
+    })
+    .activation_button(PointerButton::Primary)
+    .anchor_to_pointer(false)
+    .theme_when(move || menu_theme.theme())
+    .on_activate_path_with_ctx(move |ctx, path, _| {
+        if let [index] = path.as_slice() {
+            match ToolPanel::ALL.get(*index) {
+                Some(tool) => dock::toggle_tool(&activate, *tool),
+                None => dock::reset_arrangement(&activate),
+            }
+        }
+        relayout(ctx);
+    });
+    let docked = shared
+        .signals()
+        .workspace_mode
+        .select_named("title bar panels menu", |mode| {
+            usize::from(*mode != WorkspaceMode::Docked)
+        });
+    // The docked workspace has the search field in the bar instead of this button.
+    sui::SwitchView::new()
+        .selected_from(docked)
+        .with_child(Padding::symmetric(2.0, 4.0, panels))
+        .with_child(Padding::symmetric(2.0, 4.0, search))
 }
 
 impl Widget for TabStrip {

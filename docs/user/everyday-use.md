@@ -59,6 +59,10 @@ Locations** and **Panels: Selection info** in the command search.
 **Panels: Cluster logs** opens the cluster's logs as a panel along the bottom, so
 they stay in view beside a conversation or the file browser. It is the same log
 view as Cluster's **Logs** section, with one shared filter and node choice, and
+The **Panels** button in the title bar lists the same panels with **Show** or
+**Hide** for each, and **Reset panel arrangement**, which returns to the starting
+arrangement without closing any open tab.
+
 live logs keep collecting while the panel is on screen.
 
 The title-bar icons, shortcuts and commands show a surface's panel and bring it
@@ -68,7 +72,8 @@ not only while it is the selected one.
 
 ### Commands and shortcuts in the graphical app
 
-Press Ctrl+K (Cmd+K on macOS) to search every command the app offers: opening a
+Press Ctrl+K (Cmd+K on macOS), or choose **Search commands** in the title bar,
+to search every command the app offers: opening a
 destination, a Settings page or a Cluster section, opening and closing tabs, and
 changing the theme, text size or file view. Type a few words, choose with the
 arrow keys, and press Enter. A command that cannot run in the current state,

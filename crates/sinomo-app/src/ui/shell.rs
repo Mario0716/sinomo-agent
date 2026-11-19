@@ -319,8 +319,13 @@ impl Shell {
         );
         let wordmark = WidgetPod::new(build_wordmark(&shared));
 
+        let commands = CommandCenter::new(&shared);
         let compact_tabs = Rc::new(Cell::new(false));
-        let tabs = WidgetPod::new(build_tab_bar(&shared, Rc::clone(&compact_tabs)));
+        let tabs = WidgetPod::new(build_tab_bar(
+            &shared,
+            Rc::clone(&compact_tabs),
+            Rc::clone(&commands),
+        ));
         let health_center =
             WidgetPod::new(HealthCenter::new(shared.clone(), Rc::clone(&compact_tabs)));
         let body = {
@@ -331,7 +336,6 @@ impl Shell {
             }))
         };
 
-        let commands = CommandCenter::new(&shared);
         let palette = WidgetPod::new(commands::palette(&shared, &commands));
 
         let applied_theme = Cell::new(shared.signals().theme.get());
@@ -707,8 +711,12 @@ fn build_wordmark(shared: &Shared) -> Label {
 }
 
 /// Build fixed application destinations and the independently scrolling workspace tab bar.
-fn build_tab_bar(shared: &Shared, compact: Rc<Cell<bool>>) -> impl Widget + use<> {
-    super::workspace::TabStrip::new(shared.clone(), compact)
+fn build_tab_bar(
+    shared: &Shared,
+    compact: Rc<Cell<bool>>,
+    commands: Rc<CommandCenter>,
+) -> impl Widget + use<> {
+    super::workspace::TabStrip::new(shared.clone(), compact, commands)
 }
 
 pub(crate) fn tab_icons() -> [TablerIcon; 5] {
@@ -828,6 +836,15 @@ impl Widget for Shell {
     fn command(&mut self, ctx: &mut EventCtx, command: &Command<'_>) {
         if command.is(sui::REACTIVE_CHANGED) {
             self.refresh_for_theme(ctx);
+            if self.commands.take_open_request() && !self.commands.is_open() {
+                self.commands.set_open(true);
+                self.palette_focus_timer
+                    .set(Some(ctx.schedule_timer_after(0.0)));
+                ctx.request_measure();
+                ctx.request_arrange();
+                ctx.request_semantics();
+                ctx.request_paint();
+            }
             if cluster::observation_visible(&self.shared) {
                 self.schedule_cluster_observe_timer(ctx);
             } else if let Some(token) = self.cluster_observe_timer.take() {
@@ -840,6 +857,7 @@ impl Widget for Shell {
         // Starting/resuming observation must not depend on a platform redraw event.
         ctx.observe(&self.shared.signals().active_tab);
         ctx.observe(&self.shared.signals().workspace_visibility);
+        ctx.observe(self.commands.open_requests());
         ctx.observe(self.cluster_schedule.as_ref());
         ctx.observe(&self.shared.signals().theme);
         let size = constraints.max;
