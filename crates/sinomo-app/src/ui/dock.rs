@@ -10,21 +10,105 @@
 //! once, so the host also publishes which surfaces are visible; background work that only
 //! matters while a surface is on screen follows that instead of the selection.
 //!
+//! Besides surfaces there are *tool panels*: parts of a surface that stand on their own. Chat has
+//! Conversations (its agents and conversation list); the file browser has Locations and
+//! Selection info. A tool panel follows the chat or file browser that was selected last, so one
+//! set serves every tab, and the navigation panels come forward with their kind of surface.
+//! Tool panels are never the selected surface.
+//!
 //! The arrangement is restored with the workspace. Open tabs get new identities on each launch,
 //! so a saved layout names them by position.
 
 use sui::{
-    ArrangeCtx, Constraints, DockCloseAction, DockNode, DockPanelId, DockPanelOptions,
+    ArrangeCtx, Axis, Constraints, DockCloseAction, DockNode, DockPanelId, DockPanelOptions,
     DockPlacement, DockWorkspace, DockWorkspaceSnapshot, DockWorkspaceState, DockZone, IconGlyph,
-    MeasureCtx, PaintCtx, Rect, SemanticsCtx, Size, Widget, WidgetPod, WidgetPodMutVisitor,
+    MeasureCtx, PaintCtx, Rect, SemanticsCtx, Signal, Size, Widget, WidgetPod, WidgetPodMutVisitor,
     WidgetPodVisitor,
 };
 
 use super::{chat, cluster, evolution, files, settings};
 use crate::state::{Shared, Tab, WorkspaceSelection, WorkspaceTabId, WorkspaceTabKind};
 
-/// Open tabs take panel identities above every destination.
+/// Open tabs take panel identities above every destination and tool panel.
 const OPEN_PANEL_BASE: u64 = 1_000;
+/// Tool panels take identities between the destinations and the open tabs.
+const TOOL_PANEL_BASE: u64 = 100;
+/// The share of the workspace width a side tool panel takes when it is first docked.
+const TOOL_PANEL_SHARE: f32 = 0.24;
+
+/// A part of a surface that is a panel of its own in the docked workspace.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ToolPanel {
+    /// The file browser's Locations.
+    Places,
+    /// The file browser's Selection info.
+    Inspector,
+    /// A chat's agents and conversation list.
+    Conversations,
+}
+
+impl ToolPanel {
+    pub(crate) const ALL: [Self; 3] = [Self::Conversations, Self::Places, Self::Inspector];
+
+    pub(crate) fn title(self) -> &'static str {
+        match self {
+            Self::Places => "Locations",
+            Self::Inspector => "Selection info",
+            Self::Conversations => "Conversations",
+        }
+    }
+
+    fn panel(self) -> DockPanelId {
+        DockPanelId::new(
+            TOOL_PANEL_BASE
+                + match self {
+                    Self::Places => 0,
+                    Self::Inspector => 1,
+                    Self::Conversations => 2,
+                },
+        )
+    }
+
+    /// Whether the panel describes a chat rather than a file browser.
+    fn follows_chat(self) -> bool {
+        self == Self::Conversations
+    }
+
+    /// Whether the panel is how its kind of surface is navigated, so it comes forward when
+    /// such a surface is selected.
+    fn navigates(self) -> bool {
+        matches!(self, Self::Conversations | Self::Places)
+    }
+
+    fn of(panel: DockPanelId) -> Option<Self> {
+        Self::ALL.into_iter().find(|tool| tool.panel() == panel)
+    }
+
+    /// The side of the workspace the panel docks to when it is shown.
+    fn zone(self) -> DockZone {
+        match self {
+            Self::Places | Self::Conversations => DockZone::Left,
+            Self::Inspector => DockZone::Right,
+        }
+    }
+
+    fn options(self) -> DockPanelOptions {
+        DockPanelOptions::new(self.title())
+            .icon(match self {
+                Self::Places => IconGlyph::Storage,
+                Self::Inspector => IconGlyph::FileText,
+                Self::Conversations => IconGlyph::History,
+            })
+            .closable(true)
+            .min_size(Size::new(180.0, 160.0))
+    }
+}
+
+/// Whether a panel identity below the open tabs names a destination or a tool panel.
+fn fixed_panel(panel: DockPanelId) -> bool {
+    ToolPanel::of(panel).is_some()
+        || matches!(selection_of(panel), Some(WorkspaceSelection::Pinned(_)))
+}
 /// The smallest area a surface is given before its neighbors shrink instead.
 const PANEL_MIN_SIZE: Size = Size::new(280.0, 200.0);
 
@@ -41,6 +125,9 @@ fn selection_of(panel: DockPanelId) -> Option<WorkspaceSelection> {
         return Some(WorkspaceSelection::Open(WorkspaceTabId(
             id - OPEN_PANEL_BASE,
         )));
+    }
+    if id >= TOOL_PANEL_BASE {
+        return None;
     }
     let index = usize::try_from(id.checked_sub(1)?).ok()?;
     Tab::ALL.get(index).copied().map(WorkspaceSelection::Pinned)
@@ -98,19 +185,76 @@ pub(super) fn build_surface(shared: &Shared, selection: WorkspaceSelection) -> O
     })
 }
 
-/// A panel body that builds its surface the first time it is laid out, so a surface that is
+/// The chat or file browser a tool panel describes: the selected one, or the one selected last.
+fn focus_scope(shared: &Shared, focus: WorkspaceSelection) -> Shared {
+    match focus {
+        WorkspaceSelection::Open(id) => shared
+            .workspace_scope(id)
+            .unwrap_or_else(|| shared.root_scope()),
+        WorkspaceSelection::Pinned(_) => shared.root_scope(),
+    }
+}
+
+fn is_file_browser(shared: &Shared, surface: WorkspaceSelection) -> bool {
+    match surface {
+        WorkspaceSelection::Pinned(tab) => tab == Tab::Files,
+        WorkspaceSelection::Open(id) => shared
+            .workspace_scope(id)
+            .is_some_and(|scope| scope.workspace_kind() == Some(WorkspaceTabKind::Files)),
+    }
+}
+
+fn is_chat(shared: &Shared, surface: WorkspaceSelection) -> bool {
+    match surface {
+        WorkspaceSelection::Pinned(tab) => tab == Tab::Sinomo,
+        WorkspaceSelection::Open(id) => shared
+            .workspace_scope(id)
+            .is_some_and(|scope| scope.workspace_kind() == Some(WorkspaceTabKind::Chat)),
+    }
+}
+
+/// Build a tool panel that is rebuilt for each surface it follows.
+fn build_tool(
+    shared: &Shared,
+    tool: ToolPanel,
+    focus: &Signal<WorkspaceSelection>,
+) -> Option<WidgetPod> {
+    let shared = shared.clone();
+    Some(WidgetPod::new(sui::RebuildOnChange::key_from(
+        focus.clone(),
+        move |focus| {
+            let scope = focus_scope(&shared, *focus);
+            match tool {
+                ToolPanel::Places => WidgetPod::new(files::places_panel(scope)),
+                ToolPanel::Inspector => WidgetPod::new(files::inspector_panel(scope)),
+                ToolPanel::Conversations => WidgetPod::new(chat::sidebar_panel(scope)),
+            }
+        },
+    )))
+}
+
+/// A panel body that builds its content the first time it is laid out, so a panel that is
 /// registered but never shown costs nothing.
 struct LazySurface {
-    shared: Shared,
-    selection: WorkspaceSelection,
+    build: Option<Box<dyn FnOnce() -> Option<WidgetPod>>>,
     child: Option<WidgetPod>,
 }
 
 impl LazySurface {
     fn new(shared: &Shared, selection: WorkspaceSelection) -> Self {
+        let shared = shared.clone();
+        Self::with(move || build_surface(&shared, selection))
+    }
+
+    fn tool(shared: &Shared, tool: ToolPanel, focus: &Signal<WorkspaceSelection>) -> Self {
+        let shared = shared.clone();
+        let focus = focus.clone();
+        Self::with(move || build_tool(&shared, tool, &focus))
+    }
+
+    fn with(build: impl FnOnce() -> Option<WidgetPod> + 'static) -> Self {
         Self {
-            shared: shared.clone(),
-            selection,
+            build: Some(Box::new(build)),
             child: None,
         }
     }
@@ -118,8 +262,8 @@ impl LazySurface {
 
 impl Widget for LazySurface {
     fn measure(&mut self, ctx: &mut MeasureCtx, constraints: Constraints) -> Size {
-        if self.child.is_none() {
-            self.child = build_surface(&self.shared, self.selection);
+        if let Some(build) = self.build.take() {
+            self.child = build();
         }
         match &mut self.child {
             Some(child) => child.measure(ctx, constraints),
@@ -236,12 +380,12 @@ pub(crate) fn layout_to_saved(
     layout: &DockWorkspaceSnapshot,
     tabs: &[WorkspaceTabId],
 ) -> DockWorkspaceSnapshot {
-    rewrite_layout(layout.clone(), |panel| match selection_of(panel)? {
-        WorkspaceSelection::Pinned(_) => Some(panel),
-        WorkspaceSelection::Open(id) => tabs
+    rewrite_layout(layout.clone(), |panel| match selection_of(panel) {
+        Some(WorkspaceSelection::Open(id)) => tabs
             .iter()
             .position(|tab| *tab == id)
             .map(|index| DockPanelId::new(OPEN_PANEL_BASE + index as u64)),
+        _ => fixed_panel(panel).then_some(panel),
     })
 }
 
@@ -253,12 +397,125 @@ pub(crate) fn layout_from_saved(
     rewrite_layout(saved, |panel| {
         let id = panel.get();
         if id < OPEN_PANEL_BASE {
-            return selection_of(panel).map(|_| panel);
+            return fixed_panel(panel).then_some(panel);
         }
         let index = usize::try_from(id - OPEN_PANEL_BASE).ok()?;
         tabs.get(index)
             .map(|tab| panel_id(WorkspaceSelection::Open(*tab)))
     })
+}
+
+/// The surfaces on screen, in layout order. Tool panels are not surfaces.
+fn surfaces_on_screen(layout: &DockWorkspaceSnapshot) -> Vec<DockPanelId> {
+    layout_panels(layout)
+        .1
+        .into_iter()
+        .filter(|panel| selection_of(*panel).is_some())
+        .collect()
+}
+
+/// Put a surface on screen and bring it forward. A surface that is not placed joins a group
+/// that already holds surfaces, so it never lands among the tool panels.
+fn show_surface(state: &DockWorkspaceState, panel: DockPanelId) {
+    let layout = state.snapshot();
+    let (docked, _) = layout_panels(&layout);
+    let floating = layout
+        .floating
+        .iter()
+        .any(|group| group.panels.contains(&panel));
+    let result = if docked.contains(&panel) || floating {
+        state.activate(panel)
+    } else if let Some(neighbor) = docked
+        .iter()
+        .copied()
+        .find(|other| selection_of(*other).is_some())
+    {
+        state.dock(panel, neighbor, DockZone::Center)
+    } else if docked.is_empty() {
+        state.dock_to_root(panel, DockZone::Center)
+    } else {
+        state.dock_to_root(panel, DockZone::Right)
+    };
+    if let Err(error) = result {
+        tracing::warn!(%error, "failed to show a workspace panel");
+    }
+}
+
+/// Dock a tool panel to its side of the workspace at its starting width, or beside a tool
+/// panel that is already docked on that side.
+fn dock_tool(state: &DockWorkspaceState, tool: ToolPanel) {
+    let panel = tool.panel();
+    let (docked, _) = layout_panels(&state.snapshot());
+    let neighbor = ToolPanel::ALL
+        .into_iter()
+        .filter(|other| *other != tool && other.zone() == tool.zone())
+        .map(ToolPanel::panel)
+        .find(|other| docked.contains(other));
+    if let Some(neighbor) = neighbor {
+        if let Err(error) = state.dock(panel, neighbor, DockZone::Center) {
+            tracing::warn!(%error, "failed to show a tool panel");
+        }
+        return;
+    }
+    if let Err(error) = state.dock_to_root(panel, tool.zone()) {
+        tracing::warn!(%error, "failed to show a tool panel");
+        return;
+    }
+    let mut layout = state.snapshot();
+    if let DockNode::Split {
+        axis: Axis::Horizontal,
+        fraction,
+        first,
+        ..
+    } = &mut layout.root
+    {
+        let tool_first = matches!(&**first, DockNode::Tabs { panels, .. } if *panels == [panel]);
+        *fraction = if tool_first {
+            TOOL_PANEL_SHARE
+        } else {
+            1.0 - TOOL_PANEL_SHARE
+        };
+        let _ = state.apply_snapshot(layout);
+    }
+}
+
+/// Bring forward the navigation panel of the selected surface's kind, if it is placed.
+fn activate_navigation(shared: &Shared, state: &DockWorkspaceState, selection: WorkspaceSelection) {
+    let chat = is_chat(shared, selection);
+    if !chat && !is_file_browser(shared, selection) {
+        return;
+    }
+    let layout = state.snapshot();
+    for tool in ToolPanel::ALL {
+        let panel = tool.panel();
+        let shown = layout_panels(&layout).0.contains(&panel)
+            || layout
+                .floating
+                .iter()
+                .any(|group| group.panels.contains(&panel));
+        if tool.navigates() && tool.follows_chat() == chat && shown {
+            let _ = state.activate(panel);
+        }
+    }
+}
+
+/// Show a tool panel, or hide it when it is already on screen.
+pub(crate) fn toggle_tool(shared: &Shared, tool: ToolPanel) {
+    let Some(state) = shared.borrow().dock.clone() else {
+        return;
+    };
+    let panel = tool.panel();
+    let layout = state.snapshot();
+    let shown = layout_panels(&layout).0.contains(&panel)
+        || layout
+            .floating
+            .iter()
+            .any(|group| group.panels.contains(&panel));
+    if shown {
+        let _ = state.hide(panel);
+    } else {
+        dock_tool(&state, tool);
+    }
 }
 
 /// Hosts the dock workspace and keeps it in step with application state.
@@ -272,6 +529,10 @@ pub(super) struct DockHost {
     selection: WorkspaceSelection,
     /// The layout application state was last brought in step with.
     layout: Option<DockWorkspaceSnapshot>,
+    /// The file browser the file tool panels describe.
+    files_focus: Signal<WorkspaceSelection>,
+    /// The chat the Conversations panel describes.
+    chat_focus: Signal<WorkspaceSelection>,
 }
 
 impl DockHost {
@@ -286,11 +547,11 @@ impl DockHost {
             .collect();
 
         let known = |panel: DockPanelId| match selection_of(panel) {
-            Some(WorkspaceSelection::Pinned(_)) => true,
             Some(WorkspaceSelection::Open(id)) => tabs.contains(&id),
-            None => false,
+            _ => fixed_panel(panel),
         };
         let restored = shared.borrow().dock_layout.clone();
+        let first_use = restored.is_none();
         let mut layout = restored.unwrap_or_default();
         layout.retain_panels(known);
         let state = DockWorkspaceState::new(layout).unwrap_or_else(|error| {
@@ -301,7 +562,7 @@ impl DockHost {
         for (id, _) in &open {
             let panel = panel_id(WorkspaceSelection::Open(*id));
             if !placed(&state.snapshot(), panel) {
-                let _ = state.show(panel);
+                show_surface(&state, panel);
             }
         }
         for tab in Tab::ALL {
@@ -310,7 +571,34 @@ impl DockHost {
                 let _ = state.hide(panel);
             }
         }
-        let _ = state.show(panel_id(selection));
+        show_surface(&state, panel_id(selection));
+        // A first arrangement puts the navigation panels in one group at the left; a saved one
+        // keeps whatever the user chose, including having closed them. Selection info starts
+        // hidden, so a conversation is not narrowed by a pane about files.
+        for tool in ToolPanel::ALL {
+            if first_use && tool.navigates() {
+                dock_tool(&state, tool);
+            } else if !placed(&state.snapshot(), tool.panel()) {
+                let _ = state.hide(tool.panel());
+            }
+        }
+        activate_navigation(&shared, &state, selection);
+        let chat_focus = Signal::named(
+            "tool panel chat",
+            if is_chat(&shared, selection) {
+                selection
+            } else {
+                WorkspaceSelection::Pinned(Tab::Sinomo)
+            },
+        );
+        let files_focus = Signal::named(
+            "tool panel file browser",
+            if is_file_browser(&shared, selection) {
+                selection
+            } else {
+                WorkspaceSelection::Pinned(Tab::Files)
+            },
+        );
 
         let theme = shared.clone();
         let mut dock = DockWorkspace::new(state.clone())
@@ -330,6 +618,21 @@ impl DockHost {
                 panel_id(selection),
                 open_options(&shared, *id, title.clone()),
                 LazySurface::new(&shared, selection),
+            );
+        }
+        for tool in ToolPanel::ALL {
+            dock = dock.with_panel(
+                tool.panel(),
+                tool.options(),
+                LazySurface::tool(
+                    &shared,
+                    tool,
+                    if tool.follows_chat() {
+                        &chat_focus
+                    } else {
+                        &files_focus
+                    },
+                ),
             );
         }
         let build = shared.clone();
@@ -352,16 +655,16 @@ impl DockHost {
                     }
                 }
                 Some(WorkspaceSelection::Pinned(_)) => {
-                    let (_, on_screen) = layout_panels(&close_state.snapshot());
-                    if on_screen == [panel] {
-                        // The last panel on screen stays, so the workspace is never empty.
+                    if surfaces_on_screen(&close_state.snapshot()) == [panel] {
+                        // The last surface on screen stays, so the workspace is never empty.
                         DockCloseAction::Keep
                     } else {
                         DockCloseAction::Hide
                     }
                 }
-                None => DockCloseAction::Remove,
+                None => DockCloseAction::Hide,
             });
+        shared.borrow_mut().dock = Some(state.clone());
 
         Self {
             shared,
@@ -370,6 +673,8 @@ impl DockHost {
             open,
             selection,
             layout: None,
+            files_focus,
+            chat_focus,
         }
     }
 
@@ -421,7 +726,20 @@ impl DockHost {
         }
         if selection != self.selection {
             self.selection = selection;
-            let _ = self.state.show(panel_id(selection));
+            show_surface(&self.state, panel_id(selection));
+            activate_navigation(&self.shared, &self.state, selection);
+        }
+        // The tool panels follow the selected chat or file browser, and fall back to the
+        // destination when the tab they followed is closed.
+        if is_file_browser(&self.shared, selection) {
+            self.files_focus.set(selection);
+        } else if !is_file_browser(&self.shared, self.files_focus.get()) {
+            self.files_focus.set(WorkspaceSelection::Pinned(Tab::Files));
+        }
+        if is_chat(&self.shared, selection) {
+            self.chat_focus.set(selection);
+        } else if !is_chat(&self.shared, self.chat_focus.get()) {
+            self.chat_focus.set(WorkspaceSelection::Pinned(Tab::Sinomo));
         }
     }
 
@@ -431,11 +749,11 @@ impl DockHost {
         if self.layout.as_ref() == Some(&layout) {
             return;
         }
-        let (_, on_screen) = layout_panels(&layout);
+        let on_screen = surfaces_on_screen(&layout);
         let before = self
             .layout
             .as_ref()
-            .map(|layout| layout_panels(layout).1)
+            .map(surfaces_on_screen)
             .unwrap_or_default();
         let selected = panel_id(self.selection);
         // A tab the user just brought forward becomes the selected surface. If the selected
@@ -473,6 +791,7 @@ impl DockHost {
 impl Drop for DockHost {
     fn drop(&mut self) {
         // The tabbed workspace shows exactly the selected surface again.
+        self.shared.borrow_mut().dock = None;
         self.shared.set_docked_surfaces(None, None);
     }
 }
@@ -523,7 +842,6 @@ pub(super) fn workspace_body(shared: &Shared) -> impl Widget + use<> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sui::Axis;
 
     fn open(id: u64) -> DockPanelId {
         panel_id(WorkspaceSelection::Open(WorkspaceTabId(id)))
@@ -684,6 +1002,98 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn a_first_arrangement_docks_the_file_browser_panes_at_the_sides() -> sui::Result<()> {
+        let shared = docked_shared();
+        shared.set_active_tab(Tab::Files);
+        let app = shell_app(&shared)?;
+        let window = app.main_window()?;
+        let places = ToolPanel::Places.panel();
+        let inspector = ToolPanel::Inspector.panel();
+
+        let conversations = ToolPanel::Conversations.panel();
+        let layout = shared.borrow().dock_layout.clone().expect("layout");
+        let (docked, on_screen) = layout_panels(&layout);
+        assert_eq!(
+            docked,
+            [conversations, places, pinned(Tab::Files)],
+            "the navigation panels share the left group"
+        );
+        // Locations is forward because a file browser is selected.
+        assert_eq!(on_screen, [places, pinned(Tab::Files)]);
+        assert!(layout.hidden.contains(&inspector));
+        // Tool panels are on screen without being surfaces.
+        assert_eq!(visible(&shared), [WorkspaceSelection::Pinned(Tab::Files)]);
+
+        // The browser itself no longer carries its side panes.
+        let splitters = window
+            .get_by_role(SemanticsRole::Splitter)
+            .with_name("File locations sidebar");
+        splitters.expect().to_have_count(0)?;
+
+        toggle_tool(&shared, ToolPanel::Places);
+        app.run_until_idle()?;
+        let layout = shared.borrow().dock_layout.clone().expect("layout");
+        assert!(layout.hidden.contains(&places));
+        assert!(!layout_panels(&layout).0.contains(&places));
+
+        // Shown again, it rejoins the navigation group instead of taking a side of its own.
+        toggle_tool(&shared, ToolPanel::Places);
+        app.run_until_idle()?;
+        let layout = shared.borrow().dock_layout.clone().expect("layout");
+        assert_eq!(
+            layout_panels(&layout).0,
+            [conversations, places, pinned(Tab::Files)]
+        );
+        let DockNode::Split { fraction, .. } = &layout.root else {
+            panic!("the workspace is split");
+        };
+        assert!((fraction - TOOL_PANEL_SHARE).abs() < 0.001);
+
+        // Selection info takes the right side, and Chat brings Conversations forward.
+        toggle_tool(&shared, ToolPanel::Inspector);
+        shared.set_active_tab(Tab::Sinomo);
+        app.run_until_idle()?;
+        let layout = shared.borrow().dock_layout.clone().expect("layout");
+        let (docked, on_screen) = layout_panels(&layout);
+        assert_eq!(docked.last(), Some(&inspector));
+        assert!(on_screen.contains(&conversations));
+        assert!(!on_screen.contains(&places));
+        Ok(())
+    }
+
+    #[test]
+    fn tool_panels_follow_the_selected_file_browser() -> sui::Result<()> {
+        let shared = docked_shared();
+        let app = shell_app(&shared)?;
+        let host_focus = |shared: &Shared| {
+            // The tool panels describe the browser that was selected last.
+            let selection = shared.current_selection();
+            is_file_browser(shared, selection).then_some(selection)
+        };
+        assert_eq!(host_focus(&shared), None, "Chat is selected");
+
+        let tab = shared
+            .new_workspace_tab(WorkspaceTabKind::Files)
+            .expect("open a file browser tab");
+        app.run_until_idle()?;
+        assert_eq!(host_focus(&shared), Some(WorkspaceSelection::Open(tab)));
+        assert!(is_file_browser(
+            &shared,
+            WorkspaceSelection::Pinned(Tab::Files)
+        ));
+        assert!(!is_file_browser(
+            &shared,
+            WorkspaceSelection::Pinned(Tab::Sinomo)
+        ));
+
+        // Closing the followed browser falls back to the Files destination without a panic.
+        assert!(shared.close_workspace_tab(tab));
+        app.run_until_idle()?;
+        assert!(!is_file_browser(&shared, WorkspaceSelection::Open(tab)));
+        Ok(())
+    }
+
     /// Writes the docked workspace to `$SINOMO_APP_SHOTS` (default: the temp directory).
     #[test]
     #[ignore = "writes screenshots for visual inspection"]
@@ -709,6 +1119,21 @@ mod tests {
         )));
         let app = shell_app(&shared)?;
         let path = dir.join("sinomo-app-docked-workspace.png");
+        app.main_window()?.capture_screenshot()?.write_png(&path)?;
+        println!("wrote {}", path.display());
+
+        let shared = docked_shared();
+        shared.set_theme_mode(crate::theme::AppThemeMode::Light);
+        shared.set_active_tab(Tab::Files);
+        let app = shell_app(&shared)?;
+        let path = dir.join("sinomo-app-docked-files.png");
+        app.main_window()?.capture_screenshot()?.write_png(&path)?;
+        println!("wrote {}", path.display());
+
+        let shared = docked_shared();
+        shared.set_theme_mode(crate::theme::AppThemeMode::Dark);
+        let app = shell_app(&shared)?;
+        let path = dir.join("sinomo-app-docked-chat.png");
         app.main_window()?.capture_screenshot()?.write_png(&path)?;
         println!("wrote {}", path.display());
         Ok(())

@@ -32,6 +32,7 @@ use crate::backend::app_config::{FilesViewMode, WorkspaceMode, ui_config_file};
 use crate::state::{Shared, Tab, WorkspaceTabKind};
 use crate::theme::{AppTextScale, AppThemeMode};
 use crate::ui::cluster::{self, ClusterSubview};
+use crate::ui::dock::{self, ToolPanel};
 use crate::ui::kit::{
     Column, TextSize, ThemeReader, clone_reader, muted_label_with_token, shared_reader, space,
 };
@@ -392,6 +393,18 @@ impl CommandRegistry {
                     move |shared| shared.set_workspace_mode(mode),
                 )
                 .keywords("layout arrange split panels docking"),
+            );
+        }
+        for tool in ToolPanel::ALL {
+            commands.push(
+                Command::new(
+                    format!("panels.{}", slug(tool.title())),
+                    "Panels",
+                    tool.title(),
+                    move |shared| dock::toggle_tool(shared, tool),
+                )
+                .keywords("show hide toggle files sidebar")
+                .enabled_when(|shared| shared.borrow().dock.is_some()),
             );
         }
         for scale in AppTextScale::ALL {

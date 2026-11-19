@@ -47,6 +47,15 @@ with their own tabs:
 - Closing an open tab closes it as before, including the prompt for a document
   with unsaved changes.
 
+In this mode the parts you navigate with are panels of their own:
+**Conversations** (a chat's agents and conversation list), and the file
+browser's **Locations** and **Selection info**. Conversations and Locations start
+as two tabs of one group at the left, and the one that matches the surface you
+select comes forward. Selection info starts closed. Each describes the chat or
+file browser you selected last, so one set serves every tab. Close any of them
+for more room, and show or hide them with **Panels: Conversations**, **Panels:
+Locations** and **Panels: Selection info** in the command search.
+
 The title-bar icons, shortcuts and commands show a surface's panel and bring it
 forward. The app restores the arrangement the next time it starts. Live views,
 such as Cluster metrics and logs, keep updating while their panel is on screen,
@@ -91,8 +100,8 @@ unless it is a function key, so it never takes a character you are typing.
 Command IDs follow the palette's wording in lowercase with hyphens:
 `view.<destination>`, `settings.<page>`, `cluster.<section>`, `tabs.new-chat`,
 `tabs.new-files`, `tabs.close`, `tabs.next`, `tabs.previous`, `theme.<name>`,
-`text-size.<size>`, `files.view.<view>`, `app.check-connection` and
-`palette.toggle`. The app ignores an entry it cannot use and keeps that
+`text-size.<size>`, `files.view.<view>`, `workspace.<mode>`, `panels.<panel>`,
+`app.check-connection` and `palette.toggle`. The app ignores an entry it cannot use and keeps that
 command's default shortcut.
 
 ## Settings

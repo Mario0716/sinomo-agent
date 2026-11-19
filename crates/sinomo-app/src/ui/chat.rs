@@ -13491,6 +13491,9 @@ struct ChatDialogHost {
     body: WidgetPod,
     dialog: Option<WidgetPod>,
     dialog_key: ChatOverlayKey,
+    /// Leaves the conversation's dialogs to another host while this returns `true`.
+    defer: Option<Rc<dyn Fn() -> bool>>,
+    deferred: bool,
 }
 
 impl ChatDialogHost {
@@ -13507,16 +13510,35 @@ impl ChatDialogHost {
             body: WidgetPod::new(body),
             dialog,
             dialog_key,
+            defer: None,
+            deferred: false,
         }
+    }
+
+    /// Show no dialogs while `defer` holds, because another host of the same conversation is
+    /// on screen and shows them.
+    fn defer_when(mut self, defer: impl Fn() -> bool + 'static) -> Self {
+        self.deferred = defer();
+        if self.deferred {
+            self.dialog = None;
+        }
+        self.defer = Some(Rc::new(defer));
+        self
     }
 
     fn sync_dialog(&mut self, structure: ChatStructureKey) {
         let key = ChatOverlayKey::from_structure(&structure);
-        if key == self.dialog_key {
+        let deferred = self.defer.as_ref().is_some_and(|defer| defer());
+        if key == self.dialog_key && deferred == self.deferred {
             return;
         }
         self.dialog_key = key;
-        self.dialog = chat_overlay(&self.shared, &self.reader);
+        self.deferred = deferred;
+        self.dialog = if deferred {
+            None
+        } else {
+            chat_overlay(&self.shared, &self.reader)
+        };
     }
 }
 
@@ -20201,6 +20223,45 @@ fn wide_pod(
     )
 }
 
+/// The wide layout of the docked workspace: the conversation alone. Agents and the
+/// conversation list are a panel of their own there.
+fn detached_pod(shared: &Shared, reader: &ThemeReader, selection: &SelectionScope) -> WidgetPod {
+    let work_area = chat_work_area(shared, reader, selection);
+    let dialog_host = ChatDialogHost::new(work_area, shared.clone(), Rc::clone(reader));
+    WidgetPod::new(
+        Surface::window(dialog_host)
+            .fill()
+            .theme_when(clone_reader(reader)),
+    )
+}
+
+/// The agents and conversation list of one chat, as a panel of the docked workspace. It shows
+/// the chat's dialogs itself only while the conversation is not on screen to show them.
+pub(crate) fn sidebar_panel(shared: Shared) -> impl Widget {
+    use crate::state::WorkspaceSelection;
+    let reader = shared_reader(&shared);
+    let surface = shared
+        .workspace_id()
+        .map(WorkspaceSelection::Open)
+        .unwrap_or(WorkspaceSelection::Pinned(Tab::Sinomo));
+    let conversation = shared.clone();
+    let host = ChatDialogHost::new(
+        sidebar(&shared, &reader, &ScrollState::new()),
+        shared.clone(),
+        Rc::clone(&reader),
+    )
+    .defer_when(move || conversation.surface_visible(surface));
+    let offline =
+        DaemonOfflinePanel::new(&shared, &reader, "Chat offline", CHAT_OFFLINE_SUMMARY).build();
+    daemon_gate(
+        &shared,
+        Surface::window(host)
+            .fill()
+            .theme_when(clone_reader(&reader)),
+        offline,
+    )
+}
+
 /// Keep the editor and its actions usable when a landscape keyboard leaves
 /// only a short strip of the window. Conversation navigation returns as soon
 /// as there is room for its header again.
@@ -20313,7 +20374,13 @@ impl ChatView {
         // transcript replace each other's selection through it, and the
         // context menus read it for enabled state.
         let selection = SelectionScope::new();
-        let wide = wide_pod(&shared, &theme_reader, &sessions_scroll_state, &selection);
+        let docked = shared.borrow().workspace_mode
+            == crate::backend::app_config::WorkspaceMode::Docked;
+        let wide = if docked {
+            detached_pod(&shared, &theme_reader, &selection)
+        } else {
+            wide_pod(&shared, &theme_reader, &sessions_scroll_state, &selection)
+        };
         let narrow = narrow_pod(&shared, &theme_reader, &selection);
         Self {
             shared,

@@ -131,6 +131,8 @@ use sui::SurfacePalette;
 /// The wide branch reserves enough room for Places, the inspector, and the compact file table so
 /// the Availability column never disappears behind horizontal overflow.
 const WIDE_THRESHOLD: f32 = crate::ui::kit::breakpoint::EXPANDED;
+/// The same switch for the docked workspace, where the browser has no side panes.
+const DETACHED_WIDE_THRESHOLD: f32 = crate::ui::kit::breakpoint::COMPACT;
 const UI_EXTENSION_CATALOG_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 #[cfg(test)]
 const INSPECTOR_W: f32 = 340.0;
@@ -20109,6 +20111,40 @@ fn wide_pod(
         .bottom(FILES_STATUS_H, files_status_bar(shared, reader))
 }
 
+/// The wide layout of the docked workspace: header, file list, and status bar. Locations and
+/// Selection info are panels of their own there, so the browser keeps its whole width.
+fn detached_pod(
+    shared: &Shared,
+    reader: &ThemeReader,
+    scroll_state: &ScrollState,
+) -> impl Widget + use<> {
+    let header = Stack::vertical()
+        .alignment(Alignment::Stretch)
+        .with_child(
+            SizedBox::new()
+                .height(HEADER_H)
+                .child(desktop_header(shared, reader)),
+        )
+        .with_child(Separator::horizontal().theme_when(clone_reader(reader)));
+    Dock::new(list_column(shared, reader, scroll_state, false))
+        .top(HEADER_H + 1.0, header)
+        .bottom(FILES_STATUS_H, files_status_bar(shared, reader))
+}
+
+/// The Locations pane of one file browser, as a panel of the docked workspace.
+pub(crate) fn places_panel(shared: Shared) -> impl Widget {
+    let reader = crate::ui::kit::shared_reader(&shared);
+    let scroll = ScrollView::vertical(files_places_rail(&shared, &reader))
+        .theme_when(clone_gray_scrollbar_reader(&reader));
+    Background::new(Color::TRANSPARENT, scroll).brush_when(move || palette(&shared).sidebar)
+}
+
+/// The Selection info pane of one file browser, as a panel of the docked workspace.
+pub(crate) fn inspector_panel(shared: Shared) -> impl Widget {
+    let reader = crate::ui::kit::shared_reader(&shared);
+    inspector(&shared, &reader, &ScrollState::new())
+}
+
 /// Narrow: compact header + list body. Commands and the inspector remain
 /// reachable through overlays owned by `FilesDialogHost`.
 fn narrow_pod(
@@ -25647,18 +25683,31 @@ impl FilesView {
         let places_scroll_state = ScrollState::new();
         let inspector_scroll_state = ScrollState::new();
         let narrow = narrow_pod(&shared, &theme_reader, &scroll_state);
-        let wide = wide_pod(
-            &shared,
-            &theme_reader,
-            &scroll_state,
-            &places_scroll_state,
-            &inspector_scroll_state,
-        );
+        let docked = shared.borrow().workspace_mode
+            == crate::backend::app_config::WorkspaceMode::Docked;
+        let wide = if docked {
+            widgets::Boxed::new(detached_pod(&shared, &theme_reader, &scroll_state))
+        } else {
+            widgets::Boxed::new(wide_pod(
+                &shared,
+                &theme_reader,
+                &scroll_state,
+                &places_scroll_state,
+                &inspector_scroll_state,
+            ))
+        };
         Self {
             shared,
             child: WidgetPod::new(
-                ConstraintView::new(narrow)
-                    .when(ConstraintQuery::new().min_width(WIDE_THRESHOLD), wide),
+                ConstraintView::new(narrow).when(
+                    // Without its side panes the browser fits its desktop header much sooner.
+                    ConstraintQuery::new().min_width(if docked {
+                        DETACHED_WIDE_THRESHOLD
+                    } else {
+                        WIDE_THRESHOLD
+                    }),
+                    wide,
+                ),
             ),
         }
     }

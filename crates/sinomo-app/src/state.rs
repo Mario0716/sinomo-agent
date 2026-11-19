@@ -360,6 +360,8 @@ pub struct AppState {
     pub(crate) visible_surfaces: Option<Vec<WorkspaceSelection>>,
     /// The docked arrangement, kept here so it is saved with the workspace.
     pub(crate) dock_layout: Option<sui::DockWorkspaceSnapshot>,
+    /// The mounted docked workspace, for commands that show or hide a panel.
+    pub(crate) dock: Option<sui::DockWorkspaceState>,
     pub theme_mode: AppThemeMode,
     /// The operating system's light or dark preference, which the System theme follows. `None`
     /// where the platform reports none and in headless rendering, which stays deterministic.
@@ -413,6 +415,7 @@ impl AppState {
             workspace_mode: app_config::load_workspace_mode(&data_dir),
             visible_surfaces: None,
             dock_layout: None,
+            dock: None,
             theme_mode,
             system_appearance: crate::system_appearance::detect(),
             system_appearance_rx: None,
@@ -450,6 +453,7 @@ impl AppState {
             workspace_mode: app_config::load_workspace_mode(&data_dir),
             visible_surfaces: None,
             dock_layout: None,
+            dock: None,
             theme_mode,
             system_appearance: None,
             system_appearance_rx: None,
