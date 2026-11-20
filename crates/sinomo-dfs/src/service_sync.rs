@@ -31,8 +31,10 @@ use crate::{
     service_state::PendingMetadataReplicationResponseKind, sifs_file_system_id,
 };
 
-/// Default time budget for a foreground POSIX durability barrier.
-pub const DEFAULT_DFS_POSIX_SYNC_TIMEOUT: Duration = Duration::from_secs(45);
+/// The bound tests put on their own durability waits. No request path uses a
+/// default: a sync is bounded in time only by its caller's budget.
+#[cfg(test)]
+pub(crate) const DEFAULT_DFS_POSIX_SYNC_TIMEOUT: Duration = Duration::from_secs(45);
 
 const DFS_POSIX_SYNC_IDLE_WAIT: Duration = Duration::from_millis(10);
 /// Give every member of a healthy shard one normal round trip to answer before
@@ -45,6 +47,7 @@ const DFS_METADATA_SYNC_ROUTED_FANOUT_CAP: usize = 2;
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum MetadataQuorumSyncPurpose {
     OrdinaryDurability,
+    WriteSet(crate::service_replica::DfsMetadataCommitRequirement),
     /// Fixed source prefix, every assigned participant, no snapshot repair.
     /// Its result is live barrier DATA, not a serving or recovery capability.
     ExactPrefixFullAssignment,
@@ -376,6 +379,7 @@ pub(crate) fn completed_metadata_handoff_evidence(
         freeze.journal_sequence,
         &freeze.state_fingerprint,
         &freeze.rebind_prefix_proof,
+        None,
     )?
     else {
         return Ok(None);
@@ -969,6 +973,22 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 backend
                     .native_held_snapshot_for_scope(&requested_retiring.file_system_id, &shard_id)
             });
+            // The old ring's watermark is only a history constraint. Check
+            // the native frames before installing a local freeze; the new
+            // ring must still acknowledge the head captured by that freeze.
+            let verified_head = if let Some(required) =
+                observed_handoff.required_head_watermark.as_ref().filter(|head| {
+                    head.acknowledged_node_ids.len()
+                        < dfs_metadata_replica_quorum_size(requested_retiring.replica_node_ids.len())
+                })
+            {
+                backend.refresh_metadata_shard_durable_view_if_changed(&shard_id)?;
+                Some(verify_handoff_watermark_ancestry(
+                    backend, &shard_id, required, deadline,
+                )?)
+            } else {
+                None
+            };
             let Some(write_freeze) = backend.freeze_metadata_shard_for_membership_handoff(
                 &shard_id,
                 &observed_handoff.handoff_id,
@@ -977,6 +997,12 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             else {
                 return Ok(false);
             };
+            if verified_head.is_some_and(|head| {
+                head.journal_sequence != write_freeze.journal_sequence
+                    || head.digest != write_freeze.state_fingerprint
+            }) {
+                return Ok(false);
+            }
             timing.mark("handoff-write-freeze-returned");
             #[cfg(any(test, feature = "test-support"))]
             if let Some(trace) = native_boundary.as_mut() {
@@ -1078,6 +1104,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 deadline
                     .checked_duration_since(Instant::now())
                     .filter(|remaining| !remaining.is_zero())
+                    .map(Some)
                     .ok_or_else(|| DfsError::Network {
                         message: "metadata handoff authority read exhausted the caller deadline"
                             .into(),
@@ -1442,16 +1469,21 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
 
     /// Replicate a frozen local metadata prefix until a configured majority has
     /// durably acknowledged it, or fail without making a durability claim.
+    ///
+    /// `timeout` is a deadline the caller owns. A barrier run for a request
+    /// passes `None`: it adds no deadline, and ends on its certificate, the
+    /// network's verdict that the missing members cannot be reached,
+    /// cancellation, or the operation deadline its requester set.
     pub fn sync_metadata_shard_to_quorum(
         &mut self,
         target: &DfsMetadataQuorumSyncTarget,
-        timeout: Duration,
+        timeout: impl Into<Option<Duration>>,
     ) -> Result<DfsMetadataQuorumSyncCertificate, DfsError> {
         self.sync_metadata_shard_to_quorum_with_required_intersection(
             target,
             &BTreeSet::new(),
             MetadataQuorumSyncPurpose::OrdinaryDurability,
-            timeout,
+            timeout.into(),
         )
     }
 
@@ -1560,7 +1592,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             target,
             &BTreeSet::new(),
             MetadataQuorumSyncPurpose::ExactPrefixFullAssignment,
-            timeout,
+            Some(timeout),
         )
     }
 
@@ -1573,8 +1605,9 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
     pub(crate) fn sync_metadata_shard_to_write_set(
         &mut self,
         target: &DfsMetadataQuorumSyncTarget,
-        timeout: Duration,
+        timeout: impl Into<Option<Duration>>,
     ) -> Result<Option<DfsWriteSetSync>, DfsError> {
+        let timeout: Option<Duration> = timeout.into();
         if target.authority_epoch.is_none() {
             return Ok(None);
         }
@@ -1583,10 +1616,16 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         else {
             return Ok(None);
         };
-        let Some(write_set) = context.write_set.clone() else {
+        let requirement = self.metadata_participant_requirement(&context, 0)?;
+        let crate::service_replica::DfsMetadataCommitRequirement::WriteSet {
+            write_set, floor, ..
+        } = &requirement
+        else {
             return Ok(None);
         };
-        if Some(context.shard.epoch) != target.authority_epoch
+        if target.expected_shard.as_ref() != Some(&context.shard)
+            || target.primary_node_id != self.node_id
+            || Some(context.shard.epoch) != target.authority_epoch
             || context.shard.primary_node_id != self.node_id
         {
             return Err(DfsError::StaleOwnerEpoch {
@@ -1596,80 +1635,73 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 epoch: context.shard.epoch,
             });
         }
-        let bounds = self.retained_metadata_shard_bounds(&context.shard)?;
-        if write_set.write_set.len() < bounds.w_floor {
+        if write_set.write_set.len() < *floor {
             return Ok(Some(DfsWriteSetSync::BelowFloor {
                 write_set: write_set.write_set.len(),
-                floor: bounds.w_floor,
+                floor: *floor,
             }));
         }
-        let pending = self
-            .metadata_backend
-            .as_deref()
-            .ok_or_else(|| DfsError::Metadata {
-                message: "write-set sync requires the shard's durable backend".into(),
-            })?
-            .write_set_member_state(&target.shard_id)?
-            .map(|state| {
-                state
-                    .pending_adds
-                    .into_iter()
-                    .filter(|add| {
-                        !crate::metadata_pending_write_set_add_superseded(
-                            &add.cut,
-                            &context.shard,
-                            Some(&write_set),
-                        )
-                    })
-                    .map(|add| add.node_id)
-                    .collect::<BTreeSet<_>>()
-            })
-            .unwrap_or_default();
-        let required = write_set
-            .write_set
-            .iter()
-            .chain(&pending)
-            .cloned()
-            .collect::<BTreeSet<_>>();
-        // One barrier per member, each naming only that member, within what
-        // remains of the caller's own sync timeout. A member that already
-        // holds the prefix answers at once, so a zero timeout still certifies
-        // a write set that is caught up.
-        let deadline = Instant::now().checked_add(timeout);
-        let local = self.node_id.clone();
-        for member in required.iter().filter(|member| **member != local) {
-            let remaining = deadline.map_or(timeout, |deadline| {
-                deadline.saturating_duration_since(Instant::now())
-            });
-            let member_target = DfsMetadataQuorumSyncTarget {
-                replica_node_ids: vec![member.clone()],
-                expected_shard: Some(context.shard.clone()),
-                barrier_id: sinomo_core::Id::generate().to_string(),
-                checkpoint_snapshot: None,
-                ..target.clone()
-            };
-            match self.sync_metadata_shard_to_quorum_intersecting(
-                &member_target,
-                std::slice::from_ref(member),
-                remaining,
-            ) {
-                Ok(_) => {}
-                Err(DfsError::Network { .. } | DfsError::NetworkDelivery { .. }) => {
-                    return Err(DfsError::Distributed {
-                        message: format!(
-                            "write-set member {member} did not acknowledge metadata shard {} prefix {} within the sync timeout",
-                            target.shard_id.0, target.journal_sequence
-                        ),
-                    });
+        let required = requirement.required_node_ids(&context.shard);
+        let frozen = DfsMetadataQuorumSyncTarget {
+            replica_node_ids: required
+                .iter()
+                .filter(|member| **member != self.node_id)
+                .cloned()
+                .collect(),
+            expected_shard: Some(context.shard),
+            ..target.clone()
+        };
+        let purpose = MetadataQuorumSyncPurpose::WriteSet(requirement.clone());
+        self.revalidate_metadata_quorum_sync_authority(&frozen, &purpose)?;
+        let admission = self.publication_provider.current().map(|provider| {
+            provider
+                .metadata_sync_flights()
+                .enter(&frozen, &requirement)
+        });
+        let mut certificate = match admission {
+            Some(crate::service_sync_flights::Admission::Join(receiver)) => {
+                let budget = match self.transport.operation_deadline() {
+                    Some(limit) => {
+                        let remaining = limit.saturating_duration_since(Instant::now());
+                        Some(timeout.map_or(remaining, |timeout| timeout.min(remaining)))
+                    }
+                    None => timeout,
+                };
+                let certificate = receiver.wait(budget, self.cancellation.as_ref())?;
+                self.revalidate_metadata_quorum_sync_authority(&frozen, &purpose)?;
+                certificate
+            }
+            leader => {
+                let result = self.sync_metadata_shard_to_quorum_with_required_intersection(
+                    &frozen, &required, purpose, timeout,
+                );
+                if let Some(crate::service_sync_flights::Admission::Lead(leader)) = leader {
+                    leader.finish(&result);
                 }
-                Err(error) => return Err(error),
+                result?
+            }
+        };
+        // A peer can request a newer, covering checkpoint. Certify the
+        // caller's frozen prefix only if it is still in that actual history.
+        if certificate.target.journal_sequence != frozen.journal_sequence {
+            let retained = self
+                .metadata_backend
+                .as_deref()
+                .ok_or_else(|| DfsError::Metadata {
+                    message: "write-set sync lost its source".into(),
+                })?
+                .historical_metadata_prefix_proof(&frozen.shard_id, frozen.journal_sequence)?;
+            if certificate.target.journal_sequence < frozen.journal_sequence
+                || retained
+                    .is_none_or(|p| !p.is_well_formed() || p.digest != frozen.state_fingerprint)
+            {
+                return Err(DfsError::Metadata {
+                    message: "the durable barrier no longer covers the frozen file prefix".into(),
+                });
             }
         }
-        Ok(Some(DfsWriteSetSync::Certified(DfsMetadataQuorumSyncCertificate {
-            target: target.clone(),
-            quorum_size: required.len(),
-            acknowledged_node_ids: required.into_iter().collect(),
-        })))
+        certificate.quorum_size = required.len();
+        Ok(Some(DfsWriteSetSync::Certified(certificate)))
     }
 
     /// Replicate a frozen metadata prefix to quorum while also requiring at
@@ -1682,7 +1714,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         &mut self,
         target: &DfsMetadataQuorumSyncTarget,
         recovery_node_ids: &[NodeId],
-        timeout: Duration,
+        timeout: impl Into<Option<Duration>>,
     ) -> Result<DfsMetadataQuorumSyncCertificate, DfsError> {
         let recovery_node_ids = recovery_node_ids.iter().cloned().collect::<BTreeSet<_>>();
         if recovery_node_ids.is_empty() {
@@ -1697,7 +1729,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             target,
             &recovery_node_ids,
             MetadataQuorumSyncPurpose::OrdinaryDurability,
-            timeout,
+            timeout.into(),
         )
     }
 
@@ -1706,25 +1738,27 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         target: &DfsMetadataQuorumSyncTarget,
         required_intersection: &BTreeSet<NodeId>,
         purpose: MetadataQuorumSyncPurpose,
-        timeout: Duration,
+        timeout: Option<Duration>,
     ) -> Result<DfsMetadataQuorumSyncCertificate, DfsError> {
-        // A routed peer may have accepted the request but still be waiting for
-        // its local DFS service lane. Session keepalives are transport progress,
-        // not application progress, so the network's idle timer deliberately
-        // cannot bound that wait. Carry this barrier's semantic deadline into
-        // every routed/direct send instead. This also breaks the cross-node
+        // A caller that owns a deadline for this barrier, as maintenance
+        // does, has it carried into every routed and direct send: a routed
+        // peer may have accepted the request but still be waiting for its
+        // local DFS service lane, and session keepalives are transport
+        // progress, not application progress, so the network's idle timer
+        // cannot bound that wait. This also breaks the cross-node
         // hold-and-wait cycle when several maintenance passes own their local
         // backend lane at the same time.
-        let requested_deadline = Instant::now()
-            .checked_add(timeout)
-            .unwrap_or_else(Instant::now);
-        let previous_deadline = self
-            .transport
-            .set_operation_deadline(Some(requested_deadline));
-        let effective_deadline = previous_deadline
-            .filter(|existing| *existing < requested_deadline)
-            .unwrap_or(requested_deadline);
-        if effective_deadline != requested_deadline {
+        //
+        // A barrier run for a request has no deadline of its own. Its sends
+        // carry the operation deadline its requester set, if any.
+        let previous_deadline = self.transport.operation_deadline();
+        if let Some(timeout) = timeout {
+            let requested_deadline = Instant::now()
+                .checked_add(timeout)
+                .unwrap_or_else(Instant::now);
+            let effective_deadline = previous_deadline
+                .filter(|existing| *existing < requested_deadline)
+                .unwrap_or(requested_deadline);
             self.transport
                 .set_operation_deadline(Some(effective_deadline));
         }
@@ -1788,7 +1822,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         required_intersection: &BTreeSet<NodeId>,
         purpose: &MetadataQuorumSyncPurpose,
         probe_barrier_id: &str,
-        timeout: Duration,
+        timeout: Option<Duration>,
     ) -> Result<DfsMetadataQuorumSyncCertificate, DfsError> {
         #[cfg(any(test, feature = "test-support"))]
         let _native_context =
@@ -1820,7 +1854,28 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         // Persisted replication cursors are scheduling hints, not a proof for
         // this barrier. Each non-primary acknowledgement below comes from a
         // fresh exact-checkpoint probe sent and answered during this call.
-        let full_shard_grace = DFS_POSIX_FULL_SHARD_ACK_GRACE.min(timeout);
+        let full_shard_grace = timeout.map_or(DFS_POSIX_FULL_SHARD_ACK_GRACE, |timeout| {
+            DFS_POSIX_FULL_SHARD_ACK_GRACE.min(timeout)
+        });
+        // What ends this barrier in time: the deadline its caller owns, or
+        // the operation deadline of the request it runs for. Neither is set
+        // for a request without a budget.
+        let barrier_deadline = match (
+            timeout.and_then(|timeout| started_at.checked_add(timeout)),
+            self.transport.operation_deadline(),
+        ) {
+            (Some(own), Some(operation)) => Some(own.min(operation)),
+            (deadline, None) | (None, deadline) => deadline,
+        };
+        // Cancellation wakes the wait below at once.
+        let incoming_waker = self.transport.incoming_wait_waker();
+        let cancellation_waker: crate::service_state::DfsCancellationWaker =
+            std::sync::Arc::new(move || {
+                if let Some(waker) = &incoming_waker {
+                    waker();
+                }
+            });
+        let _cancellation_wake = self.register_cancellation_waker(&cancellation_waker);
         let mut freshly_acknowledged = BTreeSet::from([self.node_id.clone()]);
         let mut send_diagnostics = MetadataSyncAttemptDiagnostics::for_target(&target);
         let mut pending_prefix_probes = BTreeMap::<String, NodeId>::new();
@@ -1859,7 +1914,12 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             // before the requested historical prefix is delivered.
             let mut rejected_nodes = BTreeSet::new();
             let mut source_history_gap_node_ids = BTreeSet::new();
-            if matches!(purpose, MetadataQuorumSyncPurpose::OrdinaryDurability | MetadataQuorumSyncPurpose::ExactPrefixFullAssignment) {
+            if matches!(
+                purpose,
+                MetadataQuorumSyncPurpose::OrdinaryDurability
+                    | MetadataQuorumSyncPurpose::WriteSet(_)
+                    | MetadataQuorumSyncPurpose::ExactPrefixFullAssignment
+            ) {
                 rejected_nodes.extend(self.send_metadata_sync_catchup_batches(
                     &target,
                     probe_barrier_id,
@@ -2057,7 +2117,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             let progress =
                 metadata_sync_progress_from_fresh_acknowledgements(&target, &freshly_acknowledged);
             let elapsed = started_at.elapsed();
-            if elapsed >= timeout {
+            if barrier_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                 if matches!(purpose, MetadataQuorumSyncPurpose::MembershipHandoff { .. })
                     && metadata_sync_progress_satisfies(&progress, required_intersection)
                     && let Some(certificate) =
@@ -2119,7 +2179,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 return Err(DfsError::Network {
                     message: format!(
                         "timed out after {}ms before metadata shard {} reached a POSIX sync certificate: {}/{} acknowledgements through sequence {}; missing={missing_node_ids:?}; recovery-set intersection={recovery_intersection}; barrier={probe_barrier_id}; epoch={:?}; fingerprint={}; peer_state={peer_state:?}; send_state={send_state}",
-                        timeout.as_millis(),
+                        elapsed.as_millis(),
                         target.shard_id.0,
                         progress.acknowledged_node_ids.len(),
                         required_node_ids.len(),
@@ -2194,7 +2254,9 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             } else {
                 DFS_POSIX_SYNC_IDLE_WAIT
             };
-            let wait = idle.min(timeout.saturating_sub(elapsed));
+            let wait = barrier_deadline.map_or(idle, |deadline| {
+                idle.min(deadline.saturating_duration_since(Instant::now()))
+            });
             self.transport
                 .wait_for_incoming(wait)
                 .map_err(DfsError::from_network)?;
@@ -2727,7 +2789,15 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             journal_sequence: target.journal_sequence,
             state_fingerprint: target.state_fingerprint.clone(),
             primary_handoff_id: None,
-            write_set_generation: None,
+            write_set_generation: match purpose {
+                MetadataQuorumSyncPurpose::WriteSet(
+                    crate::service_replica::DfsMetadataCommitRequirement::WriteSet {
+                        write_set,
+                        ..
+                    },
+                ) => Some(write_set.generation),
+                _ => None,
+            },
             epoch_start_alignment: None,
         };
         let probe = crate::DfsMetadataJournalFrameBatch {
@@ -3227,7 +3297,12 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         target: &DfsMetadataQuorumSyncTarget,
         purpose: &MetadataQuorumSyncPurpose,
     ) -> Result<(), DfsError> {
-        if matches!(purpose, MetadataQuorumSyncPurpose::OrdinaryDurability | MetadataQuorumSyncPurpose::ExactPrefixFullAssignment) {
+        if matches!(
+            purpose,
+            MetadataQuorumSyncPurpose::OrdinaryDurability
+                | MetadataQuorumSyncPurpose::WriteSet(_)
+                | MetadataQuorumSyncPurpose::ExactPrefixFullAssignment
+        ) {
             let backend = self
                 .metadata_backend
                 .as_deref()
@@ -3271,7 +3346,19 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             // A write-set shard certifies exactly the members a target names:
             // keeping W and POSIX sync need the write set, not a majority of
             // every configured member.
-            let named_members = target.replica_node_ids == configured
+            let fixed_write_set = if let MetadataQuorumSyncPurpose::WriteSet(captured) = purpose {
+                if &self.metadata_participant_requirement(&context, 0)? != captured {
+                    return Err(DfsError::Metadata {
+                        message: "metadata write-set membership changed during the sync barrier"
+                            .into(),
+                    });
+                }
+                true
+            } else {
+                false
+            };
+            let named_members = fixed_write_set
+                || target.replica_node_ids == configured
                 || (context.write_set.is_some()
                     && !target.replica_node_ids.is_empty()
                     && target
@@ -3465,12 +3552,42 @@ pub fn inspect_metadata_prefix_descendant(
     Ok(proof)
 }
 
+fn verify_handoff_watermark_ancestry(
+    backend: &dyn DfsMetadataBackend,
+    shard_id: &DfsMetadataShardId,
+    required: &crate::DfsMetadataShardHeadWatermark,
+    deadline: Instant,
+) -> Result<DfsMetadataPrefixProof, DfsError> {
+    let anchor = DfsMetadataPrefixProof::from_digest(
+        required.journal_sequence,
+        required.state_fingerprint.clone(),
+    )
+    .ok_or_else(|| DfsError::Metadata {
+        message: "retained handoff watermark has no native prefix digest".into(),
+    })?;
+    metadata_shard_prefix_matches_or_extends_marker(
+        backend,
+        shard_id,
+        anchor.journal_sequence,
+        &anchor.digest,
+        &anchor,
+        Some(deadline),
+    )?
+    .ok_or_else(|| DfsError::Metadata {
+        message: format!(
+            "metadata shard {} cannot prove descent from the retained watermark",
+            shard_id.0
+        ),
+    })
+}
+
 fn metadata_shard_prefix_matches_or_extends_marker(
     backend: &dyn DfsMetadataBackend,
     shard_id: &DfsMetadataShardId,
     marker_sequence: u64,
     marker_fingerprint: &str,
     rebind_prefix_proof: &DfsMetadataPrefixProof,
+    deadline: Option<Instant>,
 ) -> Result<Option<DfsMetadataPrefixProof>, DfsError> {
     metadata_shard_prefix_matches_or_extends_marker_with_reader(
         backend,
@@ -3479,6 +3596,11 @@ fn metadata_shard_prefix_matches_or_extends_marker(
         marker_fingerprint,
         rebind_prefix_proof,
         |after| {
+            if deadline.is_some_and(|limit| Instant::now() >= limit) {
+                return Err(DfsError::Metadata {
+                    message: "retained watermark ancestry check reached the handoff deadline".into(),
+                });
+            }
             Ok(backend.journal_batch_for_shard_since_limited(
                 shard_id,
                 after,
@@ -3701,6 +3823,53 @@ fn record_metadata_sync_prefix_probe_events(
 mod tests {
     use super::*;
     use crate::*;
+
+    #[test]
+    fn retained_watermark_must_be_an_ancestor_of_the_native_head() {
+        let (runtime, mut caller, shard) = crate::test_support::current_native_metadata_service(
+            "native-recert-watermark-ancestry",
+            1,
+            "/",
+        )
+        .unwrap();
+        let shard_id = DfsMetadataShardId::new(&shard.shard_id);
+        let head = || {
+            runtime
+                .metadata_primary_service("/")
+                .unwrap()
+                .metadata_backend()
+                .unwrap()
+                .metadata_prefix_proof(&shard_id)
+                .unwrap()
+                .unwrap()
+        };
+        let prior = head();
+        caller.posix_mkdir("/recert-watermark-history").unwrap();
+        let current = head();
+        assert!(current.journal_sequence > prior.journal_sequence);
+        let owner = runtime.metadata_primary_service("/").unwrap();
+        let backend = owner.metadata_backend().unwrap();
+        let deadline = Instant::now() + sinomo_core::network::DEFAULT_NETWORK_TIMEOUT;
+        let mut watermark = DfsMetadataShardHeadWatermark {
+            file_system_id: shard.file_system_id,
+            shard_id: shard.shard_id,
+            primary_node_id: shard.primary_node_id.clone(),
+            epoch: shard.epoch,
+            journal_sequence: prior.journal_sequence,
+            state_fingerprint: prior.digest,
+            acknowledged_node_ids: vec![shard.primary_node_id],
+        };
+        assert_eq!(
+            verify_handoff_watermark_ancestry(backend, &shard_id, &watermark, deadline).unwrap(),
+            current
+        );
+        // A real later digest attached to the older sequence names a different history.
+        watermark.state_fingerprint = current.digest;
+        assert!(verify_handoff_watermark_ancestry(backend, &shard_id, &watermark, deadline).is_err());
+        drop(owner);
+        drop(caller);
+        runtime.close().unwrap();
+    }
 
     #[test]
     fn native_completed_handoff_is_not_reclaimed_after_effect_admission_changes() {

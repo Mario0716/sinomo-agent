@@ -343,7 +343,9 @@ where
 {
     let data_owner_lock = require_daemon_dfs_data_owner_lock(paths)?;
     let cluster_paths = ClusterPaths::new(data_dir.as_ref());
-    let peer_deadline = tokio::time::Instant::now() + sinomo_core::network::DEFAULT_NETWORK_TIMEOUT;
+    // A member answering a prepare waits for its own authority projection;
+    // the sender leaving drops this future. No deadline of this node's own.
+    let peer_deadline = None::<tokio::time::Instant>;
     let Some(peer_snapshot) =
         read_daemon_dfs_replica_owner_snapshot_before(&cluster_paths, runtime, peer_deadline)
             .await?
@@ -1158,8 +1160,7 @@ impl DfsDataPlaneHost for DaemonDfsDataPlaneHost {
             let _data_owner = data_owner?;
             validation?;
             let cluster_paths = ClusterPaths::new(data_dir.as_ref());
-            let peer_deadline =
-                tokio::time::Instant::now() + sinomo_core::network::DEFAULT_NETWORK_TIMEOUT;
+            let peer_deadline = None::<tokio::time::Instant>;
             let Some(peer_snapshot) = read_daemon_dfs_message_peer_snapshot_before(
                 &cluster_paths,
                 &runtime,
@@ -1406,7 +1407,22 @@ impl DfsDataPlaneHost for DaemonDfsDataPlaneHost {
                     false,
                 );
             }
-            let operation = operation.map_err(daemon_dfs_data_plane_error)?;
+            // Opening the authorized physical copy already requested preparation.
+            // Preserve its typed answer across RPC without claiming an applied prefix.
+            let operation = match operation {
+                Err(error @ DaemonError::StoragePreparationPending { .. }) => {
+                    return Ok(daemon_dfs_metadata_journal_rejection_for(
+                        rejection_request_id,
+                        rejection_shard_id,
+                        rejection_next_after_sequence,
+                        crate::DfsMetadataRejection::new(
+                            crate::DfsMetadataRejectionCode::StoragePreparationPending,
+                            error.to_string(),
+                        ),
+                    ));
+                }
+                other => other.map_err(daemon_dfs_data_plane_error)?,
+            };
             let (response, namespace_paths) = match operation {
                 DaemonDfsResidentReplicaOperation::Completed { result } => result,
                 DaemonDfsResidentReplicaOperation::Rejected { reason } => {
@@ -1564,6 +1580,7 @@ impl DfsDataPlaneHost for DaemonDfsDataPlaneHost {
         attachment: Option<DfsInboundAttachment>,
         traceparent: Option<String>,
         encoded_value_bytes: Option<u64>,
+        budget: Option<Duration>,
     ) -> DfsDataPlaneHostFuture<'a, DfsDataPlaneResponse> {
         let data_owner = self.require_data_owner();
         let paths = self.paths.clone();
@@ -1647,6 +1664,7 @@ impl DfsDataPlaneHost for DaemonDfsDataPlaneHost {
                 attachment,
                 traceparent,
                 encoded_value_bytes,
+                budget,
                 &runtime,
             )
             .await
@@ -1918,6 +1936,82 @@ impl DfsPeerTransport for DaemonDfsPeerTransport {
         super::native_prefix_return::call_native_prefix_probe(context,&self.host,attempt,options)
     }
 
+    fn call_local_owner_write(
+        &self,
+        command: &DfsMessageCommand,
+        options: DfsObjectRpcSendOptions,
+    ) -> Option<Result<DfsMessageResponse, DfsPeerTransportError>> {
+        let context = self.native_prefix.as_ref()?;
+        let current = registered_dfs_runtime_host(&context.data_dir).ok()??;
+        if !Arc::ptr_eq(&self.host, &current) {
+            return None;
+        }
+        let paths = DaemonPaths::new(&context.data_dir);
+        let owner = daemon_dfs_data_owner_lock(&paths).ok()??;
+        let state = sinomo_core::cluster::read_cluster_state_without_kv_cached_shared(
+            &ClusterPaths::new(&context.data_dir),
+        )
+        .ok()?;
+        let local = &state.local_node_id;
+        if command.routed_message.source_node_id != *local
+            || command.routed_message.target_node_id != *local
+            || !matches!(&command.routed_message.message,DfsNetworkMessage::NamespaceRequest(ns) if ns.requesting_node_id == *local && matches!(ns.operation, crate::DfsNamespaceOperation::WriteFile {..}))
+        {
+            return None;
+        }
+        if tokio::runtime::Handle::try_current().is_ok_and(|handle| {
+            handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread
+        }) {
+            return None;
+        }
+        let adapter = DaemonDfsDataPlaneHost {
+            paths,
+            runtime: context.runtime.clone(),
+            event_client: self.host.event_client.clone(),
+            live_owner: Some(Arc::downgrade(&self.host)),
+        };
+        let run = || {
+            context.runtime.block_on(async {
+                let _owner = owner;
+                let call = adapter.handle_message(
+                    command.clone(),
+                    None,
+                    crate::current_dfs_traceparent(),
+                    None,
+                    // The caller's own remaining budget; the timeout below is
+                    // that caller leaving, which drops this served future.
+                    options.overall_timeout,
+                );
+                let reply = match options.overall_timeout {
+                    Some(timeout) => tokio::time::timeout(timeout, call).await.map_err(|e| {
+                        DfsPeerTransportError::with_delivery_state(
+                            e.to_string(),
+                            Some(sinomo_core::network::NetworkDeliveryState::PossiblyApplied),
+                        )
+                    })?,
+                    None => call.await,
+                }
+                .map_err(|e| {
+                    DfsPeerTransportError::with_delivery_state(
+                        e.to_string(),
+                        Some(sinomo_core::network::NetworkDeliveryState::PossiblyApplied),
+                    )
+                })?;
+                if reply.attachment.is_some() {
+                    return Err(DfsPeerTransportError::new(
+                        "local path write returned an unexpected attachment",
+                    ));
+                }
+                Ok(reply.response)
+            })
+        };
+        Some(if tokio::runtime::Handle::try_current().is_ok() {
+            tokio::task::block_in_place(run)
+        } else {
+            run()
+        })
+    }
+
     fn response_delivery_owner(&self) -> Option<Arc<crate::DfsRoutedResponseDelivery>> {
         Some(Arc::clone(&self.host.response_delivery))
     }
@@ -1928,6 +2022,39 @@ impl DfsPeerTransport for DaemonDfsPeerTransport {
         call: ObjectRpcCall,
         options: DfsObjectRpcSendOptions,
     ) -> Result<ObjectRpcResult, DfsPeerTransportError> {
+        // A caller that can leave has its call driven as a future, so its
+        // departure drops the call and the serving node sees the stream end.
+        if let Some(cancellation) = crate::node_transport::current_dfs_send_cancellation()
+            && let Some(context) = self.native_prefix.as_ref()
+            && !tokio::runtime::Handle::try_current().is_ok_and(|handle| {
+                handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread
+            })
+        {
+            let run = || {
+                context.runtime.block_on(async {
+                    tokio::select! {
+                        biased;
+                        () = cancellation.cancelled() => Err(
+                            DfsPeerTransportError::with_delivery_state(
+                                "the caller left before the DFS call answered",
+                                Some(sinomo_core::network::NetworkDeliveryState::PossiblyApplied),
+                            ),
+                        ),
+                        result = self.host.object_rpc.call_async(
+                            target_node_id,
+                            call,
+                            options.cluster_rpc_options(),
+                            options.observe_connectivity,
+                        ) => result.map_err(DfsPeerTransportError::from_network),
+                    }
+                })
+            };
+            return if tokio::runtime::Handle::try_current().is_ok() {
+                tokio::task::block_in_place(run)
+            } else {
+                run()
+            };
+        }
         self.host
             .object_rpc
             .call(

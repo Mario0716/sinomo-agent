@@ -129,10 +129,11 @@ impl TransientMetadataObjectIndex {
     }
 }
 
-// Namespace RPCs are on the app-visible critical path and may include a
-// durable WAN metadata mutation plus bounded journal replay. The authority's
-// durable request ledger prevents blind re-execution after this deadline.
-pub const DFS_ROUTED_NAMESPACE_OP_TIMEOUT: Duration = Duration::from_secs(60);
+/// The budget of a request whose caller set none. DFS adds no deadline of its
+/// own: such a request ends on its answer, a definite failure, the network's
+/// verdict or cancellation. A caller that wants a bound passes its own budget,
+/// which travels with the request to the node serving it.
+pub const DFS_NO_CALLER_BUDGET: Option<Duration> = None;
 /// Nested coordination depth (serving a namespace request while settling
 /// another) beyond which new coordination rejects as Busy instead of growing
 /// the stack.
@@ -159,8 +160,6 @@ pub(crate) const DFS_ROUTED_NAMESPACE_RESPONSE_JOURNAL_ENTRY_LIMIT: usize = 2048
 /// Maximum encoded bytes in one foreground namespace response journal batch.
 pub(crate) const DFS_ROUTED_NAMESPACE_RESPONSE_JOURNAL_BYTE_LIMIT: usize =
     crate::DEFAULT_METADATA_JOURNAL_BATCH_BYTE_LIMIT;
-pub(crate) const DFS_ROUTED_WRITE_AUTHORITY_REDIRECT_LIMIT: usize = 3;
-pub(crate) const DFS_ROUTED_NAMESPACE_IDLE_WAIT: Duration = Duration::from_millis(10);
 
 pub(crate) const DFS_DATA_PLANE_MESSAGE_DRAIN_MAX_PASSES: usize = 64;
 
@@ -393,6 +392,29 @@ impl DfsCrossShardNamespaceLockRegistry {
         self.blocks_except_verified_job(file_system_id, path, None)
     }
 
+    /// The guard rule for a lookup of one path: `LookupPath`, `LookupPaths`
+    /// and the stat queries path resolution uses. A lookup at or under a
+    /// moving path is refused. A lookup of a directory that merely contains a
+    /// moving entry passes: the move publishes that directory's times and
+    /// counts as whole committed rows, so the reader sees the row before or
+    /// after such a publication and never the moving entry itself. Listings
+    /// and mutations keep the two-way rule of [`Self::blocks`], which also
+    /// refuses an ancestor of a moving path.
+    pub(crate) fn blocks_lookup(&self, file_system_id: &DfsFileSystemId, path: &str) -> bool {
+        self.blocks_lookup_except_verified_job(file_system_id, path, None)
+    }
+
+    /// [`Self::blocks_lookup`] with the read exemption of
+    /// [`Self::blocks_except_verified_job`].
+    pub(crate) fn blocks_lookup_except_verified_job(
+        &self,
+        file_system_id: &DfsFileSystemId,
+        path: &str,
+        verified: Option<(&str, &DfsMetadataShardId, &str)>,
+    ) -> bool {
+        self.blocks_with(file_system_id, path, verified, false)
+    }
+
     /// The caller has authenticated the current coordinator and checked the
     /// recorded Running job and read footprint. This filters only that job's
     /// read reservation; every other guard and every mutation check remains.
@@ -401,6 +423,16 @@ impl DfsCrossShardNamespaceLockRegistry {
         file_system_id: &DfsFileSystemId,
         path: &str,
         verified: Option<(&str, &DfsMetadataShardId, &str)>,
+    ) -> bool {
+        self.blocks_with(file_system_id, path, verified, true)
+    }
+
+    fn blocks_with(
+        &self,
+        file_system_id: &DfsFileSystemId,
+        path: &str,
+        verified: Option<(&str, &DfsMetadataShardId, &str)>,
+        ancestors: bool,
     ) -> bool {
         self.locks_by_job
             .lock()
@@ -417,10 +449,11 @@ impl DfsCrossShardNamespaceLockRegistry {
                     })
                     && lock.paths.iter().any(|locked_path| {
                         crate::posix_path::posix_path_is_at_or_under_prefix(path, locked_path)
-                            || crate::posix_path::posix_path_is_at_or_under_prefix(
-                                locked_path,
-                                path,
-                            )
+                            || (ancestors
+                                && crate::posix_path::posix_path_is_at_or_under_prefix(
+                                    locked_path,
+                                    path,
+                                ))
                     })
             })
     }
@@ -604,6 +637,18 @@ impl DfsCancellationFlag {
                 .is_some_and(|(source, observed)| source.current() != *observed)
     }
 
+    /// Resolves once this flag or a source it observes is cancelled.
+    pub(crate) async fn cancelled(&self) {
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let wake = Arc::clone(&notify);
+        let waker: DfsCancellationWaker = Arc::new(move || wake.notify_one());
+        let _registration = self.register_waker(&waker);
+        if self.is_cancelled() {
+            return;
+        }
+        notify.notified().await;
+    }
+
     /// Run `waker` whenever this flag or a source it observes is cancelled,
     /// until the returned registration drops.
     ///
@@ -695,6 +740,15 @@ impl AsMut<dyn DfsMetadataBackend> for DfsMetadataBackendOwner {
 }
 
 impl DfsMetadataBackendOwner {
+    /// The shards a several-shard resident lease holds. A service on such a
+    /// lease treats every other shard as a node without its copy does.
+    pub(crate) fn resident_selected_shard_ids(&self) -> Option<&BTreeSet<DfsMetadataShardId>> {
+        match self {
+            Self::ResidentSharded(lease) => lease.selected_shard_ids(),
+            Self::Owned(_) | Self::ResidentShard(_) => None,
+        }
+    }
+
     pub(crate) fn resident_exact_shard_id(&self) -> Option<&DfsMetadataShardId> {
         match self {
             Self::ResidentShard(lease) => Some(lease.shard_id()),
@@ -748,9 +802,22 @@ pub struct NetworkedDfsService<T> {
     /// SAME durable request retained across the existing host's remote-phase yield.
     pub(crate) pending_namespace_request_recovery: Option<Box<crate::DfsNamespaceRequestRecord>>,
     pub(crate) completed_remote_namespace_phases: BTreeMap<String, PendingRoutedNamespaceResult>,
+    /// Answers to the reads a request on several shard lanes sent to other
+    /// nodes' primaries with its lanes released, keyed by the request and
+    /// the read; its re-run takes each in place of sending that read.
+    pub(crate) answered_remote_reads: BTreeMap<
+        String,
+        std::result::Result<crate::source_adoption::CompletedRemoteTargetNamespacePhase, DfsError>,
+    >,
+    /// Requests whose runs so far only yielded reads: their re-run is still
+    /// the request's first execution.
+    pub(crate) read_yield_fresh_requests: BTreeSet<(NodeId, String)>,
     /// The deadline a file sync's repair wait yielded with, for its re-run.
-    pub(crate) file_sync_wait_deadline:
-        Option<(crate::DfsObjectId, crate::DfsVersion, std::time::Instant)>,
+    pub(crate) file_sync_wait_deadline: Option<(
+        crate::DfsObjectId,
+        crate::DfsVersion,
+        Option<std::time::Instant>,
+    )>,
     pub(crate) prepared_remote_sources:
         BTreeMap<String, crate::source_adoption::PreparedSourceAdoption>,
     pub(crate) publication_execution: crate::publication_guard::DfsPublicationContextSlot,
@@ -764,6 +831,10 @@ pub struct NetworkedDfsService<T> {
     /// preemption or shell destruction cannot repeatedly rewind a settled prefix.
     pub(crate) write_intent_maintenance_scan:
         Arc<crate::metadata_intent_maintenance::DfsWriteIntentMaintenanceScanState>,
+    /// Write intents another service of this node still serves: a shard
+    /// lane's write service owns an unfinished routed write. This service's
+    /// intent recovery leaves them to that service.
+    pub(crate) foreign_live_write_intents: BTreeSet<String>,
     pub(crate) maintenance_progress: Arc<crate::maintenance::DfsMaintenanceProgressState>,
     pub(crate) routed_namespace_settle_depth: usize,
     pub(crate) cross_shard_namespace_locks: DfsCrossShardNamespaceLockRegistry,
@@ -772,8 +843,9 @@ pub struct NetworkedDfsService<T> {
     pub(crate) committed_work_tracker: Option<DfsCommittedWorkTracker>,
     pub(crate) transport: T,
     pub(crate) repair_retry_tick: u64,
-    pub(crate) next_frame_id: u64,
-    pub(crate) next_message_id: u64,
+    /// Request-local transports retain one sequence with their originating service.
+    pub(crate) next_frame_id: Arc<AtomicU64>,
+    pub(crate) next_message_id: Arc<AtomicU64>,
     pub(crate) next_request_id: u64,
     pub(crate) cancellation: Option<DfsCancellationFlag>,
     pub(crate) writes: DfsWriteState,
@@ -1135,7 +1207,9 @@ pub(crate) struct PendingRoutedWrite {
     /// Actual immutable reader capture retained only for an unresolved patch.
     /// It is content DATA, not a metadata version or publication receipt.
     pub(crate) patch_attachment: Option<OwnedRoutedPatchAttachment>,
-    pub(crate) authority_redirects_remaining: usize,
+    /// Evidence that the shard record is changing, held with the retry body
+    /// while the call that owns this write waits for the newer record.
+    pub(crate) follow: Option<RoutedWriteFollow>,
     pub(crate) remote_intent_id: Option<String>,
     pub(crate) durable_receipts: usize,
     pub(crate) required_receipts: usize,
@@ -1144,6 +1218,15 @@ pub(crate) struct PendingRoutedWrite {
     /// authoritative completion only for a bounded recovery window; durable
     /// intent receipts own reconciliation after this compact state expires.
     pub(crate) compact_retained_at: Option<Instant>,
+}
+
+/// What an unresolved routed write waits for before it is sent again.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct RoutedWriteFollow {
+    /// What the caller gets if its wait ends without a newer record.
+    pub(crate) evidence: DfsError,
+    /// The lowest epoch the evidence says the record reaches.
+    pub(crate) floor_epoch: Option<u64>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1504,5 +1587,48 @@ mod cancellation_wake_tests {
             !next.is_cancelled(),
             "a flag from the new generation stays live"
         );
+    }
+}
+
+#[cfg(test)]
+mod path_guard_rule_tests {
+    use super::*;
+
+    /// A lookup passes for an ancestor of a moving path and is refused at or
+    /// under it; listings and mutations are refused both ways. The rule is
+    /// the same for a moving file and a moving directory.
+    #[test]
+    fn lookup_of_an_ancestor_passes_and_everything_else_keeps_the_two_way_rule() {
+        let fs = crate::sifs_file_system_id();
+        let registry = DfsCrossShardNamespaceLockRegistry::default();
+        registry.upsert_job(
+            Some(DfsMetadataShardId::new("services")),
+            "moving-file".into(),
+            fs.clone(),
+            "/services/moving.txt".to_string(),
+        );
+        registry.upsert_job(
+            Some(DfsMetadataShardId::new("services")),
+            "moving-directory".into(),
+            fs.clone(),
+            "/services/tree/moving".to_string(),
+        );
+        for ancestor in ["/", "/services", "/services/tree"] {
+            assert!(!registry.blocks_lookup(&fs, ancestor), "{ancestor}");
+            assert!(registry.blocks(&fs, ancestor), "{ancestor}");
+        }
+        for moving in [
+            "/services/moving.txt",
+            "/services/tree/moving",
+            "/services/tree/moving/child",
+            "/services/tree/moving/child/deeper.txt",
+        ] {
+            assert!(registry.blocks_lookup(&fs, moving), "{moving}");
+            assert!(registry.blocks(&fs, moving), "{moving}");
+        }
+        for unrelated in ["/users", "/services/other.txt", "/services/tree/sibling"] {
+            assert!(!registry.blocks_lookup(&fs, unrelated), "{unrelated}");
+            assert!(!registry.blocks(&fs, unrelated), "{unrelated}");
+        }
     }
 }

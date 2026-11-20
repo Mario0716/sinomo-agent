@@ -212,6 +212,7 @@ sinomo-ui-webview = { path = "../sui/crates/sui-webview" }
 sinomo-ui-widgets = { path = "../sui/crates/sui-widgets" }
 
 [workspace.dependencies]
+fuser = { version = "0.17.0", default-features = false, features = ["abi-7-31"] }
 winresource = "0.1"
 cc = "1"
 pkg-config = "0.3"
@@ -223,6 +224,7 @@ npyz = "0.9.1"
 parquet = { version = "60.1", default-features = false, features = ["snap", "zstd", "brotli", "lz4", "flate2-zlib-rs", "json"] }
 rusqlite = { version = "0.41", default-features = false, features = ["bundled", "limits", "hooks"] }
 tempfile = "3.27"
+same-file = "1.0.6"
 zip = { version = "8.6.0", default-features = false, features = ["deflate"] }
 sinomo-actions = { path = "crates/sinomo-actions" }
 sinomo-video = { path = "crates/sinomo-video", default-features = false }
@@ -246,6 +248,7 @@ arc-swap = "1.9.2"
 base64 = "0.22.1"
 blake3 = "1.8.5"
 bytes = { version = "1.12.1", features = ["serde"] }
+crossbeam-channel = "0.5.16"
 cap-fs-ext = "4.0.2"
 cap-std = "4.0.2"
 cpal = "0.18.1"

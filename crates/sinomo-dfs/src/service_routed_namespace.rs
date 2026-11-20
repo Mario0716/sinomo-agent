@@ -10,9 +10,8 @@ use std::time::{Duration, Instant};
 
 use sinomo_core::node::NodeId;
 
-use crate::protocol::{
-    DFS_NAMESPACE_LOOKUP_INLINE_RANGE_MAX_BYTES, DfsNamespaceLookupRangeRequest,
-};
+use crate::protocol::{DFS_NAMESPACE_INLINE_CONTENT_MAX_BYTES, DfsNamespaceLookupRangeRequest};
+use crate::service_record_follow::DfsFollowedNamespaceRoute;
 use crate::*;
 use crate::{posix_model, posix_path};
 
@@ -40,7 +39,26 @@ fn namespace_change_poll_shard_from_snapshot(
         })
 }
 
-fn dfs_error_from_posix_namespace_sync(error: posix_model::DfsPosixError) -> DfsError {
+const NAMESPACE_LOOKUP_REDIRECT_WITHOUT_NEWER_RECORD: &str =
+    "routed namespace lookup was refused for its authority and no newer shard record followed";
+
+/// A lookup its target refused, naming another primary, while this
+/// requester's projection showed no newer record within the lookup's budget.
+fn namespace_lookup_redirect_without_newer_record() -> DfsError {
+    DfsError::Distributed {
+        message: NAMESPACE_LOOKUP_REDIRECT_WITHOUT_NEWER_RECORD.to_string(),
+    }
+}
+
+pub(crate) fn is_namespace_lookup_redirect_without_newer_record(error: &DfsError) -> bool {
+    matches!(
+        error,
+        DfsError::Distributed { message }
+            if message == NAMESPACE_LOOKUP_REDIRECT_WITHOUT_NEWER_RECORD
+    )
+}
+
+pub(crate) fn dfs_error_from_posix_namespace_sync(error: posix_model::DfsPosixError) -> DfsError {
     match error {
         posix_model::DfsPosixError::Dfs(error) => error,
         other => DfsError::Distributed {
@@ -249,7 +267,8 @@ fn metadata_path_is_direct_child_of_posix_dir(directory_path: &str, metadata_pat
 fn namespace_operation_should_replay_journal_batches(operation: &DfsNamespaceOperation) -> bool {
     !matches!(
         operation,
-        DfsNamespaceOperation::MetadataQuery { .. }
+        DfsNamespaceOperation::WriteFile { .. }
+            | DfsNamespaceOperation::MetadataQuery { .. }
             | DfsNamespaceOperation::PollNamespaceChanges { .. }
             | DfsNamespaceOperation::LookupPath { .. }
             | DfsNamespaceOperation::LookupPaths { .. }
@@ -339,7 +358,8 @@ fn namespace_operation_can_fuse_durable_request_admission(
 ) -> bool {
     matches!(
         operation,
-        DfsNamespaceOperation::MkdirAll { .. }
+        DfsNamespaceOperation::WriteFile { .. }
+            | DfsNamespaceOperation::MkdirAll { .. }
             | DfsNamespaceOperation::CommitLocalEventualBatch { .. }
     )
 }
@@ -474,6 +494,25 @@ impl serde::Serialize for NamespaceOperationIdentity<'_> {
 }
 
 pub fn namespace_command_digest(command: &DfsNamespaceCommand) -> Result<String, DfsError> {
+    if let DfsNamespaceOperation::WriteFile {
+        path,
+        bytes,
+        expected,
+    } = &command.operation
+    {
+        let (hash, size) = bytes.identity();
+        return crate::posix::owner_write::command_digest(
+            &command.file_system_id,
+            &command.requesting_node_id,
+            path,
+            expected.as_ref(),
+            &hash,
+            size,
+        )
+        .map_err(|e| DfsError::Serialization {
+            message: e.to_string(),
+        });
+    }
     let encoded = serde_json::to_vec(&(
         &command.file_system_id,
         &command.requesting_node_id,
@@ -678,7 +717,10 @@ fn classify_stable_namespace_operation(
     }
 }
 
-fn namespace_request_operation_id(requester_node_id: &NodeId, request_id: &str) -> String {
+pub(crate) fn namespace_request_operation_id(
+    requester_node_id: &NodeId,
+    request_id: &str,
+) -> String {
     let identity = format!("{requester_node_id}\0{request_id}");
     format!(
         "req-{}",
@@ -823,7 +865,8 @@ fn namespace_transaction_proves_operation_completed(
                 candidate.object_id == alias.object_id && candidate.path == alias.path
             })
         }
-        DfsNamespaceOperation::BeginContentCopy { .. }
+        DfsNamespaceOperation::WriteFile { .. }
+        | DfsNamespaceOperation::BeginContentCopy { .. }
         | DfsNamespaceOperation::MetadataQuery { .. }
         | DfsNamespaceOperation::PollNamespaceChanges { .. }
         | DfsNamespaceOperation::InstallHardlinkTargetFence { .. }
@@ -958,7 +1001,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
     /// Reference commands keep their requested locator in the durable digest.
     /// Fresh effects are scheduled at the stable object's canonical authority;
     /// stable reconciliation continues to use the original locator's history.
-    fn namespace_operation_effect_authority_shards(
+    pub(crate) fn namespace_operation_effect_authority_shards(
         &mut self,
         file_system_id: &DfsFileSystemId,
         operation: &DfsNamespaceOperation,
@@ -1045,7 +1088,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         )
     }
 
-    fn namespace_operation_dispatch_shard(
+    pub(crate) fn namespace_operation_dispatch_shard(
         file_system_id: &DfsFileSystemId,
         operation: &DfsNamespaceOperation,
         authority_shards: &[DfsMetadataShardConfig],
@@ -1162,9 +1205,19 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
     fn wait_for_stable_namespace_reconciliation(
         &mut self,
         request_id: &str,
-        timeout: std::time::Duration,
+        deadline: Option<std::time::Instant>,
     ) -> Result<DfsStableNamespaceOperationReconciliation, DfsError> {
-        let started = std::time::Instant::now();
+        // The probe ends on the authority's answer, on the network's verdict
+        // for its send (an error from processing incoming work), on
+        // cancellation, or at the caller's deadline if it set one.
+        let incoming_waker = self.transport.incoming_wait_waker();
+        let cancellation_waker: crate::service_state::DfsCancellationWaker =
+            std::sync::Arc::new(move || {
+                if let Some(waker) = &incoming_waker {
+                    waker();
+                }
+            });
+        let _cancellation_wake = self.register_cancellation_waker(&cancellation_waker);
         loop {
             self.process_incoming()?;
             if let Some(result) = self
@@ -1175,7 +1228,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                     .remove(request_id);
                 return Ok(result);
             }
-            if started.elapsed() >= timeout {
+            if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
                 self.stable_namespace_reconciliation_targets
                     .remove(request_id);
                 return Ok(
@@ -1187,9 +1240,11 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 );
             }
             self.check_cancelled("stable namespace reconciliation")?;
-            let remaining = timeout.saturating_sub(started.elapsed());
+            let wait = deadline.map_or(sinomo_core::network::DEFAULT_NETWORK_TIMEOUT, |deadline| {
+                deadline.saturating_duration_since(std::time::Instant::now())
+            });
             self.transport
-                .wait_for_incoming(std::time::Duration::from_millis(10).min(remaining))
+                .wait_for_incoming(wait)
                 .map_err(DfsError::from_network)?;
         }
     }
@@ -1274,7 +1329,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         }
         let reconciliation = self.wait_for_stable_namespace_reconciliation(
             &request_id,
-            std::time::Duration::from_secs(5),
+            self.transport.operation_deadline(),
         )?;
         if let DfsStableNamespaceOperationReconciliation::Applied { receipt } = &reconciliation {
             let command = DfsNamespaceCommand {
@@ -1551,6 +1606,8 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 command,
                 true,
                 false,
+                None,
+                None,
             );
             if self.remote_namespace_phase.is_some() {
                 // Actual owned work is a yield, never a rejection diagnostic.
@@ -1580,10 +1637,13 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             }
 
             let detail = match attempt {
-                Ok(NetworkedDfsServiceEvent::RemoteNamespaceServed {
-                    result: DfsNamespaceResult::Rejected { reason, .. },
-                    ..
-                }) => reason,
+                Ok((
+                    NetworkedDfsServiceEvent::RemoteNamespaceServed {
+                        result: DfsNamespaceResult::Rejected { reason, .. },
+                        ..
+                    },
+                    _,
+                )) => reason,
                 Ok(_) => "namespace request remained pending after recovery execution".to_string(),
                 Err(error) => error.to_string(),
             };
@@ -1611,6 +1671,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         command: &mut DfsNamespaceCommand,
         shard_id: DfsMetadataShardId,
         recovering: bool,
+        continuation: Option<&DfsPreparedOperationDigest>,
     ) -> Result<DurableNamespaceRequestAdmission, DfsError> {
         let admission = self
             .metadata_backend
@@ -1649,6 +1710,20 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 posix_coordination_result: receipt.posix_coordination_result,
             });
         }
+        // A live write-set continuation has already matched the exact native
+        // digest and command. Let its final prepare reach the guarded commit
+        // below instead of rediscovering it as an unrelated interrupted write.
+        let continuing_final = prepared.as_ref().is_some_and(|record| {
+            Some(&record.digest) == continuation
+                && record.completed_request_completion.is_some()
+                && namespace_prepare_matches_routed_command(
+                    &record.payload,
+                    requester_node_id,
+                    command,
+                    &shard_id,
+                    &digest,
+                )
+        });
         if let Some(mut existing) = existing {
             if existing.file_system_id != command.file_system_id
                 || existing.command_digest != digest
@@ -1665,7 +1740,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 });
             }
             if existing.status == DfsNamespaceRequestStatus::Pending {
-                let owns_prepare = prepared.is_some();
+                let owns_prepare = prepared.is_some() && !continuing_final;
                 if owns_prepare {
                     if !recovering {
                         let request_key = BTreeSet::from([(
@@ -1734,7 +1809,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 }
             };
         }
-        if let Some(prepare) = prepared {
+        if let Some(prepare) = prepared.filter(|_| !continuing_final) {
             if !namespace_prepare_matches_routed_command(
                 &prepare.payload,
                 requester_node_id,
@@ -1762,6 +1837,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                     command,
                     shard_id,
                     true,
+                    None,
                 );
             }
             return Ok(DurableNamespaceRequestAdmission::Reject {
@@ -2164,7 +2240,38 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         requester_node_id: NodeId,
         command: DfsNamespaceCommand,
     ) -> Result<NetworkedDfsServiceEvent, DfsError> {
-        self.handle_namespace_request_internal(requester_node_id, command, false, true)
+        self.handle_namespace_request_internal(requester_node_id, command, false, true, None, None)
+            .map(|(event, _)| event)
+    }
+
+    pub(crate) fn handle_staged_browser_write(
+        &mut self,
+        requester: NodeId,
+        command: DfsNamespaceCommand,
+        blob: crate::ContentStoreQuarantinedBlob,
+    ) -> Result<NetworkedDfsServiceEvent, DfsError> {
+        self.handle_namespace_request_internal(requester, command, false, true, None, Some(blob))
+            .map(|(event, _)| event)
+    }
+
+    pub(crate) fn resume_browser_write_command(
+        &mut self,
+        requester: NodeId,
+        command: DfsNamespaceCommand,
+        digest: &DfsPreparedOperationDigest,
+    ) -> Result<NetworkedDfsServiceEvent, DfsError> {
+        if self
+            .browser_write_prepare(&requester, &command, &digest.operation_id)?
+            .as_ref()
+            .map(|record| &record.digest)
+            != Some(digest)
+        {
+            return Err(DfsError::Metadata {
+                message: "path write lost its exact original prepare".into(),
+            });
+        }
+        self.handle_namespace_request_internal(requester, command, false, true, Some(digest), None)
+            .map(|(event, _)| event)
     }
 
     fn handle_namespace_request_internal(
@@ -2173,7 +2280,16 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         mut command: DfsNamespaceCommand,
         recovering: bool,
         send_response: bool,
-    ) -> Result<NetworkedDfsServiceEvent, DfsError> {
+        continuation: Option<&DfsPreparedOperationDigest>,
+        mut write_blob: Option<crate::ContentStoreQuarantinedBlob>,
+    ) -> Result<(NetworkedDfsServiceEvent, Option<DfsPosixCoordinationResult>), DfsError> {
+        if matches!(command.operation, DfsNamespaceOperation::WriteFile { .. })
+            && requester_node_id != command.requesting_node_id
+        {
+            return Err(DfsError::Metadata {
+                message: "path write requester differs from its authenticated source".into(),
+            });
+        }
         let _namespace_plan = self.namespace_execution.begin_independent_planning();
         if let DfsNamespaceOperation::AdoptObjectAtPath { source_offer, .. } = &command.operation
             && (requester_node_id != source_offer.job_offer.coordinator_node_id
@@ -2192,6 +2308,9 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             }
             _ => None,
         };
+        let placement = self.namespace_execution.placement.take().filter(|cut| {
+            requester_node_id == command.requesting_node_id && cut.command == command
+        });
         let request_id = command.request_id.clone();
         let trace_started = Instant::now();
         let trace_operation = dfs_namespace_operation_trace_label(&command.operation);
@@ -2436,6 +2555,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                                     &mut command,
                                     shard_id,
                                     recovering,
+                                    continuation,
                                 ) {
                                     // The request row's own commit can be left
                                     // unknown. That is the requester's answer:
@@ -2541,6 +2661,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                                         &mut command,
                                         scope.shard_id,
                                         recovering,
+                                        None,
                                     )?
                                 }
                             });
@@ -2602,7 +2723,23 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                                     current_primary_node_id: None,
                                 }
                             }
-                            durable_execute => {
+                            mut durable_execute => {
+                                // A request whose earlier runs only yielded
+                                // reads runs again as the fresh request it was:
+                                // its pending row records no execution yet.
+                                if let Some(DurableNamespaceRequestAdmission::Execute {
+                                    record,
+                                    replaying_pending,
+                                    ..
+                                }) = durable_execute.as_mut()
+                                    && *replaying_pending
+                                    && self.read_yield_fresh_requests.contains(&(
+                                        record.requester_node_id.clone(),
+                                        record.request_id.clone(),
+                                    ))
+                                {
+                                    *replaying_pending = false;
+                                }
                                 let replaying_pending_request = durable_execute.as_ref().and_then(
                                     |admission| match admission {
                                         DurableNamespaceRequestAdmission::Execute {
@@ -2649,6 +2786,17 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                                         // inherit an outer local planning snapshot.
                                         self.namespace_execution.replace_context(None)
                                     };
+                                let resumed_write = if foreign_shard.is_none() {
+                                    continuation.map(|digest| {
+                                        self.resume_browser_write_at_owner(
+                                            &requester_node_id,
+                                            &command,
+                                            digest,
+                                        )
+                                    })
+                                } else {
+                                    None
+                                };
                                 let outcome = match (&foreign_shard, &mut command.operation) {
                                     (
                                         None,
@@ -2766,6 +2914,25 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                                         )
                                         .map(|()| None)
                                     }
+                                    (
+                                        None,
+                                        DfsNamespaceOperation::WriteFile {
+                                            path,
+                                            bytes,
+                                            expected,
+                                        },
+                                    ) => resumed_write
+                                        .unwrap_or_else(|| {
+                                            self.write_browser_file_at_owner(
+                                                &requester_node_id,
+                                                &request_id,
+                                                path,
+                                                bytes,
+                                                write_blob.take(),
+                                                expected.as_ref(),
+                                            )
+                                        })
+                                        .map(Some),
                                     (None, DfsNamespaceOperation::MetadataQuery { query }) => self
                                         .serve_metadata_query_for_requester(
                                             query,
@@ -2774,6 +2941,21 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                                         .map(DfsPosixCoordinationResult::MetadataQuery)
                                         .map(Some)
                                         .map_err(posix_model::DfsPosixError::from),
+                                    (
+                                        None,
+                                        operation @ DfsNamespaceOperation::ReconcilePlacement {
+                                            ..
+                                        },
+                                    ) if placement.is_some() => self
+                                        .ensure_namespace_operation_not_reserved_by_directory_move(
+                                            operation,
+                                        )
+                                        .and_then(|()| {
+                                            self.execute_namespace_operation_local_with_placement(
+                                                operation, placement,
+                                            )
+                                        })
+                                        .map(|()| None),
                                     (None, operation) => {
                                         self.execute_posix_coordination_operation_local(operation)
                                     }
@@ -2829,15 +3011,66 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                                         &outcome,
                                         Err(posix_model::DfsPosixError::Dfs(DfsError::Busy { .. }))
                                     );
-                                let retryable_error = !fresh_busy_rejection
-                                    && outcome.as_ref().err().is_some_and(|error| {
-                                        namespace_execution_must_remain_pending(
-                                            error,
-                                            durable_prepare_recorded,
-                                            durable_job_recorded,
-                                        )
-                                    });
+                                // A run that yielded a read and recorded no
+                                // prepare or job took no effect: the host runs
+                                // the request again with the read's answer, so
+                                // this run records neither a pending request nor
+                                // an outcome.
+                                let read_yield_without_effects = !durable_prepare_recorded
+                                    && !durable_job_recorded
+                                    && matches!(
+                                        self.remote_namespace_phase.as_deref(),
+                                        Some(crate::source_adoption::RemoteNamespacePhase::ReadAtPrimary(_))
+                                    );
+                                if let Some(DurableNamespaceRequestAdmission::Execute {
+                                    record,
+                                    replaying_pending,
+                                    ..
+                                }) = durable_execute.as_ref()
+                                {
+                                    let key = (
+                                        record.requester_node_id.clone(),
+                                        record.request_id.clone(),
+                                    );
+                                    if read_yield_without_effects && !*replaying_pending {
+                                        self.read_yield_fresh_requests.insert(key);
+                                    } else {
+                                        self.read_yield_fresh_requests.remove(&key);
+                                    }
+                                }
+                                let retryable_error = read_yield_without_effects
+                                    || (!fresh_busy_rejection
+                                        && outcome.as_ref().err().is_some_and(|error| {
+                                            namespace_execution_must_remain_pending(
+                                                error,
+                                                durable_prepare_recorded,
+                                                durable_job_recorded,
+                                            )
+                                        }));
+                                // Native write openings already retain the exact bytes, owner,
+                                // and original condition. Writing another Pending row here can
+                                // overlap that prepare and obscure its typed unknown outcome.
+                                let has_write_opening = match (&command.operation, &outcome) {
+                                    (
+                                        DfsNamespaceOperation::WriteFile { .. },
+                                        Err(posix_model::DfsPosixError::Dfs(
+                                            DfsError::MetadataCommitOutcomeUnknown {
+                                                operation_id,
+                                                ..
+                                            },
+                                        )),
+                                    ) => self
+                                        .browser_write_prepare(
+                                            &requester_node_id,
+                                            &command,
+                                            operation_id.as_str(),
+                                        )?
+                                        .is_some(),
+                                    _ => false,
+                                };
                                 if retryable_error
+                                    && !read_yield_without_effects
+                                    && !has_write_opening
                                     && !durable_prepare_recorded
                                     && let Some(DurableNamespaceRequestAdmission::Execute {
                                         shard_id,
@@ -2873,6 +3106,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                                     ..
                                 }) = durable_execute
                                     && !retryable_error
+                                    && !matches!(posix_coordination_result, Some(DfsPosixCoordinationResult::FileWriteNeedsPathResolution))
                                 {
                                     let completion_started = Instant::now();
                                     // A successful request-owned prepare
@@ -2923,9 +3157,14 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 &request.identity.version,
             )?;
         }
+        if let (DfsNamespaceOperation::WriteFile {path,..}, DfsNamespaceResult::Applied, Some(DfsPosixCoordinationResult::FileWritten(receipt))) =
+            (&command.operation,&result,&posix_coordination_result) {
+            self.finish_owner_write_content(&command.file_system_id,path,receipt)?;
+        }
         let mutates_metadata = !durable_replay
             && !matches!(
                 &command.operation,
+                DfsNamespaceOperation::WriteFile { .. } |
                 // Managed placement records each actual metadata write via
                 // committed work; polling its progress is not an authored edge.
                 DfsNamespaceOperation::ReconcilePlacement { .. }
@@ -3007,7 +3246,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 inline_range: Some(range),
                 ..
             } = &command.operation
-            && range.max_bytes <= DFS_NAMESPACE_LOOKUP_INLINE_RANGE_MAX_BYTES
+            && range.max_bytes <= DFS_NAMESPACE_INLINE_CONTENT_MAX_BYTES
             && let Some(object) = synced_path_object.as_ref()
             && let NetworkedDfsRangeReadOutcome::Found {
                 data,
@@ -3035,12 +3274,15 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             metadata_journal_has_more,
             posix_coordination_result,
         };
-        if !recovering && send_response {
+        let local_result = if !recovering && send_response {
             self.send_dfs_message_if_routable(
                 &requester_node_id,
                 DfsNetworkMessage::NamespaceResponse(response),
             )?;
-        }
+            None
+        } else {
+            response.posix_coordination_result
+        };
         let trace_send_ms = send_started.elapsed().as_millis();
         dfs_perf_trace(format_args!(
             "namespace-request node={} requester={} request={} operation={} involved_paths={} affected_shards={} result={} affected_ms={} admission_ms={} execute_ms={} completion_ms={} journal_batches={} journal_ms={} synced_path_objects={} sync_ms={} response_send_ms={} total_ms={}",
@@ -3065,12 +3307,15 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             trace_send_ms,
             trace_started.elapsed().as_millis()
         ));
-        Ok(NetworkedDfsServiceEvent::RemoteNamespaceServed {
-            request_id,
-            requester_node_id,
-            result,
-            mutates_metadata,
-        })
+        Ok((
+            NetworkedDfsServiceEvent::RemoteNamespaceServed {
+                request_id,
+                requester_node_id,
+                result,
+                mutates_metadata,
+            },
+            local_result,
+        ))
     }
 
     /// Execute a local-primary mutation through the same durable request
@@ -3117,6 +3362,16 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         operation_id: String,
         operation: DfsNamespaceOperation,
     ) -> posix_model::Result<DfsNamespaceResult> {
+        self.execute_local_primary_namespace_reply(file_system_id, operation_id, operation)
+            .map(|(result, _)| result)
+    }
+
+    pub(crate) fn execute_local_primary_namespace_reply(
+        &mut self,
+        file_system_id: DfsFileSystemId,
+        operation_id: String,
+        operation: DfsNamespaceOperation,
+    ) -> posix_model::Result<(DfsNamespaceResult, Option<DfsPosixCoordinationResult>)> {
         validate_namespace_operation_id(&operation_id).map_err(DfsPosixError::from)?;
         if self.control_plane.is_none() {
             return Err(DfsPosixError::Dfs(DfsError::Distributed {
@@ -3131,17 +3386,17 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                     file_system_id,
                     self.node_id.clone(),
                     operation,
-                    DFS_ROUTED_NAMESPACE_OP_TIMEOUT,
+                    DFS_NO_CALLER_BUDGET,
                     false,
                     false,
                 )
                 .map_err(DfsPosixError::from)?;
-            return Ok(result.result);
+            return Ok((result.result, result.posix_coordination_result));
         }
         let authority_shards =
             self.namespace_operation_effect_authority_shards(&file_system_id, &operation)?;
         let requester = self.node_id.clone();
-        let event = self.handle_namespace_request_internal(
+        let (event, coordination) = self.handle_namespace_request_internal(
             requester.clone(),
             DfsNamespaceCommand {
                 request_id: operation_id,
@@ -3154,9 +3409,13 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             },
             false,
             false,
+            None,
+            None,
         )?;
         match event {
-            NetworkedDfsServiceEvent::RemoteNamespaceServed { result, .. } => Ok(result),
+            NetworkedDfsServiceEvent::RemoteNamespaceServed { result, .. } => {
+                Ok((result, coordination))
+            }
             other => Err(DfsPosixError::Dfs(DfsError::Distributed {
                 message: format!(
                     "local-primary durable namespace execution returned unexpected event {other:?}"
@@ -3509,15 +3768,14 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         Ok(())
     }
 
-    /// Refresh and bind a rejected response's redirect claim to the exact
-    /// shard authority that selected the dispatch target. Other shards may be
-    /// involved in a coordinated operation and legitimately have different
-    /// primaries; they must not be mistaken for successors of the dispatch
-    /// authority. Doing this while settling the response protects every
-    /// caller, including branches that execute locally when the corroborated
-    /// new primary is this node.
+    /// Bind a rejected response's redirect claim to the exact shard authority
+    /// that selected the dispatch target. Other shards may be involved in a
+    /// coordinated operation and legitimately have different primaries; they
+    /// must not be mistaken for successors of the dispatch authority. A bound
+    /// claim is evidence only: the requester follows its own projection of
+    /// that shard's record, never the node the claim names.
     pub(crate) fn validate_routed_namespace_authority_redirect(
-        &mut self,
+        &self,
         attempted_primary: &NodeId,
         dispatch_authority_shard: Option<&DfsMetadataShardConfig>,
         expected_authority_shards: &[DfsMetadataShardConfig],
@@ -3543,37 +3801,6 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 message: format!(
                     "routing shard {} is missing from the immutable affected-shard authority snapshot",
                     dispatch_authority_shard.shard_id
-                ),
-            });
-        }
-        self.refresh_control_plane_latest()?;
-        let Some(control_plane) = self.control_plane.as_mut() else {
-            return Err(DfsError::Distributed {
-                message:
-                    "namespace authority redirect requires a committed control-plane shard view"
-                        .to_string(),
-            });
-        };
-        // Shards that shared one bootstrap primary can later split between
-        // different nodes. Only the operation's routing shard selects its
-        // coordinator; co-owned destination shards are not redirect targets.
-        let Some(current) = DfsControlPlaneStore::new(control_plane.as_mut()).get_metadata_shard(
-            &dispatch_authority_shard.file_system_id,
-            &dispatch_authority_shard.shard_id,
-        )?
-        else {
-            return Err(DfsError::Distributed {
-                message: format!(
-                    "redirected dispatch namespace shard {} has no current committed assignment",
-                    dispatch_authority_shard.shard_id
-                ),
-            });
-        };
-        if &current.primary_node_id != redirected_primary {
-            return Err(DfsError::Distributed {
-                message: format!(
-                    "response named primary {redirected_primary}, but current dispatch namespace shard {} epoch {} names {}",
-                    current.shard_id, current.epoch, current.primary_node_id
                 ),
             });
         }
@@ -3612,8 +3839,9 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         &mut self,
         requested_shards: Option<&[DfsMetadataShardConfig]>,
     ) -> Result<Vec<DfsNamespaceShardCursor>, DfsError> {
+        // Only shards this node replicates are fed by response batches. A
+        // service on a several-shard lease replicates only the shards it holds.
         let shards = match requested_shards {
-            // Only shards this node replicates are fed by response batches.
             Some(requested) => requested
                 .iter()
                 .filter(|shard| {
@@ -3628,7 +3856,10 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 .chain(self.replication.routed_replica_projections.keys())
                 .cloned()
                 .collect(),
-        };
+        }
+        .into_iter()
+        .filter(|shard_id| !self.metadata_lease_omits_shard(&shard_id.0))
+        .collect::<BTreeSet<_>>();
         for shard_id in &shards {
             self.refresh_routed_replica_projection(shard_id)?;
         }
@@ -3662,7 +3893,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             file_system_id,
             root_path,
             cursors,
-            DFS_ROUTED_NAMESPACE_OP_TIMEOUT,
+            DFS_NO_CALLER_BUDGET,
         )
     }
 
@@ -3671,8 +3902,9 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         file_system_id: DfsFileSystemId,
         root_path: &str,
         cursors: &[DfsNamespaceChangeCursor],
-        timeout: Duration,
+        timeout: impl Into<Option<Duration>>,
     ) -> Result<Vec<DfsNamespaceChangeBatch>, DfsError> {
+        let timeout: Option<Duration> = timeout.into();
         let root_path = posix_path::normalize_posix_path(root_path)
             .map_err(dfs_error_from_posix_namespace_sync)?;
         if self.control_plane.is_none() {
@@ -3845,8 +4077,9 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         file_system_id: DfsFileSystemId,
         primary_node_id: NodeId,
         operation: DfsNamespaceOperation,
-        timeout: Duration,
+        timeout: impl Into<Option<Duration>>,
     ) -> Result<DfsNamespaceResult, DfsError> {
+        let timeout: Option<Duration> = timeout.into();
         Ok(self
             .route_namespace_operation_to_metadata_primary_with_timeout_and_options(
                 file_system_id,
@@ -3864,8 +4097,9 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         file_system_id: DfsFileSystemId,
         primary_node_id: NodeId,
         path: String,
-        timeout: Duration,
+        timeout: impl Into<Option<Duration>>,
     ) -> Result<Option<DfsObjectMetadata>, DfsError> {
+        let timeout: Option<Duration> = timeout.into();
         self.route_namespace_lookup_path_to_metadata_primary_with_inline_range(
             file_system_id,
             primary_node_id,
@@ -3883,13 +4117,14 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         path: String,
         offset: u64,
         max_bytes: usize,
-        timeout: Duration,
+        timeout: impl Into<Option<Duration>>,
     ) -> Result<(Option<DfsObjectMetadata>, Option<DfsReadRangeData>), DfsError> {
+        let timeout: Option<Duration> = timeout.into();
         self.route_namespace_lookup_path_to_metadata_primary_with_inline_range(
             file_system_id,
             primary_node_id,
             path,
-            (max_bytes <= DFS_NAMESPACE_LOOKUP_INLINE_RANGE_MAX_BYTES)
+            (max_bytes <= DFS_NAMESPACE_INLINE_CONTENT_MAX_BYTES)
                 .then_some(DfsNamespaceLookupRangeRequest { offset, max_bytes }),
             timeout,
         )
@@ -3901,21 +4136,20 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         primary_node_id: NodeId,
         path: String,
         inline_range: Option<DfsNamespaceLookupRangeRequest>,
-        timeout: Duration,
+        timeout: impl Into<Option<Duration>>,
     ) -> Result<(Option<DfsObjectMetadata>, Option<DfsReadRangeData>), DfsError> {
-        let mut primary = primary_node_id;
+        let timeout: Option<Duration> = timeout.into();
         let operation = DfsNamespaceOperation::LookupPath { path, inline_range };
-        for _ in 0..DFS_ROUTED_WRITE_AUTHORITY_REDIRECT_LIMIT {
-            let settled = self
-                .route_namespace_operation_to_metadata_primary_with_timeout_and_options(
-                    file_system_id.clone(),
-                    primary.clone(),
-                    operation.clone(),
-                    timeout,
-                    false,
-                    false,
-                )?;
-            match settled.result {
+        match self.route_namespace_read_following_record(
+            &file_system_id,
+            primary_node_id,
+            &operation,
+            timeout,
+        )? {
+            DfsFollowedNamespaceRoute::LocalAuthority => self
+                .synced_namespace_object_for_operation(&file_system_id, &operation)
+                .map(|object| (object, None)),
+            DfsFollowedNamespaceRoute::Settled(settled) => match settled.result {
                 DfsNamespaceResult::Applied => {
                     let inline_range = match settled.posix_coordination_result {
                         Some(DfsPosixCoordinationResult::LookupPathRange(data)) => Some(data),
@@ -3928,54 +4162,21 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                             });
                         }
                     };
-                    return Ok((settled.synced_path_object, inline_range));
+                    Ok((settled.synced_path_object, inline_range))
                 }
                 DfsNamespaceResult::Rejected {
-                    reason: _,
-                    current_primary_node_id: Some(current),
+                    current_primary_node_id: Some(_),
                     ..
-                } if current == self.node_id
-                    && !self.transport.delegates_local_namespace_authority() =>
-                {
-                    return self
-                        .synced_namespace_object_for_operation(&file_system_id, &operation)
-                        .map(|object| (object, None));
-                }
-                DfsNamespaceResult::Rejected {
-                    current_primary_node_id: Some(current),
-                    ..
-                } if current != primary => {
-                    let next_primary = self.refreshed_primary_after_authority_redirect(
-                        &file_system_id,
-                        &operation,
-                        &primary,
-                        current,
-                    )?;
-                    if next_primary == self.node_id
-                        && !self.transport.delegates_local_namespace_authority()
-                    {
-                        return self
-                            .synced_namespace_object_for_operation(&file_system_id, &operation)
-                            .map(|object| (object, None));
-                    }
-                    primary = next_primary;
-                }
+                } => Err(namespace_lookup_redirect_without_newer_record()),
                 DfsNamespaceResult::Rejected {
                     reason,
                     posix_error,
                     ..
-                } => {
-                    return Err(dfs_error_from_posix_namespace_sync(
-                        posix_model::posix_error_for_namespace_rejection(reason, posix_error),
-                    ));
-                }
-            }
+                } => Err(dfs_error_from_posix_namespace_sync(
+                    posix_model::posix_error_for_namespace_rejection(reason, posix_error),
+                )),
+            },
         }
-        Err(DfsError::Distributed {
-            message: format!(
-                "routed namespace lookup exceeded {DFS_ROUTED_WRITE_AUTHORITY_REDIRECT_LIMIT} authority redirects"
-            ),
-        })
     }
 
     pub(crate) fn route_namespace_lookup_paths_to_metadata_primary(
@@ -3983,116 +4184,37 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         file_system_id: DfsFileSystemId,
         primary_node_id: NodeId,
         paths: Vec<String>,
-        timeout: Duration,
+        timeout: impl Into<Option<Duration>>,
     ) -> Result<Vec<DfsObjectMetadata>, DfsError> {
+        let timeout: Option<Duration> = timeout.into();
         if paths.is_empty() {
             return Ok(Vec::new());
         }
-        let mut primary = primary_node_id;
         let operation = DfsNamespaceOperation::LookupPaths { paths };
-        for _ in 0..DFS_ROUTED_WRITE_AUTHORITY_REDIRECT_LIMIT {
-            let settled = self
-                .route_namespace_operation_to_metadata_primary_with_timeout_and_options(
-                    file_system_id.clone(),
-                    primary.clone(),
-                    operation.clone(),
-                    timeout,
-                    false,
-                    false,
-                )?;
-            match settled.result {
-                DfsNamespaceResult::Applied => return Ok(settled.synced_path_objects),
+        match self.route_namespace_read_following_record(
+            &file_system_id,
+            primary_node_id,
+            &operation,
+            timeout,
+        )? {
+            DfsFollowedNamespaceRoute::LocalAuthority => {
+                self.synced_namespace_objects_for_operation(&file_system_id, &operation)
+            }
+            DfsFollowedNamespaceRoute::Settled(settled) => match settled.result {
+                DfsNamespaceResult::Applied => Ok(settled.synced_path_objects),
                 DfsNamespaceResult::Rejected {
-                    reason: _,
-                    current_primary_node_id: Some(current),
+                    current_primary_node_id: Some(_),
                     ..
-                } if current == self.node_id
-                    && !self.transport.delegates_local_namespace_authority() =>
-                {
-                    return self
-                        .synced_namespace_objects_for_operation(&file_system_id, &operation);
-                }
-                DfsNamespaceResult::Rejected {
-                    current_primary_node_id: Some(current),
-                    ..
-                } if current != primary => {
-                    let next_primary = self.refreshed_primary_after_authority_redirect(
-                        &file_system_id,
-                        &operation,
-                        &primary,
-                        current,
-                    )?;
-                    if next_primary == self.node_id
-                        && !self.transport.delegates_local_namespace_authority()
-                    {
-                        return self
-                            .synced_namespace_objects_for_operation(&file_system_id, &operation);
-                    }
-                    primary = next_primary;
-                }
+                } => Err(namespace_lookup_redirect_without_newer_record()),
                 DfsNamespaceResult::Rejected {
                     reason,
                     posix_error,
                     ..
-                } => {
-                    return Err(dfs_error_from_posix_namespace_sync(
-                        posix_model::posix_error_for_namespace_rejection(reason, posix_error),
-                    ));
-                }
-            }
+                } => Err(dfs_error_from_posix_namespace_sync(
+                    posix_model::posix_error_for_namespace_rejection(reason, posix_error),
+                )),
+            },
         }
-        Err(DfsError::Distributed {
-            message: format!(
-                "routed namespace lookup exceeded {DFS_ROUTED_WRITE_AUTHORITY_REDIRECT_LIMIT} authority redirects"
-            ),
-        })
-    }
-
-    pub(crate) fn route_namespace_operation_to_metadata_primary_without_local_replay(
-        &mut self,
-        file_system_id: DfsFileSystemId,
-        primary_node_id: NodeId,
-        operation: DfsNamespaceOperation,
-    ) -> Result<DfsNamespaceResult, DfsError> {
-        Ok(self
-            .route_namespace_operation_to_metadata_primary_with_timeout_and_options(
-                file_system_id,
-                primary_node_id,
-                operation,
-                DFS_ROUTED_NAMESPACE_OP_TIMEOUT,
-                false,
-                false,
-            )?
-            .result)
-    }
-
-    pub(crate) fn refreshed_primary_after_authority_redirect(
-        &mut self,
-        file_system_id: &DfsFileSystemId,
-        operation: &DfsNamespaceOperation,
-        attempted_primary: &NodeId,
-        redirected_primary: NodeId,
-    ) -> Result<NodeId, DfsError> {
-        self.refresh_control_plane_latest()?;
-        let shards = self.namespace_operation_effect_authority_shards(file_system_id, operation)?;
-        let Some(dispatch_shard) =
-            Self::namespace_operation_dispatch_shard(file_system_id, operation, &shards)?
-        else {
-            return Err(DfsError::Distributed {
-                message: format!(
-                    "namespace authority redirect from {attempted_primary} to {redirected_primary} has no current routing-shard assignment"
-                ),
-            });
-        };
-        if dispatch_shard.primary_node_id != redirected_primary {
-            return Err(DfsError::Distributed {
-                message: format!(
-                    "namespace authority redirect from {attempted_primary} named {redirected_primary}, but current routing shard {} names {}",
-                    dispatch_shard.shard_id, dispatch_shard.primary_node_id
-                ),
-            });
-        }
-        Ok(redirected_primary)
     }
 
     pub fn route_namespace_operation_to_metadata_primary_with_timeout_and_options(
@@ -4100,10 +4222,11 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         file_system_id: DfsFileSystemId,
         primary_node_id: NodeId,
         operation: DfsNamespaceOperation,
-        timeout: Duration,
+        timeout: impl Into<Option<Duration>>,
         replay_journal_batches: bool,
         apply_synced_path_object: bool,
     ) -> Result<PendingRoutedNamespaceResult, DfsError> {
+        let timeout: Option<Duration> = timeout.into();
         let request_id = self.next_request_id();
         self.route_namespace_operation_to_metadata_primary_with_request_id_and_options(
             request_id,
@@ -4126,22 +4249,26 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         file_system_id: DfsFileSystemId,
         primary_node_id: NodeId,
         operation: DfsNamespaceOperation,
-        timeout: Duration,
+        timeout: impl Into<Option<Duration>>,
         replay_journal_batches: bool,
         apply_synced_path_object: bool,
     ) -> Result<PendingRoutedNamespaceResult, DfsError> {
         validate_namespace_operation_id(&request_id)?;
-        let requested_deadline = Instant::now() + timeout;
-        let previous_deadline = self
-            .transport
-            .set_operation_deadline(Some(requested_deadline));
-        let effective_deadline = previous_deadline
-            .filter(|existing| *existing < requested_deadline)
-            .unwrap_or(requested_deadline);
-        if effective_deadline != requested_deadline {
-            self.transport
-                .set_operation_deadline(Some(effective_deadline));
-        }
+        // `timeout` is a budget the caller owns for this request. Together
+        // with the operation deadline already installed, it is the only bound
+        // in time: without either, the request ends on its answer, a network
+        // verdict or cancellation.
+        let previous_deadline = self.transport.operation_deadline();
+        let effective_deadline = match (
+            timeout
+                .into()
+                .and_then(|timeout| Instant::now().checked_add(timeout)),
+            previous_deadline,
+        ) {
+            (Some(own), Some(existing)) => Some(own.min(existing)),
+            (deadline, None) | (None, deadline) => deadline,
+        };
+        self.transport.set_operation_deadline(effective_deadline);
         let result = self.route_namespace_operation_to_metadata_primary_with_deadline(
             request_id,
             file_system_id,
@@ -4161,7 +4288,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         file_system_id: DfsFileSystemId,
         primary_node_id: NodeId,
         operation: DfsNamespaceOperation,
-        deadline: Instant,
+        deadline: Option<Instant>,
         replay_journal_batches: bool,
         apply_synced_path_object: bool,
     ) -> Result<PendingRoutedNamespaceResult, DfsError> {
@@ -4173,21 +4300,50 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             replay_journal_batches,
             apply_synced_path_object,
         )?;
+        self.dispatch_prepared_namespace_request(command, pending, deadline)
+    }
+
+    pub(crate) fn dispatch_prepared_namespace_request(
+        &mut self,
+        command: DfsNamespaceCommand,
+        pending: PendingRoutedNamespaceOp,
+        deadline: Option<Instant>,
+    ) -> Result<PendingRoutedNamespaceResult, DfsError> {
+        let primary_node_id = pending.primary_node_id.clone();
+        let request_id = command.request_id.clone();
+        if matches!(
+            command.operation,
+            DfsNamespaceOperation::LookupPath { .. } | DfsNamespaceOperation::LookupPaths { .. }
+        ) && self.routed_read_waits_with_lanes_released(&primary_node_id)
+        {
+            let key = self.routed_read_key(
+                &primary_node_id,
+                &command.file_system_id,
+                &command.operation,
+            )?;
+            if let Some(result) = self.take_answered_remote_read(&key, &primary_node_id)? {
+                return Ok(result);
+            }
+            return Err(self.yield_routed_read(key, command, pending, deadline));
+        }
         let sent = self.send_dfs_message_if_routable(
             &primary_node_id,
             DfsNetworkMessage::NamespaceRequest(command),
         )?;
         if !sent {
-            return Err(DfsError::Network {
+            return Err(DfsError::NetworkDelivery {
+                delivery_state: sinomo_core::network::NetworkDeliveryState::DefinitelyNotSent,
                 message: format!(
                     "metadata primary {primary_node_id} is not routable for namespace operation"
                 ),
             });
         }
-        let Some(remaining) = deadline
-            .checked_duration_since(Instant::now())
-            .filter(|duration| !duration.is_zero())
-        else {
+        let remaining = deadline.map(|deadline| {
+            deadline
+                .checked_duration_since(Instant::now())
+                .filter(|duration| !duration.is_zero())
+        });
+        let Some(remaining) = remaining.map_or(Some(None), |remaining| remaining.map(Some)) else {
             // The request was dispatched; it may have applied.
             return Err(DfsError::NetworkDelivery {
                 message: format!(
@@ -4201,6 +4357,124 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         self.settle_routed_namespace_op(&request_id, remaining)
     }
 
+    /// Whether a read this service routes to `primary` waits with its lanes
+    /// released. A served request on a several-shard lease holds the lanes of
+    /// every shard this node is primary of in its filesystem, and the shard
+    /// it reads may have a lane on its primary that a request there holds
+    /// while it waits on this node. The read therefore yields to the host,
+    /// which sends it once this request's lanes and admission have ended and
+    /// re-runs the request with the answer.
+    pub(crate) fn routed_read_waits_with_lanes_released(&self, primary: &NodeId) -> bool {
+        primary != &self.node_id
+            && self.transport.serves_routed_request()
+            && self.publication_execution.current().is_some()
+            && self
+                .metadata_backend
+                .as_ref()
+                .is_some_and(|backend| backend.resident_selected_shard_ids().is_some())
+    }
+
+    /// Forget the answers a request's yielded reads brought back once a run
+    /// of that request ends without yielding again.
+    pub(crate) fn forget_answered_remote_reads(&mut self, request_id: &str) {
+        let marker = format!("/{request_id}|");
+        self.answered_remote_reads
+            .retain(|key, _| !key.starts_with('|') && !key.contains(&marker));
+    }
+
+    /// One routed read's identity within the request it serves: the same
+    /// read on the request's re-run has the same key.
+    pub(crate) fn routed_read_key(
+        &self,
+        primary: &NodeId,
+        file_system_id: &DfsFileSystemId,
+        operation: &DfsNamespaceOperation,
+    ) -> Result<String, DfsError> {
+        let request = self
+            .namespace_execution
+            .request()
+            .map(|request| format!("{}/{}", request.requester_node_id, request.request_id))
+            .unwrap_or_default();
+        let operation = serde_json::to_string(operation).map_err(|error| DfsError::Metadata {
+            message: format!("routed read has no stable identity: {error}"),
+        })?;
+        Ok(format!("{request}|{primary}|{file_system_id}|{operation}"))
+    }
+
+    /// Settle the answer a yielded read brought back as its response would
+    /// have settled; `None` while that read has no answer.
+    fn take_answered_remote_read(
+        &mut self,
+        key: &str,
+        primary: &NodeId,
+    ) -> Result<Option<PendingRoutedNamespaceResult>, DfsError> {
+        // The answer stays for the request's later re-runs, which repeat
+        // this read before reaching a read that has yet to be answered.
+        let Some(answer) = self.answered_remote_reads.get(key).cloned() else {
+            return Ok(None);
+        };
+        let answer = answer?;
+        if &answer.target != primary {
+            return Err(DfsError::Distributed {
+                message: "routed read answer came from another primary".into(),
+            });
+        }
+        let request = answer.command.request_id.clone();
+        self.pending_routed_namespace_ops
+            .insert(request.clone(), answer.pending);
+        let handled = self.handle_namespace_response(answer.target, answer.response);
+        let pending = self.pending_routed_namespace_ops.remove(&request);
+        handled?;
+        pending
+            .and_then(|pending| pending.result)
+            .map(Some)
+            .ok_or_else(|| DfsError::Distributed {
+                message: "routed read answer did not settle its request".into(),
+            })
+    }
+
+    /// Yield one routed read to the host: it is sent to its primary once this
+    /// request's lanes and admission have ended. The returned error ends this
+    /// run; the host discards its outcome and re-runs the request.
+    pub(crate) fn yield_routed_read(
+        &mut self,
+        key: String,
+        command: DfsNamespaceCommand,
+        pending: PendingRoutedNamespaceOp,
+        deadline: Option<Instant>,
+    ) -> DfsError {
+        let waits = || DfsError::Network {
+            message: "routed read waits for its primary with the request's lanes released".into(),
+        };
+        // One yield per run: a second read waits for the re-run.
+        if self.remote_namespace_phase.is_some() {
+            return waits();
+        }
+        let Some(owners) = self.publication_execution.current() else {
+            return DfsError::Metadata {
+                message: "routed read has no runtime custody to yield to".into(),
+            };
+        };
+        let actor = match crate::source_adoption::actor_for_root(owners.data_root()) {
+            Ok(actor) => actor,
+            Err(error) => return DfsError::from(error),
+        };
+        self.remote_namespace_phase = Some(Box::new(
+            crate::source_adoption::RemoteNamespacePhase::ReadAtPrimary(
+                crate::source_adoption::RemoteReadNamespacePhase {
+                    key,
+                    read: crate::source_adoption::RemoteTargetNamespacePhase {
+                        actor,
+                        command,
+                        pending,
+                        deadline,
+                    },
+                },
+            ),
+        ));
+        waits()
+    }
+
     /// Build the request and its response fence from the same authority cut.
     /// Sync and async transports share this preparation; each retains ownership
     /// of dispatch deadlines and pending-slot cleanup in its own execution lane.
@@ -4209,6 +4483,37 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         request_id: &str,
         file_system_id: DfsFileSystemId,
         primary_node_id: &NodeId,
+        operation: DfsNamespaceOperation,
+        replay_journal_batches: bool,
+        apply_synced_path_object: bool,
+    ) -> Result<(DfsNamespaceCommand, PendingRoutedNamespaceOp), DfsError> {
+        let (command, pending) = self.prepare_projected_namespace_request(
+            request_id,
+            file_system_id,
+            primary_node_id,
+            operation,
+            replay_journal_batches,
+            apply_synced_path_object,
+        )?;
+        if let Some(dispatch) = &pending.dispatch_authority_shard
+            && &dispatch.primary_node_id != primary_node_id
+        {
+            return Err(DfsError::Distributed {
+                message: format!(
+                    "routed namespace target {primary_node_id} is not current dispatch authority {} for routing shard {} epoch {}",
+                    dispatch.primary_node_id, dispatch.shard_id, dispatch.epoch
+                ),
+            });
+        }
+        Ok((command, pending))
+    }
+
+    /// Bind the target, command and reply fence to one configuration observation.
+    pub(crate) fn prepare_projected_namespace_request(
+        &mut self,
+        request_id: &str,
+        file_system_id: DfsFileSystemId,
+        fallback_primary: &NodeId,
         operation: DfsNamespaceOperation,
         replay_journal_batches: bool,
         apply_synced_path_object: bool,
@@ -4260,14 +4565,6 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 message: "clustered routed namespace operation has no dispatch shard assignment"
                     .to_string(),
             })?;
-            if &dispatch.primary_node_id != primary_node_id {
-                return Err(DfsError::Distributed {
-                    message: format!(
-                        "routed namespace target {primary_node_id} is not current dispatch authority {} for routing shard {} epoch {}",
-                        dispatch.primary_node_id, dispatch.shard_id, dispatch.epoch
-                    ),
-                });
-            }
             Some(dispatch)
         } else {
             None
@@ -4283,7 +4580,10 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 operation,
             },
             PendingRoutedNamespaceOp {
-                primary_node_id: primary_node_id.clone(),
+                primary_node_id: dispatch_authority_shard
+                    .as_ref()
+                    .map_or(fallback_primary, |shard| &shard.primary_node_id)
+                    .clone(),
                 dispatch_authority_shard,
                 authority_shards,
                 replay_journal_batches,
@@ -4296,46 +4596,43 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
     fn settle_routed_namespace_op(
         &mut self,
         request_id: &str,
-        timeout: Duration,
+        timeout: Option<Duration>,
     ) -> Result<PendingRoutedNamespaceResult, DfsError> {
         self.routed_namespace_settle_depth = self.routed_namespace_settle_depth.saturating_add(1);
         let result = self.settle_routed_namespace_op_inner(request_id, timeout);
         self.routed_namespace_settle_depth = self.routed_namespace_settle_depth.saturating_sub(1);
-        result
+        self.pending_routed_namespace_ops.remove(request_id);
+        result.map_err(|error| namespace_reply_collection_error(request_id, error))
     }
 
     fn settle_routed_namespace_op_inner(
         &mut self,
         request_id: &str,
-        timeout: Duration,
+        timeout: Option<Duration>,
     ) -> Result<PendingRoutedNamespaceResult, DfsError> {
         let started_at = Instant::now();
-        loop {
-            if let Err(cancelled) = self.check_cancelled("routed namespace settle") {
-                self.pending_routed_namespace_ops.remove(request_id);
-                return Err(cancelled);
-            }
-            let events = match self.process_incoming() {
-                Ok(events) => events,
-                Err(error) => {
-                    self.pending_routed_namespace_ops.remove(request_id);
-                    return Err(error);
+        // Cancellation wakes the wait below at once.
+        let incoming_waker = self.transport.incoming_wait_waker();
+        let cancellation_waker: crate::service_state::DfsCancellationWaker =
+            std::sync::Arc::new(move || {
+                if let Some(waker) = &incoming_waker {
+                    waker();
                 }
-            };
-            if self
+            });
+        let _cancellation_wake = self.register_cancellation_waker(&cancellation_waker);
+        loop {
+            self.check_cancelled("routed namespace settle")?;
+            let events = self.process_incoming();
+            if let Some(result) = self
                 .pending_routed_namespace_ops
-                .get(request_id)
-                .is_some_and(|pending| pending.result.is_some())
+                .get_mut(request_id)
+                .and_then(|pending| pending.result.take())
             {
-                let pending = self
-                    .pending_routed_namespace_ops
-                    .remove(request_id)
-                    .expect("pending routed namespace op checked above");
-                return Ok(pending.result.expect("settled result checked above"));
+                return Ok(result);
             }
+            let events = events?;
             let elapsed = started_at.elapsed();
-            if elapsed >= timeout {
-                self.pending_routed_namespace_ops.remove(request_id);
+            if timeout.is_some_and(|timeout| elapsed >= timeout) {
                 // The request was dispatched; it may have applied, so a
                 // retry must reuse the same request id.
                 return Err(DfsError::NetworkDelivery {
@@ -4346,12 +4643,35 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 });
             }
             if events.is_empty() {
-                let wait = DFS_ROUTED_NAMESPACE_IDLE_WAIT.min(timeout.saturating_sub(elapsed));
+                // The answer's arrival or cancellation wakes this wait; its
+                // length is the caller's remaining budget, or the network's
+                // liveness interval when the caller set none.
+                let wait = timeout
+                    .map_or(sinomo_core::network::DEFAULT_NETWORK_TIMEOUT, |timeout| {
+                        timeout.saturating_sub(elapsed)
+                    });
                 self.transport
                     .wait_for_incoming(wait)
                     .map_err(DfsError::from_network)?;
             }
         }
+    }
+}
+
+// Delivery of the original request succeeded. An auxiliary send while
+// collecting its reply cannot establish that the original was never sent.
+fn namespace_reply_collection_error(request_id: &str, error: DfsError) -> DfsError {
+    match error {
+        DfsError::NetworkDelivery {
+            message,
+            delivery_state: sinomo_core::network::NetworkDeliveryState::DefinitelyNotSent,
+        } => DfsError::NetworkDelivery {
+            message: format!(
+                "routed namespace operation {request_id} was dispatched; collecting its reply failed: {message}"
+            ),
+            delivery_state: sinomo_core::network::NetworkDeliveryState::PossiblyApplied,
+        },
+        other => other,
     }
 }
 
@@ -4361,7 +4681,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
 struct AsyncPlacementNamespaceSession<'a, T: DfsMessageTransport> {
     service: &'a mut NetworkedDfsService<T>,
     request_id: String,
-    deadline: Instant,
+    deadline: Option<Instant>,
     previous_deadline: Option<Instant>,
     previous_settle_depth: usize,
     pending_owned: bool,
@@ -4382,7 +4702,25 @@ impl<T: DfsMessageTransport> Drop for AsyncPlacementNamespaceSession<'_, T> {
     }
 }
 
+/// Drive `work` until it finishes or the caller's deadline, if it set one.
+async fn within_caller_deadline<F: std::future::Future>(
+    deadline: Option<Instant>,
+    work: F,
+) -> Result<F::Output, ()> {
+    match deadline {
+        Some(deadline) => tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), work)
+            .await
+            .map_err(drop),
+        None => Ok(work.await),
+    }
+}
+
 impl<T: DfsMessageTransport> AsyncPlacementNamespaceSession<'_, T> {
+    fn deadline_passed(&self) -> bool {
+        self.deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+    }
+
     fn timeout_error(&self, phase: &str) -> DfsError {
         DfsError::NetworkDelivery {
             delivery_state: if self.dispatch_started {
@@ -4413,7 +4751,7 @@ where
         file_system_id: DfsFileSystemId,
         primary_node_id: NodeId,
         operation: DfsNamespaceOperation,
-        timeout: Duration,
+        timeout: impl Into<Option<Duration>>,
         replay_journal_batches: bool,
         apply_synced_path_object: bool,
     ) -> Result<PendingRoutedNamespaceResult, DfsError> {
@@ -4440,17 +4778,20 @@ where
                 message: format!("placement namespace request {request_id} is already pending"),
             });
         }
-        let requested_deadline = Instant::now() + timeout;
         let previous_settle_depth = self.routed_namespace_settle_depth;
-        let previous_deadline = self
-            .transport
-            .set_operation_deadline(Some(requested_deadline));
-        let deadline = previous_deadline
-            .filter(|existing| *existing < requested_deadline)
-            .unwrap_or(requested_deadline);
-        if deadline != requested_deadline {
-            self.transport.set_operation_deadline(Some(deadline));
-        }
+        let previous_deadline = self.transport.operation_deadline();
+        // Only the caller's budget and the operation deadline already
+        // installed bound this request in time.
+        let deadline = match (
+            timeout
+                .into()
+                .and_then(|timeout| Instant::now().checked_add(timeout)),
+            previous_deadline,
+        ) {
+            (Some(own), Some(existing)) => Some(own.min(existing)),
+            (deadline, None) | (None, deadline) => deadline,
+        };
+        self.transport.set_operation_deadline(deadline);
         let mut session = AsyncPlacementNamespaceSession {
             service: self,
             request_id,
@@ -4468,12 +4809,12 @@ where
             replay_journal_batches,
             apply_synced_path_object,
         )?;
-        if Instant::now() >= session.deadline {
+        if session.deadline_passed() {
             return Err(session.timeout_error("before dispatch"));
         }
         session.dispatch_started = true;
-        let sent = tokio::time::timeout_at(
-            tokio::time::Instant::from_std(session.deadline),
+        let sent = within_caller_deadline(
+            session.deadline,
             session.service.send_dfs_message_if_routable_async(
                 &primary_node_id,
                 DfsNetworkMessage::NamespaceRequest(command),
@@ -4485,13 +4826,14 @@ where
             Err(_) => return Err(session.timeout_error("dispatch")),
         };
         if !sent {
-            return Err(DfsError::Network {
+            return Err(DfsError::NetworkDelivery {
+                delivery_state: sinomo_core::network::NetworkDeliveryState::DefinitelyNotSent,
                 message: format!(
                     "metadata primary {primary_node_id} is not routable for namespace operation"
                 ),
             });
         }
-        if Instant::now() >= session.deadline {
+        if session.deadline_passed() {
             return Err(session.timeout_error("before response settle"));
         }
         session
@@ -4502,49 +4844,48 @@ where
         session.service.routed_namespace_settle_depth = previous_settle_depth.saturating_add(1);
         loop {
             session.service.check_cancelled("routed namespace settle")?;
-            let events = tokio::time::timeout_at(
-                tokio::time::Instant::from_std(session.deadline),
-                session.service.process_incoming_async(),
-            )
-            .await;
-            let events = match events {
-                Ok(result) => result?,
-                Err(_) => return Err(session.timeout_error("response processing")),
-            };
-            if session
+            let events =
+                within_caller_deadline(session.deadline, session.service.process_incoming_async())
+                    .await;
+            if let Some(result) = session
                 .service
                 .pending_routed_namespace_ops
-                .get(&session.request_id)
-                .is_some_and(|pending| pending.result.is_some())
+                .get_mut(&session.request_id)
+                .and_then(|pending| pending.result.take())
             {
-                let pending = session
-                    .service
-                    .pending_routed_namespace_ops
-                    .remove(&session.request_id)
-                    .expect("pending placement namespace op checked above");
-                return Ok(pending
-                    .result
-                    .expect("settled placement result checked above"));
+                return Ok(result);
             }
-            let Some(remaining) = session
-                .deadline
-                .checked_duration_since(Instant::now())
-                .filter(|remaining| !remaining.is_zero())
-            else {
-                return Err(session.timeout_error("metadata primary response"));
+            let events = match events {
+                Ok(result) => result.map_err(|error| {
+                    namespace_reply_collection_error(&session.request_id, error)
+                })?,
+                Err(_) => return Err(session.timeout_error("response processing")),
             };
+            if session.deadline_passed() {
+                return Err(session.timeout_error("metadata primary response"));
+            }
             if events.is_empty() {
-                let waiting = tokio::time::timeout_at(
-                    tokio::time::Instant::from_std(session.deadline),
-                    session
-                        .service
-                        .transport
-                        .wait_for_incoming_async(DFS_ROUTED_NAMESPACE_IDLE_WAIT.min(remaining)),
+                // The answer's arrival wakes this wait; its length is the
+                // caller's remaining budget, or the network's liveness
+                // interval when the caller set none.
+                let wait = session
+                    .deadline
+                    .map_or(sinomo_core::network::DEFAULT_NETWORK_TIMEOUT, |deadline| {
+                        deadline.saturating_duration_since(Instant::now())
+                    });
+                let waiting = within_caller_deadline(
+                    session.deadline,
+                    session.service.transport.wait_for_incoming_async(wait),
                 )
                 .await;
                 match waiting {
                     Ok(result) => {
-                        result.map_err(DfsError::from_network)?;
+                        result.map_err(|error| {
+                            namespace_reply_collection_error(
+                                &session.request_id,
+                                DfsError::from_network(error),
+                            )
+                        })?;
                     }
                     Err(_) => return Err(session.timeout_error("incoming wait")),
                 }

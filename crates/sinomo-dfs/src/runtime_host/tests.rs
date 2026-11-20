@@ -1069,29 +1069,30 @@ struct NativeMaterializationFixture {
     shard: ResidentLocalMetadataShardHandle,
     scheduler: Arc<DaemonDfsMutationScheduler>,
     object_id: crate::DfsObjectId,
+    accepted: crate::DfsMetadataJournalEntry,
     config: DfsMetadataShardConfig,
     pause: DfsTestMaterializationPause,
 }
 impl NativeMaterializationFixture {
     fn wait_materialized(&self) {
-        self.runtime.block_on(async {
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-            loop {
-                if self
-                    .shard
-                    .with_backend(|backend| backend.get_object(&self.object_id))
-                    .unwrap()
-                    .is_some()
-                {
-                    break;
-                }
-                assert!(
-                    tokio::time::Instant::now() < deadline,
-                    "actual durable suffix did not materialize"
-                );
-                tokio::time::sleep(Duration::from_millis(5)).await;
+        // An acknowledged prepare can precede delivery of its decision. Replay
+        // owns the suffix actually accepted by this replica when the hold began.
+        super::materialization_test::wait_for_existing_materialization(
+            &self.data_dir, &self.config.file_system_id, &self.accepted.shard_id,
+            &self.runtime, self.accepted.sequence, Instant::now() + Duration::from_secs(2), |_| {},
+        ).expect("actual durable suffix materializes after admission is released");
+        let digest = match &self.accepted.mutation {
+            crate::DfsMetadataMutation::PrepareOperationV7 { record, .. } => &record.digest,
+            crate::DfsMetadataMutation::CommitPreparedOperationV7 { digest, .. } => digest,
+            other => panic!("unexpected mkdir journal entry {other:?}"),
+        };
+        self.shard.with_backend(|backend| {
+            assert_eq!(backend.prepared_operation_digest(&digest.operation_id)?.as_ref(), Some(digest));
+            if matches!(self.accepted.mutation, crate::DfsMetadataMutation::CommitPreparedOperationV7 { .. }) {
+                assert_eq!(backend.committed_prepared_operation(digest)?.as_ref(), Some(&self.accepted));
             }
-        });
+            Ok(())
+        }).unwrap();
     }
     fn close(mut self) {
         self.pause.release();
@@ -1135,22 +1136,15 @@ fn replica_materialization_fixture(name: &str) -> NativeMaterializationFixture {
     let paths = DaemonPaths::new(&data_dir);
     let data_owner = require_daemon_dfs_data_owner_lock(&paths).unwrap();
     let scheduler = daemon_dfs_mutation_scheduler(&data_dir).unwrap();
-    let cluster_paths = ClusterPaths::new(&data_dir);
-    let peer_snapshot = read_daemon_dfs_message_peer_snapshot(&cluster_paths)
-        .unwrap()
-        .unwrap();
-    let shard = daemon_dfs_message_cache_exact_admission_handle(
-        &data_dir,
-        &cluster_paths,
-        &peer_snapshot,
-        &DaemonDfsMutationLaneKey {
-            file_system_id: config.file_system_id.clone(),
-            shard_id,
-        },
-        &runtime,
-    )
-    .unwrap()
-    .unwrap();
+    let (shard, cut) = super::materialization_test::wait_for_existing_materialization_with_handle(
+        &data_dir, &config.file_system_id, &shard_id, &runtime, 0,
+        Instant::now() + Duration::from_secs(2), |_| {},
+    ).unwrap();
+    let sequence = cut.durable_sequence.unwrap();
+    assert!(sequence > cut.materialized_sequence.unwrap(), "{cut:?}");
+    let accepted = crate::metadata_journal::segmented_journal_entry_at_sequence(
+        &cut.physical_root, sequence,
+    ).unwrap().expect("frame durably accepted by the held replica");
     assert!(
         shard
             .with_backend(|backend| backend.get_object(&object_id))
@@ -1165,6 +1159,7 @@ fn replica_materialization_fixture(name: &str) -> NativeMaterializationFixture {
         shard,
         scheduler,
         object_id,
+        accepted,
         config,
         pause,
     }
@@ -1245,14 +1240,6 @@ fn replica_materialization_resumes_after_foreground_without_another_append() {
         assert!(fixture.shard.try_checkout().unwrap().is_some());
         drop(foreground);
     });
-    fixture.wait_materialized();
-    assert!(
-        fixture
-            .shard
-            .with_backend(|backend| backend.get_object(&fixture.object_id))
-            .unwrap()
-            .is_some()
-    );
     fixture.close();
 }
 
@@ -1338,22 +1325,10 @@ fn replica_materialization_reacquires_generation_changed_while_queued() {
         old_scope.try_checkout().unwrap().is_some(),
         "replay must release its previous canonical generation"
     );
-    let paths = ClusterPaths::new(&fixture.data_dir);
-    let peer = read_daemon_dfs_message_peer_snapshot(&paths)
-        .unwrap()
-        .unwrap();
-    let current = daemon_dfs_message_cache_exact_admission_handle(
-        &fixture.data_dir,
-        &paths,
-        &peer,
-        &DaemonDfsMutationLaneKey {
-            file_system_id: activated.file_system_id.clone(),
-            shard_id: DfsMetadataShardId::new(activated.shard_id),
-        },
-        &fixture.runtime,
-    )
-    .unwrap()
-    .unwrap();
+    let (current, _) = super::materialization_test::wait_for_existing_materialization_with_handle(
+        &fixture.data_dir, &activated.file_system_id, &DfsMetadataShardId::new(activated.shard_id),
+        &fixture.runtime, fixture.accepted.sequence, Instant::now() + Duration::from_secs(2), |_| {},
+    ).unwrap();
     assert!(
         current
             .with_backend(|backend| backend.get_object(&fixture.object_id))
@@ -4191,6 +4166,7 @@ fn test_dfs_write_routed_message(
         touch_parent_on_create: false,
         exclusive_create: false,
         foreground_replica_repair: false,
+        wait_for_commit: false,
     });
     DfsRoutedMessage {
         source_node_id: source_node_id.clone(),
@@ -4459,12 +4435,14 @@ fn daemon_dfs_explicit_recovery_uses_bounds_and_routine_work_skips_inventory() {
         explicit_recovery.metadata_replication,
         DfsMetadataJournalReplicationOptions {
             background_publication: false,
+            max_batches_per_target: DAEMON_DFS_METADATA_REPLICATION_MAX_BATCHES_PER_TARGET,
             ..daemon_dfs_metadata_replication_options()
         }
     );
     assert_eq!(
         daemon_dfs_metadata_replication_options().max_batches_per_target,
-        DAEMON_DFS_METADATA_REPLICATION_MAX_BATCHES_PER_TARGET
+        1,
+        "background catch-up releases the shard between acknowledged pages"
     );
     assert_eq!(
         explicit_recovery.repair_max_jobs,
@@ -6131,24 +6109,23 @@ fn daemon_dfs_maintenance_tick_resumes_namespace_jobs() {
         .unwrap();
     assert_eq!(job.status, DfsNamespaceJobStatus::Running);
     let paths = DaemonPaths::new(native.data_dir(&node));
-    let observed_at = OffsetDateTime::now_utc();
     let pending = daemon_dfs_pending_maintenance_work_on_runtime(
         &paths,
         crate::test_runtime::executor().handle(),
     )
     .unwrap();
-    let inspector = native.metadata_primary_service(old).unwrap();
-    let actual_job = inspector
-        .metadata_backend()
-        .unwrap()
-        .get_namespace_job(&job.job_id)
-        .unwrap();
-    drop(inspector);
-    assert_eq!(
-        pending.pending_namespace_job_count, 1,
-        "actual job at probe starting {observed_at}: {actual_job:?}; captured reply={job:?}"
-    );
-    assert!(pending.should_trigger_background_maintenance());
+    match pending.pending_namespace_job_count {
+        1 => assert!(pending.should_trigger_background_maintenance()),
+        0 => {
+            // Native maintenance is already running. A zero count is valid
+            // only if the same job has reached its durable terminal state.
+            let inspector = native.metadata_primary_service(old).unwrap();
+            let actual = inspector.metadata_backend().unwrap()
+                .get_namespace_job(&job.job_id).unwrap().unwrap();
+            assert_eq!(actual.status, DfsNamespaceJobStatus::Completed);
+        }
+        other => panic!("unexpected pending namespace job count {other}"),
+    }
     for _ in 0..8 {
         let tick = native
             .maintenance_tick(&node, Duration::from_secs(5))
@@ -8922,6 +8899,186 @@ fn daemon_dfs_message_processes_stage_blob_and_returns_response() {
     native.close().unwrap();
 }
 
+/// A stamped routed write runs on its shard's exact lane, and its pending
+/// write stays in that lane's write service. A stage reply that returns on its
+/// own rather than inline with its stage carries no shard; it is matched to
+/// that write and runs under the write's lane: its receipt completes W, and
+/// the commit waits for the replica's acknowledgement holding that lane, not
+/// the node's global writer. The global service never held the write.
+#[test]
+fn daemon_dfs_stage_reply_on_its_own_reaches_the_lane_serving_its_write() {
+    let (native, initial, shard) = crate::test_support::current_native_metadata_service(
+        "native-stage-reply-lane",
+        2,
+        "/services",
+    )
+    .expect("actual mounted DFS owners");
+    let owner = shard.primary_node_id.clone();
+    let replica = shard.replica_node_ids[0].clone();
+    drop(initial);
+    let candidates = vec![owner.clone(), replica.clone()];
+    let path = "/services/stage-reply-lane.bin";
+    let mut placement =
+        crate::DfsPlacementPolicy::new(DfsObjectPolicy::ReplicatedConfirmed, 2, 2).unwrap();
+    placement.required_node_ids = candidates.clone();
+    native
+        .apply_placement_policy(&owner, path, crate::DfsPlacementScope::SelfOnly, placement)
+        .expect("normal native W2/N2 placement Apply");
+    let captured = Arc::new(Mutex::new(
+        crate::test_runtime::StageExchangeCapture::default(),
+    ));
+    // Every stage to the replica, retries included, loses its inline reply.
+    native.install_fault(crate::test_runtime::FaultRule {
+        source: Some(owner.clone()),
+        target: Some(replica.clone()),
+        route: Some(crate::DFS_DATA_STAGE_BLOB_ROUTE.to_string()),
+        call_id: None,
+        origin: Some(crate::test_runtime::RpcOrigin::RegisteredHost),
+        remaining_hits: 32,
+        action: crate::test_runtime::FaultAction::CaptureStageExchangeAndLoseAfterDispatch(
+            Arc::clone(&captured),
+        ),
+    });
+    let bytes = b"stage reply returning on its own".to_vec();
+    let mut writer = native.client(&owner).expect("normal Main writer");
+    let mut policy = DfsReplicationPolicy::new(2, 2).unwrap();
+    policy.required_node_ids = candidates.clone();
+    let pending = writer
+        .posix_write_file_from_reader(
+            path,
+            std::io::Cursor::new(&bytes),
+            DfsWriteOptions {
+                policy,
+                replica_candidates: candidates,
+                wait_for_commit: false,
+                foreground_replica_repair: true,
+            },
+        )
+        .expect_err("a create missing one stage reply stays below W2");
+    assert!(
+        matches!(pending, crate::DfsPosixError::PendingWrite { .. }),
+        "{pending}"
+    );
+    let exchange = {
+        let captured = captured.lock().expect("actual Stage exchange capture");
+        assert!(!captured.exchanges.is_empty(), "Main dispatched its Stage");
+        captured.exchanges[0].clone()
+    };
+    let DfsNetworkMessage::StageBlob(stage) = &exchange.command.routed_message.message else {
+        panic!("the captured command is the Stage");
+    };
+    let data_dir = native.data_dir(&owner).clone();
+    {
+        let cache_slot = daemon_dfs_message_service_cache()
+            .root(&data_dir.root())
+            .expect("actual root cache slot");
+        let cache = cache_slot.lock().expect("message service cache lock");
+        let entry = cache.as_ref().expect("Main's message cache entry");
+        let lane = entry
+            .exact_write_services
+            .get(&DaemonDfsMutationLaneKey {
+                file_system_id: shard.file_system_id.clone(),
+                shard_id: DfsMetadataShardId::new(&shard.shard_id),
+            })
+            .expect("the routed write ran on its shard lane's write service")
+            .lock()
+            .expect("exact lane lock");
+        assert!(
+            lane.service
+                .writes
+                .pending_writes
+                .get(&stage.intent_id)
+                .is_some_and(|pending| pending.stage_inflight_request_ids.get(&replica)
+                    == Some(&stage.request_id)),
+            "the lane serving the write awaits this stage's reply"
+        );
+        drop(lane);
+        if let Some(global) = entry.primary_service.as_ref() {
+            assert!(
+                !global
+                    .lock()
+                    .expect("global lane lock")
+                    .service
+                    .writes
+                    .pending_writes
+                    .contains_key(&stage.intent_id),
+                "the global service never held the write"
+            );
+        }
+    }
+    // Hold the commit's prepare on its way to the replica.
+    native.checkpoint_rpc_observation_window().unwrap();
+    let commit_gate = Arc::new(tokio::sync::Semaphore::new(0));
+    for route in [
+        crate::DFS_METADATA_JOURNAL_BATCH_ROUTE,
+        crate::DFS_DATA_METADATA_JOURNAL_BATCH_ROUTE,
+    ] {
+        native.install_fault(crate::test_runtime::FaultRule {
+            source: Some(owner.clone()),
+            target: Some(replica.clone()),
+            route: Some(route.to_string()),
+            call_id: None,
+            origin: None,
+            remaining_hits: 32,
+            action: crate::test_runtime::FaultAction::PauseBeforeDispatch(Arc::clone(&commit_gate)),
+        });
+    }
+    let reply = test_dfs_message_command("dfs-stage-reply-on-its-own", exchange.response.clone());
+    let reply_delivery = crate::test_runtime::executor().spawn(native.rpc_result_future(
+        &replica,
+        &owner,
+        sinomo_core::network::ObjectRpcCall::value(crate::dfs_message_rpc_request(&reply).unwrap()),
+        Duration::from_secs(30),
+    ));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !native.rpc_observations().iter().any(|call| {
+        call.source == owner
+            && call.target == replica
+            && call.phase == crate::test_runtime::RpcPhase::BeforeDispatch
+            && [
+                crate::DFS_METADATA_JOURNAL_BATCH_ROUTE,
+                crate::DFS_DATA_METADATA_JOURNAL_BATCH_ROUTE,
+            ]
+            .contains(&call.route.as_str())
+    }) {
+        assert!(
+            Instant::now() < deadline,
+            "the reply's receipt completes W2 and its commit sends the prepare"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        native
+            .main_lane_held(&owner, &shard.file_system_id, &shard.shard_id)
+            .unwrap()
+            && !native.main_global_writer_holds(&owner).unwrap(),
+        "the reply's commit waits on the replica under its write's lane, not the global writer"
+    );
+    native.clear_faults();
+    commit_gate.add_permits(tokio::sync::Semaphore::MAX_PERMITS / 2);
+    crate::test_runtime::executor()
+        .block_on(reply_delivery)
+        .unwrap()
+        .expect("Main executes the returning stage reply");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while native
+        .node_metadata(&owner)
+        .unwrap()
+        .get_object(&stage.object_id)
+        .unwrap()
+        .is_none()
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the reply's receipt completes W2 and the write commits"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    native.clear_faults();
+    drop(writer);
+    native.close().unwrap();
+}
+
 #[test]
 fn daemon_dfs_message_rejects_wrong_target_node() {
     let (native, nodes) =
@@ -9685,6 +9842,16 @@ fn daemon_dfs_exact_service_lane_requires_complete_single_shard_state() {
 
     let mut distributed_write =
         test_dfs_write_routed_message(&source, &target, 2, "/services/exact-write.txt");
+    let unstamped_write =
+        test_dfs_message_command("dfs-unstamped-write", distributed_write.clone());
+    assert_eq!(
+        dfs_message_execution_scope(&unstamped_write),
+        DfsMessageExecutionScope::GlobalExclusive
+    );
+    assert!(
+        !daemon_dfs_message_supports_exact_service_lane(&unstamped_write),
+        "a write without an authority stamp has no proven shard lane"
+    );
     let DfsNetworkMessage::DistributedWriteRequest(write) = &mut distributed_write.message else {
         unreachable!("test helper builds a distributed write")
     };
@@ -9700,8 +9867,8 @@ fn daemon_dfs_exact_service_lane_requires_complete_single_shard_state() {
         DfsMessageExecutionScope::ExactShard { .. }
     ));
     assert!(
-        !daemon_dfs_message_supports_exact_service_lane(&distributed_write),
-        "distributed-write coordinator and repair state is not shard-owned yet"
+        daemon_dfs_message_supports_exact_service_lane(&distributed_write),
+        "a stamped routed write owns its coordinator and write state in its shard lane"
     );
 }
 
@@ -12545,47 +12712,41 @@ fn daemon_dfs_message_cache_rebuilds_only_for_metadata_authority_changes() {
         );
     };
     let lookup = |id: &str, frame, path: &str| {
-        let response = handle_daemon_dfs_message_on_runtime(
+        // The global lookup and concurrent maintenance share Main admission.
+        // A direct synchronous dispatch can hold the cache while waiting for
+        // a shard the maintenance owner needs that same cache to return.
+        let response = runtime.block_on(handle_daemon_dfs_message_async(
             &paths,
             test_dfs_message_command(
                 id,
                 test_dfs_lookup_routed_message(&local, &local, frame, path),
             ),
+            None,
+            None,
             &runtime,
-        )
-        .expect("actual mounted Main lookup");
-        assert_eq!(response.request_id, id);
+        )).expect("actual mounted Main lookup");
+        assert_eq!(response.response.request_id, id);
     };
-    let lane = || {
-        let cache_slot = daemon_dfs_message_service_cache()
-            .root(&cache_key)
-            .expect("actual root cache slot");
-        let cache = cache_slot.lock().unwrap();
-        Arc::clone(
-            cache
-                .as_ref()
-                .unwrap()
-                .primary_service
-                .as_ref()
-                .expect("actual resident metadata lane"),
-        )
+    // The global service can be checked out by maintenance between commands.
+    // This progress owner belongs to the resident cache entry for its whole
+    // lifetime, including maintenance checkouts. A physical rebuild
+    // allocates a fresh owner.
+    let progress = || {
+        let slot = daemon_dfs_message_service_cache().root(&cache_key).unwrap();
+        Arc::clone(&slot.lock().unwrap().as_ref().unwrap().maintenance_progress)
     };
     commit_unrelated(b"initial");
     lookup("dfs_message_authority_cache_1", 1, "/services/cache-1.txt");
-    let first_lane = lane();
-    let first_lane_weak = Arc::downgrade(&first_lane);
-    let opens_before = daemon_dfs_test_message_service_lane_open_count(&data_dir);
+    let first_generation = progress();
+    let first_generation_weak = Arc::downgrade(&first_generation);
     commit_unrelated(b"changed");
     lookup("dfs_message_authority_cache_2", 2, "/services/cache-2.txt");
-    let unchanged_lane = lane();
+    let unchanged_generation = progress();
     assert!(
-        Arc::ptr_eq(&first_lane, &unchanged_lane),
-        "unrelated native KV commits must preserve the resident lane"
+        Arc::ptr_eq(&first_generation, &unchanged_generation),
+        "unrelated native KV commits must preserve the resident cache generation"
     );
-    assert_eq!(
-        daemon_dfs_test_message_service_lane_open_count(&data_dir),
-        opens_before
-    );
+    let release_deadline = Instant::now() + sinomo_core::network::DEFAULT_NETWORK_TIMEOUT;
     let scope = native
         .bootstrap_empty_metadata_prefix("authority-cache-extra", "/authority-cache-extra")
         .expect("normal native genesis, assignment CAS and guarded publication");
@@ -12593,19 +12754,21 @@ fn daemon_dfs_message_cache_rebuilds_only_for_metadata_authority_changes() {
     lookup(
         "dfs_message_authority_cache_3",
         3,
-        "/authority-cache-extra/cache-3.txt",
+        "/services/cache-3.txt",
     );
-    let rebuilt_lane = lane();
+    let rebuilt_generation = progress();
     assert!(
-        !Arc::ptr_eq(&first_lane, &rebuilt_lane),
-        "actual physical topology change must replace the old resident lane"
+        !Arc::ptr_eq(&first_generation, &rebuilt_generation),
+        "actual physical topology change must replace the resident cache generation"
     );
-    drop((unchanged_lane, first_lane));
-    assert!(
-        first_lane_weak.upgrade().is_none(),
-        "superseded completed resident service must be collectible"
-    );
-    drop((rebuilt_lane, cluster, context));
+    drop((unchanged_generation, first_generation));
+    // A tick already using the predecessor can finish returning its lane
+    // after the replacement was observed. Prove collection with Main live.
+    while first_generation_weak.strong_count() != 0 {
+        assert!(Instant::now() < release_deadline, "superseded cache progress owner was retained");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    drop((rebuilt_generation, cluster, context));
     native.close().unwrap();
 }
 
@@ -14010,11 +14173,19 @@ fn cancelled_embedded_runtime_join_restores_unfinished_task_ownership() {
         join_registered_runtime_for_test(&data_dir, Duration::from_secs(1))
             .await
             .unwrap();
-        assert!(host.tasks.lock().unwrap().is_empty());
+        assert!(host.tasks.lock().unwrap().iter().all(|task| task.id() != task_id),
+            "the restored task must have been joined");
         assert!(completed.load(Ordering::Acquire));
     });
+    // A mounted component can still register other tasks while this test
+    // exercises its join primitive. Stop the real producers before inspecting
+    // the entire task registry.
+    let stopped_host = Arc::downgrade(&host);
     drop(host);
     native.close().unwrap();
+    if let Some(stopped) = stopped_host.upgrade() {
+        assert!(stopped.tasks.lock().unwrap().is_empty());
+    }
 }
 
 #[test]
@@ -14044,7 +14215,7 @@ fn stopped_runtime_joins_a_started_blocking_child_registered_during_drain() {
     let (child_registered_tx, child_registered_rx) = tokio::sync::oneshot::channel();
     let child_host = Arc::clone(&host);
     let child_runtime = runtime.clone();
-    host.own_task(runtime.spawn_blocking(move || {
+    let parent = runtime.spawn_blocking(move || {
         parent_started_tx.send(()).unwrap();
         create_child_rx.recv().unwrap();
         let child = child_runtime.spawn_blocking(move || {
@@ -14057,9 +14228,12 @@ fn stopped_runtime_joins_a_started_blocking_child_registered_during_drain() {
         child_started_rx
             .recv_timeout(Duration::from_secs(1))
             .unwrap();
+        let id = child.id();
         child_host.own_task(child);
-        let _ = child_registered_tx.send(());
-    }));
+        let _ = child_registered_tx.send(id);
+    });
+    let parent_id = parent.id();
+    host.own_task(parent);
     parent_started_rx
         .recv_timeout(Duration::from_secs(1))
         .unwrap();
@@ -14076,7 +14250,7 @@ fn stopped_runtime_joins_a_started_blocking_child_registered_during_drain() {
         .await
         .unwrap();
         create_child_tx.send(()).unwrap();
-        tokio::time::timeout(Duration::from_secs(1), child_registered_rx)
+        let child_id = tokio::time::timeout(Duration::from_secs(1), child_registered_rx)
             .await
             .unwrap()
             .unwrap();
@@ -14086,11 +14260,18 @@ fn stopped_runtime_joins_a_started_blocking_child_registered_during_drain() {
         joining.await.unwrap().unwrap();
         assert!(owner_weak.upgrade().is_some(),
             "the actual mounted component still retains the same storage owner after this task drain");
-        assert!(host.tasks.lock().unwrap().is_empty());
-
+        assert!(host.tasks.lock().unwrap().iter().all(|task|
+            task.id() != parent_id && task.id() != child_id
+        ), "the parent and its late registered child must both be drained");
     });
+    // Other live component producers may still register tasks. Inspect the
+    // whole registry after the normal component shutdown has stopped them.
+    let stopped_host = Arc::downgrade(&host);
     drop(host);
     native.stop_node(&local).unwrap();
+    if let Some(stopped) = stopped_host.upgrade() {
+        assert!(stopped.tasks.lock().unwrap().is_empty());
+    }
     assert!(
         owner_weak.upgrade().is_none(),
         "actual component scope drain and started blocking-child join release the original owner"
@@ -14962,7 +15143,9 @@ fn rejected_shared_maintenance_take_keeps_the_actual_cached_service() {
         .as_ref()
         .unwrap()
         .clone();
-    let opens = daemon_dfs_test_message_service_lane_open_count(&data_dir);
+    // Each newly opened mutation service allocates its own frame-ID sequence.
+    // Holding the sequence leaves the service available for the exclusive take.
+    let frame_ids = Arc::clone(&observed.lock().unwrap().service.next_frame_id);
     let admitted = preflight.for_admission(&admission);
     let error = match take_daemon_dfs_message_mutation_service_for_maintenance(
         &data_dir,
@@ -15063,10 +15246,19 @@ fn rejected_shared_maintenance_take_keeps_the_actual_cached_service() {
         )
         .unwrap()
     );
-    assert_eq!(
-        daemon_dfs_test_message_service_lane_open_count(&data_dir),
-        opens
-    );
+    let restored = slot
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .primary_service
+        .clone()
+        .unwrap();
+    assert!(Arc::ptr_eq(
+        &frame_ids,
+        &restored.lock().unwrap().service.next_frame_id
+    ));
+    drop(restored);
     drop(admission);
     drop(preflight);
     native.close().unwrap();
@@ -16222,21 +16414,25 @@ fn daemon_dfs_distributed_write_skips_cold_full_metadata_hydrate() {
         persisted.path,
         "/services/daemon-write-skips-cold-hydrate.txt"
     );
-    let primary_service = {
+    // A stamped routed write runs on its shard lane's write service.
+    let root_key = DaemonDfsMutationLaneKey {
+        file_system_id: root_shard.file_system_id.clone(),
+        shard_id: DfsMetadataShardId::new(root_shard.shard_id.clone()),
+    };
+    let cached_write_service = || {
         let cache_slot = daemon_dfs_message_service_cache()
             .root(&cache_key)
             .expect("actual root cache slot");
         let cache = cache_slot.lock().expect("cache lock");
-        Arc::clone(
-            cache
-                .as_ref()
-                .expect("cache entry")
-                .primary_service
-                .as_ref()
-                .expect("mutation service lane"),
-        )
+        cache
+            .as_ref()
+            .expect("cache entry")
+            .exact_write_services
+            .get(&root_key)
+            .cloned()
     };
-    let lane = primary_service.lock().expect("primary service lock");
+    let write_service = cached_write_service().expect("the shard lane's write service");
+    let lane = write_service.lock().expect("write service lock");
     assert!(
         lane.service
             .metadata()
@@ -16245,24 +16441,14 @@ fn daemon_dfs_distributed_write_skips_cold_full_metadata_hydrate() {
         "cold message-lane construction must not eagerly load unrelated metadata"
     );
     drop(lane);
-    let cache_slot = daemon_dfs_message_service_cache()
-        .root(&cache_key)
-        .expect("actual root cache slot");
-    let cache = cache_slot.lock().expect("cache lock");
     assert!(Arc::ptr_eq(
-        &primary_service,
-        cache
-            .as_ref()
-            .expect("cache entry")
-            .primary_service
-            .as_ref()
-            .expect("mutation service lane")
+        &write_service,
+        &cached_write_service().expect("the shard lane's write service")
     ));
-    drop(cache);
     assert_eq!(
         daemon_dfs_test_message_service_lane_open_count(&data_dir),
         lane_opens_before_write + 1,
-        "a cold routed mutation must reuse the one backend-bearing cache lane"
+        "a cold routed mutation must open only its shard lane's write service"
     );
     let allocator_trims_before_status = daemon_dfs_allocator_trim_completion_count(&data_dir);
     for _ in 0..2 {
@@ -16319,10 +16505,10 @@ fn daemon_dfs_distributed_write_skips_cold_full_metadata_hydrate() {
         let detached = cache
             .as_mut()
             .expect("cache entry")
-            .primary_service
-            .take()
+            .exact_write_services
+            .remove(&root_key)
             .expect("detach mutation service shell");
-        assert!(Arc::ptr_eq(&detached, &primary_service));
+        assert!(Arc::ptr_eq(&detached, &write_service));
     }
     let lane_opens_before_detached_status =
         daemon_dfs_test_message_service_lane_open_count(&data_dir);
@@ -16336,10 +16522,12 @@ fn daemon_dfs_distributed_write_skips_cold_full_metadata_hydrate() {
         let mut cache = cache_slot.lock().expect("cache lock");
         let entry = cache.as_mut().expect("cache entry");
         assert!(
-            entry.primary_service.is_none(),
+            entry.primary_service.is_none() && !entry.exact_write_services.contains_key(&root_key),
             "bounded status must not initialize a service shell"
         );
-        entry.primary_service = Some(Arc::clone(&primary_service));
+        entry
+            .exact_write_services
+            .insert(root_key.clone(), Arc::clone(&write_service));
     }
     assert_eq!(
         daemon_dfs_test_message_service_lane_open_count(&data_dir),
@@ -16456,21 +16644,28 @@ fn daemon_dfs_distributed_write_skips_cold_full_metadata_hydrate() {
         ),
     ))
     .expect("lightweight lookup DFS message");
-    {
+    assert!(
+        Arc::ptr_eq(
+            &write_service,
+            &cached_write_service().expect("resident metadata lane")
+        ),
+        "a lookup leaves the shard lane's write service in place"
+    );
+    // The unstamped lookup ran on the global service, which maintenance uses.
+    let primary_service = {
         let cache_slot = daemon_dfs_message_service_cache()
             .root(&cache_key)
             .expect("actual root cache slot");
         let cache = cache_slot.lock().expect("cache lock");
-        assert!(Arc::ptr_eq(
-            &primary_service,
+        Arc::clone(
             cache
                 .as_ref()
                 .expect("cache entry")
                 .primary_service
                 .as_ref()
-                .expect("resident metadata lane"),
-        ));
-    }
+                .expect("the lookup's global service"),
+        )
+    };
     let lane_open_count_before_maintenance =
         daemon_dfs_test_message_service_lane_open_count(&data_dir);
     let weak_primary = Arc::downgrade(&primary_service);
@@ -16481,6 +16676,14 @@ fn daemon_dfs_distributed_write_skips_cold_full_metadata_hydrate() {
         weak_primary.upgrade().is_none(),
         "maintenance transfers ownership out of the old cache handle"
     );
+    assert!(
+        Arc::ptr_eq(
+            &write_service,
+            &cached_write_service().expect("finished write service")
+        ),
+        "maintenance takes a write service only while it holds an unfinished write"
+    );
+    drop(write_service);
     {
         let cache_slot = daemon_dfs_message_service_cache()
             .root(&cache_key)

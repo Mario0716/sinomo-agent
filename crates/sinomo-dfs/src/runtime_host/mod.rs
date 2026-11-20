@@ -222,6 +222,7 @@ impl From<crate::ContentStoreError> for DfsRuntimeError {
 
 #[derive(Debug)]
 pub struct DfsDataOwnerLock {
+    pub(crate) metadata_sync_flights: Arc<crate::service_sync_flights::DfsMetadataSyncFlights>,
     file: File,
     physical_data_root: PathBuf,
     selected_original_data_layout: Option<Arc<crate::DfsSelectedOriginalDataLayout>>,
@@ -419,6 +420,7 @@ impl DfsDataOwnerLock {
             .to_path_buf();
         Ok(Self {
             file,
+            metadata_sync_flights: Default::default(),
             physical_data_root,
             selected_original_data_layout: None,
         })
@@ -3912,9 +3914,9 @@ pub(crate) use write_set_keeping::{JoinRendezvousGuard, hold_joins_until_all_adm
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) use write_set_keeping::{
     keeping_events_for_test, keeping_failures_for_test, keeping_reachability_interest_for_test,
-    set_test_peer_verdict,
-    set_write_set_keeping_suspended,
-    suspend_write_set_keeping_unless_enabled, test_verification_requests,
+    set_test_peer_verdict, set_test_probe_owner, settle_test_peer_verification,
+    set_write_set_keeping_suspended, suspend_write_set_keeping_unless_enabled,
+    test_verification_requests,
 };
 pub(crate) use write_set_keeping::{
     DFS_WRITE_SET_EVENT_KINDS, dfs_write_set_event_publication, run_dfs_write_set_keeping,

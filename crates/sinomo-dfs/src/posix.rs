@@ -28,11 +28,15 @@ pub(crate) mod locks;
 mod metadata;
 pub(crate) use metadata::updated_namespace_link_count;
 mod namespace_ops;
+pub(crate) mod owner_write;
 mod query;
 mod read;
+mod range_write;
 mod routing;
 mod stat;
 pub(crate) mod sync;
+
+pub(crate) use routing::directory_child_authority_shards;
 
 #[cfg(test)]
 pub(crate) use metadata::{
@@ -221,8 +225,12 @@ fn touch_directory_for_batched_child(directory: &mut DfsObjectMetadata, advance_
 
 const POSIX_WAIT_FOR_COMMIT_READY_DRAIN_LIMIT: usize = 8;
 const POSIX_WAIT_FOR_COMMIT_STAGE_MAX_TARGETS_PER_PASS: usize = 1;
-const POSIX_WAIT_FOR_COMMIT_IDLE_SLEEP: Duration = Duration::from_millis(10);
-const POSIX_WAIT_FOR_COMMIT_TIMEOUT: Duration = Duration::from_secs(45);
+/// A waiting write re-drives its own unfinished stages on this timer, doubling
+/// to the network layer's liveness interval. The timer only re-sends: the wait
+/// itself ends on the write's outcome, the caller's deadline or cancellation.
+const POSIX_WAIT_FOR_COMMIT_STAGE_RESEND_FIRST: Duration = Duration::from_millis(250);
+const POSIX_WAIT_FOR_COMMIT_STAGE_RESEND_MAX: Duration =
+    sinomo_core::network::DEFAULT_NETWORK_TIMEOUT;
 const POSIX_LIST_DIR_COLLECT_PAGE_SIZE: usize = 4096;
 const POSIX_LINK_COUNT_PAGE_SIZE: usize = 4096;
 const POSIX_RECURSIVE_CLEAR_JOB_BATCH_STEPS: usize = 512;
@@ -239,11 +247,14 @@ const POSIX_BULK_PARENT_RETRY_ATTEMPTS: usize = 3;
 /// response replay has not yet surfaced the mutation locally.
 pub(crate) const POSIX_ROUTED_SYNC_RETRY_ROUNDS: usize = 4;
 /// Whole-file POSIX writes are blind overwrites, not user-supplied CAS writes.
-/// If another service instance is already committing, wait for that intent to
-/// settle, refresh from the backend, and retry against the new current version.
-/// The caller's transport deadline remains authoritative; callers without one
-/// use the same bounded wait as foreground commit settlement.
-const POSIX_WRITE_SERIALIZATION_RETRY_IDLE_SLEEP: Duration = Duration::from_millis(10);
+/// If another writer is already committing, the write is re-sent against the
+/// new current version once that intent has settled. Nothing announces a
+/// remote intent settling to this caller, so the re-send runs on a timer,
+/// doubling to the network layer's liveness interval. Only the caller's
+/// deadline or cancellation ends the retries.
+const POSIX_WRITE_SERIALIZATION_RESEND_FIRST: Duration = Duration::from_millis(10);
+const POSIX_WRITE_SERIALIZATION_RESEND_MAX: Duration =
+    sinomo_core::network::DEFAULT_NETWORK_TIMEOUT;
 /// Budget for an authoritative path lookup or the best-effort freshness pull
 /// used after that lookup cannot answer. These requests share the serialized
 /// namespace lane with durable mutations, so the budget must tolerate bounded
@@ -379,26 +390,14 @@ enum PosixWriteCommit {
 }
 
 impl<T: DfsMessageTransport> NetworkedDfsService<T> {
+    /// Run one POSIX commit. A commit adds no deadline of its own: the
+    /// operation deadline its caller installed, if any, is the only bound in
+    /// time, and it travels with every request the commit sends.
     fn with_posix_commit_operation_deadline<R>(
         &mut self,
         operation: impl FnOnce(&mut Self) -> Result<R>,
     ) -> Result<R> {
-        let requested_deadline = Instant::now() + POSIX_WAIT_FOR_COMMIT_TIMEOUT;
-        let observed_previous_deadline = self.transport.operation_deadline();
-        let replaced_previous_deadline = self
-            .transport
-            .set_operation_deadline(Some(requested_deadline));
-        let previous_deadline = replaced_previous_deadline.or(observed_previous_deadline);
-        let effective_deadline = previous_deadline
-            .map(|deadline| deadline.min(requested_deadline))
-            .unwrap_or(requested_deadline);
-        if effective_deadline != requested_deadline {
-            self.transport
-                .set_operation_deadline(Some(effective_deadline));
-        }
-        let result = operation(self);
-        self.transport.set_operation_deadline(previous_deadline);
-        result
+        operation(self)
     }
 
     /// Retry the waiting write's own unfinished stages, bounded when the
@@ -429,22 +428,30 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         outcome: NetworkedDfsWriteOutcome,
         foreground_replica_repair: bool,
     ) -> std::result::Result<NetworkedDfsWriteOutcome, DfsError> {
+        // Its dispatch is done: a later dispatch belongs to another caller.
+        self.writes.follow_next_dispatch = false;
         let NetworkedDfsWriteOutcome::Pending { intent_id, .. } = &outcome else {
             return Ok(outcome);
         };
         let mut intent_id = intent_id.clone();
-        let started_at = Instant::now();
+        // Only the caller's deadline bounds the settle in time. Without one it
+        // ends on the write's outcome, a definite failure or cancellation.
         let caller_deadline = self.transport.operation_deadline();
-        let settle_deadline = caller_deadline
-            .map(|deadline| deadline.min(started_at + POSIX_WAIT_FOR_COMMIT_TIMEOUT))
-            .unwrap_or(started_at + POSIX_WAIT_FOR_COMMIT_TIMEOUT);
-        let mut outcome = outcome;
+        let deadline_passed = || caller_deadline.is_some_and(|deadline| Instant::now() >= deadline);
+        // Cancellation wakes the wait below at once.
+        let incoming_waker = self.transport.incoming_wait_waker();
+        let cancellation_waker: crate::service_state::DfsCancellationWaker =
+            std::sync::Arc::new(move || {
+                if let Some(waker) = &incoming_waker {
+                    waker();
+                }
+            });
+        let _cancellation_wake = self.register_cancellation_waker(&cancellation_waker);
+        let mut stage_resend = POSIX_WAIT_FOR_COMMIT_STAGE_RESEND_FIRST;
+        let mut next_stage_resend = Instant::now() + stage_resend;
+        let mut record_resend = crate::service_record_follow::DfsRecordFollowResend::new();
         let mut ready_drains = 0;
         loop {
-            if Instant::now() >= settle_deadline {
-                self.compact_pending_routed_write(&intent_id);
-                return Ok(outcome);
-            }
             if let Err(error) = self.check_cancelled("write settle") {
                 self.compact_pending_routed_write(&intent_id);
                 return Err(error);
@@ -456,7 +463,20 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                     return Err(error);
                 }
             };
-            outcome = match self.take_write_outcome(&intent_id) {
+            // Evidence that the shard record is changing holds the write with
+            // its body: this call waits for the newer record and sends the
+            // same write, under the same id, to the primary it names.
+            if !deadline_passed() {
+                match self.follow_held_routed_write(&intent_id, &mut record_resend) {
+                    Ok(true) => continue,
+                    Ok(false) => {}
+                    Err(error) => {
+                        self.compact_pending_routed_write(&intent_id);
+                        return Err(error);
+                    }
+                }
+            }
+            let outcome = match self.take_write_outcome(&intent_id) {
                 Ok(outcome) => outcome,
                 // An unknown outcome keeps the compact identity that
                 // `take_write_outcome` retained for a late response.
@@ -478,15 +498,26 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 // the primary's executor sends them. The write drives none.
                 return Ok(outcome);
             }
+            if deadline_passed() {
+                self.compact_pending_routed_write(&intent_id);
+                return Ok(outcome);
+            }
             // Before W the write is not committed and has no repair need: it
-            // retries only its own stages, as part of the write protocol,
-            // bounded by any caller deadline.
-            if foreground_replica_repair && Instant::now() < settle_deadline {
+            // re-sends only its own stages, as part of the write protocol, on
+            // the re-send timer.
+            if foreground_replica_repair
+                && !deadline_passed()
+                && Instant::now() >= next_stage_resend
+            {
                 self.retry_own_stages_reporting_failure(
                     &intent_id,
                     caller_deadline.is_some(),
                     &mut events,
                 );
+                stage_resend = stage_resend
+                    .saturating_mul(2)
+                    .min(POSIX_WAIT_FOR_COMMIT_STAGE_RESEND_MAX);
+                next_stage_resend = Instant::now() + stage_resend;
             }
             // Re-scheduled repairs alone are not progress: on a degraded cluster
             // every retry fails fast and reschedules, and treating that churn as
@@ -494,13 +525,21 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             // write). Only incoming events skip the pacing wait — which wakes
             // early on arrival, so healthy-path settle latency is unchanged.
             if events.is_empty() || ready_drains >= POSIX_WAIT_FOR_COMMIT_READY_DRAIN_LIMIT {
-                let now = Instant::now();
-                if now >= settle_deadline {
+                if deadline_passed() {
                     self.compact_pending_routed_write(&intent_id);
                     return Ok(outcome);
                 }
-                let wait = POSIX_WAIT_FOR_COMMIT_IDLE_SLEEP
-                    .min(settle_deadline.saturating_duration_since(now));
+                // An arrival or cancellation wakes this wait. Its length is
+                // only when the next re-send is due, or the caller's deadline.
+                let now = Instant::now();
+                let mut wait = if foreground_replica_repair {
+                    next_stage_resend.saturating_duration_since(now)
+                } else {
+                    POSIX_WAIT_FOR_COMMIT_STAGE_RESEND_MAX
+                };
+                if let Some(deadline) = caller_deadline {
+                    wait = wait.min(deadline.saturating_duration_since(now));
+                }
                 if let Err(error) = self.transport.wait_for_incoming(wait) {
                     self.compact_pending_routed_write(&intent_id);
                     return Err(DfsError::from_network(error));
@@ -3411,20 +3450,11 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         if let Some(operation_id) = operation_id.as_deref() {
             crate::service_routed_write::validate_write_operation_id(operation_id)?;
         }
-        let started_at = Instant::now();
-        let requested_deadline = started_at + POSIX_WAIT_FOR_COMMIT_TIMEOUT;
-        let observed_previous_deadline = self.transport.operation_deadline();
-        let replaced_previous_deadline = self
-            .transport
-            .set_operation_deadline(Some(requested_deadline));
-        let previous_deadline = replaced_previous_deadline.or(observed_previous_deadline);
-        let write_deadline = previous_deadline
-            .map(|deadline| deadline.min(requested_deadline))
-            .unwrap_or(requested_deadline);
-        if write_deadline != requested_deadline {
-            self.transport.set_operation_deadline(Some(write_deadline));
-        }
-        let result = (|| {
+        // The caller's operation deadline, if it installed one, is the only
+        // bound in time on the write and on its serialization retries.
+        let write_deadline = self.transport.operation_deadline();
+        let mut resend = POSIX_WRITE_SERIALIZATION_RESEND_FIRST;
+        {
             loop {
                 // Resolution, parent validation, and terminal lookup overlap
                 // heavily for a single write. Reuse their exact observations
@@ -3446,6 +3476,8 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                         operation_id.as_deref(),
                         None,
                         Default::default(),
+                        None,
+                        None,
                     )?;
                     if report_stat {
                         service.posix_write_commit_stat(commit).map(Some)
@@ -3465,21 +3497,22 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                         // attempt; the retry must plan from fresh observations.
                         self.clear_metadata_lookup_cache();
                         let now = Instant::now();
-                        if now >= write_deadline {
+                        if write_deadline.is_some_and(|deadline| now >= deadline) {
                             return Err(error);
                         }
-                        std::thread::sleep(
-                            POSIX_WRITE_SERIALIZATION_RETRY_IDLE_SLEEP
-                                .min(write_deadline.saturating_duration_since(now)),
-                        );
+                        let wait = write_deadline.map_or(resend, |deadline| {
+                            resend.min(deadline.saturating_duration_since(now))
+                        });
+                        self.wait_for_resend(wait);
+                        resend = resend
+                            .saturating_mul(2)
+                            .min(POSIX_WRITE_SERIALIZATION_RESEND_MAX);
                         self.hydrate_from_metadata_backend()?;
                     }
                     Err(error) => return Err(error),
                 }
             }
-        })();
-        self.transport.set_operation_deadline(previous_deadline);
-        result
+        }
     }
 
     fn posix_write_file_bytes_checked_parent_once(
@@ -3561,6 +3594,8 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             operation_id,
             opened_parent,
             publication,
+            None,
+            None,
         )?;
         self.posix_write_commit_stat(commit)
     }
@@ -3604,7 +3639,10 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         operation_id: Option<&str>,
         opened_parent: Option<&DfsObjectMetadata>,
         publication: crate::DfsWritePublication,
+        requester: Option<&NodeId>,
+        staged: Option<crate::ContentStoreQuarantinedBlob>,
     ) -> Result<PosixWriteCommit> {
+        let write_requester = requester.unwrap_or(&self.node_id).clone();
         let _namespace_plan = self.namespace_execution.begin_planning();
         let (path, requires_directory) = normalize_posix_path_with_trailing_directory(path)?;
         let path = if resolve_links {
@@ -3652,13 +3690,26 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         }
         let trace_started = Instant::now();
         let trace_path = path.clone();
-        let trace_bytes = bytes.len();
+        let content_size_bytes = staged
+            .as_ref()
+            .map_or(bytes.len() as u64, |blob| blob.size_bytes);
+        let trace_bytes = content_size_bytes;
         let mut transient_create = false;
         let current_object = if plans_from_authority {
             self.lookup_sifs_path_direct_distributed_synced(&path)?
         } else {
             self.lookup_sifs_path(&path)?
         };
+        // A create this node serves from its own metadata is fenced here,
+        // with its parent; one planned from the authority is fenced by the
+        // primary that admits it.
+        if !plans_from_authority
+            && current_object
+                .as_ref()
+                .is_none_or(|object| object.kind == DfsObjectKind::Tombstone)
+        {
+            self.ensure_new_entry_not_in_cross_shard_flight(&sifs_file_system_id(), &path)?;
+        }
         let mut object = match current_object {
             Some(object)
                 if exclusive_create
@@ -3702,7 +3753,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             }
             Some(object) if object.kind == DfsObjectKind::Tombstone => {
                 let mut object =
-                    recreated_posix_metadata_object(&self.node_id, &path, DfsObjectKind::File);
+                    recreated_posix_metadata_object(&write_requester, &path, DfsObjectKind::File);
                 let attrs = create_attrs.unwrap_or_else(DfsPosixCreateAttrs::file_default);
                 let attrs = match opened_parent {
                     Some(parent) => inherit_posix_create_attrs(attrs, false, parent.mode, parent.gid),
@@ -3710,7 +3761,8 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 };
                 apply_posix_create_attrs(&mut object, attrs);
                 if let Some(operation_id) = operation_id {
-                    object.object_id = stable_create_object_id(&self.node_id, &path, operation_id);
+                    object.object_id =
+                        stable_create_object_id(&write_requester, &path, operation_id);
                 }
                 self.add_transient_object_metadata(object.clone())?;
                 transient_create = true;
@@ -3722,7 +3774,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             }
             None => {
                 let mut object =
-                    new_posix_metadata_object(&self.node_id, &path, DfsObjectKind::File);
+                    new_posix_metadata_object(&write_requester, &path, DfsObjectKind::File);
                 let attrs = create_attrs.unwrap_or_else(DfsPosixCreateAttrs::file_default);
                 let attrs = match opened_parent {
                     Some(parent) => inherit_posix_create_attrs(attrs, false, parent.mode, parent.gid),
@@ -3730,7 +3782,8 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 };
                 apply_posix_create_attrs(&mut object, attrs);
                 if let Some(operation_id) = operation_id {
-                    object.object_id = stable_create_object_id(&self.node_id, &path, operation_id);
+                    object.object_id =
+                        stable_create_object_id(&write_requester, &path, operation_id);
                 }
                 self.add_transient_object_metadata(object.clone())?;
                 transient_create = true;
@@ -3747,7 +3800,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         }
         let target_version = operation_id
             .map(|operation_id| {
-                stable_write_target_version(&self.node_id, &object.object_id, operation_id)
+                stable_write_target_version(&write_requester, &object.object_id, operation_id)
             })
             .unwrap_or_else(|| next_version(&object.version));
         if let Some((expected_object_id, expected_version)) = expected_existing {
@@ -3816,10 +3869,39 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             && !remote_metadata_primary;
         let streamed_remote_primary_write = remote_metadata_primary;
         let content_started = Instant::now();
-        let manifest = if streamed_remote_primary_write {
+        let manifest = if let Some(blob) = staged {
+            if streamed_remote_primary_write {
+                if transient_create {
+                    self.remove_transient_object_metadata(&object.object_id);
+                }
+                return Err(DfsError::Metadata {
+                    message: "received path write no longer belongs to this primary".into(),
+                }
+                .into());
+            }
+            match self.content.bind_quarantined_blob(
+                object.object_id.as_str(),
+                target_version.as_str(),
+                blob,
+            ) {
+                Ok(manifest) => Some(manifest),
+                Err(error) => {
+                    if transient_create {
+                        self.remove_transient_object_metadata(&object.object_id);
+                    }
+                    return Err(DfsPosixError::Dfs(error.into()));
+                }
+            }
+        } else if streamed_remote_primary_write {
             None
         } else {
-            match self.content.put_object_version_blob_only(
+            let store = if requester.is_some() && candidates.contains(&self.node_id) {
+                crate::LocalContentStore::put_owner_write_content
+            } else {
+                crate::LocalContentStore::put_object_version_blob_only
+            };
+            match store(
+                &self.content,
                 object.object_id.as_str(),
                 target_version.as_str(),
                 bytes,
@@ -3840,18 +3922,28 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 shard,
                 &object.file_system_id,
                 manifest,
-                crate::native_shard_trace::NativeContentPersistenceKindV1::BlobOnly,
+                if self
+                    .content
+                    .read_manifest(object.object_id.as_str(), target_version.as_str())
+                    .as_ref()
+                    .ok()
+                    == Some(manifest)
+                {
+                    crate::native_shard_trace::NativeContentPersistenceKindV1::ManifestBound
+                } else {
+                    crate::native_shard_trace::NativeContentPersistenceKindV1::BlobOnly
+                },
             );
         }
         let content_elapsed = content_started.elapsed();
-        let content_size_bytes = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
         let distributed_started = Instant::now();
         let request = DfsWriteRequest {
             file_system_id: object.file_system_id.clone(),
             object_id: object.object_id.clone(),
             target_version: target_version.clone(),
-            requesting_node_id: self.node_id.clone(),
+            requesting_node_id: write_requester,
         };
+        self.writes.follow_next_dispatch = options.wait_for_commit;
         let outcome = if streamed_remote_primary_write {
             self.write_distributed_bytes_with_base(
                 request,
@@ -3901,6 +3993,8 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                     },
                     dispatch: if detach_request {
                         DfsWriteDispatch::Detached
+                    } else if options.wait_for_commit {
+                        DfsWriteDispatch::AwaitCommit
                     } else {
                         DfsWriteDispatch::AwaitResponse
                     },
@@ -4241,6 +4335,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 .put_object_version_from_reader(object_id.as_str(), target_version.as_str(), reader)
                 .map_err(DfsError::from)?;
             phase.mark("internal_cas_staging");
+            self.writes.follow_next_dispatch = true;
             let outcome = self.route_distributed_manifest(
                 DfsWriteRequest {
                     file_system_id: object.file_system_id.clone(),
@@ -4619,6 +4714,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             requesting_node_id: write_requester.clone(),
         };
         timing.mark("reader_planning");
+        self.writes.follow_next_dispatch = options.wait_for_commit;
         let outcome = if let Some(input) = restore_input {
             let operation_id = operation_id.ok_or_else(|| {
                 DfsPosixError::Dfs(DfsError::Metadata {
@@ -4924,6 +5020,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         };
         let plan =
             self.plan_distributed_eventual_replicas(&request, candidates, options.policy.clone())?;
+        self.writes.follow_next_dispatch = options.wait_for_commit;
         let patch_outcome = if let Some(current_size) = object.content_size_bytes {
             if offset <= current_size {
                 self.write_distributed_eventual_patch_from_reader_with_base(
@@ -5002,6 +5099,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             NetworkedDfsReadOutcome::NotFound => return Err(DfsPosixError::NotFound { path }),
         };
         let mut overlay = RangedWriteOverlayReader::new(current, offset, reader);
+        self.writes.follow_next_dispatch = options.wait_for_commit;
         let outcome = self.write_distributed_reader_with_base(
             request,
             Some(base_version),
@@ -5140,6 +5238,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 .ok_or_else(|| DfsPosixError::InvalidPath {
                     path: format!("{path}@{offset}+{}", bytes.len()),
                 })?;
+        self.writes.follow_next_dispatch = options.wait_for_commit;
         if object
             .content_size_bytes
             .is_some_and(|current_size| offset <= current_size)
@@ -5211,6 +5310,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         }
         current[start..end].copy_from_slice(bytes);
         let result_size = current.len() as u64;
+        self.writes.follow_next_dispatch = options.wait_for_commit;
         let outcome = self.write_distributed_bytes_with_base(
             request,
             Some(base_version),
@@ -5344,6 +5444,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         };
         let plan =
             self.plan_distributed_eventual_replicas(&request, candidates, options.policy.clone())?;
+        self.writes.follow_next_dispatch = options.wait_for_commit;
         let outcome = self.write_distributed_bytes_with_base(
             request,
             Some(base_version),

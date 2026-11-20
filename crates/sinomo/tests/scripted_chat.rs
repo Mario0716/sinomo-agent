@@ -41,6 +41,68 @@ fn answer(text: &str) -> ScriptedReply {
 }
 
 #[test]
+fn daemon_recovers_pending_views_before_any_client_attaches() {
+    let root = sinomo_testdir::TestDir::new("sinomo-chat-boot-recovery");
+    let data = SinomoDataDir::new(root.path());
+    data.ensure_root_layout().unwrap();
+    let port = available_loopback_port();
+    initialize_cluster(&data, port);
+    let directory = data.root().join("events/agent/chat-hosts");
+    std::fs::create_dir_all(&directory).unwrap();
+    let damaged = directory.join(format!("{}.json", blake3::hash(b"damaged")));
+    std::fs::write(&damaged, b"{").unwrap();
+    let seed = |id: &str, state: &str, command: ChatSessionCommand| {
+        let path = directory.join(format!("{}.json", blake3::hash(id.as_bytes()).to_hex()));
+        let hash = blake3::hash(&serde_json::to_vec(&command).unwrap())
+            .to_hex()
+            .to_string();
+        let record = serde_json::json!({
+            "schema_version": 1, "execution_id": id, "bootstrap": [],
+            "entries": [{"id": id, "command": command, "command_hash": hash, "state": state}]
+        });
+        std::fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+        path
+    };
+    let running = seed(
+        "running-send",
+        "Running",
+        ChatSessionCommand::Send {
+            session_id: sinomo_runtime::events::SessionId::generate().to_string(),
+            text: "do not replay this uncertain send".into(),
+            attachments: vec![],
+        },
+    );
+    let pending = seed(
+        "pending-model",
+        "Pending",
+        ChatSessionCommand::SetModel {
+            provider: "scripted".into(),
+            model: "scripted".into(),
+            account: "default".into(),
+        },
+    );
+    let script = root.join("model.json");
+    ModelScript::new().save(&script).unwrap();
+    let _daemon = Daemon::start(&data, port, "recover-journals", &script);
+    let state = |path: &Path| {
+        let journal: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        journal["entries"][0]["state"].clone()
+    };
+    let deadline = Instant::now() + TURN_TIMEOUT;
+    while state(&running) != "Interrupted" || state(&pending) != "Complete" {
+        assert!(
+            Instant::now() < deadline,
+            "unexpected journal states: {}, {}",
+            state(&running),
+            state(&pending)
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(std::fs::read(damaged).unwrap(), b"{");
+}
+
+#[test]
 fn a_scripted_chat_turn_runs_and_its_context_survives_a_daemon_restart() {
     let root = sinomo_testdir::TestDir::new("sinomo-scripted-chat");
     let data_dir = SinomoDataDir::new(root.path().to_path_buf());
@@ -497,9 +559,9 @@ fn crash_during_slow_job(name: &str, detached: bool, after_crash: ModelScript) -
     let data_dir = SinomoDataDir::new(root.join("data"));
     data_dir.ensure_root_layout().expect("data layout");
     let command = if cfg!(windows) {
-        "ping -n 120 127.0.0.1"
+        "echo started > slow-job-started && ping -n 120 127.0.0.1"
     } else {
-        "sleep 120"
+        "printf started > slow-job-started && exec sleep 120"
     };
     let call = serde_json::json!({
         "response_mode": "tool_calls",
@@ -552,6 +614,7 @@ fn crash_during_slow_job(name: &str, detached: bool, after_crash: ModelScript) -
     chat.drain(Duration::from_secs(1));
     let workspace = root.join("workspace");
     std::fs::create_dir_all(&workspace).unwrap();
+    let started = workspace.join("slow-job-started");
     chat.command(ChatSessionCommand::SetWorkspace {
         session_id: session_id.clone(),
         workspace_root: Some(workspace),
@@ -563,13 +626,20 @@ fn crash_during_slow_job(name: &str, detached: bool, after_crash: ModelScript) -
         attachments: Vec::new(),
     });
     if detached {
-        // The turn has answered, so the call runs in the background.
-        wait_for_requests(&before, 2);
+        chat.poll_until(|event| {
+            matches!(event, ChatEvent::TurnDone { session_id: done } if done == &session_id)
+        });
     } else {
         wait_for_requests(&before, 1);
     }
-    // Let the command start.
-    chat.drain(Duration::from_secs(2));
+    let deadline = Instant::now() + TURN_TIMEOUT;
+    while !started.is_file() {
+        assert!(
+            Instant::now() < deadline,
+            "the command never started in the selected workspace before the crash"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
     daemon.kill();
     CrashedSlowJob {
         _root: root,

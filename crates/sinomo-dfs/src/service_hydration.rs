@@ -274,6 +274,11 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 true,
             );
         }
+        let selected = self
+            .metadata_backend
+            .as_ref()
+            .and_then(|backend| backend.resident_selected_shard_ids())
+            .cloned();
         if let Some(exact_shard_id) = exact_shard_id {
             // A snapshot install can remove a previously running job. Replace
             // this shard's complete job-owned projection so that obsolete
@@ -284,6 +289,23 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                     .into_iter()
                     .map(|(_, job_id, file_system_id, paths)| (job_id, file_system_id, paths)),
             );
+        } else if let Some(selected) = selected {
+            // A several-shard lease read only its own shards' jobs: replace
+            // each of those shards' guards and leave every other shard's.
+            for shard_id in &selected {
+                if closed.contains(shard_id) {
+                    continue;
+                }
+                self.cross_shard_namespace_locks.replace_shard_jobs(
+                    shard_id,
+                    locks
+                        .iter()
+                        .filter(|(lock_shard, ..)| lock_shard.as_ref() == Some(shard_id))
+                        .map(|(_, job_id, file_system_id, paths)| {
+                            (job_id.clone(), file_system_id.clone(), paths.clone())
+                        }),
+                );
+            }
         } else {
             self.cross_shard_namespace_locks
                 .replace_jobs_keeping_shards(locks, &closed);
@@ -305,12 +327,24 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             shards
                 .into_iter()
                 .filter(|shard| {
-                    shard.primary_node_id == self.node_id
-                        || shard.replica_node_ids.contains(&self.node_id)
+                    (shard.primary_node_id == self.node_id
+                        || shard.replica_node_ids.contains(&self.node_id))
+                        && !self.metadata_lease_omits_shard(&shard.shard_id)
                 })
                 .map(|shard| DfsMetadataShardId::new(shard.shard_id))
                 .collect(),
         )
+    }
+
+    /// Whether this service's resident lease leaves `shard_id` out: a
+    /// several-shard lease holds only the shards this node is primary of in
+    /// one filesystem, and its service reads any other shard from that
+    /// shard's primary, as a node outside the shard's replica set does.
+    pub(crate) fn metadata_lease_omits_shard(&self, shard_id: &str) -> bool {
+        self.metadata_backend
+            .as_ref()
+            .and_then(|backend| backend.resident_selected_shard_ids())
+            .is_some_and(|selected| !selected.contains(&DfsMetadataShardId::new(shard_id)))
     }
 
     /// Whether `path` lies in a SIFS shard outside `replicated`. An unknown
@@ -374,6 +408,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         let completed = self
             .hydrate_from_metadata_backend_with_promotion_recovery_until_cancelled(
                 false,
+                false,
                 &hydration_never_cancelled,
             )?;
         debug_assert!(completed, "non-cancellable DFS hydration was cancelled");
@@ -394,6 +429,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         let completed = self
             .hydrate_from_metadata_backend_with_promotion_recovery_until_cancelled(
                 true,
+                false,
                 &hydration_never_cancelled,
             )?;
         debug_assert!(
@@ -409,6 +445,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
     ) -> Result<bool, DfsError> {
         self.hydrate_from_metadata_backend_with_promotion_recovery_until_cancelled(
             true,
+            true,
             should_cancel,
         )
     }
@@ -419,6 +456,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
     fn hydrate_from_metadata_backend_with_promotion_recovery_until_cancelled(
         &mut self,
         reconstruct_commit_promotions: bool,
+        try_writer: bool,
         should_cancel: &(dyn Fn() -> bool + Sync),
     ) -> Result<bool, DfsError> {
         if self.metadata_backend.is_none() {
@@ -430,10 +468,12 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         let mut observation =
             crate::background_observation::DfsBackgroundObservation::new("hydration", "rebuild");
         let result = (|| {
-            self.metadata_backend
-                .as_deref_mut()
-                .expect("metadata backend checked above")
-                .begin_consistent_read_snapshot()?;
+            let backend = self.metadata_backend.as_deref_mut().expect("metadata backend checked above");
+            if try_writer {
+                if !backend.try_begin_consistent_read_snapshot()? { return Ok(false); }
+            } else {
+                backend.begin_consistent_read_snapshot()?;
+            }
             // Preserve the original coherent catalog/reset setup, then end
             // that read scope before recovery can publish or observe a commit.
             let setup = (|| -> Result<bool, DfsError> {
@@ -487,10 +527,12 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 }
                 return Ok(false);
             }
-            self.metadata_backend
-                .as_deref_mut()
-                .expect("metadata backend checked above")
-                .begin_consistent_read_snapshot()?;
+            let backend = self.metadata_backend.as_deref_mut().expect("metadata backend checked above");
+            if try_writer {
+                if !backend.try_begin_consistent_read_snapshot()? { return Ok(false); }
+            } else {
+                backend.begin_consistent_read_snapshot()?;
+            }
             let result = self
                 .hydrate_from_consistent_metadata_snapshot_with_promotion_recovery_until_cancelled(
                     reconstruct_commit_promotions,
@@ -1581,29 +1623,43 @@ mod cancelled_catalog_tests {
                 .unwrap()
                 .unwrap();
             assert_eq!(before.get(&actual.file_system_id), Some(&actual));
-            let checked = AtomicUsize::new(0);
-            let completed = service
-                .hydrate_from_metadata_backend_for_commit_promotion_recovery_until_cancelled(
-                    &|| checked.fetch_add(1, Ordering::SeqCst) + 1 >= cancel_at,
-                )
-                .unwrap();
-            assert!(
-                !completed,
-                "the requested native cancellation point must be exercised"
-            );
-            assert_eq!(checked.load(Ordering::SeqCst), cancel_at);
-            assert_eq!(
-                service.metadata.filesystems, before,
-                "cancellation at native checkpoint {cancel_at} must hand back a complete catalog"
-            );
-            assert_eq!(
-                service
-                    .metadata_backend()
-                    .unwrap()
-                    .get_file_system(&actual.file_system_id)
-                    .unwrap(),
-                Some(actual)
-            );
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let checked = AtomicUsize::new(0);
+                let completed = service
+                    .hydrate_from_metadata_backend_for_commit_promotion_recovery_until_cancelled(
+                        &|| checked.fetch_add(1, Ordering::SeqCst) + 1 >= cancel_at,
+                    )
+                    .unwrap();
+                assert!(
+                    !completed,
+                    "the requested native cancellation point must be exercised"
+                );
+
+                assert_eq!(
+                    service.metadata.filesystems, before,
+                    "cancellation at native checkpoint {cancel_at} must hand back a complete catalog"
+                );
+                assert_eq!(
+                    service
+                        .metadata_backend()
+                        .unwrap()
+                        .get_file_system(&actual.file_system_id)
+                        .unwrap()
+                        .as_ref(),
+                    Some(&actual)
+                );
+                if checked.load(Ordering::SeqCst) == cancel_at {
+                    break;
+                }
+                // The recovery variant also yields if a resident writer holds
+                // its snapshot. The unchanged catalog is checked on every yield.
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "hydration never reached cancellation checkpoint {cancel_at}"
+                );
+                std::thread::yield_now();
+            }
             drop(service);
         }
         runtime.close().unwrap();

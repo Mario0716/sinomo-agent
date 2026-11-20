@@ -1558,18 +1558,48 @@ pub async fn publish_dfs_content_advertisement_if_needed_async(
         });
     }
     desired.accepts_metadata = false;
-    let key = crate::content_service_key(local_node_id);
-    if let Some(current) = control_plane
-        .get_async(&key)
-        .await?
-        .map(|entry| entry.decode::<DfsNodeAdvertisement>())
-        .transpose()?
-        && dfs_content_advertisement_is_current(&current, &desired)
-    {
+    publish_node_advertisement_if_changed(control_plane, crate::content_service_key(local_node_id), &desired).await
+}
+
+pub(crate) fn advertisement_needs_publication(
+    current: Option<&DfsNodeAdvertisement>,
+    desired: &DfsNodeAdvertisement,
+) -> bool {
+    current.is_none_or(|current| {
+        current.accepts_metadata != desired.accepts_metadata
+            || !crate::placement_environment::advertisement_semantics_equal(current, desired)
+    })
+}
+
+pub(crate) async fn publish_node_advertisement_if_changed(
+    control_plane: &mut dyn AsyncDfsControlPlaneKvClient,
+    key: String,
+    desired: &DfsNodeAdvertisement,
+) -> Result<bool, DfsError> {
+    use sinomo_core::kv::{KvCompare, KvOp, KvTxn};
+
+    let current = control_plane.get_async(&key).await?;
+    let record = current.as_ref().map(|entry| entry.decode::<DfsNodeAdvertisement>()).transpose()?;
+    if !advertisement_needs_publication(record.as_ref(), desired) {
         return Ok(false);
     }
-    publish_dfs_content_advertisement_async(control_plane, local_node_id, desired).await?;
-    Ok(true)
+    let compare = match current {
+        Some(entry) => KvCompare::ValueEquals { key: key.clone(), value: entry.value },
+        None => KvCompare::Missing { key: key.clone() },
+    };
+    let response = control_plane.txn_async(KvTxn {
+        compares: vec![compare],
+        success: vec![KvOp::put_serde(key.clone(), desired, None)?],
+        failure: Vec::new(),
+    }).await?;
+    if response.succeeded { return Ok(true); }
+
+    // Another owner published first. An equivalent sample satisfies this
+    // request. A different sample requires a fresh owner observation.
+    let winner = control_plane.get_async(&key).await?
+        .map(|entry| entry.decode::<DfsNodeAdvertisement>()).transpose()?;
+    if !advertisement_needs_publication(winner.as_ref(), desired) { return Ok(false); }
+    Err(DfsError::Distributed { message: format!("node advertisement {key} changed during publication") })
 }
 
 pub async fn publish_dfs_content_advertisement_async(
@@ -1790,7 +1820,12 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             .transpose()?
             .flatten();
         let ranking_object = match original.as_ref() {
-            Some(record) => recorded_placement_ranking_object(object, &intent_id, record)?,
+            Some(record) => recorded_placement_ranking_object(
+                object,
+                &intent_id,
+                record,
+                &resolved.policy.consistency,
+            )?,
             None => object.clone(),
         };
         reconciliation_placement_for_object_with_resolved_policy(
@@ -2373,6 +2408,39 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         desired_replica_node_ids: &[NodeId],
     ) -> Result<(), DfsError> {
         let file_system_id = crate::sifs_file_system_id();
+        self.with_authoritative_placement_reconciliation(
+            &file_system_id,
+            job_id,
+            Some(path),
+            1,
+            |service, job, config| {
+                service.apply_admitted_placement(
+                    job,
+                    config,
+                    path,
+                    object_id,
+                    expected_version,
+                    object_policy,
+                    replication_policy,
+                    desired_replica_node_ids,
+                )
+            },
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn apply_admitted_placement(
+        &mut self,
+        job: &DfsPlacementReconciliationJob,
+        accepted_config: &DfsFileSystemConfig,
+        path: &str,
+        object_id: &DfsObjectId,
+        expected_version: &DfsVersion,
+        object_policy: DfsObjectPolicy,
+        replication_policy: DfsReplicationPolicy,
+        desired_replica_node_ids: &[NodeId],
+    ) -> Result<(), DfsError> {
+        let file_system_id = crate::sifs_file_system_id();
         // Only this semantic local ReconcilePlacement entry borrows its
         // receiver-validated namespace planning cut. General authority reads
         // and repair-replacement callbacks do not inherit that operation.
@@ -2392,37 +2460,30 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 })
             })
             .transpose()?;
-        self.with_authoritative_placement_reconciliation(
-            &file_system_id,
-            job_id,
-            Some(path),
-            1,
-            |service, job, accepted_config| {
-                #[cfg(test)]
-                service.local_placement_planning_test_point(
-                    crate::runtime_host::DaemonDfsPreDispatchTestPoint::LocalPlacementAuthorityAcquired {
-                        job_id: &job.job_id,
-                        path,
-                        namespace_shards: service.namespace_execution.context()
-                            .filter(|context| context.file_system_id == file_system_id)
-                            .map(|context| context.shards.as_slice()),
-                    },
-                )?;
-                service.reconcile_object_placement_under_authority(
-                    job,
-                    accepted_config,
-                    path,
-                    object_id,
-                    expected_version,
-                    object_policy,
-                    replication_policy,
-                    desired_replica_node_ids,
-                    None,
-                    planning_shard.as_ref(),
-                )
+        #[cfg(test)]
+        self.local_placement_planning_test_point(
+            crate::runtime_host::DaemonDfsPreDispatchTestPoint::LocalPlacementAuthorityAcquired {
+                job_id: &job.job_id,
+                path,
+                namespace_shards: self
+                    .namespace_execution
+                    .context()
+                    .filter(|context| context.file_system_id == file_system_id)
+                    .map(|context| context.shards.as_slice()),
             },
         )?;
-        Ok(())
+        self.reconcile_object_placement_under_authority(
+            job,
+            accepted_config,
+            path,
+            object_id,
+            expected_version,
+            object_policy,
+            replication_policy,
+            desired_replica_node_ids,
+            None,
+            planning_shard.as_ref(),
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3172,7 +3233,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                             object.file_system_id.clone(),
                             primary.primary_node_id,
                             vec![object.path.clone()],
-                            crate::DFS_ROUTED_NAMESPACE_OP_TIMEOUT,
+                            crate::DFS_NO_CALLER_BUDGET,
                         )?;
                         objects.as_slice() == std::slice::from_ref(object)
                     }
@@ -3261,6 +3322,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             }
             if let Some(shard) = shard.as_ref()
                 && shard.primary_node_id == self.node_id
+                && !self.transport.delegates_local_namespace_authority()
             {
                 return Ok(
                     if self.current_read_object_metadata(&object.object_id)? == *object {
@@ -3270,7 +3332,9 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                     },
                 );
             }
-        } else if self.is_local_metadata_primary_for_object(object)? {
+        } else if !self.transport.delegates_local_namespace_authority()
+            && self.is_local_metadata_primary_for_object(object)?
+        {
             return Ok(
                 if self
                     .certified_local_metadata_owner_shard_for_object(object)?
@@ -3284,7 +3348,10 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             );
         }
         Ok(shard
-            .filter(|shard| shard.primary_node_id != self.node_id)
+            .filter(|shard| {
+                shard.primary_node_id != self.node_id
+                    || self.transport.delegates_local_namespace_authority()
+            })
             .map(PlacementNoopCheck::LookupRemote)
             .unwrap_or(PlacementNoopCheck::RequiresReconciliation))
     }
@@ -3672,6 +3739,7 @@ fn recorded_placement_ranking_object(
     object: &DfsObjectMetadata,
     intent_id: &str,
     record: &crate::DfsWriteIntentRecord,
+    applied_policy: &DfsObjectPolicy,
 ) -> Result<DfsObjectMetadata, DfsError> {
     let captured = record
         .object_metadata
@@ -3695,7 +3763,10 @@ fn recorded_placement_ranking_object(
         || captured.path != object.path
         || captured.version != object.version
         || captured.kind != object.kind
-        || captured.policy != object.policy
+        // Applying a placement rule updates policy without creating a content
+        // version. A page read before that update still names the same object.
+        // The committed intent captured the policy applied by this exact job.
+        || &captured.policy != applied_policy
         || captured.owner_node_id != object.owner_node_id
         || captured.content_hash != object.content_hash
         || captured.content_size_bytes != object.content_size_bytes
@@ -3949,68 +4020,195 @@ pub(crate) fn current_placement_repair_owner_matches_identity(
         })
 }
 
-impl<T: DfsMessageTransport> NetworkedDfsService<T> {
-    fn authoritative_placement_reconciliation_for_path(
-        &mut self,
-        file_system_id: &DfsFileSystemId,
-        job_id: &str,
-        path: Option<&str>,
-    ) -> Result<
-        Option<(
-            DfsPlacementReconciliationJob,
-            DfsFileSystemConfig,
-            DfsFileSystemConfig,
-        )>,
-        DfsError,
-    > {
-        let Some(control_plane) = self.control_plane.as_mut() else {
-            // Managed placement jobs are cluster-owned. Fail closed if their
-            // authority cannot be checked; ordinary writes never enter here.
-            return Err(DfsError::Distributed {
-                message: format!(
-                    "cannot verify placement reconciliation job {job_id}: control plane unavailable"
-                ),
-            });
-        };
-        let store = DfsControlPlaneStore::new(control_plane.as_mut());
-        let Some(job) = store.placement_reconciliation(file_system_id, job_id)? else {
-            return Err(DfsError::Distributed {
-                message: format!("cannot verify missing placement reconciliation job {job_id}"),
-            });
-        };
-        if !job.supports_snapshot_reconciliation() {
-            return Err(DfsError::Distributed {
-                message: format!(
-                    "cannot verify placement reconciliation job {job_id}: unsupported or incomplete durable schema"
-                ),
-            });
-        }
-        if job.file_system_id != *file_system_id
-            || job.state == DfsPlacementReconciliationState::Failed
-            || path.is_some_and(|path| !placement_job_matches(&job, path))
-        {
-            return Ok(None);
-        }
-        let accepted_config = job.accepted_config.clone();
-        if job.candidate_snapshot.is_empty() {
-            return Err(DfsError::Distributed {
-                message: format!(
-                    "cannot verify placement reconciliation job {job_id} without its accepted candidate snapshot"
-                ),
-            });
-        }
-        let current_config = store
-            .get_file_system_config(file_system_id)?
-            .ok_or_else(|| DfsError::UnknownFileSystem {
-                file_system_id: file_system_id.clone(),
-            })?;
-        if !placement_config_remains_authoritative_for_job(&accepted_config, &current_config, &job)
-        {
-            return Ok(None);
-        }
-        Ok(Some((job, accepted_config, current_config)))
-    }
+/// Local execution evidence for this exact authenticated reconciliation request.
+#[derive(Debug)]
+pub(crate) struct AdmittedPlacement {
+    pub(crate) command: crate::DfsNamespaceCommand,
+    pub(crate) job: Result<Option<(DfsPlacementReconciliationJob, DfsFileSystemConfig)>, DfsError>,
+}
 
+fn missing_placement_control() -> DfsError {
+    DfsError::Distributed {
+        message: "placement reconciliation control plane unavailable".into(),
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum PlacementPermitScope<'a> {
+    Job(Option<&'a str>),
+    CommittedReceipt(&'a str),
+}
+
+impl<'a> PlacementPermitScope<'a> {
+    fn path(self) -> Option<&'a str> {
+        match self {
+            Self::Job(path) => path,
+            Self::CommittedReceipt(path) => Some(path),
+        }
+    }
+}
+
+fn authoritative_placement_reconciliation_for_path(
+    control: &mut dyn DfsControlPlaneKvClient,
+    file_system_id: &DfsFileSystemId,
+    job_id: &str,
+    scope: PlacementPermitScope<'_>,
+) -> Result<
+    Option<(
+        DfsPlacementReconciliationJob,
+        DfsFileSystemConfig,
+        DfsFileSystemConfig,
+    )>,
+    DfsError,
+> {
+    let store = DfsControlPlaneStore::new(control);
+    let Some(job) = store.placement_reconciliation(file_system_id, job_id)? else {
+        return Err(DfsError::Distributed {
+            message: format!("cannot verify missing placement reconciliation job {job_id}"),
+        });
+    };
+    if !job.supports_snapshot_reconciliation() {
+        return Err(DfsError::Distributed {
+            message: format!(
+                "cannot verify placement reconciliation job {job_id}: unsupported or incomplete durable schema"
+            ),
+        });
+    }
+    if job.file_system_id != *file_system_id
+        || job.state == DfsPlacementReconciliationState::Failed
+        || scope
+            .path()
+            .is_some_and(|path| !placement_job_matches(&job, path))
+    {
+        return Ok(None);
+    }
+    let accepted_config = job.accepted_config.clone();
+    if job.candidate_snapshot.is_empty() {
+        return Err(DfsError::Distributed {
+            message: format!(
+                "cannot verify placement reconciliation job {job_id} without its accepted candidate snapshot"
+            ),
+        });
+    }
+    let current_config = store
+        .get_file_system_config(file_system_id)?
+        .ok_or_else(|| DfsError::UnknownFileSystem {
+            file_system_id: file_system_id.clone(),
+        })?;
+    // A completed job has no pages left to apply. A receipt for a previously
+    // committed object still needs the exact job, current-config CAS and
+    // holder plan, but sibling rules cannot change this object's policy.
+    let valid = match scope {
+        PlacementPermitScope::CommittedReceipt(path)
+            if job.state == DfsPlacementReconciliationState::Completed =>
+        {
+            placement_config_matches_scope(
+                &accepted_config,
+                &current_config,
+                path,
+                DfsPlacementScope::SelfOnly,
+            )
+        }
+        _ => {
+            placement_config_remains_authoritative_for_job(&accepted_config, &current_config, &job)
+        }
+    };
+    if !valid {
+        return Ok(None);
+    }
+    Ok(Some((job, accepted_config, current_config)))
+}
+
+/// sinomo:kv-consistency: Order repair against Apply using the existing process-owned permit.
+pub(crate) fn acquire_placement_permit(
+    control: &mut dyn DfsControlPlaneKvClient,
+    local: &NodeId,
+    file_system_id: &DfsFileSystemId,
+    job_id: &str,
+    scope: PlacementPermitScope<'_>,
+    #[cfg(test)] mut observation: Option<crate::test_runtime::PlacementAuthorityCallObservation>,
+) -> Result<
+    Option<(
+        DfsPlacementReconciliationJob,
+        DfsFileSystemConfig,
+        DfsPlacementAuthorityPermit,
+    )>,
+    DfsError,
+> {
+    for attempt in 0..PLACEMENT_AUTHORITY_ACQUIRE_RETRIES {
+        let Some((job, accepted_config, current_config)) =
+            authoritative_placement_reconciliation_for_path(
+                control,
+                file_system_id,
+                job_id,
+                scope,
+            )?
+        else {
+            return Ok(None);
+        };
+        let holder_process = control
+            .placement_authority_process_identity()
+            .ok_or_else(|| DfsError::Distributed {
+                message: format!(
+                    "cannot acquire placement reconciliation job {job_id}: missing process session"
+                ),
+            })?;
+        let permit = {
+            DfsControlPlaneStore::new(control).try_acquire_placement_authority_permit(
+                &job,
+                &current_config,
+                local,
+                &holder_process,
+            )?
+        };
+        if let Some(permit) = permit {
+            #[cfg(test)]
+            let permit = permit.with_native_observation(observation.take(), job.state.clone());
+            return Ok(Some((job, accepted_config, permit)));
+        }
+        if attempt + 1 < PLACEMENT_AUTHORITY_ACQUIRE_RETRIES {
+            control.refresh_latest()?;
+        }
+    }
+    Err(DfsError::Distributed {
+        message: format!(
+            "placement reconciliation job {job_id} is busy behind an active metadata mutation permit; automatic expiry is unsafe without metadata fencing; restart the owning daemon for guarded recovery, while a permanently removed node requires operator intervention after member revocation"
+        ),
+    })
+}
+
+/// sinomo:kv-consistency: Release the exact held placement permit after the shard mutation has finished.
+pub(crate) fn release_placement_permit(
+    control: &mut dyn DfsControlPlaneKvClient,
+    permit: &mut DfsPlacementAuthorityPermit,
+) -> Result<(), DfsError> {
+    let mut last_error = None;
+    for attempt in 0..PLACEMENT_AUTHORITY_RELEASE_RETRIES {
+        let result = DfsControlPlaneStore::new(control)
+            .release_placement_authority_permit(permit)
+            .map_err(DfsError::from);
+        #[cfg(test)]
+        permit.observe_native_release(result.is_ok());
+        match result {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                last_error = Some(error);
+                if attempt + 1 < PLACEMENT_AUTHORITY_RELEASE_RETRIES {
+                    let _ = control.refresh_latest();
+                }
+            }
+        }
+    }
+    Err(DfsError::Distributed {
+        message: format!(
+            "placement authority permit release failed after {PLACEMENT_AUTHORITY_RELEASE_RETRIES} attempts; the exact permit is retained by the daemon process for safe retry from a fresh service instance: {}",
+            last_error.expect("release loop records an error")
+        ),
+    })
+}
+
+impl<T: DfsMessageTransport> NetworkedDfsService<T> {
+    #[cfg(test)]
     fn acquire_authoritative_placement_reconciliation_for_path(
         &mut self,
         file_system_id: &DfsFileSystemId,
@@ -4027,21 +4225,6 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         self.acquire_authoritative_placement_reconciliation(file_system_id, job_id, Some(path))
     }
 
-    /// sinomo:kv-configuration: Read the existing native host/process identity; this performs no KV request and grants no placement permit.
-    fn current_placement_process_identity(
-        &self,
-        job_id: &str,
-    ) -> Result<crate::DfsPlacementAuthorityProcessIdentity, DfsError> {
-        self.control_plane
-            .as_ref()
-            .and_then(|control| control.placement_authority_process_identity())
-            .ok_or_else(|| DfsError::Distributed {
-                message: format!(
-                    "cannot acquire placement reconciliation job {job_id}: this control-plane host has no daemon placement-authority session"
-                ),
-            })
-    }
-
     /// sinomo:kv-consistency: Fence an existing placement reconciliation against concurrent policy Apply before granting its mutation permit.
     pub(crate) fn acquire_authoritative_placement_reconciliation(
         &mut self,
@@ -4056,92 +4239,61 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         )>,
         DfsError,
     > {
+        self.acquire_placement_permit_for_scope(
+            file_system_id,
+            job_id,
+            PlacementPermitScope::Job(path),
+        )
+    }
+
+    /// sinomo:kv-consistency: Fence an existing placement reconciliation against concurrent policy Apply before granting its mutation permit.
+    fn acquire_placement_permit_for_scope(
+        &mut self,
+        file_system_id: &DfsFileSystemId,
+        job_id: &str,
+        scope: PlacementPermitScope<'_>,
+    ) -> Result<
+        Option<(
+            DfsPlacementReconciliationJob,
+            DfsFileSystemConfig,
+            DfsPlacementAuthorityPermit,
+        )>,
+        DfsError,
+    > {
         #[cfg(test)]
-        let mut observation =
+        let observation =
             self.native_publication_owner_for_observation()
                 .and_then(|(root, owner)| {
                     crate::test_runtime::observe_placement_authority_call(
-                        &root, &owner, job_id, path,
+                        &root,
+                        &owner,
+                        job_id,
+                        scope.path(),
                     )
                 });
-        for attempt in 0..PLACEMENT_AUTHORITY_ACQUIRE_RETRIES {
-            let Some((job, accepted_config, current_config)) =
-                self.authoritative_placement_reconciliation_for_path(file_system_id, job_id, path)?
-            else {
-                return Ok(None);
-            };
-            let holder_process = self.current_placement_process_identity(job_id)?;
-            let permit = {
-                let Some(control_plane) = self.control_plane.as_mut() else {
-                    return Err(DfsError::Distributed {
-                        message: format!(
-                            "cannot acquire placement reconciliation job {job_id}: control plane unavailable"
-                        ),
-                    });
-                };
-                DfsControlPlaneStore::new(control_plane.as_mut())
-                    .try_acquire_placement_authority_permit(
-                        &job,
-                        &current_config,
-                        &self.node_id,
-                        &holder_process,
-                    )?
-            };
-            if let Some(permit) = permit {
-                #[cfg(test)]
-                let permit = permit.with_native_observation(observation.take(), job.state.clone());
-                return Ok(Some((job, accepted_config, permit)));
-            }
-            if attempt + 1 < PLACEMENT_AUTHORITY_ACQUIRE_RETRIES {
-                let Some(control_plane) = self.control_plane.as_mut() else {
-                    return Err(DfsError::Distributed {
-                        message: format!(
-                            "cannot refresh placement reconciliation job {job_id}: control plane unavailable"
-                        ),
-                    });
-                };
-                control_plane.refresh_latest()?;
-            }
-        }
-        Err(DfsError::Distributed {
-            message: format!(
-                "placement reconciliation job {job_id} is busy behind an active metadata mutation permit; automatic expiry is unsafe without metadata fencing; restart the owning daemon for guarded recovery, while a permanently removed node requires operator intervention after member revocation"
-            ),
-        })
+        acquire_placement_permit(
+            self.control_plane
+                .as_deref_mut()
+                .ok_or_else(missing_placement_control)?,
+            &self.node_id,
+            file_system_id,
+            job_id,
+            scope,
+            #[cfg(test)]
+            observation,
+        )
     }
 
     fn release_placement_authority_permit(
         &mut self,
         permit: &mut DfsPlacementAuthorityPermit,
     ) -> Result<(), DfsError> {
-        let mut last_error = None;
-        for attempt in 0..PLACEMENT_AUTHORITY_RELEASE_RETRIES {
-            let result = match self.control_plane.as_mut() {
-                Some(control_plane) => DfsControlPlaneStore::new(control_plane.as_mut())
-                    .release_placement_authority_permit(permit)
-                    .map_err(DfsError::from),
-                None => Err(DfsError::Distributed {
-                    message: "control plane unavailable".to_string(),
-                }),
-            };
-            #[cfg(test)]
-            permit.observe_native_release(result.is_ok());
-            match result {
-                Ok(()) => return Ok(()),
-                Err(error) => {
-                    last_error = Some(error);
-                    if attempt + 1 < PLACEMENT_AUTHORITY_RELEASE_RETRIES {
-                        let _ = self.refresh_control_plane_latest();
-                    }
-                }
-            }
-        }
-        Err(DfsError::Distributed {
-            message: format!(
-                "placement authority permit release failed after {PLACEMENT_AUTHORITY_RELEASE_RETRIES} attempts; the exact permit is retained by the daemon process for safe retry from a fresh service instance: {}",
-                last_error.expect("release loop records an error")
-            ),
-        })
+        release_placement_permit(
+            self.control_plane
+                .as_deref_mut()
+                .ok_or_else(missing_placement_control)?,
+            permit,
+        )
     }
 
     pub(crate) fn with_authoritative_placement_reconciliation<R>(
@@ -4231,12 +4383,13 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         let Some(intent) = self.coordinator.intent(intent_id).cloned() else {
             return Ok(PlacementIntentAuthority::Stale);
         };
-        self.placement_authority_for_intent(intent)
+        self.placement_authority_for_intent(intent, false)
     }
 
     fn placement_authority_for_intent(
         &mut self,
         intent: DistributedWriteIntent,
+        publishing_receipt: bool,
     ) -> Result<PlacementIntentAuthority, DfsError> {
         let intent_id = intent.intent_id.clone();
         let intent_id = intent_id.as_str();
@@ -4257,14 +4410,32 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         };
         let object = self.current_read_object_metadata(&intent.object_id)?;
         let path = object.path.clone();
-        let mut authority = self.acquire_authoritative_placement_reconciliation_for_path(
-            &intent.file_system_id,
-            job_id,
-            &path,
+        let scope = if publishing_receipt
+            && intent.state == DfsWriteIntentState::Committed
+            && intent.target_version == object.version
+        {
+            PlacementPermitScope::CommittedReceipt(&path)
+        } else {
+            PlacementPermitScope::Job(Some(&path))
+        };
+        let mut authority = self.acquire_placement_permit_for_scope(
+            &intent.file_system_id, job_id, scope,
         )?;
         let authoritative_result = authority
             .as_ref()
             .map(|(job, config, _)| {
+                if matches!(scope, PlacementPermitScope::CommittedReceipt(_))
+                    && job.state == DfsPlacementReconciliationState::Completed
+                {
+                    // Check the full owner under the permit. A compacted
+                    // intent can be reconstructed for history, never for this grant.
+                    let Some(backend) = self.metadata_backend() else { return Ok(false) };
+                    if crate::content_durability::current_placement_durability_for_intent_from_backend(
+                        backend, &object, intent_id,
+                    )?.is_none() {
+                        return Ok(false);
+                    }
+                }
                 self.managed_placement_intent_matches_job(&intent, &object, job, config)
             })
             .transpose();
@@ -4406,12 +4577,26 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         &mut self,
         object_id: &DfsObjectId,
         intent_id: &str,
+        version: &DfsVersion,
+        target: &NodeId,
+        content_hash: &str,
         action: impl FnOnce(&mut Self) -> Result<R, DfsError>,
     ) -> Result<Option<R>, DfsError> {
         let record = match self.metadata_backend.as_ref() {
             Some(backend) => backend.get_intent(object_id, intent_id)?,
             None => None,
         };
+        if let Some(record) = &record
+            && record
+                .content_hash
+                .as_deref()
+                .is_some_and(|hash| hash != content_hash)
+        {
+            return Ok(None);
+        }
+        let full_table_candidate = record
+            .as_ref()
+            .is_some_and(|record| record.content_hash.as_deref() == Some(content_hash));
         let intent = match record {
             Some(record) => crate::intent::distributed_intent_from_record(&record),
             None => match self.coordinator.intent(intent_id).cloned() {
@@ -4419,7 +4604,13 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 None => return Ok(None),
             },
         };
-        let authority = self.placement_authority_for_intent(intent)?;
+        if intent.object_id != *object_id
+            || intent.target_version != *version
+            || !intent.desired_replica_nodes.contains(target)
+        {
+            return Ok(None);
+        }
+        let authority = self.placement_authority_for_intent(intent, full_table_candidate)?;
         self.run_with_placement_intent_authority(authority, action)
     }
 
@@ -4449,29 +4640,39 @@ pub(crate) fn placement_config_remains_authoritative_for_job(
     current: &DfsFileSystemConfig,
     job: &DfsPlacementReconciliationJob,
 ) -> bool {
-    accepted.file_system_id == current.file_system_id
-        && accepted.owner_node_id == current.owner_node_id
-        && placement_rules_affecting_job(accepted, job)
-            == placement_rules_affecting_job(current, job)
+    placement_config_matches_scope(accepted, current, &job.path, job.scope)
 }
 
-fn placement_rules_affecting_job(
+fn placement_config_matches_scope(
+    accepted: &DfsFileSystemConfig,
+    current: &DfsFileSystemConfig,
+    path: &str,
+    scope: DfsPlacementScope,
+) -> bool {
+    accepted.file_system_id == current.file_system_id
+        && accepted.owner_node_id == current.owner_node_id
+        && placement_rules_affecting_scope(accepted, path, scope)
+            == placement_rules_affecting_scope(current, path, scope)
+}
+
+fn placement_rules_affecting_scope(
     config: &DfsFileSystemConfig,
-    job: &DfsPlacementReconciliationJob,
+    path: &str,
+    scope: DfsPlacementScope,
 ) -> Vec<DfsSubtreePolicy> {
     let mut rules = config
         .subtree_policies
         .iter()
-        .filter(|rule| match job.scope {
+        .filter(|rule| match scope {
             DfsPlacementScope::SelfOnly => match rule.scope {
-                DfsPlacementScope::SelfOnly => rule.path_prefix == job.path,
-                DfsPlacementScope::Subtree => path_is_within(&job.path, &rule.path_prefix),
+                DfsPlacementScope::SelfOnly => rule.path_prefix == path,
+                DfsPlacementScope::Subtree => path_is_within(path, &rule.path_prefix),
             },
             DfsPlacementScope::Subtree => match rule.scope {
-                DfsPlacementScope::SelfOnly => path_is_within(&rule.path_prefix, &job.path),
+                DfsPlacementScope::SelfOnly => path_is_within(&rule.path_prefix, path),
                 DfsPlacementScope::Subtree => {
-                    path_is_within(&job.path, &rule.path_prefix)
-                        || path_is_within(&rule.path_prefix, &job.path)
+                    path_is_within(path, &rule.path_prefix)
+                        || path_is_within(&rule.path_prefix, path)
                 }
             },
         })
@@ -4496,7 +4697,7 @@ pub(crate) fn scoped_placement_config_for_job(
         file_system_id: config.file_system_id.clone(),
         display_name: config.display_name.clone(),
         owner_node_id: config.owner_node_id.clone(),
-        subtree_policies: placement_rules_affecting_job(config, job),
+        subtree_policies: placement_rules_affecting_scope(config, &job.path, job.scope),
     }
 }
 
@@ -4519,6 +4720,16 @@ fn subtree_object_page_result(
             message: "subtree object page authority returned another result".into(),
         }),
     }
+}
+
+/// The coordinator's existing resident tables used for bounded local planning.
+/// The page's network reads and effects never borrow these shards.
+pub(crate) struct DfsPlacementPageRead {
+    pub(crate) resident: crate::ResidentLocalShardedMetadataBackend,
+    pub(crate) scheduler: std::sync::Arc<crate::DfsMutationScheduler>,
+    pub(crate) authority: std::sync::Arc<crate::DfsMetadataAuthorityRuntime>,
+    pub(crate) generation: u64,
+    pub(crate) storage_generation: u64,
 }
 
 /// Pages a placement job's scope shard by shard in shard-id order. The caller
@@ -4837,7 +5048,9 @@ where
         let mut pager = PlacementShardPager::new(shards, job, max_objects)?;
         while let Some((shard, path, after, limit)) = pager.next_request() {
             let selection = crate::DfsMetadataSelection::SubtreeObjectPageV1 { path, after, limit };
-            let result = if shard.primary_node_id == self.node_id {
+            let result = if shard.primary_node_id == self.node_id
+                && !self.transport.delegates_local_namespace_authority()
+            {
                 self.query_own_shard_metadata(&shard, selection)?
             } else {
                 let query = crate::DfsMetadataShardQuery {
@@ -4853,7 +5066,7 @@ where
                         shard.file_system_id.clone(),
                         shard.primary_node_id.clone(),
                         DfsNamespaceOperation::MetadataQuery { query: query.clone() },
-                        crate::DFS_ROUTED_NAMESPACE_OP_TIMEOUT,
+                        crate::DFS_NO_CALLER_BUDGET,
                         false,
                         false,
                     )
@@ -4940,7 +5153,7 @@ where
                 let response = self.route_placement_namespace_operation_to_metadata_primary_with_request_id_and_options(
                     request_id, config.file_system_id.clone(), primary.clone(),
                     DfsNamespaceOperation::LookupPaths { paths: batch.iter().map(|(object, _)| object.path.clone()).collect() },
-                    crate::DFS_ROUTED_NAMESPACE_OP_TIMEOUT, false, false,
+                    crate::DFS_NO_CALLER_BUDGET, false, false,
                 ).await?;
                 if response.result != crate::DfsNamespaceResult::Applied {
                     continue;
@@ -4966,7 +5179,7 @@ where
         &mut self,
         max_objects: usize,
     ) -> Result<Option<DfsPlacementReconciliationJob>, DfsError> {
-        self.run_placement_reconciliation_bounded_async_with_eligibility(max_objects, None)
+        self.run_placement_reconciliation_bounded_async_with_eligibility(max_objects, None, None)
             .await
     }
 
@@ -4975,6 +5188,22 @@ where
         max_objects: usize,
         pending_repair_count: usize,
         admitted_metadata_shards: &[crate::DfsMetadataShardConfig],
+    ) -> Result<Option<DfsPlacementReconciliationJob>, DfsError> {
+        self.run_placement_page_with_pending_repairs(
+            max_objects,
+            pending_repair_count,
+            admitted_metadata_shards,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn run_placement_page_with_pending_repairs(
+        &mut self,
+        max_objects: usize,
+        pending_repair_count: usize,
+        admitted_metadata_shards: &[crate::DfsMetadataShardConfig],
+        planning: Option<&DfsPlacementPageRead>,
     ) -> Result<Option<DfsPlacementReconciliationJob>, DfsError> {
         let Some(root) =
             crate::control_plane::select_metadata_shard_config_for_path_strict_default_sifs_split(
@@ -4994,6 +5223,7 @@ where
         self.run_placement_reconciliation_bounded_async_with_eligibility(
             max_objects,
             Some(pending_repair_count),
+            planning,
         )
         .await
     }
@@ -5002,6 +5232,7 @@ where
         &mut self,
         max_objects: usize,
         pending_repair_count: Option<usize>,
+        planning: Option<&DfsPlacementPageRead>,
     ) -> Result<Option<DfsPlacementReconciliationJob>, DfsError> {
         let file_system_id = crate::sifs_file_system_id();
         let (current_config, coordinator_node_id) = {
@@ -5147,6 +5378,7 @@ where
                 max_objects.max(1),
                 page_authority.as_ref(),
                 started,
+                planning,
             )
             .await;
         // Finish this remote page's poll before any progress publication I/O.
@@ -5237,6 +5469,7 @@ where
         max_objects: usize,
         authority: Option<&PlacementPageAuthority>,
         started: Instant,
+        planning: Option<&DfsPlacementPageRead>,
     ) -> Result<(), DfsError> {
         let budget = placement_page_budget(job, max_objects);
         let mut processed_objects = 0usize;
@@ -5252,9 +5485,46 @@ where
         let (page, page_sources) = self
             .placement_object_page_async(job, budget.max_objects_per_tick)
             .await?;
-        let objects = self.prepare_placement_reconciliation_page(
-            config, page, job, &budget, started, authority,
-        )?;
+        let plan = |service: &mut Self| {
+            service.prepare_placement_reconciliation_page(
+                config, page, job, &budget, started, authority,
+            )
+        };
+        let objects = if let Some(planning) = planning.filter(|_| !page_sources.is_empty()) {
+            let shards = page_sources
+                .values()
+                .map(|s| crate::DfsMetadataShardId::new(s.shard_id.clone()))
+                .collect::<BTreeSet<_>>();
+            let keys = shards
+                .iter()
+                .map(|shard_id| crate::runtime_admission::DfsMutationLaneKey {
+                    file_system_id: job.file_system_id.clone(),
+                    shard_id: shard_id.clone(),
+                })
+                .collect::<Vec<_>>();
+            let _read = planning.scheduler.admit_shards(&keys).await?;
+            if planning
+                .authority
+                .retained_complete_prefix_for_generation(planning.generation)
+                .is_none()
+                || planning.authority.storage_generation() != planning.storage_generation
+            {
+                return Err(DfsError::Metadata {
+                    message: "placement planning lost its admitted shard configuration".into(),
+                });
+            }
+            // Only this routing shell borrows the page's tables. Read the
+            // recorded version W/N and original placement intent at the same
+            // boundary as before. Return the lease before any subsequent RPC.
+            let lease = planning.resident.checkout_shards(&shards)?;
+            self.metadata_backend =
+                Some(crate::service_state::DfsMetadataBackendOwner::ResidentSharded(lease));
+            let result = plan(self);
+            self.release_resident_metadata_backend()?;
+            result?
+        } else {
+            plan(self)?
+        };
         let mut remote_proofs = self
             .read_remote_placement_noop_proofs(
                 config,
@@ -5372,7 +5642,8 @@ where
         };
         let shard = self.select_metadata_shard_for_object(object)?;
         if let Some(shard) = shard
-            && shard.primary_node_id != self.node_id
+            && (shard.primary_node_id != self.node_id
+                || self.transport.delegates_local_namespace_authority())
         {
             // As on the synchronous path, a later maintenance invocation gets
             // a fresh monotonic request token. This invocation's redirects keep

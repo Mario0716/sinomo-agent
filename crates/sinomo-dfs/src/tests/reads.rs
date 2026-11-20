@@ -2911,10 +2911,12 @@ fn exact_resident_hydration_replaces_only_its_shard_namespace_guards() {
         &runtime, &root_primary, &users_primary, root_path, root_target,
     );
     let root_operation = sinomo_core::Id::generate().to_string();
+    root.single_attempt_for_test(true);
     assert!(
         root.posix_rename_with_operation_id(root_path, root_target, &root_operation)
             .is_err()
     );
+    root.single_attempt_for_test(false);
     let root_job = runtime
         .node_metadata(&root_primary)
         .unwrap()
@@ -2986,11 +2988,13 @@ fn exact_resident_hydration_replaces_only_its_shard_namespace_guards() {
         &runtime, &services_primary, &users_primary, services_path, services_target,
     );
     let services_operation = sinomo_core::Id::generate().to_string();
+    services.single_attempt_for_test(true);
     assert!(
         services
             .posix_rename_with_operation_id(services_path, services_target, &services_operation)
             .is_err()
     );
+    services.single_attempt_for_test(false);
     let services_job = runtime
         .node_metadata(&services_primary)
         .unwrap()
@@ -3497,10 +3501,13 @@ fn sifs_cluster_distributed_read_refreshes_metadata_after_local_location_prune()
             .is_ok_and(|stat| stat.content_hash.as_deref() == Some(expected_hash.as_str()))
     });
     sifs_posix_cluster_pump_until(&mut cluster, "primary async repair", |cluster| {
-        drive_repair_executor(&cluster._runtime, &mut cluster.primary);
-        // The primary node's store and content store hold the repaired copy.
-        node_store_content_hash(&cluster._runtime, &cluster.primary_node, path)
-            .is_some_and(|hash| hash == expected_hash)
+        // The mounted executor owns the repair. Wait for its published
+        // location as well as the bytes before testing journal replication.
+        node_store_object(&cluster._runtime, &cluster.primary_node, path).is_some_and(|row| {
+            row.content_hash.as_deref() == Some(expected_hash.as_str())
+                && row.current_locations.contains(&cluster.primary_node)
+                && row.current_locations.contains(&cluster.writer_node)
+        })
             && cluster
                 .primary
                 .content()

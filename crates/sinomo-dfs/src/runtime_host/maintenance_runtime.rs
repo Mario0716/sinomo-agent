@@ -254,6 +254,244 @@ pub(super) async fn run_daemon_dfs_maintenance_tick_kind_on_runtime(
     result
 }
 
+/// The coordinator owns the KV job, while each read and mutation is admitted
+/// by its shard owner. A remote primary can therefore call back into any shard
+/// on this node while the page is outstanding.
+async fn run_placement_page_without_admission(
+    data: &SinomoDataDir,
+    runtime: &tokio::runtime::Handle,
+    preflight: &DaemonDfsMetadataAuthorityPreflight,
+    local: &NodeId,
+    budget: usize,
+) -> Result<bool, DaemonError> {
+    let Some(snapshot) = preflight
+        .authority
+        .retained_complete_prefix_for_generation(preflight.generation)
+    else {
+        // Projection publication will wake maintenance again.
+        return Ok(true);
+    };
+    let fs = crate::sifs_file_system_id();
+    let shards = crate::metadata_shards_from_authority_projection(&snapshot, &fs)?;
+    let root =
+        crate::control_plane::select_metadata_shard_config_for_path_strict_default_sifs_split(
+            &fs, &shards, "/",
+        )?;
+    if !root.is_some_and(|shard| &shard.primary_node_id == local) {
+        return Ok(false);
+    }
+    let cache = daemon_dfs_message_service_cache().root(&data.root())?;
+    let resident = cache
+        .lock()
+        .map_err(|_| daemon_dfs_cache_lock_error())?
+        .as_ref()
+        .filter(|entry| {
+            Arc::ptr_eq(&entry.metadata_authority_generation, &preflight.authority)
+                && entry.signature.metadata_authority_generation == preflight.generation
+        })
+        .and_then(|entry| {
+            entry
+                .resident_metadata_backend
+                .clone()
+                .map(|resident| (resident, entry.signature.metadata_storage_generation))
+        });
+    let Some((resident, storage_generation)) = resident else {
+        return Ok(true);
+    };
+    let planning = crate::placement::DfsPlacementPageRead {
+        resident,
+        scheduler: daemon_dfs_mutation_scheduler(data)?,
+        authority: Arc::clone(&preflight.authority),
+        generation: preflight.generation,
+        storage_generation,
+    };
+    let mut caller = open_dfs_runtime_service(data, Some(runtime))?;
+    let pending = crate::repair_executor::repair_executor_work(&data.root()).need_count;
+    let page = caller
+        .run_placement_page_with_pending_repairs(budget, pending, &shards, Some(&planning))
+        .await?;
+    Ok(page
+        .as_ref()
+        .is_some_and(crate::maintenance::placement_page_can_continue))
+}
+
+/// A warm executor consumes the indexed work of this node's primary shards.
+/// Cold cache initialization and explicit node recovery keep their normal owner.
+async fn run_scoped_repair_turn(
+    data_dir: &SinomoDataDir,
+    cluster_paths: &ClusterPaths,
+    state: &sinomo_core::ClusterBootstrapState,
+    runtime: &tokio::runtime::Handle,
+    preflight: &DaemonDfsMetadataAuthorityPreflight,
+    authority_epoch: u64,
+    resources: sinomo_device::NodeResourceSnapshot,
+) -> Result<Option<DaemonDfsMaintenanceTickOutcome>, DaemonError> {
+    let limit = daemon_dfs_routine_maintenance_tick_options(resources)
+        .repair_max_jobs
+        .min(crate::service_repair::DFS_REPAIR_EXAMINED_RECORDS_PER_PAGE);
+    if limit == 0 {
+        return Ok(Some(DaemonDfsMaintenanceTickOutcome::Completed {
+            reached_limit: false,
+        }));
+    }
+    let Some(projection) = preflight
+        .authority
+        .retained_complete_prefix_for_generation(preflight.generation)
+    else {
+        return Ok(None);
+    };
+    let shards = crate::metadata_shards_from_authority_projection(
+        &projection,
+        &crate::sifs_file_system_id(),
+    )?;
+    let primaries = crate::repair_executor::local_primary_shards(&shards, &state.local_node_id);
+    #[cfg(test)]
+    crate::maintenance::phase_runs::record(
+        &data_dir.root(),
+        crate::maintenance::phase_runs::EXECUTOR_TURN,
+    );
+    let work = crate::repair_executor::repair_turn_shards(&data_dir.root(), &primaries);
+    if work.is_empty() {
+        return Ok(
+            if crate::repair_executor::repair_executor_work(&data_dir.root()).due {
+                None // The final primary was lost. Retire the old scheduler state.
+            } else {
+                Some(DaemonDfsMaintenanceTickOutcome::Completed {
+                    reached_limit: false,
+                })
+            },
+        );
+    }
+    let keys = work
+        .iter()
+        .map(|id| DaemonDfsMutationLaneKey {
+            file_system_id: crate::sifs_file_system_id(),
+            shard_id: crate::DfsMetadataShardId::new(id.clone()),
+        })
+        .collect::<Vec<_>>();
+    let Some(peer) = read_daemon_dfs_message_peer_snapshot(cluster_paths)? else {
+        return Ok(None);
+    };
+    if peer.cluster_id != state.cluster_id || peer.local_node_id != state.local_node_id {
+        return Ok(None);
+    }
+    let exclusions = daemon_dfs_maintenance_execution_exclusions(cluster_paths, state)
+        .with_repair_authority_epoch(authority_epoch);
+    let scheduler = daemon_dfs_mutation_scheduler(data_dir)?;
+    let foreground = scheduler.begin_maintenance_interest();
+    let Some(admission) = crate::acquire_dfs_maintenance_admission_until_foreground_waits(
+        &foreground,
+        scheduler.admit_shards(&keys),
+    )
+    .await?
+    else {
+        return Ok(Some(DaemonDfsMaintenanceTickOutcome::Deferred));
+    };
+    if admission.is_global() {
+        return Ok(None);
+    }
+    for key in &keys {
+        if daemon_dfs_message_cache_exact_admission_handle(
+            data_dir,
+            cluster_paths,
+            &peer,
+            key,
+            runtime,
+        )?
+        .is_none()
+        {
+            return Ok(None);
+        }
+    }
+    #[cfg(test)]
+    if let Some(hook) = daemon_dfs_pre_dispatch_test_hook(data_dir) {
+        hook(
+            DaemonDfsPreDispatchTestPoint::BeforeResidentPreflight,
+            None,
+            Some(preflight),
+        )?;
+    }
+    let (handle, _) = daemon_dfs_message_lane(
+        data_dir,
+        cluster_paths,
+        &peer,
+        runtime,
+        DaemonDfsMessageLaneKind::MutationShards(keys),
+        false,
+        Some(preflight),
+    )?;
+    let mut admission = Some(admission);
+    let scope = DfsMessageExecutionScope::NamespacePaths {
+        file_system_id: crate::sifs_file_system_id(),
+        paths: Vec::new(),
+    };
+    let publication = crate::publication_guard::DfsPublicationExecutionScope::enter(
+        data_dir.root(),
+        scope.clone(),
+        &mut admission,
+        require_daemon_dfs_data_owner_lock(&DaemonPaths::new(data_dir))?,
+    )?;
+    let tracker = DfsCommittedWorkTracker::new();
+    let mut lane = handle.lock().map_err(|_| daemon_dfs_cache_lock_error())?;
+    let Some(metadata @ DaemonDfsResidentMetadataScope::Shards(..)) =
+        lane.resident_metadata_scope.clone()
+    else {
+        return Ok(None);
+    };
+    let provider = crate::DfsPublicationExecutionProvider::from_execution_owners(
+        &publication.owners(),
+        Arc::clone(&preflight.authority),
+        runtime.clone(),
+    )?;
+    lane.attach_metadata_scope(&metadata)?;
+    let service = &mut lane.service;
+    let provider = service.publication_provider.install(provider);
+    let owners = service.publication_execution.install(publication.owners());
+    let previous = service.committed_work_tracker.replace(tracker.clone());
+    service.set_background_replica_dispatch(true);
+    let result = service.run_repair_executor_pass_on_shards(
+        &data_dir.root(),
+        &shards,
+        &exclusions,
+        limit,
+        Some(&work),
+    );
+    let worker = service
+        .message_deferred_work_pending()
+        .map(|pending| pending.then(|| service.detach_message_deferred_work()));
+
+    service.set_background_replica_dispatch(false);
+    service.committed_work_tracker = previous;
+    drop(owners);
+    drop(provider);
+    let release = service.release_resident_metadata_backend();
+    drop(lane);
+    let finish = publication.finish();
+    drop(admission);
+    emit_daemon_dfs_committed_edges(
+        data_dir,
+        cluster_paths,
+        &scope,
+        runtime,
+        None,
+        tracker.take(),
+        &[],
+    );
+    if let Some(worker) = worker? {
+        schedule_daemon_dfs_message_deferred_work(
+            runtime,
+            cluster_paths,
+            Arc::clone(handle.detached_send_runtime()),
+            worker,
+        );
+    }
+    release?;
+    finish?;
+    Ok(Some(DaemonDfsMaintenanceTickOutcome::Completed {
+        reached_limit: result?.has_more,
+    }))
+}
+
 async fn run_daemon_dfs_maintenance_tick_kind_inner(
     paths: &DaemonPaths,
     runtime: &tokio::runtime::Handle,
@@ -306,6 +544,20 @@ async fn run_daemon_dfs_maintenance_tick_kind_inner(
         )
         .await?
     };
+    if executor_only
+        && let Some(outcome) = run_scoped_repair_turn(
+            &data_dir,
+            &cluster_paths,
+            &preflight_cluster_state,
+            runtime,
+            &initial_metadata_authority_preflight,
+            repair_authority_epoch,
+            node_resources,
+        )
+        .await?
+    {
+        return Ok(outcome);
+    }
     // Publication can advance the shared configuration's authority fence even
     // when every filesystem and physical store is unchanged. Complete it before
     // capturing the admitted generation. Retain the initial owner through this
@@ -463,6 +715,7 @@ async fn run_daemon_dfs_maintenance_tick_kind_inner(
         }
         let mut deferred_work = None;
         let mut turn_progress = None;
+        let mut placement_budget = 0;
         let committed_work_tracker = DfsCommittedWorkTracker::new();
         let maintenance_result = run_daemon_dfs_maintenance_until_foreground_waits(
             &foreground_preemption,
@@ -479,6 +732,7 @@ async fn run_daemon_dfs_maintenance_tick_kind_inner(
                     committed_work_tracker.clone(),
                     &mut deferred_work,
                     &mut turn_progress,
+                    &mut placement_budget,
                     &mut completed_remote_phase,
                     publication_scope
                         .as_ref()
@@ -636,6 +890,27 @@ async fn run_daemon_dfs_maintenance_tick_kind_inner(
                 }
             }
         };
+        let outcome = if placement_budget > 0
+            && run_placement_page_without_admission(
+                &data_dir,
+                runtime,
+                &metadata_authority_preflight,
+                &preflight_cluster_state.local_node_id,
+                placement_budget,
+            )
+            .await?
+        {
+            match outcome {
+                DaemonDfsMaintenanceTickOutcome::Completed { .. } => {
+                    DaemonDfsMaintenanceTickOutcome::Completed {
+                        reached_limit: true,
+                    }
+                }
+                other => other,
+            }
+        } else {
+            outcome
+        };
         if !executor_only && matches!(outcome, DaemonDfsMaintenanceTickOutcome::Completed { .. }) {
             // Lifecycle work can delete or compact content without producing a
             // served-message event. One coalesced dirty edge after a completed pass
@@ -681,6 +956,7 @@ impl DaemonDfsMaintenanceServiceReturn<'_> {
         // temporary dispatch mode; the outer worker still owns the same actual
         // checkpointed calls and starts after admission release.
         retained.lane.service.set_background_replica_dispatch(false);
+        retained.lane.service.foreign_live_write_intents.clear();
         // A foreground generation belongs to this maintenance turn. Never
         // leave its already-triggered cancellation source on the reused lane.
         retained.lane.service.set_cancellation(self.previous_cancellation.take());
@@ -738,6 +1014,7 @@ pub(super) async fn run_daemon_dfs_maintenance_tick_with_admission(
     committed_work_tracker: DfsCommittedWorkTracker,
     _deferred_work: &mut Option<(Arc<DaemonDfsDetachedSendRuntime>, DfsNodeDetachedSendWorker)>,
     turn_progress: &mut Option<(Arc<crate::maintenance::DfsMaintenanceProgressState>, u64)>,
+    placement_budget: &mut usize,
     completed_remote_phase: &mut Option<(
         Box<crate::DfsNamespaceRequestRecord>,
         Box<crate::source_adoption::CompletedRemoteNamespacePhase>,
@@ -762,6 +1039,12 @@ pub(super) async fn run_daemon_dfs_maintenance_tick_with_admission(
     let execution_exclusions =
         daemon_dfs_maintenance_execution_exclusions(&cluster_paths, &cluster_state)
             .with_repair_authority_epoch(repair_authority_epoch);
+    // The shard lanes' unfinished-write phase below reuses these inputs.
+    let write_phase_exclusions = execution_exclusions.clone();
+    let write_phase_owners = publication_owners.clone();
+    let write_phase_tracker = committed_work_tracker.clone();
+    let write_phase_budget =
+        daemon_dfs_routine_maintenance_tick_options(node_resources).repair_max_jobs;
     // Transfer the mutation lane only after validating the admitted native
     // identity. Topology comes from the retained proof-bearing generation
     // below; maintenance must never refresh or materialize the complete KV
@@ -812,6 +1095,9 @@ pub(super) async fn run_daemon_dfs_maintenance_tick_with_admission(
     let peer_node_ids = retained.peer_node_ids.clone();
     let detached_send_runtime = Arc::clone(&retained.detached_send_runtime);
     let mut maintenance_service = &mut retained.lane.service;
+    // Unfinished routed writes stay with the shard lanes that serve them;
+    // their own phase below advances them, not this service's recovery.
+    maintenance_service.foreign_live_write_intents = daemon_dfs_live_write_lane_intents(&data_dir)?;
     *turn_progress = Some((
         Arc::clone(&maintenance_service.maintenance_progress),
         maintenance_service.maintenance_progress.epoch()?,
@@ -1034,7 +1320,7 @@ pub(super) async fn run_daemon_dfs_maintenance_tick_with_admission(
         // Both kinds now execute the same bounded phases. Recovery has already
         // durably transferred discovered work before this future can yield to
         // foreground RPCs (including replies from its own promotion outbox).
-        let result = sinomo_dfs::run_cluster_dfs_reactive_maintenance_tick_with_reusable_service(
+        let result = crate::maintenance::run_reactive_maintenance_phases(
             &mut maintenance_service,
             data_dir.clone(),
             cluster_paths.clone(),
@@ -1045,6 +1331,7 @@ pub(super) async fn run_daemon_dfs_maintenance_tick_with_admission(
             execution_exclusions,
             committed_work_tracker,
             options,
+            Some(placement_budget),
         )
         .await;
         match result {
@@ -1228,6 +1515,30 @@ pub(super) async fn run_daemon_dfs_maintenance_tick_with_admission(
             request, phase,
         ));
     }
+    // A routed write stays on the shard lane that served it until it finishes.
+    // Run that lane's unfinished-write phase as the repair phase ran it on the
+    // global service: due stage retries, the replies they bring back, and the
+    // terminal reply its requester is still owed. It runs whatever this
+    // turn's own phases reported: a recovery pass that settled a lane's write
+    // durably still owes that write's reply. The global service's backend
+    // lease has been returned above, so each lane checks out its own shard
+    // while this turn still holds the global admission.
+    if maintenance_kind != DaemonDfsMaintenanceKind::RepairExecutor
+        && let Some(owners) = write_phase_owners.as_ref()
+    {
+        run_daemon_dfs_unfinished_write_phase_on_shard_lanes(
+            &data_dir,
+            owners,
+            &metadata_authority_generation,
+            runtime,
+            &write_phase_exclusions,
+            write_phase_budget,
+            &write_phase_tracker,
+            _foreground_preemption,
+            _deferred_work,
+        )
+        .await?;
+    }
     // A completed old turn is not completion of a newer authority generation.
     // Its durable effects and queue checkpoints remain, but the next turn must
     // acquire the current proof before acknowledging reconciliation readiness.
@@ -1277,6 +1588,136 @@ pub(super) async fn run_daemon_dfs_maintenance_tick_with_admission(
     Ok(DaemonDfsMaintenancePreExecution::Finished(Some(
         reached_limit,
     )))
+}
+
+// Dropping the cancellable maintenance future mid-phase must return the
+// lane's live write custody to its cache slot, as the global service's own
+// return owner does.
+struct DaemonDfsMaintenanceWriteServiceReturn<'a> {
+    data_dir: &'a SinomoDataDir,
+    taken: Option<DaemonDfsMaintenanceWriteService>,
+    previous_cancellation: Option<crate::DfsCancellationFlag>,
+}
+
+impl DaemonDfsMaintenanceWriteServiceReturn<'_> {
+    fn restore(&mut self) -> Result<bool, sinomo_dfs::DfsError> {
+        let Some(mut taken) = self.taken.take() else {
+            return Ok(false);
+        };
+        taken
+            .lane
+            .service
+            .set_cancellation(self.previous_cancellation.take());
+        if taken.lane.resident_metadata_scope.is_some() {
+            taken.lane.service.release_resident_metadata_backend()?;
+        }
+        restore_daemon_dfs_write_service_after_maintenance(self.data_dir, taken)
+    }
+}
+
+impl Drop for DaemonDfsMaintenanceWriteServiceReturn<'_> {
+    fn drop(&mut self) {
+        if self.taken.is_none() {
+            return;
+        }
+        if let Err(error) = self.restore() {
+            tracing::warn!(
+                data_root = %self.data_dir.root().display(),
+                "routed-write service handback failed after interrupted maintenance: {error}"
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_daemon_dfs_unfinished_write_phase_on_shard_lanes(
+    data_dir: &SinomoDataDir,
+    owners: &Arc<crate::publication_guard::DfsPublicationExecutionOwners>,
+    metadata_authority_generation: &Arc<DaemonDfsMetadataAuthorityGeneration>,
+    runtime: &tokio::runtime::Handle,
+    execution_exclusions: &crate::DfsMaintenanceExecutionExclusions,
+    repair_max_jobs: usize,
+    committed_work_tracker: &DfsCommittedWorkTracker,
+    foreground_preemption: &DaemonDfsMaintenanceForegroundPreemption,
+    deferred_work: &mut Option<(Arc<DaemonDfsDetachedSendRuntime>, DfsNodeDetachedSendWorker)>,
+) -> Result<(), DaemonError> {
+    for taken in take_daemon_dfs_unfinished_write_services(data_dir)? {
+        let mut write_return = DaemonDfsMaintenanceWriteServiceReturn {
+            data_dir,
+            previous_cancellation: taken.lane.service.cancellation.clone(),
+            taken: Some(taken),
+        };
+        let taken = write_return.taken.as_mut().expect("taken write service");
+        let key = taken.key.clone();
+        let detached_send_runtime = Arc::clone(&taken.detached_send_runtime);
+        let lane = &mut taken.lane;
+        let phase = async {
+            if let Some(scope) = lane.resident_metadata_scope.clone() {
+                lane.attach_metadata_scope(&scope)?;
+            }
+            let provider = crate::DfsPublicationExecutionProvider::from_execution_owners(
+                owners,
+                Arc::clone(metadata_authority_generation),
+                runtime.clone(),
+            )?;
+            let _publication_scope = lane
+                .service
+                .publication_execution
+                .install(Arc::clone(owners));
+            let _provider_scope = lane.service.publication_provider.install(provider);
+            lane.service
+                .set_committed_work_tracker(committed_work_tracker.clone());
+            lane.service
+                .add_cancellation(foreground_preemption.cancellation_flag());
+            // An outcome settled elsewhere is replied first; retries follow.
+            let mut events = Vec::new();
+            lane.service
+                .flush_completed_pending_remote_write_responses(&mut events)?;
+            lane.service
+                .retry_pending_stages_async(repair_max_jobs, execution_exclusions)
+                .await?;
+            lane.service
+                .process_incoming_async_until_quiescent()
+                .await?;
+            lane.service
+                .flush_completed_pending_remote_write_responses(&mut events)?;
+            Ok::<_, sinomo_dfs::DfsError>(())
+        }
+        .await;
+        if lane.service.message_deferred_work_pending()? {
+            let worker = lane.service.detach_message_deferred_work();
+            match deferred_work.as_mut() {
+                Some((_, existing)) => existing.retain_prepared_calls_from(&worker),
+                None => {
+                    *deferred_work = Some((detached_send_runtime, worker));
+                }
+            }
+        }
+        match write_return.restore() {
+            Ok(true) => {}
+            Ok(false) => tracing::info!(
+                data_root = %data_dir.root().display(), fs = %key.file_system_id,
+                shard = %key.shard_id.0,
+                "dropped a routed-write service whose owner or storage changed during maintenance"
+            ),
+            Err(error) => tracing::warn!(
+                data_root = %data_dir.root().display(), fs = %key.file_system_id,
+                shard = %key.shard_id.0,
+                "routed-write service handback failed after maintenance: {error}"
+            ),
+        }
+        if let Err(error) = phase {
+            if error.is_cancellation() && foreground_preemption.is_requested() {
+                return Ok(());
+            }
+            tracing::warn!(
+                data_root = %data_dir.root().display(), fs = %key.file_system_id,
+                shard = %key.shard_id.0,
+                "routed-write lane unfinished-write phase failed: {error}"
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Whether this pass itself proved that it stopped with bounded, immediately

@@ -645,12 +645,12 @@ fn native_two_current_owners_resume_the_exact_adaptive_job_after_interrupted_bir
     assert_eq!(candidates_a.len(), 3);
     assert_eq!(candidates_b.len(), 3);
     assert_ne!(candidates_a, candidates_b);
-    let make_job = |candidates| {
+    let make_job = |candidates, path: &str, scope| {
         crate::control_plane::build_adaptive_placement_reconciliation_job(
             sinomo_core::Id::generate().to_string(),
             &config,
-            object.path.clone(),
-            DfsPlacementScope::SelfOnly,
+            path.to_owned(),
+            scope,
             BTreeSet::new(),
             candidates,
             observed.placement_snapshot.clone().unwrap(),
@@ -660,7 +660,7 @@ fn native_two_current_owners_resume_the_exact_adaptive_job_after_interrupted_bir
         )
         .unwrap()
     };
-    let prior = make_job(candidates_a);
+    let prior = make_job(candidates_a, &object.path, DfsPlacementScope::SelfOnly);
     let prior_intent_id = format!(
         "placement:{}:{}:{}",
         prior.job_id, object.object_id, object.version
@@ -673,39 +673,103 @@ fn native_two_current_owners_resume_the_exact_adaptive_job_after_interrupted_bir
             .unwrap()
             .is_some()
     }));
-    let prior_deadline = Instant::now() + sinomo_core::network::DEFAULT_NETWORK_TIMEOUT;
-    loop {
-        let current = control.with_client(|kv| {
-            DfsControlPlaneStore::new(kv.as_mut())
-                .placement_reconciliation(&object.file_system_id, &prior.job_id)
-                .unwrap()
-                .unwrap()
-        });
-        assert!(
-            Instant::now() < prior_deadline,
-            "original adaptive A did not finish within its native budget: {current:?}"
+    let repair_evidence = || {
+        let attempts = crate::repair_executor::repair_executor_status_sample(
+            &runtime.data_dir(&primary).root(),
+            16,
         );
-        if current.state == DfsPlacementReconciliationState::Completed {
-            break;
-        }
-        assert_ne!(
-            current.state,
-            DfsPlacementReconciliationState::Failed,
-            "{current:?}"
-        );
-        for owner in
-            std::iter::once(&coordinator).chain((&primary != &coordinator).then_some(&primary))
-        {
-            let remaining = prior_deadline.saturating_duration_since(Instant::now());
-            assert!(!remaining.is_zero(), "adaptive A budget exhausted");
-            let tick = runtime.maintenance_tick(owner, remaining).unwrap();
+        let deliveries = runtime
+            .rpc_observations()
+            .into_iter()
+            .rev()
+            .filter(|call| call.route == crate::DFS_DATA_REPAIR_REPLICA_ROUTE)
+            .take(12)
+            .map(|call| (call.source, call.target, call.phase, call.outcome_error))
+            .collect::<Vec<_>>();
+        (attempts, deliveries)
+    };
+    let shard = crate::select_metadata_shard_config_for_path(
+        &object.file_system_id,
+        &runtime.metadata_shards().unwrap(),
+        &object.path,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(shard.primary_node_id, primary);
+    let shard_id = crate::DfsMetadataShardId::new(shard.shard_id);
+    let objects = BTreeSet::from([object.object_id.clone()]);
+    let finish_job = |job_id: &str, intent_id: &str, deadline: Instant| {
+        loop {
+            let current = control.with_client(|kv| {
+                DfsControlPlaneStore::new(kv.as_mut())
+                    .placement_reconciliation(&object.file_system_id, job_id)
+                    .unwrap()
+                    .unwrap()
+            });
+            assert_eq!(current.job_id, job_id);
             assert!(
-                tick.outcome.is_ok(),
-                "actual adaptive A continuation failed: {:?}",
-                tick.outcome
+                Instant::now() < deadline,
+                "adaptive job missed its budget: {current:?}, repair={:?}",
+                repair_evidence()
             );
+            if current.state == DfsPlacementReconciliationState::Completed {
+                assert_eq!(current.pending_repair_count, 0);
+                break;
+            }
+            assert_ne!(
+                current.state,
+                DfsPlacementReconciliationState::Failed,
+                "{current:?}"
+            );
+            if current.state == DfsPlacementReconciliationState::Repairing {
+                // The executor now owns the outstanding copy. Observe its edge
+                // before reading the index so a concurrent receipt cannot be
+                // missed. Forcing another placement scan here competes with
+                // that receipt for the same policy-mutation permit.
+                let seen = runtime
+                    .repair_executor_progress(&primary)
+                    .unwrap_or_default();
+                let index = runtime
+                    .node_metadata(&primary)
+                    .unwrap()
+                    .repair_index_objects(&shard_id, &objects)
+                    .unwrap();
+                if index
+                    .needs
+                    .iter()
+                    .any(|(_, need)| need.owner_intent_id.as_deref() == Some(intent_id))
+                {
+                    assert!(
+                        runtime.wait_for_repair_executor_progress(&primary, seen, deadline),
+                        "adaptive repair made no progress: {current:?}, repair={:?}",
+                        repair_evidence()
+                    );
+                    continue;
+                }
+            }
+            for owner in
+                std::iter::once(&coordinator).chain((&primary != &coordinator).then_some(&primary))
+            {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                assert!(
+                    !remaining.is_zero(),
+                    "adaptive job budget exhausted: {current:?}"
+                );
+                let tick = runtime.maintenance_tick(owner, remaining).unwrap();
+                assert!(
+                    tick.outcome.is_ok(),
+                    "adaptive continuation failed on {owner}: {:?}, repair={:?}",
+                    tick.outcome,
+                    repair_evidence()
+                );
+            }
         }
-    }
+    };
+    finish_job(
+        &prior.job_id,
+        &prior_intent_id,
+        Instant::now() + sinomo_core::network::DEFAULT_NETWORK_TIMEOUT,
+    );
     let mut service = runtime.metadata_primary_service(&object.path).unwrap();
     assert_eq!(service.node_id(), &primary);
     let current = service
@@ -734,7 +798,11 @@ fn native_two_current_owners_resume_the_exact_adaptive_job_after_interrupted_bir
             .unwrap()
             .is_none()
     );
-    let job = make_job(candidates_b);
+    let job = make_job(
+        candidates_b,
+        "/services/native-policy-preservation",
+        DfsPlacementScope::Subtree,
+    );
     let (_, policy, placement) = service
         .reconciliation_placement_for_object_with_pins(&job.accepted_config, &job, &current, &[])
         .unwrap();
@@ -859,40 +927,7 @@ fn native_two_current_owners_resume_the_exact_adaptive_job_after_interrupted_bir
         cut.current
     );
     drop(service);
-    loop {
-        let recovered = control.with_client(|kv| {
-            DfsControlPlaneStore::new(kv.as_mut())
-                .placement_reconciliation(&object.file_system_id, &job.job_id)
-                .unwrap()
-                .unwrap()
-        });
-        assert!(
-            Instant::now() < deadline,
-            "original adaptive B did not resume in its native budget: {recovered:?}"
-        );
-        assert_eq!(recovered.job_id, job.job_id);
-        if recovered.state == DfsPlacementReconciliationState::Completed {
-            assert_eq!(recovered.pending_repair_count, 0);
-            break;
-        }
-        assert_ne!(
-            recovered.state,
-            DfsPlacementReconciliationState::Failed,
-            "{recovered:?}"
-        );
-        for owner in
-            std::iter::once(&coordinator).chain((&primary != &coordinator).then_some(&primary))
-        {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            assert!(!remaining.is_zero(), "original adaptive B budget exhausted");
-            let tick = runtime.maintenance_tick(owner, remaining).unwrap();
-            assert!(
-                tick.outcome.is_ok(),
-                "actual B continuation failed: {:?}",
-                tick.outcome
-            );
-        }
-    }
+    finish_job(&job.job_id, &intent_id, deadline);
     let mut service = runtime.client(&primary).unwrap();
     let current = service
         .current_read_object_metadata_distributed(&object.object_id)
@@ -945,7 +980,118 @@ fn native_two_current_owners_resume_the_exact_adaptive_job_after_interrupted_bir
             .unwrap()
             .unwrap()
             .content_durability,
-        Some(original_durability)
+        Some(original_durability.clone())
+    );
+    // A later sibling policy invalidates a subtree-wide mutation, but cannot
+    // invalidate the completed owner's exact receipt on this unchanged file.
+    runtime
+        .apply_placement_policy(
+            &primary,
+            "/services/native-policy-preservation/other",
+            DfsPlacementScope::Subtree,
+            DfsPlacementPolicy::new(DfsObjectPolicy::ReplicatedEventual, 1, 1).unwrap(),
+        )
+        .unwrap();
+    drop(service);
+    let mut service = runtime.metadata_primary_service(&object.path).unwrap();
+    assert!(
+        service
+            .acquire_authoritative_placement_reconciliation(
+                &object.file_system_id,
+                &job.job_id,
+                Some(&object.path),
+            )
+            .unwrap()
+            .is_none()
+    );
+    let target = cut
+        .current
+        .desired_replica_node_ids
+        .iter()
+        .find(|node| !original_durability.desired_replica_node_ids.contains(node))
+        .expect("adaptive target outside the original write quorum");
+    assert!(
+        service
+            .with_table_intent_placement_authority(
+                &object.object_id,
+                &prior_intent_id,
+                &object.version,
+                target,
+                object.content_hash.as_deref().unwrap(),
+                |_| Ok(()),
+            )
+            .unwrap()
+            .is_none(),
+        "compacted placement must not regain execution authority"
+    );
+    assert!(
+        service
+            .with_table_intent_placement_authority(
+                &object.object_id,
+                &intent_id,
+                &object.version,
+                target,
+                "wrong hash",
+                |_| Ok(()),
+            )
+            .unwrap()
+            .is_none()
+    );
+    let previous = service
+        .backend_receipt_for_replica(&object.object_id, &object.version, target)
+        .unwrap()
+        .expect("the completed job published this replica");
+    // Recreate the late receipt deficit on the same bytes. Use the actual
+    // withdrawal path and wait for the content worker to publish its new proof.
+    service
+        .mark_remote_read_location_missing(
+            &object.object_id,
+            &object.version,
+            &object.content_hash,
+            target,
+        )
+        .unwrap();
+    let deadline = Instant::now() + sinomo_core::network::DEFAULT_NETWORK_TIMEOUT;
+    loop {
+        let seen = runtime
+            .repair_executor_progress(&primary)
+            .unwrap_or_default();
+        if let Some(receipt) = service
+            .backend_receipt_for_replica(&object.object_id, &object.version, target)
+            .unwrap()
+            && receipt.generation > previous.generation
+        {
+            assert_eq!(receipt.content_hash, previous.content_hash);
+            assert_ne!(receipt.receipt.event_id, previous.receipt.event_id);
+            break;
+        }
+        assert!(
+            runtime.wait_for_repair_executor_progress(&primary, seen, deadline),
+            "completed placement's replica receipt did not settle: {:?}",
+            repair_evidence()
+        );
+    }
+    runtime
+        .apply_placement_policy(
+            &primary,
+            &object.path,
+            DfsPlacementScope::SelfOnly,
+            DfsPlacementPolicy::new(DfsObjectPolicy::ReplicatedEventual, 1, 1).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(
+        service
+            .with_table_intent_placement_authority(
+                &object.object_id,
+                &intent_id,
+                &object.version,
+                target,
+                object.content_hash.as_deref().unwrap(),
+                |_| Ok(true)
+            )
+            .unwrap(),
+        None,
+        "a policy change applying to the file must still fence its old receipt",
     );
     drop(service);
     drop(control);

@@ -11,6 +11,10 @@ pub(super) fn candidate(
         &command.routed_message.message,
         crate::DfsNetworkMessage::DistributedWriteRequest(_)
             | crate::DfsNetworkMessage::ExclusiveCreateRequest(_)
+            | crate::DfsNetworkMessage::NamespaceRequest(crate::DfsNamespaceCommand {
+                operation: crate::DfsNamespaceOperation::WriteFile { .. },
+                ..
+            })
     ) {
         return None;
     }
@@ -22,17 +26,27 @@ fn candidate_from_snapshot(
     snapshot: &crate::DfsConfigurationSnapshot,
     command: &DfsMessageCommand,
 ) -> Option<crate::DfsMetadataShardWriteSet> {
-    let write = match &command.routed_message.message {
-        crate::DfsNetworkMessage::DistributedWriteRequest(write) if !write.exclusive_create => {
-            write
+    let shard = match &command.routed_message.message {
+        crate::DfsNetworkMessage::DistributedWriteRequest(w)
+            if !w.exclusive_create && w.patch.is_none() && w.publication.is_current() =>
+        {
+            w.authority_shard.as_ref()?
         }
-        crate::DfsNetworkMessage::ExclusiveCreateRequest(write) if write.exclusive_create => write,
+        crate::DfsNetworkMessage::ExclusiveCreateRequest(w)
+            if w.exclusive_create && w.patch.is_none() && w.publication.is_current() =>
+        {
+            w.authority_shard.as_ref()?
+        }
+        crate::DfsNetworkMessage::NamespaceRequest(ns)
+            if matches!(ns.operation, crate::DfsNamespaceOperation::WriteFile { .. }) =>
+        {
+            let [shard] = ns.authority_shards.as_slice() else {
+                return None;
+            };
+            shard
+        }
         _ => return None,
     };
-    if write.patch.is_some() || !write.publication.is_current() {
-        return None;
-    }
-    let shard = write.authority_shard.as_ref()?;
     let entries =
         snapshot.entries(crate::metadata_authority_runtime::DFS_METADATA_AUTHORITY_PREFIX)?;
     let context = crate::metadata_replica_context_from_authority_entries(
@@ -58,6 +72,7 @@ pub(super) async fn wait(
     authority: &Arc<crate::DfsMetadataAuthorityRuntime>,
     command: &DfsMessageCommand,
     previous: &crate::DfsMetadataShardWriteSet,
+    configuration_pending: bool,
     host: &DfsRuntimeHost,
 ) -> bool {
     let mut published = authority.subscribe_configuration_snapshot();
@@ -70,7 +85,9 @@ pub(super) async fn wait(
                         if current.epoch == previous.epoch
                             && current.primary_node_id == previous.primary_node_id =>
                     {
-                        if current.generation > previous.generation {
+                        if current.generation > previous.generation
+                            || (configuration_pending && current.generation == previous.generation)
+                        {
                             return true;
                         }
                     }

@@ -679,6 +679,11 @@ pub(crate) fn dfs_metadata_snapshot_rejection_for(
 pub(crate) enum DfsResidentMetadataScope {
     ExactShard(ResidentLocalMetadataShardHandle),
     Global(ResidentLocalShardedMetadataBackend),
+    /// The shards a several-lane admission holds, behind the full router.
+    Shards(
+        ResidentLocalShardedMetadataBackend,
+        std::collections::BTreeSet<DfsMetadataShardId>,
+    ),
 }
 
 impl DfsResidentMetadataScope {
@@ -690,6 +695,8 @@ impl DfsResidentMetadataScope {
             Self::Global(backend) => {
                 service.attach_resident_sharded_metadata_backend(backend.checkout_global()?)
             }
+            Self::Shards(backend, shard_ids) => service
+                .attach_resident_sharded_metadata_backend(backend.checkout_shards(shard_ids)?),
         }
     }
 
@@ -715,6 +722,15 @@ impl DfsResidentMetadataScope {
             Self::Global(backend) => backend
                 .scope_shard(file_system_id, shard_id)
                 .map_err(Into::into),
+            Self::Shards(backend, shard_ids) if shard_ids.contains(shard_id) => backend
+                .scope_shard(file_system_id, shard_id)
+                .map_err(Into::into),
+            Self::Shards(..) => Err(crate::DfsError::Metadata {
+                message: format!(
+                    "several-shard resident scope does not hold requested shard {file_system_id}/{}",
+                    shard_id.0
+                ),
+            }),
         }
     }
 }
@@ -752,6 +768,21 @@ pub(crate) struct DfsRuntimeMessageCacheEntry {
     pub primary_service: Option<Arc<DfsRuntimeMessageServiceLaneHandle>>,
     pub exact_shard_services: std::collections::BTreeMap<
         crate::DfsMutationLaneKey,
+        Arc<DfsRuntimeMessageServiceLaneHandle>,
+    >,
+    /// Each shard lane's routed-write service. It is admitted on the same
+    /// shard lane as the shard's namespace service, but keeps a routed write's
+    /// coordinator, pending-write and receipt state while the write is
+    /// unfinished, so namespace requests on the lane read published state only.
+    pub exact_write_services: std::collections::BTreeMap<
+        crate::DfsMutationLaneKey,
+        Arc<DfsRuntimeMessageServiceLaneHandle>,
+    >,
+    /// Services for namespace requests that may touch several shards, keyed
+    /// by the lanes they hold: every shard of one filesystem this node is
+    /// primary of. Each is leased exactly those shards.
+    pub multi_shard_services: std::collections::BTreeMap<
+        Vec<crate::DfsMutationLaneKey>,
         Arc<DfsRuntimeMessageServiceLaneHandle>,
     >,
     pub content_read_service: Option<Arc<DfsRuntimeMessageServiceLaneHandle>>,
@@ -937,16 +968,21 @@ pub(crate) fn dfs_runtime_message_uses_content_read_lane(command: &DfsMessageCom
 // Repair replies have no wire shard. Only the host that still owns the exact
 // original local call may supply their scoped admission; unpaired ingress keeps
 // its existing global scope and current intent/policy validation.
+//
+// A stamped routed write owns its coordinator, pending-write and receipt state
+// in its shard's lane. Replies to its own transfers return to that lane's
+// service through `existing_transfer_response_service_lane`.
 pub(crate) fn dfs_runtime_message_supports_exact_service_lane(command: &DfsMessageCommand) -> bool {
-    matches!(
-        &command.routed_message.message,
+    match &command.routed_message.message {
         DfsNetworkMessage::MetadataJournalBatch(_)
-            | DfsNetworkMessage::MetadataSnapshotInstall(_)
-            | DfsNetworkMessage::RepairReplicaResponse(_)
-    ) || matches!(
-        &command.routed_message.message,
-        DfsNetworkMessage::NamespaceRequest(namespace) if namespace.authority_shards.len() == 1
-    )
+        | DfsNetworkMessage::MetadataSnapshotInstall(_)
+        | DfsNetworkMessage::RepairReplicaResponse(_) => true,
+        DfsNetworkMessage::NamespaceRequest(namespace) => namespace.authority_shards.len() == 1,
+        DfsNetworkMessage::DistributedWriteRequest(write)
+        | DfsNetworkMessage::ExclusiveCreateRequest(write)
+        | DfsNetworkMessage::RetainedWriteRequest(write) => write.authority_shard.is_some(),
+        _ => false,
+    }
 }
 
 pub(crate) fn dfs_runtime_message_cache() -> &'static DfsRuntimeMessageCache {
@@ -1097,9 +1133,129 @@ pub(crate) fn existing_fetch_response_service_lane(
     Ok(owner)
 }
 
+/// Whether a reply may belong to a write served on an exact lane, so the host
+/// looks for that lane's service before executing it on the global one.
+pub(crate) fn dfs_runtime_message_is_transfer_response(command: &DfsMessageCommand) -> bool {
+    matches!(
+        &command.routed_message.message,
+        DfsNetworkMessage::FetchBlobResponse(_)
+            | DfsNetworkMessage::StageBlobResponse(_)
+            | DfsNetworkMessage::RepairReplicaResponse(_)
+            | DfsNetworkMessage::CommitVersionResponse(_)
+    )
+}
+
+/// Global scheduler admission still owns this reply. A routed write served on
+/// an exact lane keeps its coordinator and pending-write state in that lane's
+/// service; a reply to one of its transfers that returns on its own (the
+/// return of a detached send) executes there. A stage reply matches the exact
+/// stage request still in flight, a fetch reply the live fetch owner, and a
+/// repair or commit reply the one lane still serving its write. A reply no
+/// live lane owns keeps the global service and its durable validation.
+pub(crate) fn existing_transfer_response_service_lane(
+    candidates: &[(
+        crate::DfsMetadataShardConfig,
+        Arc<DfsRuntimeMessageServiceLaneHandle>,
+    )],
+    command: &DfsMessageCommand,
+) -> Result<Option<Arc<DfsRuntimeMessageServiceLaneHandle>>, crate::DfsError> {
+    fn lock(
+        handle: &DfsRuntimeMessageServiceLaneHandle,
+    ) -> Result<std::sync::MutexGuard<'_, DfsRuntimeMessageServiceLane>, crate::DfsError> {
+        handle.lock().map_err(|_| crate::DfsError::Network {
+            message: "DFS runtime message lane lock poisoned".into(),
+        })
+    }
+    let source = &command.routed_message.source_node_id;
+    match &command.routed_message.message {
+        DfsNetworkMessage::FetchBlobResponse(_) => {
+            existing_fetch_response_service_lane(candidates, command)
+        }
+        DfsNetworkMessage::StageBlobResponse(response) => {
+            if source != &response.replica_node_id {
+                return Ok(None);
+            }
+            let mut owner = None;
+            for (config, handle) in candidates {
+                let lane = lock(handle)?;
+                let stage_in_flight = lane
+                    .service
+                    .writes
+                    .pending_writes
+                    .get(&response.intent_id)
+                    .is_some_and(|pending| {
+                        pending.object_id == response.object_id
+                            && pending.version == response.version
+                            && pending.stage_inflight_request_ids.get(source)
+                                == Some(&response.request_id)
+                    });
+                if !stage_in_flight || config.file_system_id != response.file_system_id {
+                    continue;
+                }
+                if owner.is_some() {
+                    return Err(crate::DfsError::Metadata {
+                        message: "multiple native service lanes own the same stage response".into(),
+                    });
+                }
+                owner = Some(Arc::clone(handle));
+            }
+            Ok(owner)
+        }
+        DfsNetworkMessage::RepairReplicaResponse(crate::DfsRepairReplicaResponse {
+            intent_id,
+            file_system_id,
+            object_id,
+            version,
+            replica_node_id,
+            ..
+        })
+        | DfsNetworkMessage::CommitVersionResponse(crate::DfsCommitVersionResponse {
+            intent_id,
+            file_system_id,
+            object_id,
+            version,
+            replica_node_id,
+            ..
+        }) => {
+            if source != replica_node_id {
+                return Ok(None);
+            }
+            let mut owners = Vec::new();
+            for (config, handle) in candidates {
+                let lane = lock(handle)?;
+                let writes = &lane.service.writes;
+                let serving = writes
+                    .pending_remote_write_responses
+                    .get(intent_id)
+                    .is_some_and(|pending| pending.object_id == *object_id)
+                    || writes.pending_writes.get(intent_id).is_some_and(|pending| {
+                        pending.object_id == *object_id && pending.version == *version
+                    });
+                if serving && config.file_system_id == *file_system_id {
+                    owners.push(Arc::clone(handle));
+                }
+            }
+            // Receipt publication is durable and lane-independent; only the
+            // served write's terminal reply needs its lane. An ambiguous
+            // owner keeps the global service.
+            Ok(match <[_; 1]>::try_from(owners) {
+                Ok([owner]) => Some(owner),
+                Err(_) => None,
+            })
+        }
+        _ => Ok(None),
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct DfsPreparedWriteContinuation {
+    pub digest: crate::DfsPreparedOperationDigest,
+    pub configuration_pending: bool,
+}
+
 #[derive(Debug)]
 pub(crate) struct DfsRuntimeMessageExecution {
-    pub prepared_write: Option<crate::DfsPreparedOperationDigest>,
+    pub prepared_write: Option<DfsPreparedWriteContinuation>,
     pub remote_namespace_phase: Option<(
         DfsMessageCommand,
         Box<crate::source_adoption::RemoteNamespacePhase>,
@@ -1138,9 +1294,11 @@ pub(crate) fn execute_runtime_message_command_with_verified_fetch(
     publication_owners: Option<Arc<crate::publication_guard::DfsPublicationExecutionOwners>>,
     publication_provider: Option<Arc<crate::DfsPublicationExecutionProvider>>,
     completed_phase: Option<crate::source_adoption::CompletedRemoteNamespacePhase>,
+    placement: Option<crate::placement::AdmittedPlacement>,
     stage_shard: Option<ResidentLocalMetadataShardHandle>,
     prepared: Option<crate::DfsPreparedOperationDigest>,
     retained_write_command: Option<&DfsMessageCommand>,
+    served: Option<&crate::DfsServedRequestScope>,
 ) -> Result<DfsRuntimeMessageExecution, crate::DfsError> {
     let completes_fetch = matches!(
         &command.routed_message.message,
@@ -1225,19 +1383,15 @@ pub(crate) fn execute_runtime_message_command_with_verified_fetch(
         crate::DfsNetworkMessage::NamespaceRequest(_)
     )
     .then(|| command.clone());
-    let write_command =
-        retained_write_command.and_then(|command| match &command.routed_message.message {
-            DfsNetworkMessage::DistributedWriteRequest(write)
-            | DfsNetworkMessage::ExclusiveCreateRequest(write) => {
-                Some((&command.routed_message.source_node_id, write))
-            }
-            _ => None,
-        });
     let process_started = std::time::Instant::now();
     let committed_work_tracker = crate::DfsCommittedWorkTracker::new();
     service_lane
         .service
         .set_committed_work_tracker(committed_work_tracker.clone());
+    service_lane.service.namespace_execution.placement = placement;
+    // The lane is cached across requests: this request's budget and its
+    // requester's departure bound only this execution.
+    let served_request = served.map(|served| service_lane.service.enter_served_request(served));
     let mut process_report = match verified_fetch {
         Some(verified) => service_lane
             .service
@@ -1250,8 +1404,13 @@ pub(crate) fn execute_runtime_message_command_with_verified_fetch(
                 prepared.as_ref(),
             ),
     };
-    let prepared_write = write_command.and_then(|(requester, write)| {
-        let (operation_id, cause) = match &process_report.outcome {
+    if let Some(served_request) = served_request {
+        service_lane.service.leave_served_request(served_request);
+    }
+    service_lane.service.namespace_execution.placement = Default::default();
+    let prepared_write = retained_write_command.and_then(|original| {
+        let requester = &original.routed_message.source_node_id;
+        let (id, cause) = match &process_report.outcome {
             Err(crate::DfsError::MetadataCommitOutcomeUnknown {
                 operation_id,
                 cause,
@@ -1262,27 +1421,50 @@ pub(crate) fn execute_runtime_message_command_with_verified_fetch(
                 .response
                 .outbound_messages
                 .iter()
-                .find_map(|message| {
-                    let DfsNetworkMessage::DistributedWriteResponse(response) = &message.message
-                    else {
-                        return None;
-                    };
-                    if message.target_node_id != *requester
-                        || response.request_id != write.request_id
-                        || response.object_id != write.request.object_id
-                    {
-                        return None;
-                    }
-                    match &response.result {
-                        crate::DfsDistributedWriteResult::CommitOutcomeUnknown {
-                            operation_id,
-                            cause,
-                            current_primary_node_id: None,
-                            ..
-                        } => Some((operation_id, cause)),
+                .filter(|m| &m.target_node_id == requester)
+                .find_map(
+                    |reply| match (&original.routed_message.message, &reply.message) {
+                        (
+                            DfsNetworkMessage::DistributedWriteRequest(w)
+                            | DfsNetworkMessage::ExclusiveCreateRequest(w),
+                            DfsNetworkMessage::DistributedWriteResponse(r),
+                        ) if r.request_id == w.request_id && r.object_id == w.request.object_id => {
+                            match &r.result {
+                                crate::DfsDistributedWriteResult::CommitOutcomeUnknown {
+                                    operation_id,
+                                    cause,
+                                    current_primary_node_id: None,
+                                    ..
+                                } => Some((operation_id, cause)),
+                                _ => None,
+                            }
+                        }
+                        (
+                            DfsNetworkMessage::NamespaceRequest(n),
+                            DfsNetworkMessage::NamespaceResponse(r),
+                        ) if r.request_id == n.request_id
+                            && matches!(
+                                n.operation,
+                                crate::DfsNamespaceOperation::WriteFile { .. }
+                            ) =>
+                        {
+                            match &r.result {
+                                crate::DfsNamespaceResult::Rejected {
+                                    posix_error:
+                                        Some(crate::DfsNamespacePosixError::CommitOutcomeUnknown {
+                                            operation_id,
+                                            cause,
+                                            current_primary_node_id: None,
+                                            ..
+                                        }),
+                                    ..
+                                } => Some((operation_id, cause)),
+                                _ => None,
+                            }
+                        }
                         _ => None,
-                    }
-                })?,
+                    },
+                )?,
             _ => return None,
         };
         if !matches!(
@@ -1290,14 +1472,32 @@ pub(crate) fn execute_runtime_message_command_with_verified_fetch(
             crate::DfsCommitOutcomeUnknownCause::AcknowledgementsMissing { .. }
                 | crate::DfsCommitOutcomeUnknownCause::BelowWriteSetFloor { .. }
                 | crate::DfsCommitOutcomeUnknownCause::ReplicationBelowIntent { .. }
+                | crate::DfsCommitOutcomeUnknownCause::ConfigurationPending { .. }
         ) {
             return None;
         }
-        service_lane
-            .service
-            .prepared_routed_write_continuation(requester, write, operation_id)
-            .ok()
-            .flatten()
+        let digest = match &original.routed_message.message {
+            DfsNetworkMessage::DistributedWriteRequest(w)
+            | DfsNetworkMessage::ExclusiveCreateRequest(w) => service_lane
+                .service
+                .prepared_routed_write_continuation(requester, w, id)
+                .ok()
+                .flatten(),
+            DfsNetworkMessage::NamespaceRequest(ns) => service_lane
+                .service
+                .browser_write_prepare(requester, ns, id)
+                .ok()
+                .flatten()
+                .map(|r| r.digest),
+            _ => None,
+        }?;
+        Some(DfsPreparedWriteContinuation {
+            digest,
+            configuration_pending: matches!(
+                cause,
+                crate::DfsCommitOutcomeUnknownCause::ConfigurationPending { .. }
+            ),
+        })
     });
     if let Some((source, target, frame_id, message_id, response)) = repair_reply_observation {
         match &process_report.outcome {
@@ -1311,6 +1511,15 @@ pub(crate) fn execute_runtime_message_command_with_verified_fetch(
                 "normal Main decoded repair reply execution failed"),
         }
     }
+    let served_namespace_request_id =
+        resume_command
+            .as_ref()
+            .and_then(|command| match &command.routed_message.message {
+                DfsNetworkMessage::NamespaceRequest(namespace) => {
+                    Some(namespace.request_id.clone())
+                }
+                _ => None,
+            });
     let remote_namespace_phase = service_lane
         .service
         .remote_namespace_phase
@@ -1321,6 +1530,13 @@ pub(crate) fn execute_runtime_message_command_with_verified_fetch(
                 phase,
             )
         });
+    if remote_namespace_phase.is_none()
+        && let Some(request_id) = served_namespace_request_id.as_deref()
+    {
+        service_lane
+            .service
+            .forget_answered_remote_reads(request_id);
+    }
     let replica_materialization_shard = process_report
         .committed_work
         .metadata_materialization
@@ -1440,7 +1656,12 @@ impl DfsRuntimeMessageServiceLane {
         scope: &DfsResidentMetadataScope,
     ) -> Result<(), crate::DfsError> {
         scope.attach(&mut self.service)?;
-        if self.needs_global_hydration && matches!(scope, DfsResidentMetadataScope::Global(_)) {
+        if self.needs_global_hydration
+            && matches!(
+                scope,
+                DfsResidentMetadataScope::Global(_) | DfsResidentMetadataScope::Shards(..)
+            )
+        {
             if let Err(error) = self.service.hydrate_file_systems_from_metadata_backend() {
                 self.service.release_resident_metadata_backend()?;
                 return Err(error);
@@ -1476,6 +1697,62 @@ pub(crate) fn dfs_network_message_kind(message: &DfsNetworkMessage) -> &'static 
         DfsNetworkMessage::FetchBlobResponse(_) => "fetch-blob-response",
         _ => "other",
     }
+}
+
+/// Small current-stage bodies remain private until normal source, intent,
+/// generation and hash validation binds them. Charge their bytes through the
+/// processing worker, including cancellation and pre-execution retries.
+pub(crate) async fn receive_inline_stage(
+    command: &mut DfsMessageCommand,
+    attachment: &mut Option<DfsInboundAttachment>,
+) -> Result<Option<std::sync::Arc<tokio::sync::SemaphorePermit<'static>>>, crate::DfsError> {
+    static STAGE_BYTES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4 * 1024 * 1024);
+    let DfsNetworkMessage::StageBlob(stage) = &mut command.routed_message.message else {
+        return Ok(None);
+    };
+    let Some(body) = attachment.as_ref() else {
+        return Ok(None);
+    };
+    if body.descriptor.total_size_bytes > crate::content_store::INLINE_BLOB_SMALL_LIMIT_BYTES {
+        return Ok(None);
+    }
+    if !stage.bytes.is_empty()
+        || body
+            .descriptor
+            .content_hash
+            .as_ref()
+            .is_some_and(|hash| hash != &stage.content_hash)
+    {
+        return Err(crate::DfsError::Distributed {
+            message: "invalid small stage attachment descriptor".into(),
+        });
+    }
+    let size = body.descriptor.total_size_bytes as usize;
+    let permit = STAGE_BYTES
+        .acquire_many(size.max(1) as u32)
+        .await
+        .expect("static stage byte budget is never closed");
+    let bytes = attachment
+        .take()
+        .expect("checked stage attachment")
+        .body
+        .collect_to_vec(size)
+        .await
+        .map_err(crate::DfsError::from_network)?;
+    if bytes.len() != size {
+        return Err(crate::DfsError::Distributed {
+            message: "small stage attachment length mismatch".into(),
+        });
+    }
+    let actual = crate::content_hash(&bytes);
+    if actual != stage.content_hash {
+        return Err(crate::DfsError::ContentHashMismatch {
+            expected: stage.content_hash.clone(),
+            actual,
+        });
+    }
+    stage.bytes = bytes;
+    Ok(Some(std::sync::Arc::new(permit)))
 }
 
 /// Stream an inbound RPC attachment into the DFS quarantine store and bind the
@@ -1550,6 +1827,13 @@ pub(crate) async fn ingest_dfs_message_attachment_with_owner<G: Send + 'static>(
         DfsNetworkMessage::StageBlob(stage)
         | DfsNetworkMessage::StageRetainedBlob(stage)
         | DfsNetworkMessage::RepairRetainedBlob(stage) => (Some(stage.content_hash.clone()), true),
+        DfsNetworkMessage::NamespaceRequest(ns)
+            if matches!(&ns.operation,
+            crate::DfsNamespaceOperation::WriteFile { bytes:crate::protocol::DfsOwnerWriteContent::Attachment {content_hash,size_bytes},.. }
+            if attachment.descriptor.content_hash.as_ref()==Some(content_hash) && attachment.descriptor.total_size_bytes==*size_bytes) =>
+        {
+            (attachment.descriptor.content_hash.clone(), true)
+        }
         DfsNetworkMessage::DistributedWriteRequest(_)
         | DfsNetworkMessage::ExclusiveCreateRequest(_)
         | DfsNetworkMessage::RetainedWriteRequest(_) => {

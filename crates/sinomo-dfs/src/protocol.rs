@@ -17,8 +17,46 @@ use serde::{Deserialize, Serialize};
 use sinomo_core::node::NodeId;
 use sinomo_core::{DfsObjectPolicy, DfsWriteReceipt, DfsWriteRequest};
 
-fn default_advisory_lock_timeout_millis() -> u64 {
-    45_000
+/// Reads an advisory-lock budget written either as an optional value or as a
+/// plain number, which is a caller with that budget.
+fn deserialize_advisory_lock_budget_millis<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct Budget;
+    impl<'de> serde::de::Visitor<'de> for Budget {
+        type Value = Option<u64>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("an advisory-lock budget in milliseconds, or none")
+        }
+
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D2: serde::Deserializer<'de>>(
+            self,
+            deserializer: D2,
+        ) -> Result<Self::Value, D2::Error> {
+            u64::deserialize(deserializer).map(Some)
+        }
+
+        fn visit_u64<E: serde::de::Error>(self, millis: u64) -> Result<Self::Value, E> {
+            Ok(Some(millis))
+        }
+
+        fn visit_i64<E: serde::de::Error>(self, millis: i64) -> Result<Self::Value, E> {
+            u64::try_from(millis)
+                .map(Some)
+                .map_err(|_| E::custom("an advisory-lock budget cannot be negative"))
+        }
+    }
+    deserializer.deserialize_any(Budget)
 }
 
 pub(crate) fn content_reference_outcome_family_fingerprint(
@@ -123,6 +161,21 @@ pub enum DfsStableNamespaceOperationReconciliation {
     Conflict {
         reason: String,
     },
+}
+
+/// A requester's hint to its own node: a request of its could not be
+/// delivered to the primary of this shard record. The node's takeover
+/// candidate role treats it as its own hint and asks the network to verify
+/// that primary. The request names the record the requester sent with, so a
+/// hint about a record the node has since replaced is dropped. It carries no
+/// obligation and has no reply: a requester that still cannot deliver sends
+/// it again on its re-send timer.
+#[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
+pub struct DfsPrimaryVerificationRequest {
+    pub file_system_id: DfsFileSystemId,
+    pub shard_id: String,
+    pub epoch: u64,
+    pub primary_node_id: NodeId,
 }
 
 /// Read-only authority-routed query for one stable data-write outcome.
@@ -292,9 +345,36 @@ pub enum DfsWriteResult {
 pub struct DfsDistributedWritePatch {
     pub base_content_hash: String,
     pub base_size_bytes: u64,
+    /// Logical offsets and lengths of successive slices of the packed attachment.
+    /// An empty list is the original contiguous patch encoding.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ranges: Vec<(u64, u64)>,
     pub offset: u64,
     pub patch_hash: String,
     pub patch_size_bytes: u64,
+}
+
+impl DfsDistributedWritePatch {
+    pub(crate) fn valid_ranges(&self) -> bool {
+        if self.ranges.is_empty() {
+            return self.offset <= self.base_size_bytes
+                && self.offset.checked_add(self.patch_size_bytes).is_some();
+        }
+        let mut end = 0;
+        let mut total = 0u64;
+        for &(offset, size) in &self.ranges {
+            if size == 0 || offset < end || offset > end.max(self.base_size_bytes) {
+                return false;
+            }
+            let (Some(next), Some(length)) = (offset.checked_add(size), total.checked_add(size))
+            else {
+                return false;
+            };
+            end = next;
+            total = length;
+        }
+        self.ranges[0].0 == self.offset && total == self.patch_size_bytes
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
@@ -336,6 +416,10 @@ pub struct DfsDistributedWriteCommand {
     pub authority_shard: Option<DfsMetadataShardConfig>,
     pub touch_parent_on_create: bool,
     pub foreground_replica_repair: bool,
+    /// Scheduling only. The requester intends to wait for the committed
+    /// outcome. Older callers continue to receive a durable pending opening.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub wait_for_commit: bool,
     /// Reject the write at the metadata authority if the path already names a
     /// current object. Used by POSIX O_EXCL/mknod and symlink creation.
     pub exclusive_create: bool,
@@ -521,7 +605,7 @@ pub struct DfsNamespaceLookupRangeRequest {
     pub max_bytes: usize,
 }
 
-pub(crate) const DFS_NAMESPACE_LOOKUP_INLINE_RANGE_MAX_BYTES: usize = 64 * 1024;
+pub(crate) const DFS_NAMESPACE_INLINE_CONTENT_MAX_BYTES: usize = 64 * 1024;
 
 /// Attributed direct-child creation bound to one actual opened parent.
 /// The distinct closed payload prevents an old receiver from ignoring attrs.
@@ -534,9 +618,40 @@ pub struct DfsMkdirAtNoLinksWithAttrs {
     pub attrs: DfsPosixCreateAttrs,
 }
 
+/// File bytes in a path write. A descriptor is never a content receipt and
+/// can only be executed with the matching receiver-owned staged attachment.
+#[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "kebab-case")]
+pub enum DfsOwnerWriteContent {
+    Inline(bytes::Bytes),
+    Attachment {
+        content_hash: String,
+        size_bytes: u64,
+    },
+}
+
+impl DfsOwnerWriteContent {
+    pub(crate) fn identity(&self) -> (String, u64) {
+        match self {
+            Self::Inline(bytes) => (crate::content_hash(bytes), bytes.len() as u64),
+            Self::Attachment {
+                content_hash,
+                size_bytes,
+            } => (content_hash.clone(), *size_bytes),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "kebab-case")]
 pub enum DfsNamespaceOperation {
+    /// Whole-file write resolved against the stamped owner's current namespace.
+    WriteFile {
+        path: String,
+        bytes: DfsOwnerWriteContent,
+        #[serde(deserialize_with = "required_optional")]
+        expected: Option<DfsNamespaceObjectPrecondition>,
+    },
     BeginContentCopy {
         path: String,
         request: crate::DfsContentCopyRequest,
@@ -720,10 +835,16 @@ pub enum DfsNamespaceOperation {
         path: String,
         object_id: DfsObjectId,
         command: DfsAdvisoryLockCommand,
-        /// Server execution budget, kept below the caller's RPC deadline so
-        /// a canonical outcome can return before transport timeout.
-        #[serde(default = "default_advisory_lock_timeout_millis")]
-        timeout_millis: u64,
+        /// The caller's budget for executing the command on the authority,
+        /// kept below the caller's own deadline so a canonical outcome can
+        /// return before it. Absent: the caller set no budget, and the
+        /// authority adds none.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "deserialize_advisory_lock_budget_millis"
+        )]
+        timeout_millis: Option<u64>,
     },
     /// File durability barrier for an immutable object/version/hash prefix.
     FileSync {
@@ -864,7 +985,7 @@ impl DfsNamespaceOperation {
         match self {
             Self::ParentCountParticipant { participant, .. } => Some(&participant.expected.path),
             Self::ReleaseDirectoryMoveDestination { reservation } => Some(&reservation.root_path),
-            Self::BeginContentCopy { path, .. } => Some(path),
+            Self::WriteFile { path, .. } | Self::BeginContentCopy { path, .. } => Some(path),
             Self::ContentReference { request } => Some(&request.path),
             Self::MetadataQuery { .. } => None,
             // A subtree root does not identify one feed authority: nested
@@ -928,7 +1049,7 @@ impl DfsNamespaceOperation {
         match self {
             Self::ParentCountParticipant { participant, .. } => vec![&participant.expected.path],
             Self::ReleaseDirectoryMoveDestination { reservation } => vec![&reservation.root_path],
-            Self::BeginContentCopy { path, .. } => vec![path],
+            Self::WriteFile { path, .. } | Self::BeginContentCopy { path, .. } => vec![path],
             // The locator belongs to the immutable operation digest. It may
             // differ from the stable object's current authority after rename.
             // Unstamped callers therefore use the conservative global lane;
@@ -1117,6 +1238,10 @@ pub struct DfsNamespaceResponse {
 #[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "kebab-case")]
 pub enum DfsPosixCoordinationResult {
+    FileWritten(crate::DaemonDfsBrowserWriteReceipt),
+    /// No effect has started. The caller must resolve a cross-authority path
+    /// or prepare a missing parent using the ordinary namespace protocol.
+    FileWriteNeedsPathResolution,
     /// The exact Main-produced durable aborted intent, not a success-derived claim.
     AbortedWriteIntent(Box<crate::DistributedWriteIntent>),
     MetadataQuery(DfsMetadataShardResponse),
@@ -1810,6 +1935,9 @@ pub enum DfsNetworkMessage {
     MetadataSnapshotInstallResponse(DfsMetadataSnapshotInstallResponse),
     ContentRootCatalogPageRequest(DfsContentRootCatalogPageRequest),
     ContentRootCatalogPageResponse(DfsContentRootCatalogPage),
+    /// `dfs.metadata.primary.verification_requested`, from a requester to
+    /// its own node.
+    PrimaryVerificationRequest(DfsPrimaryVerificationRequest),
     // The removed original-repair custody messages had the production
     // ordinals after this one; a frame naming one fails to decode.
 }
@@ -1959,6 +2087,81 @@ mod commit_outcome_unknown_wire_tests {
         })
         .unwrap();
         assert!(serde_json::from_slice::<PreChangeResult>(&encoded).is_err());
+    }
+}
+
+#[cfg(test)]
+mod advisory_lock_budget_wire_tests {
+    use super::DfsNamespaceOperation;
+
+    fn command() -> crate::DfsAdvisoryLockCommand {
+        crate::DfsAdvisoryLockCommand::Close {
+            request_id: crate::DfsAdvisoryLockRequestId::new("request"),
+            session_id: crate::DfsAdvisoryLockSessionId::new("session"),
+        }
+    }
+
+    fn lock(timeout_millis: Option<u64>) -> DfsNamespaceOperation {
+        DfsNamespaceOperation::AdvisoryLock {
+            path: "/locks/file".into(),
+            object_id: crate::DfsObjectId::from_legacy_named("lock-budget-object").unwrap(),
+            command: command(),
+            timeout_millis,
+        }
+    }
+
+    /// The lock request's budget is the caller's alone. A caller without one
+    /// writes no field, and an absent field reads back as no budget.
+    #[test]
+    fn a_lock_request_without_a_budget_writes_and_reads_none() {
+        let wire = serde_json::to_value(lock(None)).unwrap();
+        assert!(
+            wire["advisory-lock"].get("timeout_millis").is_none(),
+            "{wire}"
+        );
+        assert_eq!(
+            serde_json::from_value::<DfsNamespaceOperation>(wire).unwrap(),
+            lock(None)
+        );
+    }
+
+    /// A peer that writes the budget as a plain number is read as a caller
+    /// with that budget, through the codec requests travel in.
+    #[test]
+    fn a_lock_budget_written_as_a_number_reads_as_some() {
+        use serde::Serialize;
+        use sinomo_core::network::SinomoObjectCodec;
+
+        #[derive(Serialize)]
+        #[serde(rename_all = "kebab-case")]
+        enum NumberedBudget {
+            AdvisoryLock {
+                path: String,
+                object_id: crate::DfsObjectId,
+                command: crate::DfsAdvisoryLockCommand,
+                timeout_millis: u64,
+            },
+        }
+        let codec = SinomoObjectCodec::network_frame();
+        let numbered = codec
+            .encode(&NumberedBudget::AdvisoryLock {
+                path: "/locks/file".into(),
+                object_id: crate::DfsObjectId::from_legacy_named("lock-budget-object").unwrap(),
+                command: command(),
+                timeout_millis: 45_000,
+            })
+            .unwrap();
+        assert_eq!(
+            codec.decode::<DfsNamespaceOperation>(&numbered).unwrap(),
+            lock(Some(45_000))
+        );
+        for budget in [None, Some(1), Some(45_000)] {
+            let encoded = codec.encode(&lock(budget)).unwrap();
+            assert_eq!(
+                codec.decode::<DfsNamespaceOperation>(&encoded).unwrap(),
+                lock(budget)
+            );
+        }
     }
 }
 

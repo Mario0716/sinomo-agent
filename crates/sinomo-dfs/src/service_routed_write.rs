@@ -145,7 +145,7 @@ pub(crate) struct CanonicalCurrentWriteCompletion {
 }
 
 impl CanonicalCurrentWriteCompletion {
-    fn from_current_publication(
+    pub(crate) fn from_current_publication(
         publication: Option<&DfsWritePublication>,
         object: &DfsObjectMetadata,
         version: &DfsVersion,
@@ -169,6 +169,13 @@ impl CanonicalCurrentWriteCompletion {
                 extents: Vec::new(),
             },
         })
+    }
+
+    pub(crate) fn publish(&self, content: &crate::LocalContentStore) -> Result<ContentManifest, crate::ContentStoreError> {
+        if let Some(live) = content.try_complete_canonical_current_inline_manifest(self)? {
+            return Ok(live);
+        }
+        content.put_blob_only_manifest(&self.manifest.object_id,&self.manifest.version,&self.manifest.content_hash,self.manifest.size_bytes)
     }
 
     pub(crate) fn manifest(&self) -> &ContentManifest {
@@ -553,9 +560,19 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
     fn wait_for_stable_write_reconciliation(
         &mut self,
         request_id: &str,
-        timeout: std::time::Duration,
+        deadline: Option<std::time::Instant>,
     ) -> Result<DfsStableWriteOperationReconciliation, DfsError> {
-        let started = std::time::Instant::now();
+        // The probe ends on the authority's answer, on the network's verdict
+        // for its send (an error from processing incoming work), on
+        // cancellation, or at the caller's deadline if it set one.
+        let incoming_waker = self.transport.incoming_wait_waker();
+        let cancellation_waker: crate::service_state::DfsCancellationWaker =
+            std::sync::Arc::new(move || {
+                if let Some(waker) = &incoming_waker {
+                    waker();
+                }
+            });
+        let _cancellation_wake = self.register_cancellation_waker(&cancellation_waker);
         loop {
             self.process_incoming()?;
             if let Some(result) = self
@@ -568,7 +585,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                     .remove(request_id);
                 return Ok(result);
             }
-            if started.elapsed() >= timeout {
+            if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
                 self.writes
                     .stable_write_reconciliation_targets
                     .remove(request_id);
@@ -579,9 +596,11 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 });
             }
             self.check_cancelled("stable write reconciliation")?;
-            let remaining = timeout.saturating_sub(started.elapsed());
+            let wait = deadline.map_or(sinomo_core::network::DEFAULT_NETWORK_TIMEOUT, |deadline| {
+                deadline.saturating_duration_since(std::time::Instant::now())
+            });
             self.transport
-                .wait_for_incoming(std::time::Duration::from_millis(10).min(remaining))
+                .wait_for_incoming(wait)
                 .map_err(DfsError::from_network)?;
         }
     }
@@ -677,7 +696,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 ),
             });
         }
-        self.wait_for_stable_write_reconciliation(&request_id, std::time::Duration::from_secs(5))
+        self.wait_for_stable_write_reconciliation(&request_id, self.transport.operation_deadline())
     }
 
     /// Read-only stable-create reconciliation convenience. The object identity
@@ -884,50 +903,6 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             return Ok(None);
         }
         validate_write_operation_id(&command.request_id)?;
-        let (
-            exclusive_create_is_still_visible,
-            exclusive_create_pending_generation_is_visible,
-            exclusive_create_payload_mismatch_path,
-        ) = if let Some(expected_event_id) = routed_exclusive_create_event_id(command) {
-            let object = command
-                .object_metadata
-                .as_ref()
-                .expect("exclusive-create replay identity requires object metadata");
-            let path_key = crate::posix_path::normalized_posix_path_key(&object.path)
-                .unwrap_or_else(|| object.path.clone());
-            // A committed exclusive create is replayable only while the exact
-            // target generation remains visible at the path carried by the
-            // request. While its durable intent is still collecting receipts,
-            // the transient namespace object intentionally retains its base
-            // version; its derived event id still proves that it belongs to
-            // this exact request and may safely replay the Pending outcome.
-            // Resolve that path through its authoritative shard instead of
-            // looking up a brand-new object id with no shard index. The latter
-            // falls back across every shard and makes cold creates pay for
-            // unrelated journal refreshes before their normal path check.
-            let visible = self.authoritative_metadata_object_for_path(
-                &command.request.file_system_id,
-                &path_key,
-            )?;
-            let same_object = visible.as_ref().is_some_and(|visible| {
-                visible.object_id == command.request.object_id
-                    && visible.kind != DfsObjectKind::Tombstone
-            });
-            let same_request = same_object
-                && visible.as_ref().is_some_and(|visible| {
-                    visible.last_modified_by_event_id.as_ref() == Some(&expected_event_id)
-                });
-            let same_generation = same_object
-                && visible
-                    .as_ref()
-                    .is_some_and(|visible| visible.version == command.request.target_version);
-            let exact = same_generation && same_request;
-            let mismatch_path = (same_generation && !exact)
-                .then(|| visible.expect("same generation has a visible object").path);
-            (Some(exact), Some(same_request), mismatch_path)
-        } else {
-            (None, None, None)
-        };
         let expected_content_hash = routed_write_command_content_hash(command);
         let Some(expected_content_size_bytes) = routed_write_command_content_size_bytes(command)
         else {
@@ -954,22 +929,18 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 });
             }
             if let DfsWriteIntentState::PreconditionFailed { failure } = &intent.state {
-                return Err(DfsError::WritePreconditionFailed { failure: failure.clone() });
-            }
-            if let Some(path) = exclusive_create_payload_mismatch_path.clone() {
-                return Err(DfsError::AlreadyExists { path });
-            }
-            if exclusive_create_is_still_visible == Some(false)
-                && (matches!(intent.state, DfsWriteIntentState::Committed)
-                    || exclusive_create_pending_generation_is_visible != Some(true))
-            {
-                return Err(DfsError::WriteReconciliationRequired {
-                    operation_id: command.request_id.clone(),
-                    object_id: command.request.object_id.clone(),
-                    reason: "the exclusive-create result is no longer the visible path generation"
-                        .to_string(),
+                return Err(DfsError::WritePreconditionFailed {
+                    failure: failure.clone(),
                 });
             }
+            let committed = matches!(intent.state, DfsWriteIntentState::Committed)
+                || self.recover_unpublished_exclusive_create(
+                    &intent,
+                    command,
+                    &expected_content_hash,
+                    expected_content_size_bytes,
+                )?;
+            self.validate_exclusive_replay_visibility(command, committed)?;
             return self.replayed_routed_write_outcome_for_intent(
                 &intent,
                 &expected_content_hash,
@@ -983,7 +954,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             None
         };
         if stable_record.is_none() {
-            stable_record = self.recover_retained_routed_write_opening(
+            stable_record = self.recover_retained_routed_write(
                 requester_node_id,
                 command,
                 &stable_intent_id,
@@ -1015,25 +986,22 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 });
             }
             if let DfsWriteIntentStatus::PreconditionFailed { failure } = &record.status {
-                return Err(DfsError::WritePreconditionFailed { failure: failure.clone() });
-            }
-            if let Some(path) = exclusive_create_payload_mismatch_path {
-                return Err(DfsError::AlreadyExists { path });
-            }
-            if exclusive_create_is_still_visible == Some(false)
-                && (matches!(record.status, DfsWriteIntentStatus::Committed)
-                    || exclusive_create_pending_generation_is_visible != Some(true))
-            {
-                return Err(DfsError::WriteReconciliationRequired {
-                    operation_id: command.request_id.clone(),
-                    object_id: command.request.object_id.clone(),
-                    reason: "the exclusive-create result is no longer the visible path generation"
-                        .to_string(),
+                return Err(DfsError::WritePreconditionFailed {
+                    failure: failure.clone(),
                 });
             }
+            let committed = matches!(record.status, DfsWriteIntentStatus::Committed)
+                || (command.exclusive_create
+                    && self.recover_unpublished_exclusive_create(
+                        &crate::intent::distributed_intent_from_record(&record),
+                        command,
+                        &expected_content_hash,
+                        expected_content_size_bytes,
+                    )?);
+            self.validate_exclusive_replay_visibility(command, committed)?;
             self.restore_pending_write_for_intent_if_missing(&record.intent_id, &record.object_id)?;
             self.restore_backend_receipt_pages_for_intent(&record)?;
-            if matches!(record.status, DfsWriteIntentStatus::Committed) {
+            if committed {
                 self.restore_recorded_content_receipts(&record)?;
             }
             let Some(intent) = self.coordinator.intent(&record.intent_id).cloned() else {
@@ -1065,10 +1033,112 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         Ok(None)
     }
 
-    /// After restart an initial prepare can be durable while neither the
-    /// applied-intent row nor the resident coordinator exists. Its absence
-    /// from those projections must not admit a newly timestamped opening.
-    fn recover_retained_routed_write_opening(
+    /// A cold owner can recover the pending intent from the sealed prepare
+    /// before it has a resident coordinator or a visible path. Both forms
+    /// must finish the same original record before checking path visibility.
+    fn recover_unpublished_exclusive_create(
+        &mut self,
+        intent: &DistributedWriteIntent,
+        command: &DfsDistributedWriteCommand,
+        hash: &str,
+        size: u64,
+    ) -> Result<bool, DfsError> {
+        if !command.exclusive_create || self.transport.delegates_local_namespace_authority() {
+            return Ok(false);
+        }
+        let Some(backend) = self.metadata_backend.as_ref() else {
+            return Ok(false);
+        };
+        let Some(record) = backend
+            .prepared_operation_record(&format!("write:{}", intent.intent_id))?
+            .filter(|r| r.status == DfsPreparedOperationStatus::Prepared)
+        else {
+            return Ok(false);
+        };
+        Self::validate_prepared_routed_final(&record, intent, command, hash, size)?;
+        self.recover_one_prepared_operation(record)
+    }
+
+    fn validate_exclusive_replay_visibility(
+        &mut self,
+        command: &DfsDistributedWriteCommand,
+        committed: bool,
+    ) -> Result<(), DfsError> {
+        let Some(expected_event) = routed_exclusive_create_event_id(command) else {
+            return Ok(());
+        };
+        let object = command
+            .object_metadata
+            .as_ref()
+            .expect("create event requires metadata");
+        let path = crate::posix_path::normalized_posix_path_key(&object.path)
+            .unwrap_or_else(|| object.path.clone());
+        let visible =
+            self.authoritative_metadata_object_for_path(&command.request.file_system_id, &path)?;
+        if let Some(current) = visible
+            && current.object_id == command.request.object_id
+            && current.kind != DfsObjectKind::Tombstone
+        {
+            let same_event = current.last_modified_by_event_id.as_ref() == Some(&expected_event);
+            let same_version = current.version == command.request.target_version;
+            if same_event && (same_version || !committed) {
+                return Ok(());
+            }
+            if same_version && !same_event {
+                return Err(DfsError::AlreadyExists { path: current.path });
+            }
+        }
+        Err(DfsError::WriteReconciliationRequired {
+            operation_id: command.request_id.clone(),
+            object_id: command.request.object_id.clone(),
+            reason: "the exclusive-create result is no longer the visible path generation".into(),
+        })
+    }
+
+    fn validate_prepared_routed_final(
+        record: &DfsPreparedOperationRecord,
+        intent: &DistributedWriteIntent,
+        command: &DfsDistributedWriteCommand,
+        hash: &str,
+        size: u64,
+    ) -> Result<(), DfsError> {
+        record.validate()?;
+        let target = record
+            .payload
+            .transaction
+            .objects
+            .iter()
+            .find(|o| o.object_id == intent.object_id);
+        let create_event = routed_exclusive_create_event_id(command);
+        if record.digest.operation_id != format!("write:{}", intent.intent_id)
+            || intent.operation_id.as_deref() != Some(&command.request_id)
+            || intent.policy != command.policy
+            || intent.touch_parent_on_create != command.touch_parent_on_create
+            || intent.desired_replica_nodes.iter().collect::<BTreeSet<_>>()
+                != command
+                    .desired_replica_nodes
+                    .iter()
+                    .collect::<BTreeSet<_>>()
+            || command
+                .expected_base_version
+                .as_ref()
+                .is_some_and(|v| intent.base_version.as_ref() != Some(v))
+            || command.exclusive_create
+                && (create_event.is_none()
+                    || target.and_then(|o| o.last_modified_by_event_id.as_ref())
+                        != create_event.as_ref())
+        {
+            return Err(DfsError::WriteOperationIdConflict {
+                operation_id: command.request_id.clone(),
+                object_id: intent.object_id.clone(),
+            });
+        }
+        Self::validate_recorded_write_retry(&record.payload, intent, hash, size)
+    }
+
+    /// A restart may retain the original prepare before any applied intent
+    /// row exists. Only that immutable opening or final write may be recovered.
+    fn recover_retained_routed_write(
         &mut self,
         requester_node_id: &NodeId,
         command: &DfsDistributedWriteCommand,
@@ -1131,19 +1201,29 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 });
             }
             let intent = crate::intent::distributed_intent_from_record(original);
-            validate_retained_write_opening(&prepared, original, &intent, content_hash)?;
-            if self.pending_write_size_hint(
-                &object.object_id,
-                &original.target_version,
-                content_hash,
-            )? != Some(content_size_bytes)
-            {
-                return Err(DfsError::WriteReconciliationRequired {
-                    operation_id: command.request_id.clone(),
-                    object_id: object.object_id.clone(),
-                    reason: "retained opening has no exact transfer size/source for this retry"
-                        .into(),
-                });
+            if prepared.payload.prepared_intent.is_some() {
+                Self::validate_prepared_routed_final(
+                    &prepared,
+                    &intent,
+                    command,
+                    content_hash,
+                    content_size_bytes,
+                )?;
+            } else {
+                validate_retained_write_opening(&prepared, original, &intent, content_hash)?;
+                if self.pending_write_size_hint(
+                    &object.object_id,
+                    &original.target_version,
+                    content_hash,
+                )? != Some(content_size_bytes)
+                {
+                    return Err(DfsError::WriteReconciliationRequired {
+                        operation_id: command.request_id.clone(),
+                        object_id: object.object_id.clone(),
+                        reason: "retained opening has no exact transfer size/source for this retry"
+                            .into(),
+                    });
+                }
             }
             if opening.replace(prepared).is_some() {
                 return Err(DfsError::WriteReconciliationRequired {
@@ -1222,7 +1302,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 }))
     }
 
-    fn replayed_routed_write_outcome_for_intent(
+    pub(crate) fn replayed_routed_write_outcome_for_intent(
         &mut self,
         intent: &DistributedWriteIntent,
         content_hash: &str,
@@ -1376,8 +1456,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             || command.touch_parent_on_create
             || command.requester_blob_pre_staged
             || patch.patch_size_bytes == 0
-            || patch.offset > patch.base_size_bytes
-            || patch.offset.checked_add(patch.patch_size_bytes).is_none()
+            || !patch.valid_ranges()
         {
             return Err(conflict());
         }
@@ -1463,7 +1542,18 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             content_hash: patch.base_content_hash.clone(),
             size_bytes: patch.base_size_bytes,
         };
-        let replay = self.content.replay_object_version_patch_manifest(
+        let replay = if !patch.ranges.is_empty() {
+            self.content.range_patch_manifest(
+                command.request.object_id.as_str(),
+                base.as_str(),
+                command.request.target_version.as_str(),
+                &patch,
+                &[],
+                None,
+                true,
+            )?
+        } else {
+            self.content.replay_object_version_patch_manifest(
             command.request.object_id.as_str(),
             base.as_str(),
             command.request.target_version.as_str(),
@@ -1471,7 +1561,8 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             &patch.patch_hash,
             patch.patch_size_bytes,
             &base_identity,
-        )?;
+        )?
+        };
         let Some(manifest) = replay else {
             if record.is_some() {
                 return Err(DfsError::WriteReconciliationRequired {
@@ -1530,6 +1621,22 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             content_hash: patch.base_content_hash.clone(),
             size_bytes: patch.base_size_bytes,
         };
+        if !patch.ranges.is_empty() {
+            return self
+                .content
+                .range_patch_manifest(
+                    command.request.object_id.as_str(),
+                    base.as_str(),
+                    command.request.target_version.as_str(),
+                    patch,
+                    &command.bytes,
+                    preingested_blob.take(),
+                    false,
+                )?
+                .ok_or_else(|| DfsError::ContentStore {
+                    message: "admitted ranges have no resulting manifest".into(),
+                });
+        }
         Ok(if let Some(blob) = preingested_blob.take() {
             self.content
                 .bind_quarantined_patch(
@@ -1576,6 +1683,11 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         mut preingested_blob: Option<ContentStoreQuarantinedBlob>,
         replay_only: bool,
     ) -> Result<NetworkedDfsServiceEvent, DfsError> {
+        let dispatch = if command.wait_for_commit {
+            DfsWriteDispatch::AwaitCommit
+        } else {
+            DfsWriteDispatch::AwaitResponse
+        };
         let request_id = command.request_id.clone();
         let object_id = command.request.object_id.clone();
         let file_system_id = command.request.file_system_id.clone();
@@ -1832,6 +1944,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                                     } else {
                                         DfsWriteRepair::Background
                                     },
+                                    dispatch,
                                     ..DfsDistributedWriteOptions::default()
                                 },
                             )
@@ -1852,6 +1965,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                                     } else {
                                         DfsWriteRepair::Background
                                     },
+                                    dispatch,
                                     ..DfsDistributedWriteOptions::default()
                                 },
                             )
@@ -1873,6 +1987,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                                     } else {
                                         DfsWriteRepair::Background
                                     },
+                                    dispatch,
                                     ..DfsDistributedWriteOptions::default()
                                 },
                             )
@@ -1904,6 +2019,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                                 } else {
                                     DfsWriteRepair::Background
                                 },
+                                dispatch,
                                 ..DfsDistributedWriteOptions::default()
                             },
                         )
@@ -1923,7 +2039,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                                 } else {
                                     DfsWriteRepair::Background
                                 },
-                                dispatch: DfsWriteDispatch::AwaitResponse,
+                                dispatch,
                                 replay_response_journal: true,
                                 operation_id: Some(request_id.clone()),
                             },
@@ -2377,9 +2493,23 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             Err(error) => return Err(error),
         };
         let target = if current.kind == DfsObjectKind::Hardlink {
+            let exact_lane = self
+                .metadata_backend
+                .as_ref()
+                .and_then(|backend| backend.resident_exact_shard_id())
+                .is_some();
             self.resolve_hardlink_target(&current)
-                .map_err(|error| DfsError::Metadata {
-                    message: error.to_string(),
+                .map_err(|error| match error {
+                    // An exact lane reads only its own shard, so a canonical
+                    // inode it cannot find lies in another one: the same
+                    // shard-crossing rebase the authority check refuses
+                    // below, which the caller re-resolves and re-stamps.
+                    crate::DfsPosixError::NotFound { .. } if exact_lane => DfsError::Busy {
+                        path: current.path.clone(),
+                    },
+                    error => DfsError::Metadata {
+                        message: error.to_string(),
+                    },
                 })?
         } else {
             current.clone()
@@ -2473,7 +2603,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             command: None,
             attachment_bytes: None,
             patch_attachment: None,
-            authority_redirects_remaining: canonical.authority_redirects_remaining,
+            follow: None,
             remote_intent_id: canonical.remote_intent_id.clone(),
             durable_receipts: canonical.durable_receipts,
             required_receipts: canonical.required_receipts,
@@ -2531,6 +2661,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             pending.command = None;
             pending.attachment_bytes = None;
             pending.patch_attachment = None;
+            pending.follow = None;
             pending.result = Some(result.clone());
             pending.compact_retained_at = Some(Instant::now());
         }
@@ -2605,14 +2736,18 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             pending.command = None;
             pending.attachment_bytes = None;
             pending.patch_attachment = None;
+            // Keep the last observation separate from a definitive result so a
+            // late response can settle this identity after its caller leaves.
             pending.compact_retained_at = Some(Instant::now());
         }
         self.prune_retained_routed_writes();
     }
 
     /// Bound the requester-side late-response ledger by both age and request
-    /// count. Aliases are removed with their canonical request so a surviving
-    /// key can never point at an evicted operation.
+    /// count. An entry is compact only after the call that owned its write
+    /// has ended, so its age bounds no wait. Aliases are removed with their
+    /// canonical request so a surviving key can never point at an evicted
+    /// operation.
     pub(crate) fn prune_retained_routed_writes(&mut self) {
         let mut compact_requests = self
             .writes
@@ -2657,6 +2792,100 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         self.writes
             .pending_routed_writes
             .retain(|_, pending| !expired.contains(&pending.canonical_request_id));
+    }
+
+    /// Hold an unresolved routed write, with its body, for the newer shard
+    /// record its evidence announces. The call that owns the write follows
+    /// the record; a caller that does not wait takes the evidence as the
+    /// write's outcome.
+    fn hold_pending_routed_write(
+        &mut self,
+        canonical_request_id: &str,
+        evidence: DfsError,
+        floor_epoch: Option<u64>,
+    ) {
+        if let Some(pending) = self
+            .writes
+            .pending_routed_writes
+            .get_mut(canonical_request_id)
+        {
+            pending.follow = Some(crate::service_state::RoutedWriteFollow {
+                evidence,
+                floor_epoch,
+            });
+        }
+    }
+
+    /// The record-change evidence a held routed write waits on.
+    fn held_routed_write(
+        &self,
+        request_id: &str,
+    ) -> Option<(
+        String,
+        crate::service_record_follow::DfsRecordChangeEvidence,
+    )> {
+        let canonical = self.canonical_pending_routed_write_request_id(request_id)?;
+        let pending = self.writes.pending_routed_writes.get(&canonical)?;
+        let follow = pending.follow.as_ref()?;
+        (pending.result.is_none() && pending.command.is_some()).then(|| {
+            (
+                canonical,
+                crate::service_record_follow::DfsRecordChangeEvidence {
+                    dispatched: pending.authority_shard.clone(),
+                    floor_epoch: follow.floor_epoch,
+                    undelivered: false,
+                },
+            )
+        })
+    }
+
+    /// Follow the shard record for a held routed write: wait for the newer
+    /// record, or for the re-send timer, and send the write again. Returns
+    /// whether the write was sent again; `false` leaves its evidence as the
+    /// outcome the caller takes.
+    pub(crate) fn follow_held_routed_write(
+        &mut self,
+        request_id: &str,
+        resend: &mut crate::service_record_follow::DfsRecordFollowResend,
+    ) -> Result<bool, DfsError> {
+        let Some((canonical, evidence)) = self.held_routed_write(request_id) else {
+            return Ok(false);
+        };
+        let record = match self.await_newer_shard_record(&evidence, resend)? {
+            crate::service_record_follow::DfsRecordFollowed::Newer(record) => record,
+            crate::service_record_follow::DfsRecordFollowed::ResendDue(record) => record,
+            crate::service_record_follow::DfsRecordFollowed::Ended => return Ok(false),
+        };
+        self.dispatch_held_routed_write(&canonical, &record, true)?;
+        Ok(true)
+    }
+
+    /// Send a held routed write to the primary `record` names.
+    fn dispatch_held_routed_write(
+        &mut self,
+        canonical_request_id: &str,
+        record: &DfsMetadataShardConfig,
+        follow: bool,
+    ) -> Result<(), DfsError> {
+        let (sent, previous) = self.resend_pending_routed_write(canonical_request_id, record)?;
+        self.finish_routed_write_dispatch(
+            canonical_request_id,
+            previous,
+            record,
+            &record.primary_node_id,
+            sent,
+            follow,
+        )
+        .map_err(|error| match error {
+            // The held attempt may have applied, whatever this send did.
+            DfsError::NetworkDelivery { message, .. } | DfsError::Network { message } => {
+                DfsError::NetworkDelivery {
+                    message,
+                    delivery_state: sinomo_core::network::NetworkDeliveryState::PossiblyApplied,
+                }
+            }
+            error => error,
+        })
     }
 
     pub(crate) fn take_write_outcome(
@@ -2801,220 +3030,58 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         }
         if let DfsDistributedWriteResult::Rejected {
             reason,
-            current_primary_node_id: Some(current_primary_node_id),
+            current_primary_node_id: Some(_),
         } = &response.result
-        {
-            let redirect = self
+            && let Some(dispatched) = self
                 .writes
                 .pending_routed_writes
                 .get(&canonical_request_id)
-                .and_then(|pending| {
-                    let command = pending.command.as_ref()?;
-                    Some((
-                        current_primary_node_id.clone(),
-                        command.clone(),
-                        pending.attachment_bytes.clone(),
-                        pending.patch_attachment.clone(),
-                        pending.authority_shard.clone(),
-                        pending.authority_redirects_remaining,
-                    ))
-                });
-            if let Some((
-                current_primary_node_id,
-                mut command,
-                attachment_bytes,
-                patch_attachment,
-                previous_authority,
-                redirects_remaining,
-            )) = redirect
-            {
-                if redirects_remaining == 0 {
-                    self.complete_pending_routed_write(
-                        &canonical_request_id,
-                        Err(DfsError::Distributed {
-                            message: format!(
-                                "routed distributed write exceeded {DFS_ROUTED_WRITE_AUTHORITY_REDIRECT_LIMIT} authority redirects: {reason}"
-                            ),
-                        }),
-                    );
-                    return Ok(NetworkedDfsServiceEvent::RemoteWriteCompleted {
-                        request_id: response.request_id,
-                        object_id: response.object_id,
-                        primary_node_id,
-                        result: response.result,
-                    });
-                } else {
-                    if let Err(error) = self.refresh_control_plane_latest() {
-                        let reason = format!(
-                            "distributed write authority redirect could not refresh the committed shard assignment: {error}"
-                        );
-                        self.complete_pending_routed_write(
-                            &canonical_request_id,
-                            Err(DfsError::Distributed {
-                                message: reason.clone(),
-                            }),
-                        );
-                        return Ok(NetworkedDfsServiceEvent::RemoteResponseDiscarded {
-                            request_id: response.request_id,
-                            source_node_id: primary_node_id,
-                            reason,
-                        });
-                    }
-                    let redirected_authority = self
-                        .control_plane
-                        .as_mut()
-                        .map(|control_plane| {
-                            DfsControlPlaneStore::new(control_plane.as_mut()).get_metadata_shard(
-                                &previous_authority.file_system_id,
-                                &previous_authority.shard_id,
-                            )
-                        })
-                        .transpose();
-                    let redirected_authority = match redirected_authority {
-                        Ok(authority) => authority.flatten(),
-                        Err(error) => {
-                            let reason = format!(
-                                "distributed write authority redirect could not read the committed shard assignment: {error}"
-                            );
-                            self.complete_pending_routed_write(
-                                &canonical_request_id,
-                                Err(DfsError::Distributed {
-                                    message: reason.clone(),
-                                }),
-                            );
-                            return Ok(NetworkedDfsServiceEvent::RemoteResponseDiscarded {
-                                request_id: response.request_id,
-                                source_node_id: primary_node_id,
-                                reason,
-                            });
-                        }
-                    };
-                    let Some(redirected_authority) = redirected_authority else {
-                        self.complete_pending_routed_write(
-                            &canonical_request_id,
-                            Err(DfsError::Distributed {
-                                message: format!(
-                                    "redirected distributed write has no current shard assignment for {}",
-                                    previous_authority.shard_id
-                                ),
-                            }),
-                        );
-                        return Ok(NetworkedDfsServiceEvent::RemoteResponseDiscarded {
-                            request_id: response.request_id,
-                            source_node_id: primary_node_id,
-                            reason: "distributed write authority redirect could not be bound to a current shard assignment"
-                                .to_string(),
-                            });
-                    };
-                    if redirected_authority == previous_authority {
-                        // A rejection that still names the exact assignment
-                        // already used for dispatch is not a topology redirect.
-                        // Retrying it recursively would only burn the redirect
-                        // budget against an identical command.
-                        self.complete_pending_routed_write(
-                            &canonical_request_id,
-                            Err(routed_write_rejection_error(reason)),
-                        );
-                        return Ok(NetworkedDfsServiceEvent::RemoteWriteCompleted {
-                            request_id: response.request_id,
-                            object_id: response.object_id,
-                            primary_node_id,
-                            result: response.result,
-                        });
-                    }
-                    if redirected_authority.primary_node_id != current_primary_node_id {
-                        self.complete_pending_routed_write(
-                            &canonical_request_id,
-                            Err(DfsError::Distributed {
-                                message: format!(
-                                    "distributed write redirect named primary {current_primary_node_id} but current shard {} epoch {} names {}",
-                                    redirected_authority.shard_id,
-                                    redirected_authority.epoch,
-                                    redirected_authority.primary_node_id
-                                ),
-                            }),
-                        );
-                        return Ok(NetworkedDfsServiceEvent::RemoteResponseDiscarded {
-                            request_id: response.request_id,
-                            source_node_id: primary_node_id,
-                            reason: "distributed write authority redirect does not match the current committed assignment"
-                                .to_string(),
-                            });
-                    }
-                    command.authority_shard = Some(redirected_authority.clone());
-                    if current_primary_node_id == self.node_id {
-                        // The requester has become the authority. Its loopback
-                        // write updates the authoritative backend directly;
-                        // asking it for replica catch-up would replay its own
-                        // journal through a deliberately forbidden path.
-                        command.metadata_journal_after_sequence = None;
-                    }
-                    let message = command.clone().into_network_message();
-                    // The corroborated new assignment must own responses before
-                    // dispatch. A lost reply can still be followed by its late
-                    // authoritative completion; keeping the retiring primary
-                    // here would discard that completion as mismatched.
-                    let (_, previous_pending) = self.track_pending_routed_write(
-                        canonical_request_id.clone(),
-                        command.request.object_id.clone(),
-                        current_primary_node_id.clone(),
-                        redirected_authority.clone(),
-                        command,
-                        attachment_bytes.clone(),
-                    )?;
-                    if let Some(pending) = self
-                        .writes
-                        .pending_routed_writes
-                        .get_mut(&canonical_request_id)
-                    {
-                        pending.authority_redirects_remaining = redirects_remaining - 1;
-                        pending.patch_attachment = patch_attachment.clone();
-                    }
-                    let sent = if let Some(bytes) = attachment_bytes {
-                        let routed =
-                            self.next_dfs_routed_message(&current_primary_node_id, message);
-                        self.transport.send_routed_call(
-                            &current_primary_node_id,
-                            DfsRoutedCall::with_attachment(routed,
-                                DfsOutboundAttachment::from_shared_bytes_with_transport_integrity(bytes)),
-                        ).map(|()| true).or_else(|error| match error {
-                            sinomo_core::network::NetworkError::UnknownNode { .. } => Ok(false),
-                            error => Err(DfsError::from_network(error)),
-                        })
-                    } else if let Some(attachment) = patch_attachment {
-                        let routed =
-                            self.next_dfs_routed_message(&current_primary_node_id, message);
-                        let body = DfsOutboundAttachment::from_quarantined_patch(attachment.0)?;
-                        self.transport
-                            .send_routed_call(
-                                &current_primary_node_id,
-                                DfsRoutedCall::with_attachment(routed, body),
-                            )
-                            .map(|()| true)
-                            .or_else(|error| match error {
-                                sinomo_core::network::NetworkError::UnknownNode { .. } => Ok(false),
-                                error => Err(DfsError::from_network(error)),
-                            })
-                    } else {
-                        self.send_dfs_message_if_routable(&current_primary_node_id, message)
-                    };
-                    self.finish_routed_write_dispatch(
-                        &canonical_request_id,
-                        previous_pending,
-                        &redirected_authority,
-                        &current_primary_node_id,
-                        sent,
-                    )?;
-
-                    return Ok(NetworkedDfsServiceEvent::RemoteResponseDiscarded {
-                        request_id: response.request_id,
-                        source_node_id: primary_node_id,
-                        reason: format!(
-                            "distributed write authority moved to {current_primary_node_id}; retrying"
-                        ),
-                    });
+                .filter(|pending| pending.command.is_some())
+                .map(|pending| pending.authority_shard.clone())
+        {
+            // The refusal names another primary. That is evidence the record
+            // is changing, never a route: the write goes only to the primary
+            // a strictly newer record of this requester's projection names.
+            let evidence = crate::service_record_follow::DfsRecordChangeEvidence {
+                dispatched,
+                floor_epoch: None,
+                undelivered: false,
+            };
+            let newer = self
+                .projected_shard_record(
+                    &evidence.dispatched.file_system_id,
+                    &evidence.dispatched.shard_id,
+                )
+                .ok()
+                .flatten()
+                .filter(|current| evidence.satisfied_by(current));
+            let reason = match newer {
+                Some(record) => {
+                    // The newer assignment must own responses before
+                    // dispatch. A lost reply can still be followed by its
+                    // late authoritative completion; keeping the retiring
+                    // primary here would discard that completion as
+                    // mismatched.
+                    self.dispatch_held_routed_write(&canonical_request_id, &record, false)?;
+                    format!(
+                        "distributed write authority moved to {}; retrying",
+                        record.primary_node_id
+                    )
                 }
-            }
+                None => {
+                    self.hold_pending_routed_write(
+                        &canonical_request_id,
+                        routed_write_rejection_error(reason),
+                        None,
+                    );
+                    "distributed write awaits its shard's newer record".to_string()
+                }
+            };
+            return Ok(NetworkedDfsServiceEvent::RemoteResponseDiscarded {
+                request_id: response.request_id,
+                source_node_id: primary_node_id,
+                reason,
+            });
         }
         let mut committed_manifest_publish = None;
         match &response.result {
@@ -3067,17 +3134,19 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 current_primary_node_id,
                 ..
             } => {
-                self.complete_pending_routed_write(
-                    &canonical_request_id,
-                    Err(DfsError::MetadataCommitOutcomeUnknown {
-                        file_system_id: file_system_id.clone(),
-                        shard_id: shard_id.clone(),
-                        epoch: *epoch,
-                        operation_id: operation_id.clone(),
-                        cause: cause.clone(),
-                        current_primary_node_id: current_primary_node_id.clone(),
-                    }),
-                );
+                let unknown = DfsError::MetadataCommitOutcomeUnknown {
+                    file_system_id: file_system_id.clone(),
+                    shard_id: shard_id.clone(),
+                    epoch: *epoch,
+                    operation_id: operation_id.clone(),
+                    cause: cause.clone(),
+                    current_primary_node_id: current_primary_node_id.clone(),
+                };
+                let floor_epoch = match cause {
+                    crate::DfsCommitOutcomeUnknownCause::RecordChanged { epoch } => Some(*epoch),
+                    _ => None,
+                };
+                self.hold_pending_routed_write(&canonical_request_id, unknown, floor_epoch);
             }
             DfsDistributedWriteResult::PreconditionFailed { failure } => {
                 failure.validate().map_err(|message| DfsError::Serialization { message })?;
@@ -3236,12 +3305,8 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             .map(|object| object.object_id)
             .unwrap_or_else(|| publication_object_id.clone());
         let published = (|| {
-            if let Some(completion) = completion.as_ref()
-                && let Some(manifest) = self
-                    .content
-                    .try_complete_canonical_current_inline_manifest(completion)?
-            {
-                return Ok(manifest);
+            if let Some(completion) = completion.as_ref() {
+                return completion.publish(&self.content);
             }
             self.content.put_blob_only_manifest(
                 object_id.as_str(),
@@ -3493,6 +3558,9 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 epoch: shard.epoch,
             });
         }
+        // This write creates the entry: fence it and its parent here, not
+        // through whatever lookup the requester made.
+        self.ensure_new_entry_not_in_cross_shard_flight(&object.file_system_id, &object.path)?;
         if exclusive_create {
             let path_key = crate::posix_path::normalized_posix_path_key(&object.path)
                 .unwrap_or_else(|| object.path.clone());

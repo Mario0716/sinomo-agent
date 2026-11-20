@@ -38,11 +38,11 @@ const MIN_FUSE_READ_WORKERS: usize = 4;
 const MAX_FUSE_READ_WORKERS: usize = 16;
 const FUSE_READ_QUEUE_DEPTH_PER_WORKER: usize = 4;
 const FUSE_FATAL_UNMOUNT_TIMEOUT: Duration = Duration::from_secs(5);
-// Bound acknowledged-but-not-yet-published data per descriptor. Ordinary
+// Bound acknowledged-but-not-yet-published data per inode. Ordinary
 // Linux FUSE writes arrive as much smaller kernel chunks, so this keeps a
 // sequential transfer to one canonical DFS publication without allowing an
-// idle descriptor to retain unbounded mount memory.
-const MAX_DIRTY_WRITE_BYTES_PER_HANDLE: usize = 64 * 1024 * 1024;
+// idle inode to retain unbounded mount memory.
+const MAX_DIRTY_WRITE_BYTES_PER_INODE: usize = 64 * 1024 * 1024;
 static NEXT_MOUNT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 type SifsService = dfs::MountedSifsService;
 type FuseReadJob = Box<dyn FnOnce() + Send + 'static>;
@@ -55,9 +55,11 @@ struct FuseMountHealthState {
 }
 
 /// Shared fatal lifecycle edge between FUSE callbacks and the owning mount
-/// handle. A mounted-mutation ambiguity cancels DFS work immediately and
-/// signals a pre-started helper worker, so even a foreground `mount2` cannot
-/// remain alive forever in a gated-but-reported-healthy state.
+/// handle. A mounted-mutation handoff the daemon did not acknowledge cancels
+/// DFS work immediately and signals a pre-started helper worker, so even a
+/// foreground `mount2` cannot remain alive forever in a
+/// gated-but-reported-healthy state. An operation's own outcome, an unknown
+/// one included, never retires the mount.
 pub(crate) struct FuseMountHealth {
     state: Arc<Mutex<FuseMountHealthState>>,
     unmount_completed: Arc<Condvar>,
@@ -110,6 +112,9 @@ impl FuseMountHealth {
         }))
     }
 
+    // No filesystem callback calls this: an operation's outcome and an
+    // unacknowledged handoff both leave the mount serving.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn fail(&self, detail: impl Into<String>) {
         let mut state = self
             .state
@@ -383,7 +388,6 @@ trait FuseMountedMutationCoordinator {
 
     fn admit(&self) -> std::result::Result<Self::Admission<'_>, ()>;
     fn is_gated(&self) -> bool;
-    fn gate(&self);
     fn gate_before_mount(&self);
     fn retire_gated_session(&self) -> std::result::Result<(), ()>;
     fn prepare(
@@ -395,6 +399,29 @@ trait FuseMountedMutationCoordinator {
         &self,
         lease: &mut Self::Lease<'_>,
     ) -> std::result::Result<dfs::MountedSifsMutationArmRequestId, ()>;
+    /// Send Arm under `arm_request_id`. Sending it again under the same id
+    /// is exact; the daemon acknowledges the one transition.
+    fn arm_as(
+        &self,
+        lease: &mut Self::Lease<'_>,
+        arm_request_id: &dfs::MountedSifsMutationArmRequestId,
+    ) -> std::result::Result<(), ()> {
+        let _ = arm_request_id;
+        self.arm(lease).map(drop)
+    }
+    /// Wait until a handoff step the daemon did not acknowledge is due to be
+    /// sent again. `false` ends the waiting: the syscall's deadline passed or
+    /// the mount is closing. The interval only re-sends; nothing counts
+    /// attempts.
+    fn pause_before_resend(&self, attempt: u32, deadline: Option<Instant>) -> bool {
+        let _ = (attempt, deadline);
+        false
+    }
+    /// Keep sending a step the daemon has not acknowledged after its syscall
+    /// returned, until the daemon acknowledges it or the mount closes.
+    fn finish_later(&self, lease: Self::Lease<'_>, step: FuseUnfinishedHandoff) {
+        drop((lease, step));
+    }
     fn persist_captured(
         &self,
         lease: &mut Self::Lease<'_>,
@@ -434,20 +461,104 @@ trait FuseMountedMutationCoordinator {
     fn release_after_daemon_ack(&self, lease: Self::Lease<'_>) -> std::result::Result<(), ()>;
 }
 
+/// What is left of a mounted-mutation handoff whose syscall returned before
+/// the daemon acknowledged it.
+#[derive(Clone, Debug)]
+enum FuseUnfinishedHandoff {
+    /// Arm was sent and not acknowledged; the operation never entered the
+    /// service. Once Arm is acknowledged the marker is closed as no-write.
+    ArmedWithoutEntry {
+        arm_request_id: dfs::MountedSifsMutationArmRequestId,
+    },
+    Captured {
+        arm_request_id: dfs::MountedSifsMutationArmRequestId,
+        captured_work: dfs::MountedSifsMutationCapturedWork,
+    },
+    Unknown {
+        arm_request_id: dfs::MountedSifsMutationArmRequestId,
+        observation: dfs::MountedSifsMutationErrorObservation,
+    },
+    NoWrite {
+        arm_request_id: dfs::MountedSifsMutationArmRequestId,
+        proof_code: &'static str,
+    },
+}
+
+/// First interval before a handoff step is sent again; it doubles to the
+/// handoff client's per-attempt bound. The timer only re-sends.
+const FUSE_HANDOFF_RESEND_FIRST: Duration = Duration::from_millis(250);
+
+type PendingFuseHandoff = (
+    dfs::MountedSifsMutationLease<'static>,
+    FuseUnfinishedHandoff,
+);
+
 #[derive(Debug)]
 struct FuseMountedMutationHandoff {
     store: dfs::MountedSifsMutationOutboxStore,
     session: Option<dfs::MountedSifsHostMountSessionLease>,
     client: sinomo_runtime::dfs::DaemonDfsMountedMutationHandoffClient,
-    mount_health: Arc<FuseMountHealth>,
+    /// Ends every wait of this mount's handoff when the mount closes.
+    closing: dfs::DfsCancellationFlag,
+    resender: mpsc::Sender<PendingFuseHandoff>,
     gated: AtomicBool,
-    fatal_unmount_enabled: AtomicBool,
     mutation_lane: Mutex<()>,
 }
 
 impl FuseMountedMutationHandoff {
-    fn enable_fatal_unmount(&self) {
-        self.fatal_unmount_enabled.store(true, Ordering::Release);
+    /// Create the worker before exposing the mount. Every queued item owns an
+    /// outbox lease, so the durable marker limit also bounds this queue.
+    fn start_resender(
+        client: sinomo_runtime::dfs::DaemonDfsMountedMutationHandoffClient,
+        closing: dfs::DfsCancellationFlag,
+    ) -> io::Result<mpsc::Sender<PendingFuseHandoff>> {
+        let (sender, receiver) = mpsc::channel::<PendingFuseHandoff>();
+        thread::Builder::new()
+            .name("sinomo-fuse-handoff-resend".into())
+            .spawn(move || {
+                let mut pending: Vec<(Instant, u32, PendingFuseHandoff)> = Vec::new();
+                while !closing.is_cancelled() {
+                    let next = pending
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|(_, item)| item.0)
+                        .map(|(i, item)| (i, item.0));
+                    let received = match next {
+                        Some((index, due)) if due <= Instant::now() => {
+                            let (_, attempt, (mut lease, mut step)) = pending.swap_remove(index);
+                            if Self::send_step(&client, &mut lease, &mut step).is_ok() {
+                                let _ = lease.release_after_daemon_ack();
+                            } else {
+                                pending.push((
+                                    Instant::now() + Self::resend_delay(attempt),
+                                    attempt.saturating_add(1),
+                                    (lease, step),
+                                ));
+                            }
+                            continue;
+                        }
+                        Some((_, due)) => match receiver
+                            .recv_timeout(due.saturating_duration_since(Instant::now()))
+                        {
+                            Ok(item) => item,
+                            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        },
+                        None => match receiver.recv() {
+                            Ok(item) => item,
+                            Err(_) => break,
+                        },
+                    };
+                    pending.push((Instant::now(), 0, received));
+                }
+            })?;
+        Ok(sender)
+    }
+
+    fn resend_delay(attempt: u32) -> Duration {
+        FUSE_HANDOFF_RESEND_FIRST
+            .saturating_mul(1 << attempt.min(16))
+            .min(sinomo_runtime::dfs::DAEMON_DFS_MOUNTED_MUTATION_HANDOFF_DEFAULT_TIMEOUT)
     }
 
     fn close_clean(&mut self) {
@@ -455,8 +566,117 @@ impl FuseMountedMutationHandoff {
             return;
         };
         if session.close_clean().is_err() {
-            self.gate();
+            self.gated.store(true, Ordering::Release);
         }
+    }
+
+    /// One attempt at a post-Arm step.
+    fn send_step(
+        client: &sinomo_runtime::dfs::DaemonDfsMountedMutationHandoffClient,
+        lease: &mut dfs::MountedSifsMutationLease<'_>,
+        step: &mut FuseUnfinishedHandoff,
+    ) -> std::result::Result<(), ()> {
+        let marker = lease.marker().clone();
+        // A syscall may leave its worker either before or after the local
+        // evidence reached disk. Persist before asking Main to accept it.
+        if matches!(
+            marker.phase,
+            dfs::MountedSifsMutationOutboxPhase::Prepared
+                | dfs::MountedSifsMutationOutboxPhase::Armed { .. }
+        ) {
+            match &*step {
+                FuseUnfinishedHandoff::Captured {
+                    arm_request_id,
+                    captured_work,
+                } => lease
+                    .record_captured_success(arm_request_id, captured_work.clone())
+                    .map_err(|_| ())?,
+                FuseUnfinishedHandoff::Unknown {
+                    arm_request_id,
+                    observation,
+                } => lease
+                    .record_unknown_after_error(arm_request_id, observation.clone())
+                    .map_err(|_| ())?,
+                FuseUnfinishedHandoff::NoWrite {
+                    arm_request_id,
+                    proof_code,
+                } => lease
+                    .record_proven_no_write(arm_request_id, *proof_code)
+                    .map_err(|_| ())?,
+                FuseUnfinishedHandoff::ArmedWithoutEntry { .. } => {}
+            }
+        }
+        match step {
+            FuseUnfinishedHandoff::ArmedWithoutEntry { arm_request_id } => {
+                client
+                    .arm(
+                        marker.marker_id.clone(),
+                        marker.marker_nonce.clone(),
+                        arm_request_id.clone(),
+                    )
+                    .map_err(|_| ())?;
+                let proof_code = "fuse-arm-acknowledged-after-its-syscall";
+                *step = FuseUnfinishedHandoff::NoWrite {
+                    arm_request_id: arm_request_id.clone(),
+                    proof_code,
+                };
+                Self::send_step(client, lease, step)
+            }
+            FuseUnfinishedHandoff::Captured {
+                arm_request_id,
+                captured_work,
+            } => client
+                .commit_applied(
+                    marker.marker_id,
+                    marker.marker_nonce,
+                    arm_request_id.clone(),
+                    captured_work.clone(),
+                )
+                .map(drop)
+                .map_err(|_| ()),
+            FuseUnfinishedHandoff::Unknown {
+                arm_request_id,
+                observation,
+            } => client
+                .commit_unknown(
+                    marker.marker_id,
+                    marker.marker_nonce,
+                    arm_request_id.clone(),
+                    observation.clone(),
+                )
+                .map(drop)
+                .map_err(|_| ()),
+            FuseUnfinishedHandoff::NoWrite {
+                arm_request_id,
+                proof_code,
+            } => client
+                .prove_no_write(
+                    marker.marker_id,
+                    marker.marker_nonce,
+                    arm_request_id.clone(),
+                    *proof_code,
+                )
+                .map(drop)
+                .map_err(|_| ()),
+        }
+    }
+
+    /// Sleep one re-send interval. `false` once the mount is closing or
+    /// `deadline` has passed.
+    fn pause(closing: &dfs::DfsCancellationFlag, attempt: u32, deadline: Option<Instant>) -> bool {
+        if closing.is_cancelled() {
+            return false;
+        }
+        let mut interval = Self::resend_delay(attempt);
+        if let Some(deadline) = deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            interval = interval.min(remaining);
+        }
+        thread::sleep(interval);
+        !closing.is_cancelled() && deadline.is_none_or(|at| Instant::now() < at)
     }
 
     fn retire_gated_session(&self) -> std::result::Result<(), ()> {
@@ -478,20 +698,11 @@ impl FuseMountedMutationCoordinator for FuseMountedMutationHandoff {
     type Lease<'a> = dfs::MountedSifsMutationLease<'a>;
 
     fn admit(&self) -> std::result::Result<Self::Admission<'_>, ()> {
-        self.mutation_lane.lock().map_err(|_| ())
+        dfs::MountedSifsCall::lock(&self.mutation_lane).map_err(|_| ())
     }
 
     fn is_gated(&self) -> bool {
         self.gated.load(Ordering::Acquire)
-    }
-
-    fn gate(&self) {
-        self.gated.store(true, Ordering::Release);
-        if self.fatal_unmount_enabled.load(Ordering::Acquire) {
-            self.mount_health.fail(
-                "mounted DFS mutation became ambiguous; retiring the FUSE session for durable recovery",
-            );
-        }
     }
 
     fn gate_before_mount(&self) {
@@ -518,6 +729,15 @@ impl FuseMountedMutationCoordinator for FuseMountedMutationHandoff {
         lease: &mut Self::Lease<'_>,
     ) -> std::result::Result<dfs::MountedSifsMutationArmRequestId, ()> {
         let arm_request_id = dfs::MountedSifsMutationArmRequestId::generate();
+        self.arm_as(lease, &arm_request_id)?;
+        Ok(arm_request_id)
+    }
+
+    fn arm_as(
+        &self,
+        lease: &mut Self::Lease<'_>,
+        arm_request_id: &dfs::MountedSifsMutationArmRequestId,
+    ) -> std::result::Result<(), ()> {
         let marker = lease.marker();
         self.client
             .arm(
@@ -525,8 +745,21 @@ impl FuseMountedMutationCoordinator for FuseMountedMutationHandoff {
                 marker.marker_nonce.clone(),
                 arm_request_id.clone(),
             )
-            .map_err(|_| ())?;
-        Ok(arm_request_id)
+            .map(drop)
+            .map_err(|_| ())
+    }
+
+    fn pause_before_resend(&self, attempt: u32, deadline: Option<Instant>) -> bool {
+        Self::pause(&self.closing, attempt, deadline)
+    }
+
+    fn finish_later(&self, lease: Self::Lease<'_>, step: FuseUnfinishedHandoff) {
+        // The marker stays this mount's: only its live operation lease lets
+        // the daemon accept the step, so a re-sender keeps the lease until
+        // the daemon acknowledges or the mount closes.
+        if self.resender.send((lease.into_owned(), step)).is_err() && !self.closing.is_cancelled() {
+            eprintln!("sinomo-dfs-fuse: mounted-mutation handoff worker exited");
+        }
     }
 
     fn persist_captured(
@@ -656,28 +889,62 @@ fn prepare_fuse_clustered_mount_handoff_with<C, H, E>(
     open_host_session(client)
 }
 
-fn fail_mounted_mutation<C: FuseMountedMutationCoordinator, R>(
+/// Send one handoff step until the daemon acknowledges it. A step the daemon
+/// did not acknowledge is sent again after an interval that doubles to the
+/// handoff client's per-attempt bound; nothing counts attempts. `Err` means
+/// the syscall's deadline passed or the mount is closing first.
+fn until_acknowledged<C: FuseMountedMutationCoordinator>(
     coordinator: &C,
-) -> std::result::Result<R, libc::c_int> {
-    coordinator.gate();
-    Err(libc::EIO)
+    deadline: Option<Instant>,
+    mut step: impl FnMut() -> std::result::Result<(), ()>,
+) -> std::result::Result<(), ()> {
+    let mut attempt = 0;
+    loop {
+        if deadline.is_some_and(|at| Instant::now() >= at) {
+            return Err(());
+        }
+        if step().is_ok() {
+            return Ok(());
+        }
+        if !coordinator.pause_before_resend(attempt, deadline) {
+            return Err(());
+        }
+        attempt = attempt.saturating_add(1);
+    }
 }
 
+/// Close an armed operation that never wrote. A daemon that has not
+/// acknowledged by the syscall's deadline is sent the proof again after the
+/// syscall returns; the operation's own answer does not depend on it.
 fn finish_proven_no_write<C: FuseMountedMutationCoordinator>(
     coordinator: &C,
     mut lease: C::Lease<'_>,
     arm_request_id: &dfs::MountedSifsMutationArmRequestId,
     proof_code: &'static str,
+    deadline: Option<Instant>,
 ) -> std::result::Result<(), libc::c_int> {
-    if coordinator
-        .persist_proven_no_write(&mut lease, arm_request_id, proof_code)
-        .and_then(|_| coordinator.commit_proven_no_write(&lease, arm_request_id, proof_code))
-        .and_then(|_| coordinator.release_after_daemon_ack(lease))
-        .is_err()
+    let mut persisted = false;
+    if until_acknowledged(coordinator, deadline, || {
+        if !persisted {
+            coordinator.persist_proven_no_write(&mut lease, arm_request_id, proof_code)?;
+            persisted = true;
+        }
+        coordinator.commit_proven_no_write(&lease, arm_request_id, proof_code)
+    })
+    .is_err()
     {
-        return fail_mounted_mutation(coordinator);
+        coordinator.finish_later(
+            lease,
+            FuseUnfinishedHandoff::NoWrite {
+                arm_request_id: arm_request_id.clone(),
+                proof_code,
+            },
+        );
+        return Err(libc::EIO);
     }
-    Ok(())
+    coordinator
+        .release_after_daemon_ack(lease)
+        .map_err(|()| libc::EIO)
 }
 
 #[derive(Debug)]
@@ -825,12 +1092,34 @@ fn run_fuse_mounted_mutation_with<C, S, R>(
 where
     C: FuseMountedMutationCoordinator,
 {
-    run_fuse_mounted_mutation_with_lock(
+    run_fuse_mounted_mutation_until(coordinator, service, operation, None, mutation)
+}
+
+/// [`run_fuse_mounted_mutation_with`] under the syscall's deadline, which
+/// bounds its waits for the daemon as well as its DFS work.
+fn run_fuse_mounted_mutation_until<C, S, R>(
+    coordinator: &C,
+    service: &Mutex<S>,
+    operation: FuseMountedMutationOperation,
+    deadline: Option<Instant>,
+    mutation: impl FnOnce(
+        &mut S,
+    ) -> dfs::MountedSifsMutationReport<
+        std::result::Result<R, FuseMountedMutationError>,
+    >,
+) -> std::result::Result<R, libc::c_int>
+where
+    C: FuseMountedMutationCoordinator,
+{
+    let _call = dfs::MountedSifsCall::enter(deadline);
+    run_fuse_mounted_mutation_with_lock_and_preflight(
         coordinator,
         service,
         operation,
         None,
-        |service| service.lock().map_err(|_| libc::EIO),
+        deadline,
+        |service| dfs::MountedSifsCall::lock(service).map_err(|_| libc::EIO),
+        |_| Ok(()),
         mutation,
     )
 }
@@ -857,17 +1146,20 @@ where
         service,
         operation,
         stable_operation_id,
+        None,
         lock_service,
         |_| Ok(()),
         mutation,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_fuse_mounted_mutation_with_lock_and_preflight<'service, C, S, R>(
     coordinator: &C,
     service: &'service Mutex<S>,
     operation: FuseMountedMutationOperation,
     stable_operation_id: Option<String>,
+    deadline: Option<Instant>,
     lock_service: impl FnOnce(
         &'service Mutex<S>,
     ) -> std::result::Result<MutexGuard<'service, S>, libc::c_int>,
@@ -882,114 +1174,148 @@ where
     C: FuseMountedMutationCoordinator,
 {
     // Admission remains held while the service lane is deliberately dropped
-    // for the daemon RPC. This prevents a later callback from crossing an
-    // ambiguity fence before the earlier handoff is durably acknowledged.
-    let _admission = match coordinator.admit() {
-        Ok(admission) => admission,
-        Err(()) => {
-            let result = fail_mounted_mutation(coordinator);
-            let _ = coordinator.retire_gated_session();
-            return result;
-        }
-    };
-    let result = (|| {
-        if coordinator.is_gated() {
-            return Err(libc::EIO);
-        }
-        let mut lease = match coordinator.prepare(operation, stable_operation_id) {
-            Ok(lease) => lease,
-            Err(()) => return fail_mounted_mutation(coordinator),
-        };
-        let arm_request_id = match coordinator.arm(&mut lease) {
-            Ok(arm_request_id) => arm_request_id,
-            Err(()) => return fail_mounted_mutation(coordinator),
-        };
-        let mut service = match lock_service(service) {
-            Ok(service) => service,
-            Err(errno) => {
-                if errno != libc::ETIMEDOUT {
-                    coordinator.gate();
-                }
-                if finish_proven_no_write(
-                    coordinator,
-                    lease,
-                    &arm_request_id,
-                    "fuse-service-lock-not-entered",
-                )
-                .is_err()
-                {
-                    return Err(libc::EIO);
-                }
-                return Err(errno);
+    // for the daemon RPC, so mutations hand their work to the daemon in the
+    // order they ran. Nothing here retires the mount: a step the daemon did
+    // not acknowledge is sent again, and the outbox's marker limit holds the
+    // next mutation back until there is room.
+    let _admission = coordinator.admit().map_err(|()| libc::EIO)?;
+    if coordinator.is_gated() {
+        return Err(libc::EIO);
+    }
+    // Prepare fails while the outbox is full or being classified: wait for
+    // room instead of refusing.
+    let mut prepared = None;
+    let mut stable_operation_id = Some(stable_operation_id);
+    if until_acknowledged(coordinator, deadline, || {
+        let id = stable_operation_id.take().unwrap_or_default();
+        match coordinator.prepare(operation, id.clone()) {
+            Ok(lease) => {
+                prepared = Some(lease);
+                Ok(())
             }
-        };
-        // Another in-flight mutation can discover ambiguity while this operation
-        // waits for the serialized service lane. This Arm has not entered the
-        // service yet, so attest that exact no-write fact and stop here.
-        if coordinator.is_gated() {
-            drop(service);
-            let _ = finish_proven_no_write(
+            Err(()) => {
+                stable_operation_id = Some(id);
+                Err(())
+            }
+        }
+    })
+    .is_err()
+    {
+        return Err(libc::EIO);
+    }
+    let mut lease = prepared.expect("an acknowledged Prepare returned its lease");
+    let arm_request_id = dfs::MountedSifsMutationArmRequestId::generate();
+    if until_acknowledged(coordinator, deadline, || {
+        coordinator.arm_as(&mut lease, &arm_request_id)
+    })
+    .is_err()
+    {
+        // The daemon may hold the Arm. The operation never enters the
+        // service; the marker is closed once the daemon answers.
+        coordinator.finish_later(
+            lease,
+            FuseUnfinishedHandoff::ArmedWithoutEntry { arm_request_id },
+        );
+        return Err(libc::EIO);
+    }
+    let mut service = match lock_service(service) {
+        Ok(service) => service,
+        Err(errno) => {
+            finish_proven_no_write(
                 coordinator,
                 lease,
                 &arm_request_id,
-                "fuse-gated-before-service-entry",
-            );
-            return Err(libc::EIO);
+                "fuse-service-lock-not-entered",
+                deadline,
+            )?;
+            return Err(errno);
         }
-        if let Err(preflight) = preflight(&mut service) {
-            drop(service);
-            finish_proven_no_write(coordinator, lease, &arm_request_id, preflight.proof_code)?;
-            return Err(preflight.errno);
-        }
-        let report = mutation(&mut service);
-        // The main daemon can wait for disk, queue ownership, or network work.
-        // Never make that RPC while holding the mount-wide service lane.
+    };
+    if let Err(preflight) = preflight(&mut service) {
         drop(service);
-
-        let captured_work = dfs::MountedSifsMutationCapturedWork::new(report.committed_work);
-        match report.outcome {
-            Ok(value) => {
-                if coordinator
-                    .persist_captured(&mut lease, &arm_request_id, &captured_work)
-                    .and_then(|_| {
-                        coordinator.commit_captured(&lease, &arm_request_id, &captured_work)
-                    })
-                    .and_then(|_| coordinator.release_after_daemon_ack(lease))
-                    .is_err()
-                {
-                    return fail_mounted_mutation(coordinator);
-                }
-                Ok(value)
-            }
-            Err(error) => {
-                // An ordinary error after service entry is ambiguous even when its
-                // operation-local capture happens to be empty. Preserve exactly
-                // what was observed, hand it to the daemon, and fail closed for
-                // every later mutation on this mount.
-                coordinator.gate();
-                let observation = match dfs::MountedSifsMutationErrorObservation::new(
-                    captured_work,
-                    error.error_code,
-                ) {
-                    Ok(observation) => observation,
-                    Err(_) => return Err(libc::EIO),
-                };
-                if coordinator
-                    .persist_unknown(&mut lease, &arm_request_id, &observation)
-                    .and_then(|_| coordinator.commit_unknown(&lease, &arm_request_id, &observation))
-                    .and_then(|_| coordinator.release_after_daemon_ack(lease))
-                    .is_err()
-                {
-                    return Err(libc::EIO);
-                }
-                Err(error.errno)
-            }
-        }
-    })();
-    if coordinator.is_gated() && coordinator.retire_gated_session().is_err() {
-        return Err(libc::EIO);
+        finish_proven_no_write(
+            coordinator,
+            lease,
+            &arm_request_id,
+            preflight.proof_code,
+            deadline,
+        )?;
+        return Err(preflight.errno);
     }
-    result
+    let report = mutation(&mut service);
+    // The main daemon can wait for disk, queue ownership, or network work.
+    // Never make that RPC while holding the mount-wide service lane.
+    drop(service);
+
+    let captured_work = dfs::MountedSifsMutationCapturedWork::new(report.committed_work);
+    match report.outcome {
+        Ok(value) => {
+            let mut persisted = false;
+            if until_acknowledged(coordinator, deadline, || {
+                if !persisted {
+                    coordinator.persist_captured(&mut lease, &arm_request_id, &captured_work)?;
+                    persisted = true;
+                }
+                coordinator.commit_captured(&lease, &arm_request_id, &captured_work)
+            })
+            .is_err()
+            {
+                // The change is made and its work is durable in the outbox;
+                // the daemon has not accepted it within the syscall's
+                // deadline. The syscall does not report success before the
+                // daemon owns the work.
+                coordinator.finish_later(
+                    lease,
+                    FuseUnfinishedHandoff::Captured {
+                        arm_request_id,
+                        captured_work,
+                    },
+                );
+                return Err(libc::EIO);
+            }
+            coordinator
+                .release_after_daemon_ack(lease)
+                .map_err(|()| libc::EIO)?;
+            Ok(value)
+        }
+        Err(error) => {
+            // An error after service entry may have left work behind even
+            // when its operation-local capture happens to be empty.
+            // Preserve exactly what was observed and hand it to the
+            // daemon. The mount keeps serving: the error is this call's
+            // answer, never a reason to retire the session.
+            let observation = match dfs::MountedSifsMutationErrorObservation::new(
+                captured_work,
+                error.error_code,
+            ) {
+                Ok(observation) => observation,
+                Err(_) => return Err(libc::EIO),
+            };
+            let mut persisted = false;
+            if until_acknowledged(coordinator, deadline, || {
+                if !persisted {
+                    coordinator.persist_unknown(&mut lease, &arm_request_id, &observation)?;
+                    persisted = true;
+                }
+                coordinator.commit_unknown(&lease, &arm_request_id, &observation)
+            })
+            .is_err()
+            {
+                coordinator.finish_later(
+                    lease,
+                    FuseUnfinishedHandoff::Unknown {
+                        arm_request_id,
+                        observation,
+                    },
+                );
+                return Err(libc::EIO);
+            }
+            coordinator
+                .release_after_daemon_ack(lease)
+                .map_err(|()| libc::EIO)?;
+            Err(error.errno)
+        }
+    }
 }
 
 fn run_fuse_service_mounted_mutation_with_lock_and_preflight<'service, R>(
@@ -1016,10 +1342,28 @@ fn run_fuse_service_mounted_mutation_with_lock_and_preflight<'service, R>(
         service,
         operation,
         stable_operation_id,
+        dfs::MountedSifsCall::deadline(),
         lock_service,
         preflight,
         |service| service.capture_mounted_mutation(mutation),
     )
+}
+
+/// Run one syscall's DFS work under the mount's operation budget. The
+/// deadline is the caller's own: it bounds every wait the work makes and
+/// travels with every request it sends.
+fn within_operation_deadline<R>(
+    service: &mut SifsService,
+    deadline: Option<Instant>,
+    work: impl FnOnce(&mut SifsService) -> R,
+) -> R {
+    let Some(deadline) = deadline else {
+        return work(service);
+    };
+    let previous = service.set_transport_operation_deadline(Some(deadline));
+    let result = work(service);
+    service.set_transport_operation_deadline(previous);
+    result
 }
 
 trait ReplyErrorExt {
@@ -1052,7 +1396,7 @@ impl_reply_error_ext!(
 );
 
 struct FuseReadExecutor {
-    sender: Option<SyncSender<FuseReadJob>>,
+    sender: Option<crossbeam_channel::Sender<FuseReadJob>>,
     workers: Vec<thread::JoinHandle<()>>,
     cancellation: dfs::DfsCancellationFlag,
 }
@@ -1083,20 +1427,15 @@ impl FuseReadExecutor {
     ) -> io::Result<Self> {
         let worker_count = worker_count.max(1);
         let queue_depth = worker_count.saturating_mul(FUSE_READ_QUEUE_DEPTH_PER_WORKER);
-        let (sender, receiver) = mpsc::sync_channel::<FuseReadJob>(queue_depth);
-        let receiver = Arc::new(Mutex::new(receiver));
+        let (sender, receiver) = crossbeam_channel::bounded::<FuseReadJob>(queue_depth);
         let mut workers: Vec<thread::JoinHandle<()>> = Vec::with_capacity(worker_count);
         for index in 0..worker_count {
-            let receiver = Arc::clone(&receiver);
+            let receiver = receiver.clone();
             let worker = match thread::Builder::new()
                 .name(format!("sinomo-fuse-read-{index}"))
                 .spawn(move || {
                     loop {
-                        let received = receiver
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner())
-                            .recv();
-                        let Ok(job) = received else {
+                        let Ok(job) = receiver.recv() else {
                             break;
                         };
                         // A single failed request must not silently reduce the
@@ -1126,7 +1465,12 @@ impl FuseReadExecutor {
         let Some(sender) = self.sender.as_ref() else {
             return Err(job);
         };
-        sender.send(job).map_err(|error| error.0)
+        match dfs::MountedSifsCall::deadline() {
+            Some(deadline) => sender
+                .send_deadline(job, deadline)
+                .map_err(|error| error.into_inner()),
+            None => sender.send(job).map_err(|error| error.into_inner()),
+        }
     }
 }
 
@@ -1156,7 +1500,7 @@ pub fn mount_sifs(mut options: DfsFuseMountOptions) -> Result<()> {
         mount_point: mount_point.display().to_string(),
         detail: format!("start fatal FUSE lifecycle worker: {source}"),
     })?;
-    let fs = SifsFuseFileSystem::open(options.clone(), cancellation, Arc::clone(&mount_health))?;
+    let fs = SifsFuseFileSystem::open(options.clone(), cancellation)?;
     let mount_config = fuse_mount_config(&options, true);
     let result = fuser::mount2(fs, &mount_point, &mount_config);
     if let Some(detail) = mount_health.fatal_error() {
@@ -1182,11 +1526,7 @@ pub fn mount_sifs_background(
                 detail: format!("start fatal FUSE lifecycle worker: {source}"),
             },
         )?;
-    let fs = SifsFuseFileSystem::open(
-        options.clone(),
-        cancellation.clone(),
-        Arc::clone(&mount_health),
-    )?;
+    let fs = SifsFuseFileSystem::open(options.clone(), cancellation.clone())?;
     let mount_config = background_fuse_mount_config(&options, true);
     let session = fuser::spawn_mount2(fs, &mount_point, &mount_config)
         .map_err(|source| map_mount_error(&mount_point, true, source))?;
@@ -1540,6 +1880,9 @@ struct SifsFuseFileSystem {
     attr_ttl: Duration,
     entry_ttl: Duration,
     write_replica_candidates: Vec<dfs::DfsNodeId>,
+    /// The operator's bound on one syscall's DFS work; `None` waits for
+    /// events only.
+    operation_budget: Option<Duration>,
     lock_mount_session_id: String,
     lock_request_sequence: Arc<AtomicU64>,
     lock_renewer_stop: Arc<AtomicBool>,
@@ -1549,7 +1892,6 @@ impl SifsFuseFileSystem {
     fn open(
         options: DfsFuseMountOptions,
         read_cancellation: dfs::DfsCancellationFlag,
-        mount_health: Arc<FuseMountHealth>,
     ) -> Result<Self> {
         if read_cancellation.is_cancelled() {
             return Err(DfsFuseError::Dfs(
@@ -1595,7 +1937,7 @@ impl SifsFuseFileSystem {
                 client,
                 |client| {
                     client
-                        .probe()
+                        .probe_fuse()
                         .map(drop)
                         .map_err(|source| DfsFuseError::Dfs(source.to_string()))
                 },
@@ -1603,18 +1945,22 @@ impl SifsFuseFileSystem {
                     let store = dfs::MountedSifsMutationOutboxStore::new(&data_dir)
                         .map_err(|source| DfsFuseError::Dfs(source.to_string()))?;
                     let session = store
-                        .open_host_mount_session(
-                            dfs::MountedSifsMutationAdapter::Fuse,
-                            format!("fuse:{lock_mount_session_id}"),
-                        )
+                        .open_fuse_mount_session(&options.mount_point)
                         .map_err(|source| DfsFuseError::Dfs(source.to_string()))?;
+                    let resender = FuseMountedMutationHandoff::start_resender(
+                        client.clone(),
+                        read_cancellation.clone(),
+                    )
+                    .map_err(|error| {
+                        DfsFuseError::Dfs(format!("start mounted handoff worker: {error}"))
+                    })?;
                     Ok(FuseMountedMutationHandoff {
+                        resender,
                         store,
                         session: Some(session),
                         client,
-                        mount_health,
+                        closing: read_cancellation.clone(),
                         gated: AtomicBool::new(false),
-                        fatal_unmount_enabled: AtomicBool::new(false),
                         mutation_lane: Mutex::new(()),
                     })
                 },
@@ -1688,12 +2034,6 @@ impl SifsFuseFileSystem {
             lock_request_sequence.clone(),
             lock_renewer_stop.clone(),
         );
-        if let Some(handoff) = mounted_mutation_handoff.as_ref() {
-            // From this point onward a gated handoff belongs to a live FUSE
-            // filesystem lifecycle and must request fatal unmount. Every
-            // earlier failure only retires durable mount-open evidence.
-            handoff.enable_fatal_unmount();
-        }
         Ok(Self {
             dfs,
             mounted_mutation_handoff,
@@ -1706,6 +2046,7 @@ impl SifsFuseFileSystem {
             attr_ttl: options.attr_ttl,
             entry_ttl: options.entry_ttl,
             write_replica_candidates: replica_candidates,
+            operation_budget: options.operation_budget,
             lock_mount_session_id,
             lock_request_sequence,
             lock_renewer_stop,
@@ -1713,7 +2054,7 @@ impl SifsFuseFileSystem {
     }
 
     fn lock_state(&self) -> std::result::Result<MutexGuard<'_, FuseState>, libc::c_int> {
-        self.state.lock().map_err(|_| libc::EIO)
+        dfs::MountedSifsCall::lock(&self.state).map_err(|_| libc::EIO)
     }
 
     fn ensure_handle_lock_not_lost(&self, fh: u64) -> std::result::Result<(), libc::c_int> {
@@ -1854,7 +2195,7 @@ impl SifsFuseFileSystem {
         dfs::DfsAdvisoryLockSessionId::new(format!("{}:{lock_owner}", self.lock_mount_session_id))
     }
 
-    fn lock_dfs(&self) -> std::result::Result<MutexGuard<'_, SifsService>, libc::c_int> {
+    fn lock_dfs(&self) -> std::result::Result<dfs::MountedSifsServiceGuard<'_>, libc::c_int> {
         if self
             .mounted_mutation_handoff
             .as_ref()
@@ -1862,7 +2203,7 @@ impl SifsFuseFileSystem {
         {
             return Err(libc::EIO);
         }
-        self.dfs.lock().map_err(|_| libc::EIO)
+        dfs::MountedSifsCall::lock_service(&self.dfs).map_err(|_| libc::EIO)
     }
 
     fn run_mounted_mutation<R>(
@@ -1870,14 +2211,31 @@ impl SifsFuseFileSystem {
         operation: FuseMountedMutationOperation,
         mutation: impl FnOnce(&mut SifsService) -> std::result::Result<R, FuseMountedMutationError>,
     ) -> std::result::Result<R, libc::c_int> {
+        // The budget covers the whole syscall, its wait for the mount's
+        // service lane included.
+        let deadline = dfs::MountedSifsCall::deadline();
+        let mutation =
+            move |service: &mut SifsService| within_operation_deadline(service, deadline, mutation);
         let Some(handoff) = self.mounted_mutation_handoff.as_ref() else {
             return self
                 .lock_dfs()
                 .and_then(|mut service| mutation(&mut service).map_err(|error| error.errno));
         };
-        run_fuse_mounted_mutation_with(handoff.as_ref(), &self.dfs, operation, |service| {
-            service.capture_mounted_mutation(mutation)
-        })
+        run_fuse_mounted_mutation_until(
+            handoff.as_ref(),
+            &self.dfs,
+            operation,
+            deadline,
+            |service| service.capture_mounted_mutation(mutation),
+        )
+    }
+
+    /// The deadline of a syscall that starts now: the mount's operation
+    /// budget, when its operator set one. Without one the syscall waits for
+    /// events only.
+    fn operation_deadline(&self) -> Option<Instant> {
+        self.operation_budget
+            .and_then(|budget| Instant::now().checked_add(budget))
     }
 
     fn write_options(&self) -> DfsWriteOptions {
@@ -1944,58 +2302,69 @@ impl SifsFuseFileSystem {
     }
 
     fn commit_handle(&self, fh: u64) -> std::result::Result<(), libc::c_int> {
-        self.ensure_handle_lock_not_lost(fh)?;
-        let has_dirty = {
-            let state = self.lock_state()?;
-            let handle = state.handles.get(&fh).ok_or(libc::EBADF)?;
-            !handle.dirty.is_empty()
-        };
-        if !has_dirty {
-            return Ok(());
-        }
-        self.ensure_handle_lock_budget(fh, None, LOCKED_IO_MIN_LEASE)?;
-        let Some(publication) = self.lock_state()?.take_dirty_publication(fh)? else {
-            return Ok(());
-        };
-        match self.publish_dirty_publication(&publication) {
-            Ok(stat) => self.refresh_opened_object_stats(&publication.object_id, &stat),
-            Err(errno) => {
-                // A timeout may be ambiguous, but replaying the same ranges
-                // through the stable object id is content-idempotent. Keep the
-                // acknowledged bytes available for a later flush/fsync retry.
-                self.lock_state()?
-                    .restore_dirty_publication(fh, publication)?;
-                Err(errno)
-            }
-        }
+        let gate = self.inode_publication_gate(fh)?;
+        let _guard = dfs::MountedSifsCall::lock(&gate).map_err(|_| libc::EIO)?;
+        self.commit_inode_ranges(fh).map(drop)
     }
 
-    fn publish_dirty_publication(
+    fn inode_publication_gate(&self, fh: u64) -> std::result::Result<Arc<Mutex<()>>, libc::c_int> {
+        Ok(self
+            .lock_state()?
+            .handles
+            .get(&fh)
+            .ok_or(libc::EBADF)?
+            .publication_gate
+            .clone())
+    }
+
+    // Caller holds the inode gate. Reads can still see the frozen bytes while
+    // the immutable batch is in flight. An ambiguous reply retains its ID.
+    fn commit_inode_ranges(
         &self,
-        publication: &FuseDirtyPublication,
-    ) -> std::result::Result<dfs::DfsStat, libc::c_int> {
-        debug_assert!(!publication.dirty.is_empty());
-        let options = self.write_options();
-        self.run_mounted_mutation(
-            FuseMountedMutationOperation::BufferedWritePublication,
-            |dfs| {
-                let mut latest = None;
-                for (&offset, bytes) in &publication.dirty.ranges {
-                    latest = Some(
-                        dfs.posix_write_file_at_for_object(
-                            &publication.object_id,
-                            offset,
-                            bytes,
-                            options.clone(),
-                        )
-                        .map_err(FuseMountedMutationError::from)?,
-                    );
-                }
-                latest.ok_or_else(|| {
-                    FuseMountedMutationError::ambiguous(libc::EIO, "fuse-empty-dirty-publication")
-                })
-            },
-        )
+        fh: u64,
+    ) -> std::result::Result<Option<dfs::DfsStat>, libc::c_int> {
+        self.ensure_handle_lock_not_lost(fh)?;
+        let mut last = None;
+        loop {
+            let Some(publication) = self.lock_state()?.take_dirty_publication(fh)? else {
+                return Ok(last);
+            };
+            for writer in &publication.writers {
+                self.ensure_handle_lock_not_lost(*writer)?;
+                self.ensure_handle_lock_budget(*writer, None, LOCKED_IO_MIN_LEASE)?;
+            }
+            let options = self.write_options();
+            let stat = self.run_mounted_mutation(
+                FuseMountedMutationOperation::BufferedWritePublication,
+                |dfs| {
+                    dfs.posix_publish_dirty_ranges(
+                        &publication.base,
+                        &publication.dirty.ranges,
+                        &publication.operation_id,
+                        options,
+                    )
+                    .map_err(FuseMountedMutationError::from)
+                },
+            )?;
+            let mut state = self.lock_state()?;
+            state.refresh_object_handle_stats(&publication.base.object_id, &stat)?;
+            let dirty = state
+                .dirty_inodes
+                .get_mut(&publication.base.object_id)
+                .ok_or(libc::ESTALE)?;
+            dirty.frozen = None;
+            if dirty
+                .base
+                .as_ref()
+                .is_some_and(|base| base.version == publication.base.version)
+            {
+                dirty.base = Some(stat.clone());
+            }
+            if dirty.active.is_empty() {
+                state.dirty_inodes.remove(&publication.base.object_id);
+            }
+            last = Some(stat);
+        }
     }
 
     fn commit_dirty_handles_for_path(
@@ -2042,13 +2411,26 @@ impl SifsFuseFileSystem {
     }
 
     fn sync_handle(&self, fh: u64, datasync: bool) -> std::result::Result<(), libc::c_int> {
-        self.commit_dirty_handles_for_handle_object(fh)?;
         let kind = if datasync {
             dfs::DfsPosixSyncKind::FileData
         } else {
             dfs::DfsPosixSyncKind::File
         };
-        let target = self.current_file_sync_target_for_handle(fh, kind)?;
+        let target = {
+            let gate = self.inode_publication_gate(fh)?;
+            let _guard = dfs::MountedSifsCall::lock(&gate).map_err(|_| libc::EIO)?;
+            match self.commit_inode_ranges(fh)? {
+                Some(stat) => dfs::DfsPosixFileSyncTarget {
+                    kind,
+                    object_id: stat.object_id,
+                    file_system_id: stat.file_system_id,
+                    path: stat.path,
+                    version: stat.version,
+                    content_hash: stat.content_hash.ok_or(libc::EIO)?,
+                },
+                None => self.current_file_sync_target_for_handle(fh, kind)?,
+            }
+        };
         self.ensure_handle_lock_budget(fh, None, LOCKED_IO_MIN_LEASE)?;
         self.run_mounted_mutation(FuseMountedMutationOperation::FileSync, |dfs| {
             dfs.posix_sync_file_target(&target)
@@ -2621,28 +3003,24 @@ impl SifsFuseFileSystem {
             return Ok(0);
         }
 
+        let gate = self.inode_publication_gate(fh)?;
+        let _guard = dfs::MountedSifsCall::lock(&gate).map_err(|_| libc::EIO)?;
         if sync_mode != HandleSyncMode::None {
-            // An O_SYNC/O_DSYNC publication must follow every earlier
-            // acknowledged write to this object, including another open
-            // descriptor's coalesced buffer.
-            self.commit_dirty_handles_for_object(&object_id, None)?;
+            self.commit_inode_ranges(fh)?;
             self.publish_immediate_handle_write(
                 fh, &object_id, start, data, sync_mode, lock_owner,
             )?;
             return Ok(written);
         }
-
-        // Preserve the serialized FUSE write order across descriptors. At
-        // most one descriptor per object remains dirty, while repeated chunks
-        // on that descriptor retain the fast coalescing path.
-        self.commit_dirty_handles_for_object(&object_id, Some(fh))?;
-
         loop {
             let outcome = self.lock_state()?.buffer_handle_write(fh, start, data)?;
             match outcome {
                 DirtyWriteInsert::Buffered => return Ok(written),
-                DirtyWriteInsert::NeedsPublication => self.commit_handle(fh)?,
+                DirtyWriteInsert::NeedsPublication => {
+                    self.commit_inode_ranges(fh)?;
+                }
                 DirtyWriteInsert::PublishDirectly => {
+                    self.commit_inode_ranges(fh)?;
                     self.publish_immediate_handle_write(
                         fh,
                         &object_id,
@@ -2776,6 +3154,7 @@ impl Filesystem for SifsFuseFileSystem {
     }
 
     fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
+        let _call = dfs::MountedSifsCall::enter(self.operation_deadline());
         let parent = parent.0;
         let path = match self.child_path(parent, name) {
             Ok(path) => path,
@@ -2788,6 +3167,7 @@ impl Filesystem for SifsFuseFileSystem {
     }
 
     fn getattr(&self, _req: &Request, ino: INodeNo, fh: Option<FileHandle>, reply: ReplyAttr) {
+        let _call = dfs::MountedSifsCall::enter(self.operation_deadline());
         let ino = ino.0;
         let fh = fh.map(|fh| fh.0);
         if let Some(fh) = fh {
@@ -2830,6 +3210,7 @@ impl Filesystem for SifsFuseFileSystem {
         _flags: Option<BsdFileFlags>,
         reply: ReplyAttr,
     ) {
+        let _call = dfs::MountedSifsCall::enter(self.operation_deadline());
         let ino = ino.0;
         let fh = fh.map(|fh| fh.0);
         let changes_metadata =
@@ -2910,6 +3291,7 @@ impl Filesystem for SifsFuseFileSystem {
     }
 
     fn readlink(&self, _req: &Request, ino: INodeNo, reply: ReplyData) {
+        let _call = dfs::MountedSifsCall::enter(self.operation_deadline());
         let ino = ino.0;
         let path = match self.path_for_ino(ino) {
             Ok(path) => path,
@@ -2935,6 +3317,7 @@ impl Filesystem for SifsFuseFileSystem {
         _rdev: u32,
         reply: ReplyEntry,
     ) {
+        let _call = dfs::MountedSifsCall::enter(self.operation_deadline());
         let parent = parent.0;
         if let Err(errno) = self.ensure_writable() {
             return reply.error_from_i32(errno);
@@ -2968,6 +3351,7 @@ impl Filesystem for SifsFuseFileSystem {
         umask: u32,
         reply: ReplyEntry,
     ) {
+        let _call = dfs::MountedSifsCall::enter(self.operation_deadline());
         let parent = parent.0;
         if let Err(errno) = self.ensure_writable() {
             return reply.error_from_i32(errno);
@@ -2988,6 +3372,7 @@ impl Filesystem for SifsFuseFileSystem {
     }
 
     fn unlink(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+        let _call = dfs::MountedSifsCall::enter(self.operation_deadline());
         let parent = parent.0;
         if let Err(errno) = self.ensure_writable() {
             return reply.error_from_i32(errno);
@@ -3015,6 +3400,7 @@ impl Filesystem for SifsFuseFileSystem {
     }
 
     fn rmdir(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+        let _call = dfs::MountedSifsCall::enter(self.operation_deadline());
         let parent = parent.0;
         if let Err(errno) = self.ensure_writable() {
             return reply.error_from_i32(errno);
@@ -3046,6 +3432,7 @@ impl Filesystem for SifsFuseFileSystem {
         link: &std::path::Path,
         reply: ReplyEntry,
     ) {
+        let _call = dfs::MountedSifsCall::enter(self.operation_deadline());
         let parent = parent.0;
         if let Err(errno) = self.ensure_writable() {
             return reply.error_from_i32(errno);
@@ -3079,6 +3466,7 @@ impl Filesystem for SifsFuseFileSystem {
         flags: RenameFlags,
         reply: ReplyEmpty,
     ) {
+        let _call = dfs::MountedSifsCall::enter(self.operation_deadline());
         if !flags.is_empty() {
             return reply.error_from_i32(libc::ENOSYS);
         }
@@ -3127,6 +3515,7 @@ impl Filesystem for SifsFuseFileSystem {
         newname: &OsStr,
         reply: ReplyEntry,
     ) {
+        let _call = dfs::MountedSifsCall::enter(self.operation_deadline());
         let ino = ino.0;
         let newparent = newparent.0;
         if let Err(errno) = self.ensure_writable() {
@@ -3161,6 +3550,7 @@ impl Filesystem for SifsFuseFileSystem {
     }
 
     fn open(&self, _req: &Request, ino: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
+        let _call = dfs::MountedSifsCall::enter(self.operation_deadline());
         let ino = ino.0;
         let flags = flags.0;
         let writable = flags_has_write_access(flags);
@@ -3194,6 +3584,7 @@ impl Filesystem for SifsFuseFileSystem {
         flags: i32,
         reply: ReplyCreate,
     ) {
+        let _call = dfs::MountedSifsCall::enter(self.operation_deadline());
         let parent = parent.0;
         if let Err(errno) = self.ensure_writable() {
             return reply.error_from_i32(errno);
@@ -3237,6 +3628,7 @@ impl Filesystem for SifsFuseFileSystem {
         lock_owner: Option<LockOwner>,
         reply: ReplyData,
     ) {
+        let _call = dfs::MountedSifsCall::enter(self.operation_deadline());
         let ino = ino.0;
         let fh = fh.0;
         let offset = match i64::try_from(offset) {
@@ -3251,7 +3643,12 @@ impl Filesystem for SifsFuseFileSystem {
         match plan {
             FuseReadPlan::Opened(read) => {
                 let content_reads = self.content_reads.clone();
+                let deadline = dfs::MountedSifsCall::deadline();
                 let job: FuseReadJob = Box::new(move || {
+                    let _call = dfs::MountedSifsCall::enter(deadline);
+                    if deadline.is_some_and(|at| Instant::now() >= at) {
+                        return reply.error_from_i32(libc::EIO);
+                    }
                     let base_request_len = read.base_request_len();
                     let base = if base_request_len == 0 {
                         Ok(Vec::new())
@@ -3272,9 +3669,8 @@ impl Filesystem for SifsFuseFileSystem {
                     }
                 });
                 if let Err(job) = self.read_executor.submit(job) {
-                    // The queue can disconnect only during shutdown or after
-                    // every worker panicked. Preserve the request rather than
-                    // dropping its ReplyData without a response.
+                    // An expired queued read reports EIO before touching DFS.
+                    // A disconnected queue also leaves this callback owning the reply.
                     job();
                 }
             }
@@ -3307,6 +3703,7 @@ impl Filesystem for SifsFuseFileSystem {
         lock_owner: Option<LockOwner>,
         reply: ReplyWrite,
     ) {
+        let _call = dfs::MountedSifsCall::enter(self.operation_deadline());
         let ino = ino.0;
         let fh = fh.0;
         let offset = match i64::try_from(offset) {
@@ -3328,6 +3725,7 @@ impl Filesystem for SifsFuseFileSystem {
         lock_owner: LockOwner,
         reply: ReplyEmpty,
     ) {
+        let _call = dfs::MountedSifsCall::enter(self.operation_deadline());
         let fh = fh.0;
         let lock_owner = lock_owner.0;
         let commit_result = self.commit_handle(fh);
@@ -3349,6 +3747,7 @@ impl Filesystem for SifsFuseFileSystem {
         _flush: bool,
         reply: ReplyEmpty,
     ) {
+        let _call = dfs::MountedSifsCall::enter(self.operation_deadline());
         let fh = fh.0;
         let lock_owner = lock_owner.map(|owner| owner.0);
         let commit_result = self.commit_handle(fh);
@@ -3372,6 +3771,7 @@ impl Filesystem for SifsFuseFileSystem {
         datasync: bool,
         reply: ReplyEmpty,
     ) {
+        let _call = dfs::MountedSifsCall::enter(self.operation_deadline());
         let fh = fh.0;
         match self.sync_handle(fh, datasync) {
             Ok(()) => reply.ok(),
@@ -3380,6 +3780,7 @@ impl Filesystem for SifsFuseFileSystem {
     }
 
     fn opendir(&self, _req: &Request, ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
+        let _call = dfs::MountedSifsCall::enter(self.operation_deadline());
         let ino = ino.0;
         match self.path_for_ino(ino).and_then(|path| {
             self.stat_path(&path, true).and_then(|stat| {
@@ -3403,6 +3804,7 @@ impl Filesystem for SifsFuseFileSystem {
         offset: u64,
         mut reply: ReplyDirectory,
     ) {
+        let _call = dfs::MountedSifsCall::enter(self.operation_deadline());
         let ino = ino.0;
         let path = match self.path_for_ino(ino) {
             Ok(path) => path,
@@ -3451,6 +3853,7 @@ impl Filesystem for SifsFuseFileSystem {
         _flags: OpenFlags,
         reply: ReplyEmpty,
     ) {
+        let _call = dfs::MountedSifsCall::enter(self.operation_deadline());
         reply.ok();
     }
 
@@ -3462,6 +3865,7 @@ impl Filesystem for SifsFuseFileSystem {
         _datasync: bool,
         reply: ReplyEmpty,
     ) {
+        let _call = dfs::MountedSifsCall::enter(self.operation_deadline());
         let ino = ino.0;
         let result = self.path_for_ino(ino).and_then(|path| {
             self.run_mounted_mutation(FuseMountedMutationOperation::DirectorySync, |dfs| {
@@ -3488,6 +3892,7 @@ impl Filesystem for SifsFuseFileSystem {
         _pid: u32,
         reply: ReplyLock,
     ) {
+        let _call = dfs::MountedSifsCall::enter(self.operation_deadline());
         let ino = ino.0;
         let fh = fh.0;
         let lock_owner = lock_owner.0;
@@ -3523,6 +3928,7 @@ impl Filesystem for SifsFuseFileSystem {
         sleep: bool,
         reply: ReplyEmpty,
     ) {
+        let _call = dfs::MountedSifsCall::enter(self.operation_deadline());
         let ino = ino.0;
         let fh = fh.0;
         let lock_owner = lock_owner.0;
@@ -3543,6 +3949,7 @@ impl Filesystem for SifsFuseFileSystem {
     }
 
     fn statfs(&self, _req: &Request, _ino: INodeNo, reply: ReplyStatfs) {
+        let _call = dfs::MountedSifsCall::enter(self.operation_deadline());
         reply.statfs(
             1024 * 1024 * 1024,
             1024 * 1024 * 1024,
@@ -3556,6 +3963,7 @@ impl Filesystem for SifsFuseFileSystem {
     }
 
     fn access(&self, _req: &Request, _ino: INodeNo, mask: AccessFlags, reply: ReplyEmpty) {
+        let _call = dfs::MountedSifsCall::enter(self.operation_deadline());
         if mask.contains(AccessFlags::W_OK)
             && let Err(errno) = self.ensure_writable()
         {
@@ -3812,31 +4220,23 @@ impl DirtyWriteBuffer {
             .collect()
     }
 
-    fn restore_older(&mut self, older: Self) {
-        debug_assert!(self.is_empty(), "FUSE dispatch serializes handle writes");
-        if self.is_empty() {
-            *self = older;
-            return;
-        }
 
-        // Be conservative if a future dispatcher permits concurrent writes:
-        // the resident buffer is newer and therefore overlays the restored
-        // publication on overlap.
-        let newer = std::mem::take(self);
-        *self = older;
-        for (offset, bytes) in newer.ranges {
-            let inserted = self
-                .try_write(offset, &bytes, usize::MAX)
-                .expect("resident dirty range was already size-checked");
-            debug_assert_eq!(inserted, DirtyWriteInsert::Buffered);
-        }
-    }
 }
 
 #[derive(Debug)]
 struct FuseDirtyPublication {
-    object_id: dfs::DfsObjectId,
+    base: dfs::DfsStat,
+    operation_id: String,
+    writers: BTreeSet<u64>,
     dirty: DirtyWriteBuffer,
+}
+
+#[derive(Debug, Default)]
+struct DirtyInode {
+    base: Option<dfs::DfsStat>,
+    active: DirtyWriteBuffer,
+    writers: BTreeSet<u64>,
+    frozen: Option<Arc<FuseDirtyPublication>>,
 }
 
 #[derive(Debug)]
@@ -3849,6 +4249,7 @@ struct FuseState {
     ino_by_object_id: BTreeMap<dfs::DfsObjectId, u64>,
     object_id_by_ino: BTreeMap<u64, dfs::DfsObjectId>,
     handles: BTreeMap<u64, OpenFileHandle>,
+    dirty_inodes: BTreeMap<dfs::DfsObjectId, DirtyInode>,
     held_locks: BTreeMap<(dfs::DfsObjectId, u64), FuseHeldLock>,
     pending_locks: BTreeMap<(dfs::DfsObjectId, u64), FusePendingLock>,
     lost_locks: BTreeMap<(dfs::DfsObjectId, u64), FuseLostLock>,
@@ -3871,6 +4272,7 @@ impl FuseState {
             ino_by_object_id: BTreeMap::new(),
             object_id_by_ino: BTreeMap::new(),
             handles: BTreeMap::new(),
+            dirty_inodes: BTreeMap::new(),
             held_locks: BTreeMap::new(),
             pending_locks: BTreeMap::new(),
             lost_locks: BTreeMap::new(),
@@ -3897,19 +4299,14 @@ impl FuseState {
     fn opened_read(&self, fh: u64, offset: u64, max_bytes: usize) -> Option<FuseOpenedRead> {
         let handle = self.handles.get(&fh)?;
         let object_id = &handle.object_id;
-        let logical_size = self
-            .handles
-            .values()
-            .filter(|candidate| &candidate.object_id == object_id)
-            .map(|candidate| candidate.logical_size)
-            .max()
-            .unwrap_or(handle.logical_size);
-        let dirty_overlays = self
-            .handles
-            .values()
-            .filter(|candidate| &candidate.object_id == object_id)
-            .flat_map(|candidate| candidate.dirty.overlays_for_read(offset, max_bytes))
-            .collect();
+        let logical_size = self.dirty_size(object_id).max(handle.logical_size);
+        let mut dirty_overlays = Vec::new();
+        if let Some(inode) = self.dirty_inodes.get(object_id) {
+            if let Some(frozen) = &inode.frozen {
+                dirty_overlays.extend(frozen.dirty.overlays_for_read(offset, max_bytes));
+            }
+            dirty_overlays.extend(inode.active.overlays_for_read(offset, max_bytes));
+        }
         Some(FuseOpenedRead {
             identity: FuseOpenedReadIdentity {
                 path: handle.path.clone(),
@@ -3922,16 +4319,22 @@ impl FuseState {
         })
     }
 
+    fn dirty_size(&self, object: &dfs::DfsObjectId) -> u64 {
+        self.dirty_inodes.get(object).map_or(0, |inode| {
+            let end = |ranges: &DirtyWriteBuffer| {
+                ranges
+                    .ranges
+                    .last_key_value()
+                    .map_or(0, |(at, bytes)| at + bytes.len() as u64)
+            };
+            end(&inode.active).max(inode.frozen.as_ref().map_or(0, |p| end(&p.dirty)))
+        })
+    }
+
     fn visible_handle_stat(&self, fh: u64) -> Option<dfs::DfsStat> {
         let handle = self.handles.get(&fh)?;
         let mut stat = handle.visible_stat();
-        stat.size_bytes = self
-            .handles
-            .values()
-            .filter(|candidate| candidate.object_id == handle.object_id)
-            .map(|candidate| candidate.logical_size)
-            .max()
-            .or(stat.size_bytes);
+        stat.size_bytes = Some(handle.logical_size.max(self.dirty_size(&handle.object_id)));
         Some(stat)
     }
 
@@ -4213,6 +4616,12 @@ impl FuseState {
         let fh = self.next_fh;
         self.next_fh = self.next_fh.saturating_add(1);
         let logical_size = stat.size_bytes.unwrap_or(0);
+        let publication_gate = self
+            .handles
+            .values()
+            .find(|h| h.object_id == stat.object_id)
+            .map(|h| h.publication_gate.clone())
+            .unwrap_or_default();
         self.handles.insert(
             fh,
             OpenFileHandle {
@@ -4220,7 +4629,7 @@ impl FuseState {
                 object_id: stat.object_id.clone(),
                 opened_stat: stat,
                 logical_size,
-                dirty: DirtyWriteBuffer::default(),
+                publication_gate,
                 writable: flags_has_write_access(flags),
                 sync_mode: HandleSyncMode::from_open_flags(flags),
             },
@@ -4276,11 +4685,31 @@ impl FuseState {
         let end = offset
             .checked_add(u64::try_from(bytes.len()).map_err(|_| libc::EFBIG)?)
             .ok_or(libc::EFBIG)?;
-        let outcome = handle
-            .dirty
-            .try_write(offset, bytes, MAX_DIRTY_WRITE_BYTES_PER_HANDLE)?;
+        let inode = self
+            .dirty_inodes
+            .entry(handle.object_id.clone())
+            .or_default();
+        if inode
+            .base
+            .as_ref()
+            .is_some_and(|base| base.version != handle.opened_stat.version)
+        {
+            return Ok(DirtyWriteInsert::NeedsPublication);
+        }
+        // Bound metadata as well as bytes for sparse single-byte writes.
+        if inode.active.ranges.len() >= 1024 && !inode.active.ranges.contains_key(&offset) {
+            return Ok(DirtyWriteInsert::NeedsPublication);
+        }
+        let outcome = inode
+            .active
+            .try_write(offset, bytes, MAX_DIRTY_WRITE_BYTES_PER_INODE)?;
         if outcome == DirtyWriteInsert::Buffered && !bytes.is_empty() {
+            inode.base.get_or_insert_with(|| handle.opened_stat.clone());
+            inode.writers.insert(fh);
             handle.logical_size = handle.logical_size.max(end);
+        }
+        if inode.active.is_empty() && inode.frozen.is_none() {
+            self.dirty_inodes.remove(&handle.object_id);
         }
         Ok(outcome)
     }
@@ -4288,28 +4717,30 @@ impl FuseState {
     fn take_dirty_publication(
         &mut self,
         fh: u64,
-    ) -> std::result::Result<Option<FuseDirtyPublication>, libc::c_int> {
-        let handle = self.handles.get_mut(&fh).ok_or(libc::EBADF)?;
-        if handle.dirty.is_empty() {
+    ) -> std::result::Result<Option<Arc<FuseDirtyPublication>>, libc::c_int> {
+        let handle = self.handles.get(&fh).ok_or(libc::EBADF)?;
+        let Some(inode) = self.dirty_inodes.get_mut(&handle.object_id) else {
             return Ok(None);
+        };
+        if inode.frozen.is_none() && !inode.active.is_empty() {
+            inode.frozen = Some(Arc::new(FuseDirtyPublication {
+                base: inode.base.take().ok_or(libc::ESTALE)?,
+                operation_id: format!("fuse_ranges_{}", dfs::DfsVersion::generate()),
+                writers: std::mem::take(&mut inode.writers),
+                dirty: std::mem::take(&mut inode.active),
+            }));
         }
-        Ok(Some(FuseDirtyPublication {
-            object_id: handle.object_id.clone(),
-            dirty: std::mem::take(&mut handle.dirty),
-        }))
+        Ok(inode.frozen.clone())
     }
 
-    fn restore_dirty_publication(
-        &mut self,
-        fh: u64,
-        publication: FuseDirtyPublication,
-    ) -> std::result::Result<(), libc::c_int> {
-        let handle = self.handles.get_mut(&fh).ok_or(libc::EBADF)?;
-        if handle.object_id != publication.object_id {
-            return Err(libc::ESTALE);
-        }
-        handle.dirty.restore_older(publication.dirty);
-        Ok(())
+    fn dirty_writer(&self, object: &dfs::DfsObjectId) -> Option<u64> {
+        let inode = self.dirty_inodes.get(object)?;
+        inode
+            .frozen
+            .as_ref()
+            .and_then(|p| p.writers.first())
+            .or_else(|| inode.writers.first())
+            .copied()
     }
 
     fn dirty_handles_for_path(&self, path: &str, include_descendants: bool) -> Vec<u64> {
@@ -4322,14 +4753,9 @@ impl FuseState {
             })
             .map(|handle| handle.object_id.clone())
             .collect::<BTreeSet<_>>();
-        self.handles
+        matching_objects
             .iter()
-            .filter_map(|(&fh, handle)| {
-                let matches = handle.path == path
-                    || (include_descendants && renamed_path(&handle.path, path, path).is_some())
-                    || matching_objects.contains(&handle.object_id);
-                (matches && !handle.dirty.is_empty()).then_some(fh)
-            })
+            .filter_map(|object| self.dirty_writer(object))
             .collect()
     }
 
@@ -4338,14 +4764,9 @@ impl FuseState {
         object_id: &dfs::DfsObjectId,
         except_fh: Option<u64>,
     ) -> Vec<u64> {
-        self.handles
-            .iter()
-            .filter_map(|(&fh, handle)| {
-                (Some(fh) != except_fh
-                    && &handle.object_id == object_id
-                    && !handle.dirty.is_empty())
-                .then_some(fh)
-            })
+        self.dirty_writer(object_id)
+            .filter(|fh| Some(*fh) != except_fh)
+            .into_iter()
             .collect()
     }
 }
@@ -4359,7 +4780,7 @@ struct OpenFileHandle {
     // peer for bytes under a size/version combination that was not committed.
     opened_stat: dfs::DfsStat,
     logical_size: u64,
-    dirty: DirtyWriteBuffer,
+    publication_gate: Arc<Mutex<()>>,
     writable: bool,
     sync_mode: HandleSyncMode,
 }
@@ -4374,11 +4795,7 @@ impl OpenFileHandle {
     fn refresh_stat(&mut self, stat: &dfs::DfsStat) {
         self.opened_stat = stat.clone();
         let committed_size = stat.size_bytes.unwrap_or(0);
-        self.logical_size = if self.dirty.is_empty() {
-            committed_size
-        } else {
-            self.logical_size.max(committed_size)
-        };
+        self.logical_size = committed_size;
     }
 }
 
@@ -4627,8 +5044,7 @@ fn run_advisory_lock_command_with_preflight_and_entry_timeout(
     // duration from this earlier instant is conservative across request,
     // response, and exact-retry delay and can never extend the server lease.
     let started_at = Instant::now();
-    let deadline = started_at
-        .checked_add(FUSE_LOCK_RPC_TIMEOUT)
+    let deadline = dfs::MountedSifsCall::earliest(started_at.checked_add(FUSE_LOCK_RPC_TIMEOUT))
         .ok_or(libc::EIO)?;
     let operation = fuse_advisory_lock_mutation_operation(&command);
     let stable_operation_id = Some(command.request_id().0.clone());
@@ -4732,10 +5148,25 @@ fn spawn_blocking_lock_waiter(
     command: dfs::DfsAdvisoryLockCommand,
     reply: ReplyEmpty,
 ) {
+    let deadline = dfs::MountedSifsCall::deadline();
     thread::spawn(move || {
+        let _call = dfs::MountedSifsCall::enter(deadline);
+        let pause = |interval: Duration| {
+            thread::sleep(deadline.map_or(interval, |at| {
+                interval.min(at.saturating_duration_since(Instant::now()))
+            }));
+        };
         let mut reply = Some(reply);
         let acquire_request_id = command.request_id().clone();
         loop {
+            if deadline.is_some_and(|at| Instant::now() >= at) {
+                remove_pending_lock(&state, &key, &acquire_request_id);
+                reply
+                    .take()
+                    .expect("blocking lock reply")
+                    .error_from_i32(libc::EIO);
+                return;
+            }
             if stop.load(Ordering::Acquire) {
                 remove_pending_lock(&state, &key, &acquire_request_id);
                 reply
@@ -4811,7 +5242,7 @@ fn spawn_blocking_lock_waiter(
                 // Queueing behind an unrelated service call is a positive
                 // local no-entry fact, not ambiguity in the advisory-lock RPC.
                 // Keep the bounded waiter alive and try again later.
-                thread::sleep(BLOCKING_LOCK_POLL_INTERVAL);
+                pause(BLOCKING_LOCK_POLL_INTERVAL);
                 continue;
             }
             match outcome {
@@ -4872,7 +5303,7 @@ fn spawn_blocking_lock_waiter(
                     outcome: dfs::DfsAdvisoryLockOutcome::Waiting { .. },
                     ..
                 }) => {
-                    thread::sleep(BLOCKING_LOCK_POLL_INTERVAL);
+                    pause(BLOCKING_LOCK_POLL_INTERVAL);
                 }
                 Ok(FuseLockCommandResult {
                     outcome:
@@ -4883,7 +5314,7 @@ fn spawn_blocking_lock_waiter(
                 }) => {
                     let remaining = retry_after_unix_nanos
                         .saturating_sub(system_time_to_nanos(SystemTime::now()));
-                    thread::sleep(Duration::from_nanos(remaining).min(BLOCKING_LOCK_POLL_INTERVAL));
+                    pause(Duration::from_nanos(remaining).min(BLOCKING_LOCK_POLL_INTERVAL));
                 }
                 Ok(FuseLockCommandResult {
                     outcome: dfs::DfsAdvisoryLockOutcome::Cancelled { .. },
@@ -5154,9 +5585,11 @@ fn errno_for_posix_error(error: DfsPosixError) -> libc::c_int {
         // In-flight cross-shard moves reject mutations transiently; tell the
         // application to retry rather than reporting an I/O failure.
         DfsPosixError::Dfs(DfsError::Busy { .. }) => libc::EAGAIN,
-        // Durable but not yet committed: like a pending write, it may still
-        // become visible, so it is not reported as an I/O failure.
-        DfsPosixError::Dfs(DfsError::MetadataCommitOutcomeUnknown { .. }) => libc::EAGAIN,
+        // An unknown outcome is what is left once the call has followed its
+        // shard's record for as long as its caller allowed: the change may
+        // still commit. It is reported as an I/O error; the mount keeps
+        // serving, and a batch that keeps its operation id is published
+        // again by the next flush.
         DfsPosixError::PartialBulkCommit { .. }
         | DfsPosixError::Dfs(_)
         | DfsPosixError::Metadata(_) => libc::EIO,
@@ -5311,6 +5744,8 @@ mod errno_tests {
         mutation_lane: Mutex<()>,
         fail_arm: AtomicBool,
         fail_commit: AtomicBool,
+        /// The daemon answers again from the first re-send on.
+        answers_on_resend: AtomicBool,
         service_lock: Option<Arc<Mutex<usize>>>,
         commit_saw_service_lock_free: AtomicBool,
         commit_block: Option<Arc<(Mutex<(bool, bool)>, std::sync::Condvar)>>,
@@ -5337,11 +5772,6 @@ mod errno_tests {
             self.gated.load(Ordering::Acquire)
         }
 
-        fn gate(&self) {
-            self.record("gate");
-            self.gated.store(true, Ordering::Release);
-        }
-
         fn gate_before_mount(&self) {
             self.record("gate-before-mount");
             self.gated.store(true, Ordering::Release);
@@ -5363,6 +5793,20 @@ mod errno_tests {
                 .expect("prepared operation lock")
                 .push((operation, stable_operation_id));
             Ok(TestMountedMutationLease)
+        }
+
+        fn pause_before_resend(&self, _attempt: u32, _deadline: Option<Instant>) -> bool {
+            if !self.answers_on_resend.load(Ordering::Acquire) {
+                return false;
+            }
+            self.record("resend");
+            self.fail_arm.store(false, Ordering::Release);
+            self.fail_commit.store(false, Ordering::Release);
+            true
+        }
+
+        fn finish_later(&self, _lease: Self::Lease<'_>, _step: FuseUnfinishedHandoff) {
+            self.record("finish-later");
         }
 
         fn arm(
@@ -5490,10 +5934,6 @@ mod errno_tests {
 
         fn is_gated(&self) -> bool {
             self.gated.load(Ordering::Acquire)
-        }
-
-        fn gate(&self) {
-            self.gated.store(true, Ordering::Release);
         }
 
         fn gate_before_mount(&self) {
@@ -5629,7 +6069,7 @@ mod errno_tests {
     }
 
     #[test]
-    fn an_unknown_commit_outcome_is_retriable_not_an_io_error() {
+    fn an_unknown_commit_outcome_is_an_io_error_and_a_pending_write_is_retriable() {
         let unknown = || {
             DfsPosixError::Dfs(DfsError::MetadataCommitOutcomeUnknown {
                 file_system_id: dfs::sifs_file_system_id(),
@@ -5641,11 +6081,12 @@ mod errno_tests {
             })
         };
         let error = FuseMountedMutationError::from(unknown());
-        assert_eq!(error.errno, libc::EAGAIN);
+        assert_eq!(error.errno, libc::EIO);
         assert_eq!(error.error_code, "dfs-posix-commit-outcome-unknown");
-        assert_eq!(errno_for_posix_error(unknown()), libc::EAGAIN);
+        assert_eq!(errno_for_posix_error(unknown()), libc::EIO);
         // A sync the write set holds but cannot yet certify, as a directory
-        // sync below the shard's W floor reports it, is retriable too.
+        // sync below the shard's W floor reports it, is a typed outcome with
+        // its own errno.
         assert_eq!(
             errno_for_posix_error(DfsPosixError::PendingWrite {
                 intent_id: "directory-sync:dir@v1".into(),
@@ -6041,6 +6482,7 @@ mod errno_tests {
                 &service,
                 FuseMountedMutationOperation::AdvisoryLockCancel,
                 Some("fuse-background-lock-cancel".to_string()),
+                None,
                 |service| service.lock().map_err(|_| libc::EIO),
                 move |_| {
                     preflight_blocking_lock_acquire(
@@ -6101,11 +6543,60 @@ mod errno_tests {
 
         assert_eq!(result, Err(libc::EIO));
         assert_eq!(mutation_calls.load(Ordering::Relaxed), 0);
-        assert!(coordinator.is_gated());
+        assert!(
+            !coordinator.is_gated(),
+            "an unacknowledged Arm retires nothing"
+        );
         assert_eq!(
             *coordinator.events.lock().expect("event lock"),
-            ["prepare", "arm", "gate", "retire-gated-session"]
+            ["prepare", "arm", "finish-later"]
         );
+        // The mount keeps serving once the daemon answers.
+        coordinator.fail_arm.store(false, Ordering::Release);
+        let served: std::result::Result<(), libc::c_int> = run_fuse_mounted_mutation_with(
+            &coordinator,
+            &service,
+            FuseMountedMutationOperation::Mkdir,
+            |_| {
+                mutation_calls.fetch_add(1, Ordering::Relaxed);
+                test_mutation_report(Ok(()), dfs::DfsCommittedWork::default())
+            },
+        );
+        assert_eq!(served, Ok(()));
+        assert_eq!(mutation_calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn an_unacknowledged_handoff_step_is_sent_again_until_the_daemon_answers() {
+        for fail in ["arm", "commit"] {
+            let coordinator = TestMountedMutationCoordinator::default();
+            coordinator.answers_on_resend.store(true, Ordering::Release);
+            match fail {
+                "arm" => coordinator.fail_arm.store(true, Ordering::Release),
+                _ => coordinator.fail_commit.store(true, Ordering::Release),
+            }
+            let service = Mutex::new(0usize);
+            let result: std::result::Result<(), libc::c_int> = run_fuse_mounted_mutation_with(
+                &coordinator,
+                &service,
+                FuseMountedMutationOperation::Mkdir,
+                |value| {
+                    *value += 1;
+                    test_mutation_report(Ok(()), dfs::DfsCommittedWork::default())
+                },
+            );
+            assert_eq!(result, Ok(()), "{fail} was sent again and acknowledged");
+            assert_eq!(
+                *service.lock().expect("service lock"),
+                1,
+                "the mutation ran once"
+            );
+            let events = coordinator.events.lock().expect("event lock");
+            assert!(events.contains(&"resend"));
+            assert!(events.contains(&"release"));
+            assert!(!events.contains(&"finish-later"));
+            assert!(!coordinator.is_gated());
+        }
     }
 
     #[test]
@@ -6218,7 +6709,7 @@ mod errno_tests {
     }
 
     #[test]
-    fn service_error_persists_unknown_with_exact_work_and_gates_later_mutations() {
+    fn service_error_persists_unknown_with_exact_work_and_the_mount_keeps_serving() {
         let coordinator = TestMountedMutationCoordinator::default();
         let service = Mutex::new(0usize);
         let committed_work = dfs::DfsCommittedWork {
@@ -6232,15 +6723,18 @@ mod errno_tests {
             |_| {
                 test_mutation_report(
                     Err(FuseMountedMutationError {
-                        errno: libc::EAGAIN,
-                        error_code: "test-ambiguous-write",
+                        errno: libc::EIO,
+                        error_code: "test-unknown-write",
                     }),
                     committed_work,
                 )
             },
         );
-        assert_eq!(result, Err(libc::EAGAIN));
-        assert!(coordinator.is_gated());
+        assert_eq!(result, Err(libc::EIO));
+        assert!(
+            !coordinator.is_gated(),
+            "an unknown outcome retires nothing"
+        );
         let observations = coordinator
             .unknown_observations
             .lock()
@@ -6263,15 +6757,17 @@ mod errno_tests {
                 test_mutation_report(Ok(()), dfs::DfsCommittedWork::default())
             },
         );
-        assert_eq!(later, Err(libc::EIO));
-        assert_eq!(later_mutations.load(Ordering::Relaxed), 0);
+        assert_eq!(later, Ok(()), "the mount keeps serving");
+        assert_eq!(later_mutations.load(Ordering::Relaxed), 1);
         let events = coordinator.events.lock().expect("event lock");
         assert!(events.contains(&"persist-unknown"));
-        assert!(!events.contains(&"persist-captured"));
+        assert!(events.contains(&"persist-captured"));
+        assert!(!events.contains(&"gate"));
+        assert!(!events.contains(&"retire-gated-session"));
     }
 
     #[test]
-    fn empty_capture_service_error_is_still_unknown_not_a_no_write_proof() {
+    fn typed_error_returns_its_errno_and_the_mount_keeps_serving() {
         let coordinator = TestMountedMutationCoordinator::default();
         let service = Mutex::new(0usize);
         let result: std::result::Result<(), libc::c_int> = run_fuse_mounted_mutation_with(
@@ -6289,10 +6785,59 @@ mod errno_tests {
         );
 
         assert_eq!(result, Err(libc::ENOENT));
-        assert!(coordinator.is_gated());
-        let events = coordinator.events.lock().expect("event lock");
-        assert!(events.contains(&"persist-unknown"));
-        assert!(!events.contains(&"persist-proven-no-write"));
+        assert!(!coordinator.is_gated(), "a definite error retires nothing");
+        {
+            // An empty capture is still handed over as observed, not as a
+            // proof that nothing was written.
+            let events = coordinator.events.lock().expect("event lock");
+            assert!(events.contains(&"persist-unknown"));
+            assert!(!events.contains(&"persist-proven-no-write"));
+            assert!(!events.contains(&"gate"));
+        }
+        for (error, errno) in [
+            (
+                DfsPosixError::Dfs(DfsError::Busy {
+                    path: "/moving".to_string(),
+                }),
+                libc::EAGAIN,
+            ),
+            (
+                DfsPosixError::Conflict {
+                    path: "/changed".to_string(),
+                    reason: "generation changed".to_string(),
+                },
+                libc::ESTALE,
+            ),
+            (
+                DfsPosixError::Dfs(DfsError::NetworkDelivery {
+                    message: "not sent".to_string(),
+                    delivery_state:
+                        sinomo_runtime::network::NetworkDeliveryState::DefinitelyNotSent,
+                }),
+                libc::EIO,
+            ),
+        ] {
+            let result: std::result::Result<(), libc::c_int> = run_fuse_mounted_mutation_with(
+                &coordinator,
+                &service,
+                FuseMountedMutationOperation::Rename,
+                |_| {
+                    test_mutation_report(
+                        Err(FuseMountedMutationError::from(error)),
+                        dfs::DfsCommittedWork::default(),
+                    )
+                },
+            );
+            assert_eq!(result, Err(errno));
+            assert!(!coordinator.is_gated());
+        }
+        let served: std::result::Result<(), libc::c_int> = run_fuse_mounted_mutation_with(
+            &coordinator,
+            &service,
+            FuseMountedMutationOperation::Mkdir,
+            |_| test_mutation_report(Ok(()), dfs::DfsCommittedWork::default()),
+        );
+        assert_eq!(served, Ok(()), "the mount keeps serving");
     }
 
     #[test]
@@ -6394,18 +6939,47 @@ mod errno_tests {
             first_rx.recv_timeout(Duration::from_secs(2)),
             Ok(Err(libc::EIO))
         );
+        // The mount keeps serving: the second mutation runs once the first
+        // handoff has left the lane, and meets the same silent daemon.
         assert_eq!(
             second_rx.recv_timeout(Duration::from_secs(2)),
             Ok(Err(libc::EIO))
         );
-        assert_eq!(second_mutations.load(Ordering::Relaxed), 0);
-        assert_eq!(*service.lock().expect("service lock"), 1);
+        assert_eq!(second_mutations.load(Ordering::Relaxed), 1);
+        assert_eq!(*service.lock().expect("service lock"), 2);
         first_worker.join().expect("first mutation worker");
         second_worker.join().expect("second mutation worker");
     }
 
     #[test]
-    fn failed_commit_gates_the_mount_and_never_reports_success() {
+    fn deadline_while_waiting_for_the_service_never_enters_the_mutation() {
+        let service = Mutex::new(0usize);
+        let held = service.lock().unwrap();
+        let coordinator = TestMountedMutationCoordinator::default();
+        let result = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    run_fuse_mounted_mutation_until(
+                        &coordinator,
+                        &service,
+                        FuseMountedMutationOperation::Mkdir,
+                        Some(Instant::now() + Duration::from_millis(40)),
+                        |_value| -> dfs::MountedSifsMutationReport<
+                            std::result::Result<(), FuseMountedMutationError>,
+                        > {
+                            panic!("the service lane is held past the syscall deadline")
+                        },
+                    )
+                })
+                .join()
+                .unwrap()
+        });
+        assert_eq!(result, Err(libc::EIO));
+        assert_eq!(*held, 0);
+    }
+
+    #[test]
+    fn unacknowledged_commit_never_reports_success_and_the_mount_keeps_serving() {
         let coordinator = TestMountedMutationCoordinator::default();
         coordinator.fail_commit.store(true, Ordering::Release);
         let service = Mutex::new(0usize);
@@ -6416,14 +6990,16 @@ mod errno_tests {
             |_| test_mutation_report(Ok(()), dfs::DfsCommittedWork::default()),
         );
         assert_eq!(first, Err(libc::EIO));
-        assert!(coordinator.is_gated());
-        assert!(
-            !coordinator
-                .events
-                .lock()
-                .expect("event lock")
-                .contains(&"release")
-        );
+        assert!(!coordinator.is_gated());
+        {
+            let events = coordinator.events.lock().expect("event lock");
+            assert!(!events.contains(&"release"));
+            assert!(
+                events.contains(&"finish-later"),
+                "the marker is handed to the re-sender"
+            );
+        }
+        coordinator.fail_commit.store(false, Ordering::Release);
         let later_mutations = AtomicU64::new(0);
         let second = run_fuse_mounted_mutation_with(
             &coordinator,
@@ -6434,8 +7010,8 @@ mod errno_tests {
                 test_mutation_report(Ok(()), dfs::DfsCommittedWork::default())
             },
         );
-        assert_eq!(second, Err(libc::EIO));
-        assert_eq!(later_mutations.load(Ordering::Relaxed), 0);
+        assert_eq!(second, Ok(()));
+        assert_eq!(later_mutations.load(Ordering::Relaxed), 1);
     }
 
     #[test]
@@ -6670,16 +7246,9 @@ mod errno_tests {
     fn pre_cancelled_mount_open_stops_before_touching_local_state() {
         let cancellation = dfs::DfsCancellationFlag::new();
         cancellation.cancel();
-        let health = FuseMountHealth::new(
-            PathBuf::from("/tmp/sinomo-pre-cancelled-mount"),
-            PathBuf::from("/bin/true"),
-            cancellation.clone(),
-        )
-        .expect("health worker");
         let error = SifsFuseFileSystem::open(
             DfsFuseMountOptions::new("/tmp/sinomo-pre-cancelled-mount"),
             cancellation,
-            health,
         )
         .expect_err("pre-cancelled mount must stop before open");
         assert!(error.to_string().contains("cancelled before open"));
@@ -6978,8 +7547,13 @@ mod errno_tests {
         }
 
         let handle = state.handles.get(&fh).expect("open handle");
-        assert_eq!(handle.dirty.len(), 1);
-        assert_eq!(handle.dirty.buffered_bytes(), 8 * 1024 * 1024);
+        assert_eq!(state.dirty_inodes[&handle.object_id].active.len(), 1);
+        assert_eq!(
+            state.dirty_inodes[&handle.object_id]
+                .active
+                .buffered_bytes(),
+            8 * 1024 * 1024
+        );
         assert_eq!(handle.logical_size, 8 * 1024 * 1024);
         let publication = state
             .take_dirty_publication(fh)
@@ -7117,6 +7691,31 @@ mod errno_tests {
     }
 
     #[test]
+    fn alternating_handles_freeze_one_ordered_inode_publication() {
+        let path = "/root/alternate";
+        let stat = test_stat("alternatingobject", "alternatingversion", path);
+        let mut state = FuseState::new("/root".into());
+        let a = state.allocate_handle(path.into(), stat.clone(), libc::O_RDWR);
+        let b = state.allocate_handle(path.into(), stat, libc::O_RDWR);
+        for (fh, at, bytes) in [(a, 1, &b"ab"[..]), (b, 9, &b"z"[..]), (b, 2, &b"c"[..])] {
+            assert_eq!(
+                state.buffer_handle_write(fh, at, bytes).unwrap(),
+                DirtyWriteInsert::Buffered
+            );
+        }
+        let batch = state.take_dirty_publication(a).unwrap().unwrap();
+        assert!(Arc::ptr_eq(
+            &batch,
+            &state.take_dirty_publication(b).unwrap().unwrap()
+        ));
+        assert_eq!(batch.writers, BTreeSet::from([a, b]));
+        assert_eq!(
+            batch.dirty.ranges,
+            BTreeMap::from([(1, b"ac".to_vec()), (9, b"z".to_vec())])
+        );
+    }
+
+    #[test]
     fn sync_handles_never_accept_buffered_dirty_state() {
         let path = "/root/sync.bin";
         let opened = test_stat("fusesyncobject", "fusesyncversion", path);
@@ -7129,14 +7728,7 @@ mod errno_tests {
                     .expect("classify sync write"),
                 DirtyWriteInsert::PublishDirectly
             );
-            assert!(
-                state
-                    .handles
-                    .get(&fh)
-                    .expect("sync handle")
-                    .dirty
-                    .is_empty()
-            );
+            assert!(state.dirty_inodes.is_empty());
         }
     }
 
@@ -7154,12 +7746,16 @@ mod errno_tests {
             .take_dirty_publication(fh)
             .expect("take publication")
             .expect("dirty publication");
-        assert!(state.handles.get(&fh).expect("handle").dirty.is_empty());
-
-        state
-            .restore_dirty_publication(fh, publication)
-            .expect("restore failed publication");
-        let restored = &state.handles.get(&fh).expect("handle").dirty;
+        // The uncertain operation stays frozen, including its original ID,
+        // while newer accepted bytes remain separately visible.
+        state.buffer_handle_write(fh, 0, b"new").unwrap();
+        let retry = state.take_dirty_publication(fh).unwrap().unwrap();
+        assert!(Arc::ptr_eq(&publication, &retry));
+        assert_eq!(
+            state.opened_read(fh, 0, 8).unwrap().finish(vec![]).unwrap(),
+            b"newry-me"
+        );
+        let restored = &retry.dirty;
         assert_eq!(restored.buffered_bytes(), 8);
         assert_eq!(
             restored.ranges.get(&0).expect("restored range"),

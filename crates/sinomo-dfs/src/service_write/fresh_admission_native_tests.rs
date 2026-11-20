@@ -162,6 +162,7 @@ fn native_fresh_background_write_keeps_n_three_with_two_content_receipts_and_hea
         });
         let deadline = Instant::now() + sinomo_core::network::DEFAULT_NETWORK_TIMEOUT;
         let previous = writer.set_transport_operation_deadline(Some(deadline));
+        writer.single_attempt_for_test(true);
         let written =
             writer.posix_create_file_with_operation_id(path, &bytes, options.clone(), operation);
         let lost = written.expect_err("actual original Main write reply must be lost");
@@ -493,6 +494,10 @@ fn native_fresh_background_write_keeps_n_three_with_two_content_receipts_and_hea
             "actual RPC observation window remains complete"
         );
         runtime.clear_faults();
+        // The denied content RPC earned a retry backoff. Model the end of that
+        // delay before starting the caller clock. Fsync must still obtain the
+        // actual third receipt and certify the same revision within its bound.
+        crate::repair_executor::elapse_repair_executor_backoffs_for_test(&runtime.data_dir(&b).root());
         let heal_deadline = Instant::now() + sinomo_core::network::DEFAULT_NETWORK_TIMEOUT;
         let previous = writer.set_transport_operation_deadline(Some(heal_deadline));
         let healed = writer.posix_sync_file(path, crate::DfsPosixSyncKind::File);

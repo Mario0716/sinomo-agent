@@ -610,15 +610,29 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 None,
             )?;
         }
-        self.coordinator.validate_new_intent_for_publication(
-            &request.file_system_id,
-            &request.object_id,
-            expected_base_version,
-            &request.target_version,
-            desired_replica_nodes,
-            policy,
-            publication,
-        )?;
+        let validate = |coordinator: &DistributedEventualCoordinator| {
+            coordinator.validate_new_intent_for_publication(
+                &request.file_system_id,
+                &request.object_id,
+                expected_base_version,
+                &request.target_version,
+                desired_replica_nodes,
+                policy,
+                publication,
+            )
+        };
+        match validate(&self.coordinator) {
+            Err(DfsDistributedError::PendingIntentConflict {
+                pending_intent_id, ..
+            }) => {
+                // Another resident lane can finish the exact intent after this
+                // coordinator observed its prepare. Only its durable terminal
+                // can remove the conflict; an actually pending write stays fenced.
+                self.refresh_committed_write_projection(&pending_intent_id)?;
+                validate(&self.coordinator)?;
+            }
+            result => result?,
+        }
         Ok(())
     }
 
@@ -637,7 +651,14 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         durable_nodes.extend(receipt_node_ids.iter().cloned());
         self.record_message_committed_work(DfsMessageCommittedWork {
             publish_metadata: true,
-            repair_maintenance: durable_nodes.len() < intent.policy.desired_replicas,
+            // A committed version's repair-index change already wakes the
+            // executor with its shard and object. Only an unfinished intent
+            // needs the general stage-retry turn.
+            repair_maintenance: durable_nodes.len() < intent.policy.desired_replicas
+                && !self
+                    .coordinator
+                    .intent(&intent.intent_id)
+                    .is_some_and(|current| current.state == DfsWriteIntentState::Committed),
             namespace_maintenance: false,
             metadata_replica_progress: false,
             metadata_materialization: false,
@@ -970,6 +991,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                     touch_parent_on_create,
                     creation: options.creation,
                     repair: options.repair,
+                    dispatch: options.dispatch,
                     ..DfsDistributedWriteOptions::default()
                 },
             ),
@@ -1208,6 +1230,8 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                     request,
                     expected_base_version,
                     offset,
+                    None,
+                    Vec::new(),
                     source,
                     desired_replica_nodes,
                     policy,
@@ -1649,6 +1673,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 authority_shard: None,
                 touch_parent_on_create,
                 foreground_replica_repair,
+                wait_for_commit: false,
                 exclusive_create: false,
             };
             let requester_node_id = request.requesting_node_id.clone();
@@ -1834,6 +1859,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 creation: options.creation,
                 repair: options.repair,
                 operation_id: Some(operation_id),
+                dispatch: options.dispatch,
                 ..DfsDistributedWriteOptions::default()
             },
         )
@@ -1873,6 +1899,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 creation: options.creation,
                 repair: options.repair,
                 operation_id: Some(operation_id),
+                dispatch: options.dispatch,
                 ..DfsDistributedWriteOptions::default()
             },
         )
@@ -1912,6 +1939,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 creation: options.creation,
                 repair: options.repair,
                 operation_id: Some(operation_id),
+                dispatch: options.dispatch,
                 ..DfsDistributedWriteOptions::default()
             },
         )
@@ -1938,7 +1966,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             manifest.content_hash,
             manifest.size_bytes,
             None,
-            Some(PendingNetworkedWritePatch {
+            (patch.ranges.len() <= 1).then(|| PendingNetworkedWritePatch {
                 base_version,
                 offset: patch.offset,
                 patch_hash: patch.patch_hash.clone(),
@@ -1950,6 +1978,11 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             receipt_nodes,
             DfsDistributedWriteOptions {
                 operation_id: Some(operation_id),
+                dispatch: if patch.ranges.is_empty() {
+                    DfsWriteDispatch::AwaitResponse
+                } else {
+                    DfsWriteDispatch::AwaitCommit
+                },
                 repair: if foreground_replica_repair {
                     DfsWriteRepair::Foreground
                 } else {
@@ -2078,6 +2111,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 authority_shard: None,
                 touch_parent_on_create,
                 foreground_replica_repair,
+                wait_for_commit: false,
                 exclusive_create,
             };
             if exclusive_create {
@@ -2177,14 +2211,69 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             }
         }
         let record_receipt_elapsed = record_receipt_started.elapsed();
-        let commit_started = Instant::now();
         let receipt_node_ids = initial_receipt_node_ids;
-        if publication.is_default_current() && !foreground_replica_repair
+        let synchronous_pair = options.dispatch == DfsWriteDispatch::AwaitCommit
+            && updated_intent.operation_id.as_ref().is_some_and(|id| {
+                updated_intent.target_version
+                    == crate::intent::stable_write_target_version(
+                        &request.requesting_node_id,
+                        &request.object_id,
+                        id,
+                    )
+            })
+            && publication.is_current()
+            && !foreground_replica_repair
+            && updated_intent.policy.min_commit_replicas == 2
+            && self.can_commit_ready_intent_batched(&updated_intent)?;
+
+        let stage_started = Instant::now();
+        let staged = if synchronous_pair {
+            for node in &receipt_node_ids {
+                let generation = self.backend_receipt_slot_generation(
+                    &intent.object_id,
+                    &intent.target_version,
+                    node,
+                )?;
+                self.writes
+                    .pending_writes
+                    .get_mut(&intent.intent_id)
+                    .expect("new write")
+                    .planned_receipt_generations
+                    .insert(node.clone(), generation);
+            }
+            self.writes
+                .pending_writes
+                .get_mut(&intent.intent_id)
+                .expect("new write")
+                .collecting_initial_receipts = true;
+            self.stage_missing_desired_replicas_for_intent(&intent.intent_id, object.clone())
+        } else {
+            Ok(())
+        };
+        let early_stage_elapsed = stage_started.elapsed();
+        let commit_started = Instant::now();
+        if synchronous_pair {
+            // Acknowledgement of a transfer alone never counts. Consume the
+            // ordinary authenticated response with its exact request and slot
+            // generation, just as the outer synchronous settle loop does.
+            let result = staged.and_then(|()| {
+                self.process_incoming_without_deferred_parent_touches()
+                    .map(drop)
+            });
+            if let Some(pending) = self.writes.pending_writes.get_mut(&intent.intent_id) {
+                pending.collecting_initial_receipts = false;
+            }
+            if !result
+                .as_ref()
+                .is_err_and(DfsError::is_commit_outcome_unknown)
+            {
+                self.retain_unfinished_stage_opening(&intent, &content_hash, content_size_bytes)?;
+            }
+            result?;
+            self.record_durable_write_intent_work(&updated_intent, &receipt_node_ids);
+        } else if publication.is_default_current()
+            && !foreground_replica_repair
             && updated_intent.policy.min_commit_replicas <= 1
-            // Snapshot planning can replace the caller's initially durable
-            // node with a healthier replica. In that case the manifest path
-            // starts with zero receipts and must stage before visibility; the
-            // one-batch fast path is valid only after W is already satisfied.
             && self
                 .coordinator
                 .is_commit_ready(&updated_intent.intent_id)?
@@ -2217,7 +2306,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             .get(&updated_intent.intent_id)
             .cloned()
         {
-            if !is_committed {
+            if !is_committed && !synchronous_pair {
                 if self.open_pending_write_blob_stream(&pending).is_ok() {
                     self.stage_missing_desired_replicas_for_intent(
                         &updated_intent.intent_id,
@@ -2242,7 +2331,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 let _ = self.request_stage_blob_from_alternate(&updated_intent, &pending)?;
             }
         }
-        let stage_elapsed = stage_started.elapsed();
+        let stage_elapsed = early_stage_elapsed + stage_started.elapsed();
 
         let outcome = self.write_outcome(&updated_intent.intent_id)?;
         dfs_perf_trace(format_args!(
@@ -2465,6 +2554,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 authority_shard: None,
                 touch_parent_on_create,
                 foreground_replica_repair,
+                wait_for_commit: false,
                 exclusive_create,
             };
             if exclusive_create {
@@ -2734,7 +2824,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 command: Some(command),
                 attachment_bytes,
                 patch_attachment: None,
-                authority_redirects_remaining: DFS_ROUTED_WRITE_AUTHORITY_REDIRECT_LIMIT,
+                follow: None,
                 remote_intent_id: None,
                 durable_receipts: 0,
                 required_receipts,
@@ -2759,11 +2849,22 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         ))
     }
 
-    /// Dispatch failure cannot erase an earlier attempt with the same stable
-    /// identity. In particular, a definitely-unsent retry says nothing about
-    /// whether its predecessor committed. Keep the compact late-response owner
-    /// for ambiguous delivery, without retaining or automatically resending the
-    /// body; an explicit exact-ID retry reconciles the primary's durable record.
+    /// Settle one dispatch of a routed write.
+    ///
+    /// A dispatch that could not be delivered asks this node's candidate role
+    /// to have the network verify the primary. With `follow`, the requester
+    /// then waits for its shard's record to change and sends the same write,
+    /// under the same id and with the body it kept, to the primary the newer
+    /// record names; while the record has not changed, the re-send timer
+    /// sends it to the current primary again. The wait ends once a dispatch
+    /// is delivered, at the caller's operation deadline or on cancellation.
+    ///
+    /// A dispatch failure cannot erase an earlier attempt with the same
+    /// stable identity: a definitely-unsent retry says nothing about whether
+    /// its predecessor committed. When the call ends undelivered, the compact
+    /// late-response owner is kept for ambiguous delivery and the body is
+    /// released; an explicit exact-ID retry reconciles the primary's durable
+    /// record.
     pub(crate) fn finish_routed_write_dispatch(
         &mut self,
         request_id: &str,
@@ -2771,17 +2872,86 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         shard: &DfsMetadataShardConfig,
         primary_node_id: &NodeId,
         sent: Result<bool, DfsError>,
+        follow: bool,
     ) -> Result<(), DfsError> {
-        let unroutable = matches!(sent, Ok(false));
-        let error = match sent {
-            Ok(true) => return Ok(()),
-            Ok(false) => Self::metadata_primary_unroutable_error(shard, primary_node_id),
-            Err(error) => error,
+        let mut previous = previous;
+        let mut shard = shard.clone();
+        let mut primary_node_id = primary_node_id.clone();
+        let mut sent = sent;
+        let mut resend = None;
+        // An earlier dispatch of this call that may have reached a primary.
+        let mut earlier_ambiguous = false;
+        let (unroutable, error) = loop {
+            let unroutable = matches!(sent, Ok(false));
+            let error = match sent {
+                Ok(true) => return Ok(()),
+                Ok(false) => Self::metadata_primary_unroutable_error(&shard, &primary_node_id),
+                Err(error) => error,
+            };
+            let undelivered = unroutable
+                || matches!(
+                    error,
+                    DfsError::Network { .. } | DfsError::NetworkDelivery { .. }
+                );
+            if !undelivered {
+                break (unroutable, error);
+            }
+            self.request_primary_verification(&shard);
+            let has_retry_body = self
+                .writes
+                .pending_routed_writes
+                .get(request_id)
+                .is_some_and(|pending| pending.command.is_some());
+            if !(follow && has_retry_body && self.follows_record_changes()) {
+                break (unroutable, error);
+            }
+            let evidence = crate::service_record_follow::DfsRecordChangeEvidence {
+                dispatched: shard.clone(),
+                floor_epoch: None,
+                undelivered: true,
+            };
+            let resend =
+                resend.get_or_insert_with(crate::service_record_follow::DfsRecordFollowResend::new);
+            let record = match self.await_newer_shard_record(&evidence, resend) {
+                Ok(crate::service_record_follow::DfsRecordFollowed::Newer(record)) => record,
+                Ok(crate::service_record_follow::DfsRecordFollowed::ResendDue(record)) => record,
+                Ok(crate::service_record_follow::DfsRecordFollowed::Ended) => {
+                    break (unroutable, error);
+                }
+                Err(cancelled) => {
+                    self.compact_pending_routed_write(request_id);
+                    return Err(cancelled);
+                }
+            };
+            let ambiguous = !(unroutable
+                || matches!(
+                    error,
+                    DfsError::NetworkDelivery {
+                        delivery_state: NetworkDeliveryState::DefinitelyNotSent,
+                        ..
+                    }
+                ));
+            sent = match self.resend_pending_routed_write(request_id, &record) {
+                Ok((sent, replaced)) => {
+                    if ambiguous {
+                        earlier_ambiguous = true;
+                        previous = replaced;
+                    }
+                    sent
+                }
+                Err(error) => {
+                    self.compact_pending_routed_write(request_id);
+                    return Err(error);
+                }
+            };
+            primary_node_id = record.primary_node_id.clone();
+            shard = record;
         };
-        let earlier_unresolved = previous
-            .pending
-            .as_ref()
-            .is_some_and(|pending| pending.result.is_none());
+        let earlier_unresolved = earlier_ambiguous
+            || previous
+                .pending
+                .as_ref()
+                .is_some_and(|pending| pending.result.is_none());
         let object_id = self.writes.pending_routed_writes[request_id]
             .object_id
             .clone();
@@ -2834,6 +3004,86 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             DfsError::Network { .. } => Err(DfsError::Network { message }),
             error => Err(error),
         }
+    }
+
+    /// Send an unresolved routed write again, with the body the requester
+    /// kept and under its original id, to the primary `record` names. The
+    /// record owns the write's responses from before the send.
+    pub(crate) fn resend_pending_routed_write(
+        &mut self,
+        canonical_request_id: &str,
+        record: &DfsMetadataShardConfig,
+    ) -> Result<(Result<bool, DfsError>, PreviousRoutedWriteState), DfsError> {
+        let Some((mut command, attachment_bytes, patch_attachment)) = self
+            .writes
+            .pending_routed_writes
+            .get(canonical_request_id)
+            .and_then(|pending| {
+                Some((
+                    pending.command.clone()?,
+                    pending.attachment_bytes.clone(),
+                    pending.patch_attachment.clone(),
+                ))
+            })
+        else {
+            return Err(DfsError::Distributed {
+                message: format!(
+                    "routed write {canonical_request_id} has no body left to send again"
+                ),
+            });
+        };
+        let primary = record.primary_node_id.clone();
+        command.authority_shard = Some(record.clone());
+        if primary == self.node_id {
+            // The requester has become the authority. Its loopback write
+            // updates the authoritative backend directly; asking it for
+            // replica catch-up would replay its own journal through a
+            // deliberately forbidden path.
+            command.metadata_journal_after_sequence = None;
+        }
+        let message = command.clone().into_network_message();
+        let (_, previous) = self.track_pending_routed_write(
+            canonical_request_id.to_string(),
+            command.request.object_id.clone(),
+            primary.clone(),
+            record.clone(),
+            command,
+            attachment_bytes.clone(),
+        )?;
+        if let Some(pending) = self
+            .writes
+            .pending_routed_writes
+            .get_mut(canonical_request_id)
+        {
+            pending.patch_attachment = patch_attachment.clone();
+        }
+        let unknown_node = |error| match error {
+            NetworkError::UnknownNode { .. } => Ok(false),
+            error => Err(DfsError::from_network(error)),
+        };
+        let sent = if let Some(bytes) = attachment_bytes {
+            let routed = self.next_dfs_routed_message(&primary, message);
+            self.transport
+                .send_routed_call(
+                    &primary,
+                    DfsRoutedCall::with_attachment(
+                        routed,
+                        DfsOutboundAttachment::from_shared_bytes_with_transport_integrity(bytes),
+                    ),
+                )
+                .map(|()| true)
+                .or_else(unknown_node)
+        } else if let Some(attachment) = patch_attachment {
+            let routed = self.next_dfs_routed_message(&primary, message);
+            let body = DfsOutboundAttachment::from_quarantined_patch(attachment.0)?;
+            self.transport
+                .send_routed_call(&primary, DfsRoutedCall::with_attachment(routed, body))
+                .map(|()| true)
+                .or_else(unknown_node)
+        } else {
+            self.send_dfs_message_if_routable(&primary, message)
+        };
+        Ok((sent, previous))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2904,6 +3154,10 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             Some(DfsOutboundAttachment::from_shared_bytes_with_transport_integrity(bytes.clone()))
         };
         let command = DfsDistributedWriteCommand {
+            wait_for_commit: options.dispatch == DfsWriteDispatch::AwaitCommit
+                && options.publication.is_current()
+                && !foreground_replica_repair
+                && policy.min_commit_replicas == 2,
             publication: options.publication.clone(),
             patch: None,
             request_id: request_id.clone(),
@@ -2967,8 +3221,128 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             trace_started.elapsed().as_millis(),
             matches!(sent, Ok(true))
         ));
-        self.finish_routed_write_dispatch(&request_id, previous, &shard, &primary_node_id, sent)?;
+        let follow = std::mem::take(&mut self.writes.follow_next_dispatch) && !detach_request;
+        self.finish_routed_write_dispatch(
+            &request_id,
+            previous,
+            &shard,
+            &primary_node_id,
+            sent,
+            follow,
+        )?;
         Ok(outcome)
+    }
+
+    pub(crate) fn publish_packed_range_write(
+        &mut self,
+        request: DfsWriteRequest,
+        object: DfsObjectMetadata,
+        operation_id: &str,
+        ranges: Vec<(u64, u64)>,
+        packed_len: u64,
+        reader: &mut dyn Read,
+        desired: Vec<NodeId>,
+        options: crate::DfsWriteOptions,
+    ) -> Result<NetworkedDfsWriteOutcome, DfsError> {
+        let offset = ranges[0].0;
+        let shard = self.select_metadata_shard_for_object(&object)?;
+        // FUSE already bounds the dirty input. Stream genuinely large sparse
+        // extensions but avoid a quarantine file just to pack resident bytes.
+        let mut packed = Vec::new();
+        let source = if packed_len <= 64 * 1024 * 1024 {
+            reader
+                .read_to_end(&mut packed)
+                .map_err(|e| DfsError::ContentStore {
+                    message: e.to_string(),
+                })?;
+            DfsPatchSource::Bytes(&packed)
+        } else {
+            DfsPatchSource::Reader(reader)
+        };
+        if let Some(shard) = shard
+            && (shard.primary_node_id != self.node_id
+                || self.transport.delegates_local_namespace_authority())
+        {
+            return self.route_distributed_patch(
+                request,
+                object.version.clone(),
+                offset,
+                Some(operation_id.into()),
+                ranges,
+                source,
+                desired,
+                options.policy,
+                options.foreground_replica_repair,
+                object,
+                shard,
+            );
+        }
+        let current = self.current_object_for_write(&object.object_id)?;
+        let (bytes, blob, hash) = match source {
+            DfsPatchSource::Bytes(bytes) => (bytes, None, crate::content_hash(bytes)),
+            DfsPatchSource::Reader(reader) => {
+                let blob = self.content.capture_quarantined_patch_reader(reader)?;
+                let hash = blob.content_hash.clone();
+                (&[][..], Some(blob), hash)
+            }
+        };
+        let base = object.version.clone();
+        let patch = crate::DfsDistributedWritePatch {
+            offset,
+            ranges,
+            patch_hash: hash,
+            patch_size_bytes: packed_len,
+            base_content_hash: object.content_hash.clone().ok_or_else(|| {
+                DfsError::ContentStore {
+                    message: "range write has no base content hash".into(),
+                }
+            })?,
+            base_size_bytes: object.content_size_bytes.unwrap_or(0),
+        };
+        let replay = self.content.range_patch_manifest(
+            object.object_id.as_str(),
+            base.as_str(),
+            request.target_version.as_str(),
+            &patch,
+            &[],
+            None,
+            true,
+        )?;
+        let manifest = if let Some(manifest) = replay {
+            manifest
+        } else {
+            self.validate_distributed_write_admission(
+                &request,
+                Some(&base),
+                &current,
+                &desired,
+                &options.policy,
+                &Default::default(),
+            )?;
+            self.content
+                .range_patch_manifest(
+                    object.object_id.as_str(),
+                    base.as_str(),
+                    request.target_version.as_str(),
+                    &patch,
+                    bytes,
+                    blob,
+                    false,
+                )?
+                .ok_or_else(|| DfsError::ContentStore {
+                    message: "range write produced no manifest".into(),
+                })?
+        };
+        self.write_stable_ingested_distributed_patch_manifest(
+            request,
+            base,
+            &patch,
+            manifest,
+            desired,
+            options.policy,
+            operation_id.into(),
+            options.foreground_replica_repair,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2977,6 +3351,8 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         request: DfsWriteRequest,
         base_version: DfsVersion,
         offset: u64,
+        operation_id: Option<String>,
+        ranges: Vec<(u64, u64)>,
         source: DfsPatchSource<'_>,
         desired_replica_nodes: Vec<NodeId>,
         policy: DfsReplicationPolicy,
@@ -2984,7 +3360,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         object: DfsObjectMetadata,
         shard: DfsMetadataShardConfig,
     ) -> Result<NetworkedDfsWriteOutcome, DfsError> {
-        let request_id = self.next_request_id();
+        let request_id = operation_id.unwrap_or_else(|| self.next_request_id());
         let (hash, size, attachment, attachment_bytes, patch_attachment) = match source {
             DfsPatchSource::Bytes(bytes) => {
                 let bytes = bytes::Bytes::copy_from_slice(bytes);
@@ -3034,12 +3410,14 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         } else {
             self.local_metadata_journal_after_sequence_for_shard(&shard)?
         };
+        let wait_for_commit = !ranges.is_empty();
         let command = DfsDistributedWriteCommand {
             publication: Default::default(),
             patch: Some(crate::DfsDistributedWritePatch {
                 base_content_hash: base_hash,
                 base_size_bytes: base_size,
                 offset,
+                ranges,
                 patch_hash: hash.clone(),
                 patch_size_bytes: size,
             }),
@@ -3057,6 +3435,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             authority_shard: Some(shard.clone()),
             touch_parent_on_create: false,
             foreground_replica_repair,
+            wait_for_commit,
             exclusive_create: false,
         };
         let message = command.clone().into_network_message();
@@ -3080,7 +3459,8 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 NetworkError::UnknownNode { .. } => Ok(false),
                 error => Err(DfsError::from_network(error)),
             });
-        self.finish_routed_write_dispatch(&request_id, previous, &shard, &primary, sent)?;
+        let follow = std::mem::take(&mut self.writes.follow_next_dispatch);
+        self.finish_routed_write_dispatch(&request_id, previous, &shard, &primary, sent, follow)?;
         Ok(outcome)
     }
 
@@ -3155,6 +3535,10 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         }
         let primary_node_id = shard.primary_node_id.clone();
         let command = DfsDistributedWriteCommand {
+            wait_for_commit: options.dispatch == DfsWriteDispatch::AwaitCommit
+                && options.publication.is_current()
+                && !foreground_replica_repair
+                && policy.min_commit_replicas == 2,
             publication: options.publication.clone(),
             patch: None,
             request_id: request_id.clone(),
@@ -3187,7 +3571,15 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         } else {
             self.send_dfs_message_if_routable(&primary_node_id, message)
         };
-        self.finish_routed_write_dispatch(&request_id, previous, &shard, &primary_node_id, sent)?;
+        let follow = std::mem::take(&mut self.writes.follow_next_dispatch) && !detach_request;
+        self.finish_routed_write_dispatch(
+            &request_id,
+            previous,
+            &shard,
+            &primary_node_id,
+            sent,
+            follow,
+        )?;
         Ok(outcome)
     }
 
@@ -3349,6 +3741,10 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             (Some(captured_hash.clone()), Some(captured_size))
         };
         let command = DfsDistributedWriteCommand {
+            wait_for_commit: options.dispatch == DfsWriteDispatch::AwaitCommit
+                && options.publication.is_current()
+                && !foreground_replica_repair
+                && policy.min_commit_replicas == 2,
             publication: options.publication.clone(),
             patch: None,
             request_id: request_id.clone(),
@@ -3419,7 +3815,15 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             trace_started.elapsed().as_millis(),
             matches!(sent, Ok(true))
         ));
-        self.finish_routed_write_dispatch(&request_id, previous, &shard, &primary_node_id, sent)?;
+        let follow = std::mem::take(&mut self.writes.follow_next_dispatch);
+        self.finish_routed_write_dispatch(
+            &request_id,
+            previous,
+            &shard,
+            &primary_node_id,
+            sent,
+            follow,
+        )?;
         Ok(outcome)
     }
 }
@@ -3841,6 +4245,8 @@ mod routed_patch_native_tests {
                 request,
                 before.version.clone(),
                 offset,
+                None,
+                Vec::new(),
                 DfsPatchSource::Bytes(patch),
                 vec![node.clone()],
                 DfsReplicationPolicy::new(1, 1).unwrap(),
@@ -3953,6 +4359,8 @@ mod routed_patch_native_tests {
                 },
                 before.version,
                 0,
+                None,
+                Vec::new(),
                 DfsPatchSource::Bytes(b"forbidden obsolete patch"),
                 vec![node.clone()],
                 DfsReplicationPolicy::new(1, 1).unwrap(),

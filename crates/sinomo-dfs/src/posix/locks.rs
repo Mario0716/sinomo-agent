@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use crate::advisory_lock::observe_advisory_lock_outcome_at;
 use crate::posix_model::{DfsPosixError, Result, posix_error_for_namespace_rejection};
+use crate::service_record_follow::DfsFollowedNamespaceRoute;
 use crate::*;
 
 /// Locks and blocking waiters are renewed by clients before this lease ends.
@@ -17,15 +18,12 @@ pub const DEFAULT_DFS_ADVISORY_LOCK_LEASE: Duration = Duration::from_secs(120);
 
 /// Network budget for one lock-manager round trip, including exact metadata
 /// replication of any state transition.
-pub const DEFAULT_DFS_ADVISORY_LOCK_RPC_TIMEOUT: Duration = Duration::from_secs(45);
-
 /// Bounded clock-difference assumption used by the epoch warm-up fence. This
 /// is deliberately much larger than normal NTP error because Sinomo nodes may
 /// be intermittently connected mobile devices. Deployments whose clocks can
 /// differ by more than this bound must not enable renewable strong locks.
 pub const DEFAULT_DFS_ADVISORY_LOCK_MAX_CLOCK_SKEW: Duration = Duration::from_secs(300);
 
-const POSIX_LOCK_AUTHORITY_REDIRECT_LIMIT: usize = 3;
 const POSIX_LOCK_REMOTE_RESPONSE_MARGIN: Duration = Duration::from_secs(1);
 
 impl<T: DfsMessageTransport> NetworkedDfsService<T> {
@@ -54,26 +52,24 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         command: DfsAdvisoryLockCommand,
     ) -> Result<DfsAdvisoryLockOutcome> {
         let _namespace_plan = self.namespace_execution.begin_planning();
-        self.posix_advisory_lock_for_object_with_timeout(
-            path,
-            object_id,
-            command,
-            DEFAULT_DFS_ADVISORY_LOCK_RPC_TIMEOUT,
-        )
+        self.posix_advisory_lock_for_object_with_timeout(path, object_id, command, None)
     }
 
-    /// Bounded variant used by mounted-client renewal lanes. Callers must keep
-    /// their maximum number of live grants consistent with this timeout and
-    /// the configured lease duration.
+    /// The same operation under a budget its caller owns, as mounted-client
+    /// renewal lanes set one. Callers must keep their maximum number of live
+    /// grants consistent with their budget and the configured lease duration.
+    /// `None` is a caller without a budget: the command ends on its outcome,
+    /// a definite failure or the network's verdict.
     pub fn posix_advisory_lock_for_object_with_timeout(
         &mut self,
         path: &str,
         object_id: &DfsObjectId,
         command: DfsAdvisoryLockCommand,
-        timeout: Duration,
+        timeout: impl Into<Option<Duration>>,
     ) -> Result<DfsAdvisoryLockOutcome> {
+        let timeout: Option<Duration> = timeout.into();
         let _namespace_plan = self.namespace_execution.begin_planning();
-        if timeout.is_zero() {
+        if timeout.is_some_and(|timeout| timeout.is_zero()) {
             return Err(DfsPosixError::Dfs(DfsError::Distributed {
                 message: "advisory-lock RPC timeout must be greater than zero".to_string(),
             }));
@@ -86,14 +82,16 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             path: authority_path.clone(),
             object_id: object_id.clone(),
             command,
-            timeout_millis: timeout
-                .saturating_sub(POSIX_LOCK_REMOTE_RESPONSE_MARGIN)
-                .max(Duration::from_millis(1))
-                .as_millis()
-                .min(u64::MAX as u128) as u64,
+            timeout_millis: timeout.map(|timeout| {
+                timeout
+                    .saturating_sub(POSIX_LOCK_REMOTE_RESPONSE_MARGIN)
+                    .max(Duration::from_millis(1))
+                    .as_millis()
+                    .min(u64::MAX as u128) as u64
+            }),
         };
         let file_system_id = object.file_system_id.clone();
-        let mut primary = match self.routed_namespace_primary_for_path(&authority_path)? {
+        let primary = match self.routed_namespace_primary_for_path(&authority_path)? {
             Some(primary) => primary,
             None => {
                 return self.posix_apply_advisory_lock_local(
@@ -108,67 +106,41 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             }
         };
 
-        for _ in 0..POSIX_LOCK_AUTHORITY_REDIRECT_LIMIT {
-            let settled = self
-                .route_namespace_operation_to_metadata_primary_with_timeout_and_options(
-                    file_system_id.clone(),
-                    primary.clone(),
-                    operation.clone(),
-                    timeout,
-                    false,
-                    false,
-                )
-                .map_err(DfsPosixError::from)?;
-            match settled.result {
-                DfsNamespaceResult::Applied => {
-                    return match settled.posix_coordination_result {
-                        Some(DfsPosixCoordinationResult::AdvisoryLock(outcome)) => Ok(outcome),
-                        _ => Err(DfsPosixError::Dfs(DfsError::Distributed {
-                            message: "advisory-lock response omitted its typed outcome".to_string(),
-                        })),
-                    };
-                }
-                DfsNamespaceResult::Rejected {
-                    current_primary_node_id: Some(current),
-                    ..
-                } if current == self.node_id
-                    && !self.transport.delegates_local_namespace_authority() =>
-                {
-                    return self.posix_apply_advisory_lock_local(
-                        &authority_path,
-                        object_id,
-                        match &operation {
-                            DfsNamespaceOperation::AdvisoryLock { command, .. } => command,
-                            _ => unreachable!(),
-                        },
-                        timeout,
-                    );
-                }
-                DfsNamespaceResult::Rejected {
-                    current_primary_node_id: Some(current),
-                    ..
-                } if current != primary => {
-                    primary = self
-                        .refreshed_primary_after_authority_redirect(
-                            &file_system_id,
-                            &operation,
-                            &primary,
-                            current,
-                        )
-                        .map_err(DfsPosixError::from)?;
-                }
+        let followed = self
+            .route_namespace_following_record(
+                None,
+                &file_system_id,
+                primary,
+                &operation,
+                timeout,
+                false,
+                false,
+            )
+            .map_err(DfsPosixError::from)?;
+        match followed {
+            DfsFollowedNamespaceRoute::LocalAuthority => self.posix_apply_advisory_lock_local(
+                &authority_path,
+                object_id,
+                match &operation {
+                    DfsNamespaceOperation::AdvisoryLock { command, .. } => command,
+                    _ => unreachable!(),
+                },
+                timeout,
+            ),
+            DfsFollowedNamespaceRoute::Settled(settled) => match settled.result {
+                DfsNamespaceResult::Applied => match settled.posix_coordination_result {
+                    Some(DfsPosixCoordinationResult::AdvisoryLock(outcome)) => Ok(outcome),
+                    _ => Err(DfsPosixError::Dfs(DfsError::Distributed {
+                        message: "advisory-lock response omitted its typed outcome".to_string(),
+                    })),
+                },
                 DfsNamespaceResult::Rejected {
                     reason,
                     posix_error,
                     ..
-                } => return Err(posix_error_for_namespace_rejection(reason, posix_error)),
-            }
+                } => Err(posix_error_for_namespace_rejection(reason, posix_error)),
+            },
         }
-        Err(DfsPosixError::Dfs(DfsError::Distributed {
-            message: format!(
-                "advisory-lock operation exceeded {POSIX_LOCK_AUTHORITY_REDIRECT_LIMIT} authority redirects"
-            ),
-        }))
     }
 
     pub(crate) fn posix_apply_advisory_lock_local(
@@ -176,7 +148,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         path: &str,
         expected_object_id: &DfsObjectId,
         command: &DfsAdvisoryLockCommand,
-        timeout: Duration,
+        timeout: Option<Duration>,
     ) -> Result<DfsAdvisoryLockOutcome> {
         let _namespace_plan = self.namespace_execution.begin_planning();
         // Namespace migration holds this path guard across bundle capture,
@@ -629,7 +601,7 @@ mod tests {
                     blocking: false,
                     process_id: Some(7),
                 },
-                Duration::from_secs(5),
+                Some(Duration::from_secs(5)),
             )
             .expect("full-shard lock grant");
 
@@ -664,7 +636,7 @@ mod tests {
                 &object.path,
                 &object.object_id,
                 &command,
-                Duration::from_secs(5),
+                Some(Duration::from_secs(5)),
             )
             .expect_err("two acknowledgements cannot publish a three-member lock grant");
         assert!(
@@ -714,7 +686,7 @@ mod tests {
                 &object.path,
                 &object.object_id,
                 &command,
-                Duration::from_secs(5),
+                Some(Duration::from_secs(5)),
             )
             .expect("full-participant exact lock replay");
         assert!(matches!(outcome, DfsAdvisoryLockOutcome::Acquired { .. }));

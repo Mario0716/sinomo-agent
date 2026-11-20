@@ -96,11 +96,6 @@ fn take_metadata_direct_encoding_test_delay() -> Duration {
 /// idleness.
 const DFS_DETACHED_SEND_RETRY_DELAY: Duration = Duration::from_secs(5);
 const DFS_DETACHED_SEND_RETRY_MAX_EXPONENT: u32 = 6;
-/// A deadline-bounded, idempotent DFS mutation must retain enough of its
-/// caller budget to ask the authority for the durable result when the first
-/// response is lost. Five seconds matches one normal network health phase;
-/// short operations reserve one quarter instead of starving the first try.
-const DFS_EXACT_RESPONSE_REPLAY_MAX_RESERVE: Duration = Duration::from_secs(5);
 
 fn dfs_detached_send_retry_delay(retry_attempts: u32) -> Duration {
     let exponent = retry_attempts
@@ -426,6 +421,16 @@ pub trait DfsPeerTransport: Send + Sync {
         None
     }
 
+    /// A colocated registered Main may execute its own authenticated path
+    /// write through its resident data-plane handler. Other clients use RPC.
+    fn call_local_owner_write(
+        &self,
+        _command: &DfsMessageCommand,
+        _options: DfsObjectRpcSendOptions,
+    ) -> Option<Result<DfsMessageResponse, DfsPeerTransportError>> {
+        None
+    }
+
     fn call_object_rpc(
         &self,
         target_node_id: &NodeId,
@@ -641,6 +646,7 @@ pub(crate) fn async_dfs_message_sender_from_peer_transport(
         let native_context = crate::native_shard_trace::rpc_attempt_context();
         Box::pin(async move {
             let call = dfs_message_rpc_call(command)
+                .map(|call| dfs_rpc_call_with_request_budget(call, options))
                 .map_err(|source| DfsPeerTransportError::new(source.to_string()))?;
             #[cfg(any(test, feature = "test-support"))]
             let mut native_attempt =
@@ -694,6 +700,37 @@ pub async fn dfs_message_response_from_rpc_result(
         .map_err(|source| DfsPeerTransportError::new(source.to_string()))?;
     crate::body_rpc::attach_dfs_message_response_attachment(head, bytes)
         .map_err(|source| DfsPeerTransportError::new(source.to_string()))
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// A budget this thread's sends stamp while their own calls stay
+    /// unbounded: the serving node then reaches the budget first, so a test
+    /// reads the answer it gives at the budget.
+    static DFS_TEST_STAMPED_REQUEST_BUDGET: std::cell::Cell<Option<Duration>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn stamp_request_budget_for_test(budget: Option<Duration>) {
+    DFS_TEST_STAMPED_REQUEST_BUDGET.with(|stamped| stamped.set(budget));
+}
+
+/// Stamps the send's whole-call deadline, which is the requester's remaining
+/// budget, on the request so the serving node ends its wait with the requester.
+fn dfs_rpc_call_with_request_budget(
+    mut call: ObjectRpcCall,
+    options: DfsObjectRpcSendOptions,
+) -> ObjectRpcCall {
+    #[cfg(test)]
+    if let Some(remaining) = DFS_TEST_STAMPED_REQUEST_BUDGET.with(std::cell::Cell::get) {
+        call.request = crate::routes::with_dfs_request_budget(call.request, remaining);
+        return call;
+    }
+    if let Some(remaining) = options.overall_timeout {
+        call.request = crate::routes::with_dfs_request_budget(call.request, remaining);
+    }
+    call
 }
 
 /// Encodes one routed DFS call as a stream-native object-RPC call.
@@ -795,13 +832,35 @@ pub(crate) fn collect_dfs_incoming_body_sync(
     body: ObjectRpcIncomingBody,
     max_bytes: usize,
 ) -> Result<Vec<u8>, DfsPeerTransportError> {
+    collect_dfs_response_sync(body.collect_to_vec(max_bytes))
+}
+
+// Receiving the head does not finish a streamed call. Keep the same mount
+// deadline until the bytes of a value or direct read have arrived.
+fn collect_dfs_response_sync<T>(
+    receive: impl Future<Output = Result<T, NetworkError>>,
+) -> Result<T, DfsPeerTransportError> {
+    let deadline = crate::MountedSifsCall::deadline();
+    let collect = async move {
+        match deadline {
+            Some(deadline) => tokio::time::timeout_at(deadline.into(), receive)
+                .await
+                .map_err(|_| {
+                    DfsPeerTransportError::with_delivery_state(
+                        "mounted filesystem response body exceeded its deadline",
+                        Some(sinomo_core::network::NetworkDeliveryState::PossiblyApplied),
+                    )
+                })?,
+            None => receive.await,
+        }
+        .map_err(|source| DfsPeerTransportError::new(source.to_string()))
+    };
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
         if matches!(
             handle.runtime_flavor(),
             tokio::runtime::RuntimeFlavor::MultiThread
         ) {
-            return tokio::task::block_in_place(|| handle.block_on(body.collect_to_vec(max_bytes)))
-                .map_err(|source| DfsPeerTransportError::new(source.to_string()));
+            return tokio::task::block_in_place(|| handle.block_on(collect));
         }
         return Err(DfsPeerTransportError::new(
             "sync DFS response body collector cannot run inside a current-thread Tokio runtime",
@@ -811,9 +870,7 @@ pub(crate) fn collect_dfs_incoming_body_sync(
         .enable_all()
         .build()
         .map_err(|source| DfsPeerTransportError::new(source.to_string()))?;
-    let result = runtime
-        .block_on(body.collect_to_vec(max_bytes))
-        .map_err(|source| DfsPeerTransportError::new(source.to_string()));
+    let result = runtime.block_on(collect);
     runtime.shutdown_timeout(Duration::from_millis(250));
     result
 }
@@ -839,7 +896,16 @@ pub(crate) fn dfs_message_sender_from_peer_transport(
     peer_transport: Arc<dyn DfsPeerTransport>,
 ) -> DfsMessageSender {
     Arc::new(move |target_node_id, command, options| {
+        if &command.routed_message.source_node_id == target_node_id
+            && &command.routed_message.target_node_id == target_node_id
+            && matches!(&command.routed_message.message, DfsNetworkMessage::NamespaceRequest(ns)
+                if &ns.requesting_node_id == target_node_id && matches!(ns.operation, crate::DfsNamespaceOperation::WriteFile {..}))
+            && let Some(result) = peer_transport.call_local_owner_write(command, options)
+        {
+            return result;
+        }
         let call = dfs_message_rpc_call(command)
+            .map(|call| dfs_rpc_call_with_request_budget(call, options))
             .map_err(|source| DfsPeerTransportError::new(source.to_string()))?;
         #[cfg(any(test, feature = "test-support"))]
         let mut native_attempt =
@@ -875,29 +941,7 @@ pub(crate) fn dfs_direct_read_sender_from_peer_transport(
 fn collect_dfs_direct_read_response_sync(
     response: DfsDirectReadClientResponse,
 ) -> Result<DfsReadResponse, DfsPeerTransportError> {
-    if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        if matches!(
-            handle.runtime_flavor(),
-            tokio::runtime::RuntimeFlavor::MultiThread
-        ) {
-            return tokio::task::block_in_place(|| {
-                handle.block_on(response.collect_to_read_response())
-            })
-            .map_err(|source| DfsPeerTransportError::new(source.to_string()));
-        }
-        return Err(DfsPeerTransportError::new(
-            "sync DFS direct-read collector cannot run inside a current-thread Tokio runtime",
-        ));
-    }
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|source| DfsPeerTransportError::new(source.to_string()))?;
-    let result = runtime
-        .block_on(response.collect_to_read_response())
-        .map_err(|source| DfsPeerTransportError::new(source.to_string()));
-    runtime.shutdown_timeout(Duration::from_millis(250));
-    result
+    collect_dfs_response_sync(response.collect_to_read_response())
 }
 
 #[derive(Clone)]
@@ -1396,8 +1440,39 @@ pub struct DfsNodeTransport {
     next_content_root_catalog_frame_id: Arc<AtomicU64>,
     operation_deadline: Option<Instant>,
     incoming_wait_interrupt: Arc<DfsIncomingWaitInterrupt>,
+    /// The cancellation of the caller this transport sends for.
+    send_cancellation: Option<crate::DfsCancellationFlag>,
     #[cfg(any(test, feature = "test-support"))]
     test_drain_counter: Option<Arc<std::sync::Mutex<usize>>>,
+}
+
+std::thread_local! {
+    /// The cancellation of the caller whose blocking send runs on this thread.
+    static DFS_SEND_CANCELLATION: std::cell::RefCell<Option<crate::DfsCancellationFlag>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Names, for the blocking sends this thread makes while the scope lives, the
+/// caller whose departure must end them.
+pub(crate) struct DfsSendCancellationScope(Option<crate::DfsCancellationFlag>);
+
+impl DfsSendCancellationScope {
+    pub(crate) fn enter(cancellation: Option<crate::DfsCancellationFlag>) -> Self {
+        Self(DFS_SEND_CANCELLATION.with(|current| current.replace(cancellation)))
+    }
+}
+
+impl Drop for DfsSendCancellationScope {
+    fn drop(&mut self) {
+        let previous = self.0.take();
+        DFS_SEND_CANCELLATION.with(|current| *current.borrow_mut() = previous);
+    }
+}
+
+/// The cancellation a blocking send on this thread watches, if its caller
+/// installed one.
+pub(crate) fn current_dfs_send_cancellation() -> Option<crate::DfsCancellationFlag> {
+    DFS_SEND_CANCELLATION.with(|current| current.borrow().clone())
 }
 
 /// Lets a waker end a [`DfsMessageTransport::wait_for_incoming`] that has no
@@ -1407,6 +1482,8 @@ pub struct DfsNodeTransport {
 struct DfsIncomingWaitInterrupt {
     interrupted: std::sync::Mutex<bool>,
     ready: std::sync::Condvar,
+    /// Wakes an asynchronous waiter on the same interrupt.
+    ready_async: tokio::sync::Notify,
 }
 
 impl DfsIncomingWaitInterrupt {
@@ -1422,12 +1499,37 @@ impl DfsIncomingWaitInterrupt {
         *interrupted = false;
     }
 
+    /// The asynchronous form of [`Self::wait`]: an interrupt ends it at once.
+    async fn wait_async(&self, timeout: Duration) {
+        let interrupted = self.ready_async.notified();
+        tokio::pin!(interrupted);
+        // Register before the check, so an interrupt between the two is seen.
+        interrupted.as_mut().enable();
+        let take = || {
+            std::mem::take(
+                &mut *self
+                    .interrupted
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            )
+        };
+        if take() {
+            return;
+        }
+        tokio::select! {
+            () = interrupted => {}
+            () = tokio::time::sleep(timeout) => {}
+        }
+        take();
+    }
+
     fn interrupt(&self) {
         *self
             .interrupted
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
         self.ready.notify_all();
+        self.ready_async.notify_waiters();
     }
 }
 
@@ -1970,6 +2072,7 @@ impl Clone for DfsNodeTransport {
             operation_deadline: self.operation_deadline,
             // Waits belong to one transport; a clone has its own.
             incoming_wait_interrupt: Arc::default(),
+            send_cancellation: None,
             #[cfg(any(test, feature = "test-support"))]
             test_drain_counter: self.test_drain_counter.clone(),
         }
@@ -2111,11 +2214,18 @@ impl DfsNodeTransport {
     /// copied into the fork, otherwise an opened-file read could consume a
     /// response owned by the mutable mounted service (or vice versa).
     pub(crate) fn fork_read_only_request(&self) -> Self {
+        let mut fork = self.fork_browser_request();
+        fork.operation_deadline = None;
+        fork
+    }
+
+    /// Independent caller inbox with the same Main route and original budget.
+    pub(crate) fn fork_browser_request(&self) -> Self {
         let mut fork = self.clone();
         fork.served_message = None;
         fork.incoming_messages.clear();
         fork.detached_send_state = DfsNodeDetachedSendState::default();
-        fork.operation_deadline = None;
+        fork.send_cancellation = self.send_cancellation.clone();
         fork
     }
 
@@ -2408,6 +2518,7 @@ impl DfsNodeTransport {
             next_content_root_catalog_frame_id: Arc::new(AtomicU64::new(1_u64 << 63)),
             operation_deadline: None,
             incoming_wait_interrupt: Arc::default(),
+            send_cancellation: None,
             #[cfg(any(test, feature = "test-support"))]
             test_drain_counter: None,
         }
@@ -2729,6 +2840,7 @@ impl DfsNodeTransport {
                     | DfsNetworkMessage::ExclusiveCreateRequest(_)
                     | DfsNetworkMessage::StableWriteReconciliationRequest(_)
                     | DfsNetworkMessage::StableNamespaceReconciliationRequest(_)
+                    | DfsNetworkMessage::PrimaryVerificationRequest(_)
             )
     }
 
@@ -2738,6 +2850,7 @@ impl DfsNodeTransport {
         routed_message: DfsRoutedMessage,
         require_local_source: bool,
     ) -> Result<(), NetworkError> {
+        let _send_cancellation = DfsSendCancellationScope::enter(self.send_cancellation.clone());
         let mut pending =
             VecDeque::from([(target_node_id.clone(), routed_message, require_local_source)]);
         while let Some((target_node_id, routed_message, require_local_source)) = pending.pop_front()
@@ -2844,9 +2957,11 @@ impl DfsNodeTransport {
         let (command, call) = dfs_routed_call_rpc_call(call)?;
         let options =
             self.current_send_options(format!("send DFS attachment to {target_node_id}"))?;
+        let call = dfs_rpc_call_with_request_budget(call, options);
         #[cfg(any(test, feature = "test-support"))]
         let mut native_attempt =
             native_context.and_then(|context| context.begin(target_node_id, &command));
+        let _send_cancellation = DfsSendCancellationScope::enter(self.send_cancellation.clone());
         let result = peer_transport.call_object_rpc(
             target_node_id,
             call,
@@ -3195,6 +3310,7 @@ impl DfsNodeTransport {
         // transport clone independently. One worker owns ready work while
         // retaining cap-two concurrency inside its drain. A competing worker
         // never blocks a Tokio blocking-pool thread behind the global gate.
+        let _send_cancellation = DfsSendCancellationScope::enter(self.send_cancellation.clone());
         let drain_gate = Arc::clone(&self.detached_send_state.drain_gate);
         let drain_lock_error = || NetworkError::Io {
             operation: "serialize detached DFS message drains".to_string(),
@@ -3853,6 +3969,7 @@ impl DfsNodeTransport {
         let (command, call) = dfs_routed_call_rpc_call(call)?;
         let options =
             self.current_send_options(format!("send DFS attachment to {target_node_id}"))?;
+        let call = dfs_rpc_call_with_request_budget(call, options);
         #[cfg(any(test, feature = "test-support"))]
         let mut native_attempt =
             native_context.and_then(|context| context.begin(target_node_id, &command));
@@ -3941,6 +4058,13 @@ fn dfs_direct_read_response_routed_message(
     }
 }
 
+/// The first attempt of a response-retry-safe request carries the caller's
+/// whole remaining budget, and so does the request it stamps for the serving
+/// node. An attempt whose response is lost before that budget ends lost it to
+/// a broken stream: the serving node sees the stream end, which ends that
+/// attempt's served wait and releases its admission, and the identical request
+/// is replayed in what remains. Two attempts therefore never hold admission
+/// together. A request without a budget is not replayed here.
 fn dfs_exact_response_replay_attempt_options(
     message: &DfsNetworkMessage,
     options: DfsObjectRpcSendOptions,
@@ -3948,21 +4072,7 @@ fn dfs_exact_response_replay_attempt_options(
     if !crate::routes::dfs_network_message_response_retry_safe(message) {
         return (options, None);
     }
-    let Some(total_timeout) = options.overall_timeout else {
-        return (options, None);
-    };
-    let reserve = (total_timeout / 4).min(DFS_EXACT_RESPONSE_REPLAY_MAX_RESERVE);
-    let first_timeout = total_timeout.saturating_sub(reserve);
-    if reserve.is_zero() || first_timeout.is_zero() {
-        return (options, None);
-    }
-    (
-        DfsObjectRpcSendOptions {
-            overall_timeout: Some(first_timeout),
-            ..options
-        },
-        Some(total_timeout),
-    )
+    (options, options.overall_timeout)
 }
 
 fn dfs_exact_response_replay_options(
@@ -4385,7 +4495,7 @@ impl AsyncDfsMessageTransport for DfsNodeTransport {
                     return Ok(true);
                 }
                 if !timeout.is_zero() {
-                    tokio::time::sleep(timeout).await;
+                    self.incoming_wait_interrupt.wait_async(timeout).await;
                 }
                 return Ok(DfsMessageTransport::pending_incoming_count(self)?
                     .is_some_and(|count| count > 0));
@@ -4397,7 +4507,7 @@ impl AsyncDfsMessageTransport for DfsNodeTransport {
                 return inbox.wait_async(timeout).await;
             }
             if !timeout.is_zero() {
-                tokio::time::sleep(timeout).await;
+                self.incoming_wait_interrupt.wait_async(timeout).await;
             }
             Ok(self.owned_incoming_count()? > 0)
         })
@@ -5941,6 +6051,9 @@ impl DfsMessageTransport for DfsNodeTransport {
     fn set_operation_deadline(&mut self, deadline: Option<Instant>) -> Option<Instant> {
         DfsNodeTransport::set_operation_deadline(self, deadline)
     }
+    fn set_send_cancellation(&mut self, cancellation: Option<crate::DfsCancellationFlag>) {
+        self.send_cancellation = cancellation;
+    }
     fn operation_deadline(&self) -> Option<Instant> {
         DfsNodeTransport::operation_deadline(self)
     }
@@ -6052,6 +6165,18 @@ mod tests {
     use sinomo_core::{DfsObjectPolicy, DfsWriteRequest};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Condvar, Mutex, mpsc};
+
+    #[test]
+    fn a_mounted_read_budget_includes_waiting_for_streamed_bytes() {
+        let (_sender, body) = ObjectRpcIncomingBody::test_channel(Some(1), 1);
+        let deadline = Instant::now() + Duration::from_millis(25);
+        let _call = crate::MountedSifsCall::enter(Some(deadline));
+        let error = collect_dfs_incoming_body_sync(body, 1).expect_err("the body is still open");
+        assert_eq!(
+            error.delivery_state(),
+            Some(sinomo_core::network::NetworkDeliveryState::PossiblyApplied)
+        );
+    }
 
     #[test]
     fn dfs_peer_rpc_options_require_a_main_daemon_terminal() {
@@ -6553,6 +6678,7 @@ mod tests {
                 authority_shard: None,
                 touch_parent_on_create: true,
                 foreground_replica_repair: false,
+                wait_for_commit: false,
                 exclusive_create: false,
             }),
         }
@@ -8164,8 +8290,10 @@ mod tests {
         let first_budget = observed[0].1.overall_timeout.expect("first budget");
         let replay_budget = observed[1].1.overall_timeout.expect("replay budget");
         assert!(
-            first_budget < replay_budget && replay_budget <= Duration::from_secs(2),
-            "the first attempt must leave a bounded tail for exact replay: first={first_budget:?}, replay={replay_budget:?}"
+            replay_budget <= first_budget
+                && first_budget <= Duration::from_secs(2)
+                && first_budget > Duration::from_millis(1_900),
+            "the first attempt carries the whole budget and the replay what remains: first={first_budget:?}, replay={replay_budget:?}"
         );
     }
 
@@ -9854,6 +9982,17 @@ impl NetworkedDfsService<DfsNodeTransport> {
                     )
                     .map(|event| vec![event])
                 }
+                DfsNetworkMessage::NamespaceRequest(ns)
+                    if matches!(ns.operation, crate::DfsNamespaceOperation::WriteFile { .. })
+                        && preingested_blob.is_none() =>
+                {
+                    self.resume_browser_write_command(
+                        command.routed_message.source_node_id,
+                        ns,
+                        prepared,
+                    )
+                    .map(|event| vec![event])
+                }
                 _ => Err(DfsError::Metadata {
                     message: "prepared write continuation used for another message".into(),
                 }),
@@ -9869,6 +10008,15 @@ impl NetworkedDfsService<DfsNodeTransport> {
                 })
             } else {
                 match routed.message {
+                    DfsNetworkMessage::NamespaceRequest(ns)
+                        if matches!(
+                            ns.operation,
+                            crate::DfsNamespaceOperation::WriteFile { .. }
+                        ) =>
+                    {
+                        self.handle_staged_browser_write(routed.source_node_id, ns, blob)
+                            .map(|event| vec![event])
+                    }
                     DfsNetworkMessage::StageBlob(command) => self
                         .handle_preingested_stage_blob(routed.source_node_id, command, blob)
                         .map(|event| vec![event]),

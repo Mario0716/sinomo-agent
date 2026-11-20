@@ -1072,12 +1072,17 @@ pub trait DfsDataPlaneHost: Send + Sync {
     /// response envelope but cannot validate host-owned authority state.
     /// `encoded_value_bytes` is captured from that envelope before decoding;
     /// it bounds response custody and is never metadata authority evidence.
+    /// `budget` is the requester's remaining budget as its request carried it,
+    /// measured from arrival; `None` means the requester set none. Dropping
+    /// the returned future is the requester's departure: both end the waits
+    /// of the served request.
     fn handle_message<'a>(
         &'a self,
         command: DfsMessageCommand,
         attachment: Option<DfsInboundAttachment>,
         traceparent: Option<String>,
         encoded_value_bytes: Option<u64>,
+        budget: Option<std::time::Duration>,
     ) -> DfsDataPlaneHostFuture<'a, DfsDataPlaneResponse>;
 }
 
@@ -1449,6 +1454,7 @@ impl Service for DfsDataPlaneService {
                     let authenticated_source_node_id =
                         authenticated_dfs_cluster_source_node_id(&ctx, route)?;
                     let traceparent = request.traceparent().map(ToString::to_string);
+                    let budget = crate::routes::dfs_request_budget(&request);
                     let encoded_value_bytes = ctx.request_value_encoded_bytes(&request);
                     let (command, attachment) = if !ctx.has_request_attachment() {
                         (
@@ -1467,7 +1473,12 @@ impl Service for DfsDataPlaneService {
                         )?;
                         if matches!(
                             &head.command.routed_message.message,
-                            crate::DfsNetworkMessage::StageBlob(_)
+                            crate::DfsNetworkMessage::NamespaceRequest(
+                                crate::DfsNamespaceCommand {
+                                    operation: crate::DfsNamespaceOperation::WriteFile { .. },
+                                    ..
+                                }
+                            ) | crate::DfsNetworkMessage::StageBlob(_)
                                 | crate::DfsNetworkMessage::MetadataSnapshotInstall(_)
                                 | crate::DfsNetworkMessage::StageRetainedBlob(_)
                                 | crate::DfsNetworkMessage::RepairRetainedBlob(_)
@@ -1513,7 +1524,13 @@ impl Service for DfsDataPlaneService {
                     }
                     let message_response = service
                         .host
-                        .handle_message(command, attachment, traceparent, encoded_value_bytes)
+                        .handle_message(
+                            command,
+                            attachment,
+                            traceparent,
+                            encoded_value_bytes,
+                            budget,
+                        )
                         .await
                         .map_err(service_error)?;
                     if let Some(attachment) = message_response.attachment {
@@ -2170,10 +2187,12 @@ mod tests {
         stored.updated_at -= time::Duration::hours(1);
         stored.expires_at = Some(time::OffsetDateTime::now_utc() - time::Duration::seconds(1));
         let key = crate::content_service_key(&node);
-        sinomo_core::cluster::append_cluster_raft_command(&paths, &node, sinomo_core::kv::KvCommand::Op(
-            sinomo_core::kv::KvOp::put_serde(key.clone(), &stored, None).unwrap(),
-        )).unwrap();
         let mut client = crate::runtime_host::DaemonDfsControlPlaneKvClient::new_on_runtime(&paths, &runtime.runtime_handle());
+        // Seed through the live replica's writer, so its resident applied image
+        // and WAL both contain the deliberately expired advertisement.
+        runtime.runtime_handle().block_on(crate::publish_dfs_content_advertisement_async(
+            &mut client, &node, stored.clone(),
+        )).unwrap();
         let read = runtime.runtime_handle().block_on(crate::AsyncDfsControlPlaneKvClient::get_async(&client, &key)).unwrap().unwrap();
         assert_eq!(read.decode::<crate::DfsNodeAdvertisement>().unwrap(), stored);
         let wal = paths.kv_paths().raft_wal_paths(&node).wal;

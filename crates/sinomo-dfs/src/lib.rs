@@ -9,6 +9,7 @@
 pub mod cli;
 pub use sinomo_api::dfs::attachments::*;
 pub use sinomo_api::dfs::file_history::*;
+pub use sinomo_api::dfs::parse_mount_operation_budget;
 
 pub mod daemon_client;
 pub use daemon_client::{
@@ -133,6 +134,8 @@ pub use metadata_candidate::{
 };
 #[cfg(feature = "storage-conversion")]
 pub use metadata_cursor::read_current_metadata_acknowledgement_floors;
+#[cfg(feature = "storage-conversion")]
+pub use metadata_journal::original_metadata_journal_document;
 #[cfg(any(test, feature = "storage-conversion"))]
 pub use metadata_records::DfsMetadataTableOp as DfsMetadataCandidateRow;
 mod metadata_summary;
@@ -217,15 +220,19 @@ pub use publication_guard::{
     DfsPublicationExecutionOwners, DfsPublicationExecutionProvider, DfsPublicationGuard,
     DfsPublicationOwnerScope, DfsPublicationWriterSession,
 };
+mod service_record_follow;
 mod service_replica_transfer;
 mod service_restore_jobs;
 mod service_routed_journal;
 mod service_routed_namespace;
 pub use service_routed_namespace::namespace_command_digest;
+mod served_request;
+pub use served_request::{DfsRequestBudgetEnded, DfsServedRequestDeparture, DfsServedRequestScope};
 mod service_routed_write;
 mod service_stage_transfer;
 mod service_state;
 mod service_sync;
+mod service_sync_flights;
 mod service_trace;
 mod service_write;
 mod service_write_set_keeping;
@@ -387,12 +394,12 @@ pub use content_store::{
 };
 pub use control_plane::{
     AsyncDfsControlPlaneKvClient, DFS_PLACEMENT_AUTHORITY_BREAK_GLASS_ACKNOWLEDGEMENT,
-    DfsAuthoritativePrefixProjection, DfsControlPlaneAsyncStore, DfsControlPlaneKvClient,
-    DfsControlPlaneKvFuture, DfsControlPlaneStore, DfsFileSystemConfig, DfsMetadataShardAssignment,
-    DfsMetadataShardConfig, DfsMetadataShardHandoffCause, DfsMetadataShardHeadWatermark,
-    DfsMetadataShardMembershipHandoff, DfsMetadataShardMembershipHandoffFence,
-    DfsMetadataShardMembershipHandoffProof, DfsNativeTxnCommit,
-    DfsPlacementAuthorityPermitStatus, DfsPlacementAuthorityProcessIdentity,
+    DfsAuthoritativePrefixProjection, DfsConfigurationChangeWatch, DfsControlPlaneAsyncStore,
+    DfsControlPlaneKvClient, DfsControlPlaneKvFuture, DfsControlPlaneStore, DfsFileSystemConfig,
+    DfsMetadataShardAssignment, DfsMetadataShardConfig, DfsMetadataShardHandoffCause,
+    DfsMetadataShardHeadWatermark, DfsMetadataShardMembershipHandoff,
+    DfsMetadataShardMembershipHandoffFence, DfsMetadataShardMembershipHandoffProof,
+    DfsNativeTxnCommit, DfsPlacementAuthorityPermitStatus, DfsPlacementAuthorityProcessIdentity,
     DfsPlacementAuthorityRecoveryOutcome, DfsPlacementAuthorityRecoveryRefusal,
     DfsPlacementUpdateCommit, DfsWriteConfigurationReadiness, SharedDfsControlPlaneKvClient,
     file_system_config_key, metadata_shard_authority_barrier_key,
@@ -725,8 +732,9 @@ pub use mounted_mutation_outbox::{
     inspect_mounted_sifs_mutation_outbox_for_cursor_recovery,
 };
 pub use mounted_sifs::{
-    MountedSifsContentReadContext, MountedSifsControlPlaneKvClient, MountedSifsMutationReport,
-    MountedSifsService, OpenedMountedSifsService, discover_mounted_sifs_content_replica_candidates,
+    MountedSifsCall, MountedSifsContentReadContext, MountedSifsControlPlaneKvClient,
+    MountedSifsMutationReport, MountedSifsService, MountedSifsServiceGuard,
+    OpenedMountedSifsService, discover_mounted_sifs_content_replica_candidates,
     discover_mounted_sifs_content_replica_candidates_with_control_plane, open_mounted_sifs_service,
     open_mounted_sifs_service_with_cancellation, open_mounted_sifs_service_with_peer_transports,
     open_mounted_sifs_service_with_peer_transports_and_default_control_plane,
@@ -810,18 +818,19 @@ pub use protocol::{
     DfsBulkReadResponse, DfsCanonicalAuthorization, DfsCommitVersionCommand,
     DfsCommitVersionResponse, DfsDirectReadRequest, DfsDistributedWriteCommand,
     DfsDistributedWritePatch, DfsDistributedWriteResponse, DfsDistributedWriteResult,
-    DfsFetchBlobCommand, DfsFetchBlobResponse, DfsFetchBlobResult, DfsLocalEventualBatchWriteProof, DfsMessageCommand, DfsMessageResponse,
-    DfsMetadataAuthorityOperation, DfsMetadataAuthorityProbe, DfsMetadataDurableReplication,
-    DfsMetadataJournalBatchCommand, DfsMetadataJournalBatchResponse, DfsMetadataJournalBatchResult,
-    DfsMetadataMemberAckView, DfsMetadataMemberRecordView,
-    DfsMetadataJournalFrameBatch, DfsMetadataPrefixProbe, DfsMetadataSnapshotInstallCommand,
-    DfsMetadataSnapshotInstallResponse, DfsMetadataSnapshotInstallResult,
-    DfsMkdirAtNoLinksWithAttrs, DfsNamespaceChangePollRequest, DfsNamespaceChangePollResponse,
-    DfsNamespaceCommand, DfsNamespaceDestinationPrecondition, DfsNamespaceObjectPrecondition,
-    DfsNamespaceOperation, DfsNamespacePosixError, DfsNamespaceResponse, DfsNamespaceResult,
-    DfsNamespaceShardCursor, DfsNetworkMessage, DfsPosixCoordinationResult, DfsReadData, DfsReadRangeData, DfsReadRequest, DfsReadResponse,
-    DfsReadResult, DfsRepairReplicaCommand, DfsRepairReplicaResponse, DfsRoutedMessage,
-    DfsStableNamespaceOperationReceipt,
+    DfsFetchBlobCommand, DfsFetchBlobResponse, DfsFetchBlobResult, DfsLocalEventualBatchWriteProof,
+    DfsMessageCommand, DfsMessageResponse, DfsMetadataAuthorityOperation,
+    DfsMetadataAuthorityProbe, DfsMetadataDurableReplication, DfsMetadataJournalBatchCommand,
+    DfsMetadataJournalBatchResponse, DfsMetadataJournalBatchResult, DfsMetadataMemberAckView,
+    DfsMetadataMemberRecordView, DfsMetadataJournalFrameBatch, DfsMetadataPrefixProbe,
+    DfsMetadataSnapshotInstallCommand, DfsMetadataSnapshotInstallResponse,
+    DfsMetadataSnapshotInstallResult, DfsMkdirAtNoLinksWithAttrs, DfsNamespaceChangePollRequest,
+    DfsNamespaceChangePollResponse, DfsNamespaceCommand, DfsNamespaceDestinationPrecondition,
+    DfsNamespaceObjectPrecondition, DfsNamespaceOperation, DfsNamespacePosixError,
+    DfsNamespaceResponse, DfsNamespaceResult, DfsNamespaceShardCursor, DfsNetworkMessage,
+    DfsOwnerWriteContent, DfsPosixCoordinationResult, DfsPrimaryVerificationRequest, DfsReadData,
+    DfsReadRangeData, DfsReadRequest, DfsReadResponse, DfsReadResult, DfsRepairReplicaCommand,
+    DfsRepairReplicaResponse, DfsRoutedMessage, DfsStableNamespaceOperationReceipt,
     DfsStableNamespaceOperationReconciliation, DfsStableNamespaceReconciliationRequest,
     DfsStableNamespaceReconciliationResponse, DfsStableWriteOperationReceipt,
     DfsStableWriteOperationReconciliation, DfsStableWriteReconciliationRequest,
@@ -867,14 +876,16 @@ pub use routes::{
     dfs_metadata_snapshot_install_execution_scope, dfs_metadata_snapshot_install_rpc_call,
     dfs_metadata_snapshot_install_rpc_request, dfs_route_is_message_data_plane,
     dfs_routed_message_rpc_request, dfs_smoke_rpc_request, dfs_status_rpc_request,
+    with_dfs_request_budget,
 };
 pub(crate) use routes::build_dfs_routed_message;
 pub(crate) use service_content::object_content_identity;
 pub(crate) use service_repair::DFS_PENDING_TRANSFER_STALE_AFTER;
+#[cfg(test)]
+pub(crate) use service_sync::DEFAULT_DFS_POSIX_SYNC_TIMEOUT;
 pub use service_sync::{
-    DEFAULT_DFS_POSIX_SYNC_TIMEOUT, DfsMetadataQuorumSyncCertificate,
-    DfsMetadataQuorumSyncProgress, DfsMetadataQuorumSyncTarget, dfs_metadata_replica_quorum_size,
-    inspect_metadata_prefix_descendant,
+    DfsMetadataQuorumSyncCertificate, DfsMetadataQuorumSyncProgress, DfsMetadataQuorumSyncTarget,
+    dfs_metadata_replica_quorum_size, inspect_metadata_prefix_descendant,
 };
 
 pub use sinomo_api::dfs::identity_types::DfsFileSystemId;
@@ -916,10 +927,9 @@ pub(crate) use service_state::{
     DFS_DEFERRED_PARENT_TOUCH_DRAIN_LIMIT, DFS_MAX_NESTED_NAMESPACE_COORDINATION_DEPTH,
     DFS_METADATA_HYDRATE_OBJECT_PAGE_SIZE, DFS_METADATA_OBJECT_INTENT_PAGE_SIZE,
     DFS_METADATA_OBJECT_RECEIPT_PAGE_SIZE, DFS_METADATA_OBJECT_VERSION_PAGE_SIZE,
-    DFS_REMOTE_READ_RETRY_DELAY, DFS_ROUTED_NAMESPACE_IDLE_WAIT,
-    DFS_ROUTED_NAMESPACE_RESPONSE_JOURNAL_BATCH_LIMIT,
+    DFS_REMOTE_READ_RETRY_DELAY, DFS_ROUTED_NAMESPACE_RESPONSE_JOURNAL_BATCH_LIMIT,
     DFS_ROUTED_NAMESPACE_RESPONSE_JOURNAL_BYTE_LIMIT,
-    DFS_ROUTED_NAMESPACE_RESPONSE_JOURNAL_ENTRY_LIMIT, DFS_ROUTED_WRITE_AUTHORITY_REDIRECT_LIMIT,
+    DFS_ROUTED_NAMESPACE_RESPONSE_JOURNAL_ENTRY_LIMIT,
     DFS_ROUTED_WRITE_RESPONSE_JOURNAL_BATCH_LIMIT, NetworkedDfsRangeReadStream,
     NetworkedDfsRangeReadStreamOutcome, NetworkedDfsReadStream, NetworkedDfsReadStreamOutcome,
     PendingMetadataAuthorityProbe, PendingMetadataReplication, PendingRemoteWriteResponse,
@@ -927,7 +937,7 @@ pub(crate) use service_state::{
     StageBlobSendOutcome, retained_networked_dfs_service_events,
 };
 pub use service_state::{
-    DFS_ROUTED_NAMESPACE_OP_TIMEOUT, DFS_ROUTED_RESPONSE_JOURNAL_BATCH_LIMIT, DfsCancellationFlag,
+    DFS_NO_CALLER_BUDGET, DFS_ROUTED_RESPONSE_JOURNAL_BATCH_LIMIT, DfsCancellationFlag,
     DfsCommittedWork, DfsCommittedWorkTracker, DfsConfirmedTimeoutAction,
     DfsConfirmedTimeoutOutcome, DfsMessageCommittedWork, DfsMessageProcessReport,
     DfsMessageProcessResult, DfsReconnectReconciliation, NetworkedDfsRangeReadOutcome,
