@@ -66,6 +66,11 @@ impl TabStrip {
         let theme = shared.clone();
         let tab_width_limit = Rc::new(Cell::new(220.0));
         let theme_width_limit = tab_width_limit.clone();
+        // The layout whose tab took the secondary press that opens the tab menu. A press
+        // beside the tabs leaves it empty, and the menu is then for the layout on screen.
+        let menu_target: Rc<Cell<Option<u64>>> = Rc::new(Cell::new(None));
+        let pressed = shared.clone();
+        let pressed_target = menu_target.clone();
         let drag_payload = shared.clone();
         let drag_start = shared.clone();
         let drag_end = shared.clone();
@@ -113,6 +118,9 @@ impl TabStrip {
                     close.close_layout(id);
                 }
                 relayout(ctx);
+            })
+            .on_tab_secondary_press(move |_, index| {
+                pressed_target.set(layout_of_tab(&pressed, index));
             })
             // Panels travel between the workspace, the drawer, and the layouts' tabs.
             .drag_scope(shared.borrow().panel_drag_scope.clone())
@@ -199,18 +207,26 @@ impl TabStrip {
             tabs: Some(tabs),
             selected_bounds: selected_bounds.clone(),
             width_limit: tab_width_limit.clone(),
+            menu_target: menu_target.clone(),
         };
         let scroll = ScrollView::horizontal(Padding::all(4.0, tabs))
             .state(scroll_state.clone())
             .name("Primary navigation tabs")
             .scroll_bars(false);
-        // A secondary click on the layout tabs acts on the layout on screen.
+        // A secondary click on a layout's tab opens a menu for that layout; one beside the
+        // tabs opens it for the layout on screen.
         let menu_items = shared.clone();
         let menu_action = shared.clone();
         let strip_menu_theme = shared.clone();
+        let items_target = menu_target.clone();
+        let action_target = menu_target;
+        let menu_layout = |shared: &Shared, target: &Cell<Option<u64>>| match target.get() {
+            Some(id) => LayoutId::Custom(id),
+            None => shared.active_layout(),
+        };
         let scroll = ContextMenu::new("Layout menu", scroll)
             .items_when(move || {
-                let custom = matches!(menu_items.active_layout(), LayoutId::Custom(_));
+                let custom = matches!(menu_layout(&menu_items, &items_target), LayoutId::Custom(_));
                 let docked = menu_items.borrow().dock.is_some();
                 vec![
                     MenuItem::new("Rename layout…").enabled(custom && docked),
@@ -222,8 +238,8 @@ impl TabStrip {
             })
             .theme_when(move || strip_menu_theme.theme())
             .on_activate_path_with_ctx(move |ctx, path, _| {
-                let active = menu_action.active_layout();
-                match (path.as_slice(), active) {
+                let layout = menu_layout(&menu_action, &action_target);
+                match (path.as_slice(), layout) {
                     ([0], LayoutId::Custom(id)) => menu_action.begin_layout_rename(id),
                     ([1], layout) => menu_action.reset_layout(layout),
                     ([2], LayoutId::Custom(id)) => {
@@ -858,10 +874,19 @@ struct MeasuredTabs {
     tabs: Option<BrowserTabBar>,
     selected_bounds: Rc<Cell<Option<Rect>>>,
     width_limit: Rc<Cell<f32>>,
+    /// The layout the tab menu is for; see [`TabStrip::new`].
+    menu_target: Rc<Cell<Option<u64>>>,
 }
 
 impl Widget for MeasuredTabs {
     fn event(&mut self, ctx: &mut EventCtx, event: &sui::Event) {
+        if let Event::Pointer(pointer) = event
+            && pointer.kind == PointerEventKind::Down
+            && pointer.button == Some(PointerButton::Secondary)
+        {
+            // The tab bar names the tab under the press, if there is one.
+            self.menu_target.set(None);
+        }
         self.tabs.as_mut().unwrap().event(ctx, event);
     }
     fn measure(&mut self, ctx: &mut MeasureCtx, constraints: Constraints) -> Size {

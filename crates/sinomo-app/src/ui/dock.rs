@@ -2351,6 +2351,69 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn a_layout_tabs_menu_acts_on_the_tab_that_was_clicked() -> sui::Result<()> {
+        let shared = docked_shared();
+        let app = shell_app(&shared)?;
+        let window = app.main_window()?;
+        shared.new_empty_layout();
+        app.run_until_idle()?;
+        show_panel(&shared, DrawerPanel::Tool(ToolPanel::Logs));
+        app.run_until_idle()?;
+        let LayoutId::Custom(first) = shared.active_layout() else {
+            panic!("a custom layout is on screen");
+        };
+        shared.new_workspace_tab(WorkspaceTabKind::Files);
+        app.run_until_idle()?;
+        let second = shared.active_layout();
+        assert_eq!(shared.layout_tabs().len(), 2);
+
+        // A secondary click on the first layout's tab, which is not the one on screen.
+        let secondary_click_on_first_tab = || -> sui::Result<()> {
+            let close = node_bounds(&window, "the first layout tab", |node| {
+                node.name.as_deref() == Some("Close Cluster logs tab")
+            })?;
+            let position = sui::Point::new(close.x() - 30.0, center(close).y);
+            for kind in [sui::PointerEventKind::Down, sui::PointerEventKind::Up] {
+                let mut press = sui::PointerEvent::new(kind, position);
+                press.button = Some(sui::PointerButton::Secondary);
+                window.root().dispatch_event(Event::Pointer(press))?;
+            }
+            app.run_until_idle()
+        };
+        let choose = |item: &str| -> sui::Result<()> {
+            window
+                .get_by_role(SemanticsRole::MenuItem)
+                .with_name(item)
+                .click()?;
+            app.run_until_idle()
+        };
+
+        secondary_click_on_first_tab()?;
+        choose("Rename layout…")?;
+        assert_eq!(shared.signals().layout_rename.get(), Some(first));
+        shared.finish_layout_rename(Some("Logs"));
+        app.run_until_idle()?;
+        assert_eq!(shared.layout_tabs()[0], (first, "Logs".to_string()));
+        assert_eq!(shared.active_layout(), second, "the menu selects nothing");
+
+        // Closing from the menu closes that layout and leaves the one on screen.
+        let close = node_bounds(&window, "the renamed tab", |node| {
+            node.name.as_deref() == Some("Close Logs tab")
+        })?;
+        let position = sui::Point::new(close.x() - 30.0, center(close).y);
+        for kind in [sui::PointerEventKind::Down, sui::PointerEventKind::Up] {
+            let mut press = sui::PointerEvent::new(kind, position);
+            press.button = Some(sui::PointerButton::Secondary);
+            window.root().dispatch_event(Event::Pointer(press))?;
+        }
+        app.run_until_idle()?;
+        choose("Close layout")?;
+        assert_eq!(shared.layout_tabs().len(), 1);
+        assert_eq!(shared.active_layout(), second);
+        Ok(())
+    }
+
     /// Prints where a frame goes while a divider is dragged, per layout. Run with
     /// `SUI_PROFILE_WIDGET_TIMINGS=1` for the widgets behind each phase.
     #[test]

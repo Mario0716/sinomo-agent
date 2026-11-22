@@ -266,7 +266,8 @@ impl SettingsSection {
     fn icon(self) -> IconGlyph {
         match self {
             SettingsSection::Appearance => IconGlyph::Brush,
-            SettingsSection::Shortcuts => IconGlyph::Search,
+            // Drawn from the app's icon set instead; see `set_icon`.
+            SettingsSection::Shortcuts => IconGlyph::MoreHorizontal,
             SettingsSection::System => IconGlyph::Monitor,
             SettingsSection::Providers => IconGlyph::Chat,
             SettingsSection::Agents => IconGlyph::Sparkles,
@@ -282,6 +283,15 @@ impl SettingsSection {
 
     fn index(self) -> usize {
         Self::ALL.iter().position(|s| *s == self).unwrap_or(0)
+    }
+
+    /// The icon of a section that takes it from the app's icon set rather than from the
+    /// toolkit's own glyphs.
+    fn set_icon(self) -> Option<sui_tabler::TablerIcon> {
+        match self {
+            SettingsSection::Shortcuts => Some(sui_tabler::TablerIcon::Keyboard),
+            _ => None,
+        }
     }
 }
 
@@ -16427,8 +16437,14 @@ fn section_list_items(
                 .find(|(candidate, _)| candidate == section)
                 .map(|(_, preview)| preview.as_str())
                 .unwrap_or_default();
-            let mut item = ListItem::new(section.title())
-                .leading_icon(section.icon())
+            let item = ListItem::new(section.title());
+            let item = match section.set_icon() {
+                Some(icon) => {
+                    item.leading_painter(move |ctx, bounds, color| icon.paint(ctx, bounds, color))
+                }
+                None => item.leading_icon(section.icon()),
+            };
+            let mut item = item
                 .semantic_name(section.title())
                 .description(format!("{} {preview}", section.description()));
             if with_preview {
