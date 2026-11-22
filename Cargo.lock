@@ -12006,7 +12006,6 @@ dependencies = [
  "sinomo-ui-reactive",
  "sinomo-ui-runtime",
  "sinomo-ui-scene",
- "sinomo-ui-tabler",
  "sinomo-ui-text",
  "unicode-segmentation",
  "web-time",
