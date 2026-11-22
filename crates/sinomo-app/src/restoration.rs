@@ -51,6 +51,9 @@ pub(crate) struct SavedLayouts {
     /// Custom layouts in title-bar order.
     #[serde(default)]
     pub custom: Vec<sui::DockWorkspaceSnapshot>,
+    /// The names given to custom layouts, in the order of `custom`.
+    #[serde(default)]
+    pub custom_names: Vec<Option<String>>,
 }
 
 #[derive(Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
@@ -141,6 +144,12 @@ pub(crate) fn capture(shared: &Shared) -> Result<(SinomoDataDir, WorkspaceSnapsh
                     .custom
                     .iter()
                     .map(|layout| saved(&layout.arrangement))
+                    .collect(),
+                custom_names: app
+                    .layouts
+                    .custom
+                    .iter()
+                    .map(|layout| layout.name.clone())
                     .collect(),
             }
         }),

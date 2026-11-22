@@ -204,6 +204,35 @@ impl TabStrip {
             .state(scroll_state.clone())
             .name("Primary navigation tabs")
             .scroll_bars(false);
+        // A secondary click on the layout tabs acts on the layout on screen.
+        let menu_items = shared.clone();
+        let menu_action = shared.clone();
+        let strip_menu_theme = shared.clone();
+        let scroll = ContextMenu::new("Layout menu", scroll)
+            .items_when(move || {
+                let custom = matches!(menu_items.active_layout(), LayoutId::Custom(_));
+                let docked = menu_items.borrow().dock.is_some();
+                vec![
+                    MenuItem::new("Rename layout…").enabled(custom && docked),
+                    MenuItem::new("Reset layout").enabled(docked),
+                    MenuItem::new("Close layout")
+                        .enabled(custom)
+                        .separator_before(true),
+                ]
+            })
+            .theme_when(move || strip_menu_theme.theme())
+            .on_activate_path_with_ctx(move |ctx, path, _| {
+                let active = menu_action.active_layout();
+                match (path.as_slice(), active) {
+                    ([0], LayoutId::Custom(id)) => menu_action.begin_layout_rename(id),
+                    ([1], layout) => menu_action.reset_layout(layout),
+                    ([2], LayoutId::Custom(id)) => {
+                        menu_action.close_layout(id);
+                    }
+                    _ => {}
+                }
+                relayout(ctx);
+            });
         // Both destination presentations stay mounted; the compact breakpoint only switches them.
         let navigate = shared.clone();
         let nav_theme = shared.clone();

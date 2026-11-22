@@ -121,7 +121,11 @@ const SETTINGS_GROUPS: &[SettingsGroup] = &[
     SettingsGroup {
         title: "General",
         list_name: "settings-general",
-        sections: &[SettingsSection::Appearance, SettingsSection::System],
+        sections: &[
+            SettingsSection::Appearance,
+            SettingsSection::Shortcuts,
+            SettingsSection::System,
+        ],
     },
     SettingsGroup {
         title: "AI",
@@ -166,6 +170,8 @@ use node::*;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum SettingsSection {
     Appearance,
+    /// The keyboard shortcut of every command.
+    Shortcuts,
     /// Connection status, app version, and diagnostics.
     System,
     Providers,
@@ -183,8 +189,9 @@ pub enum SettingsSection {
 }
 
 impl SettingsSection {
-    pub const ALL: [SettingsSection; 11] = [
+    pub const ALL: [SettingsSection; 12] = [
         SettingsSection::Appearance,
+        SettingsSection::Shortcuts,
         SettingsSection::System,
         SettingsSection::Providers,
         SettingsSection::Usage,
@@ -205,6 +212,7 @@ impl SettingsSection {
     pub fn title(self) -> &'static str {
         match self {
             SettingsSection::Appearance => "Appearance",
+            SettingsSection::Shortcuts => "Shortcuts",
             SettingsSection::System => "System",
             SettingsSection::Providers => "Providers",
             SettingsSection::Agents => "Agents",
@@ -221,6 +229,7 @@ impl SettingsSection {
     fn description(self) -> &'static str {
         match self {
             SettingsSection::Appearance => "Choose how Sinomo looks, reads, and renders.",
+            SettingsSection::Shortcuts => "See and change the keyboard shortcut of every command.",
             SettingsSection::System => {
                 "Connection status, app version, and details for reporting a problem."
             }
@@ -257,6 +266,7 @@ impl SettingsSection {
     fn icon(self) -> IconGlyph {
         match self {
             SettingsSection::Appearance => IconGlyph::Brush,
+            SettingsSection::Shortcuts => IconGlyph::Search,
             SettingsSection::System => IconGlyph::Monitor,
             SettingsSection::Providers => IconGlyph::Chat,
             SettingsSection::Agents => IconGlyph::Sparkles,
@@ -6019,6 +6029,17 @@ pub fn section_preview(shared: &Shared, section: SettingsSection) -> String {
                 "Denied".to_string()
             }
         }
+        SettingsSection::Shortcuts => {
+            let changed = crate::ui::commands::shortcut_rows(shared)
+                .iter()
+                .filter(|row| row.changed)
+                .count();
+            match changed {
+                0 => "Defaults".to_string(),
+                1 => "1 changed".to_string(),
+                count => format!("{count} changed"),
+            }
+        }
         SettingsSection::Cluster => {
             let settings = shared.settings();
             if settings.clustered {
@@ -6730,6 +6751,40 @@ fn section_appearance(shared: &Shared, reader: &ThemeReader) -> impl Widget + us
                 }
             })
     };
+    let accent_select = {
+        use crate::theme::AppAccent;
+        let s = shared.clone();
+        let selected = shared.clone();
+        Select::new("accent")
+            .options(AppAccent::ALL.map(AppAccent::label))
+            .selected_when(move || {
+                let accent = selected.accent();
+                AppAccent::ALL.iter().position(|candidate| *candidate == accent)
+            })
+            .theme_when(clone_reader(reader))
+            .on_change(move |index, _| {
+                if let Some(accent) = AppAccent::ALL.get(index).copied() {
+                    s.set_accent(accent);
+                }
+            })
+    };
+    let density_select = {
+        use crate::theme::AppDensity;
+        let s = shared.clone();
+        let selected = shared.clone();
+        Select::new("density")
+            .options(AppDensity::ALL.map(AppDensity::label))
+            .selected_when(move || {
+                let density = selected.density();
+                AppDensity::ALL.iter().position(|candidate| *candidate == density)
+            })
+            .theme_when(clone_reader(reader))
+            .on_change(move |index, _| {
+                if let Some(density) = AppDensity::ALL.get(index).copied() {
+                    s.set_density(density);
+                }
+            })
+    };
     let render_select = {
         let s = shared.clone();
         Select::new("render-color-output")
@@ -6759,9 +6814,21 @@ fn section_appearance(shared: &Shared, reader: &ThemeReader) -> impl Widget + us
                 .build(shared),
         )
         .row(
+            SettingRow::new("Accent")
+                .help("The color of selection, primary buttons, focus, and links.")
+                .control(accent_select)
+                .build(shared),
+        )
+        .row(
             SettingRow::new("Text size")
                 .help("Changes text in messages, files, and settings without resizing controls.")
                 .control(text_scale_select)
+                .build(shared),
+        )
+        .row(
+            SettingRow::new("Density")
+                .help("Compact makes buttons, fields, and rows smaller to fit more on screen.")
+                .control(density_select)
                 .build(shared),
         )
         .row(SettingRow::new("Preview").control(preview).build(shared))
@@ -16275,6 +16342,9 @@ fn section_body(
     for section in SettingsSection::ALL {
         let body = match section {
             SettingsSection::Appearance => widgets::Boxed::new(section_appearance(shared, reader)),
+            SettingsSection::Shortcuts => widgets::Boxed::new(
+                crate::ui::commands::shortcuts_section(shared, reader),
+            ),
             SettingsSection::System => widgets::Boxed::new(section_system(shared, reader)),
             SettingsSection::Providers => widgets::Boxed::new(section_providers(shared, reader)),
             SettingsSection::Agents => widgets::Boxed::new(section_agents(shared, reader)),

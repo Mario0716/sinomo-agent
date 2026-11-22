@@ -26,6 +26,8 @@ pub(crate) enum LayoutId {
 /// A layout the user created, with a tab in the title bar.
 pub(crate) struct CustomLayout {
     pub id: u64,
+    /// The name its tab shows. Without one the tab is named after the layout's surface.
+    pub name: Option<String>,
     pub arrangement: DockWorkspaceSnapshot,
     /// The surface that was selected when the layout was last left.
     pub selection: Option<WorkspaceSelection>,
@@ -76,6 +78,7 @@ impl LayoutSet {
         self.next_id += 1;
         self.custom.push(CustomLayout {
             id,
+            name: None,
             arrangement,
             selection: None,
         });
@@ -127,6 +130,9 @@ impl Shared {
             .custom
             .iter()
             .map(|layout| {
+                if let Some(name) = &layout.name {
+                    return (layout.id, name.clone());
+                }
                 let surfaces = dock::surfaces_in(&layout.arrangement);
                 let surface = layout
                     .selection
@@ -342,6 +348,60 @@ impl Shared {
         let arrangement = dock::default_tab_arrangement(tab, kind);
         let id = self.state.borrow_mut().layouts.push(arrangement);
         self.activate_layout(LayoutId::Custom(id));
+    }
+
+    /// The name a custom layout was given, if any.
+    pub(crate) fn layout_name(&self, id: u64) -> Option<String> {
+        self.state
+            .borrow()
+            .layouts
+            .custom(id)
+            .and_then(|layout| layout.name.clone())
+    }
+
+    /// The title a custom layout's tab shows when the layout has no name of its own.
+    pub(crate) fn rename_layout_title_without_name(&self, id: u64) -> String {
+        let name = self
+            .state
+            .borrow_mut()
+            .layouts
+            .custom_mut(id)
+            .and_then(|layout| layout.name.take());
+        let title = self
+            .layout_tabs()
+            .into_iter()
+            .find(|(layout, _)| *layout == id)
+            .map(|(_, title)| title)
+            .unwrap_or_default();
+        if let Some(layout) = self.state.borrow_mut().layouts.custom_mut(id) {
+            layout.name = name;
+        }
+        title
+    }
+
+    /// Name a custom layout. A blank name returns its tab to the layout's surface title.
+    pub(crate) fn rename_layout(&self, id: u64, name: &str) {
+        let name = name.trim();
+        if let Some(layout) = self.state.borrow_mut().layouts.custom_mut(id) {
+            layout.name = (!name.is_empty()).then(|| name.to_string());
+        }
+        self.publish_workspace_signals();
+    }
+
+    /// Ask for a new name for a custom layout. The docked workspace shows the prompt.
+    pub(crate) fn begin_layout_rename(&self, id: u64) {
+        if self.state.borrow().layouts.custom(id).is_some() {
+            self.signals.layout_rename.set(Some(id));
+        }
+    }
+
+    /// Close the rename prompt, applying `name` if one is given.
+    pub(crate) fn finish_layout_rename(&self, name: Option<&str>) {
+        let renaming = self.signals.layout_rename.get();
+        if let (Some(id), Some(name)) = (renaming, name) {
+            self.rename_layout(id, name);
+        }
+        self.signals.layout_rename.set(None);
     }
 
     /// Open a new custom layout with no panels in it.
@@ -639,6 +699,9 @@ impl Shared {
                 continue;
             }
             let id = state.layouts.push(arrangement);
+            if let Some(layout) = state.layouts.custom_mut(id) {
+                layout.name = saved.custom_names.get(index).cloned().flatten();
+            }
             if saved.active_custom == Some(index) {
                 active = Some(id);
             }

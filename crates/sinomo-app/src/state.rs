@@ -401,6 +401,8 @@ pub struct AppState {
     /// Changes of the OS preference from the appearance watcher (drained by the shell on wake).
     pub(crate) system_appearance_rx: Option<Receiver<Option<SystemAppearance>>>,
     pub text_scale: AppTextScale,
+    pub(crate) accent: crate::theme::AppAccent,
+    pub(crate) density: crate::theme::AppDensity,
     pub render_mode: AppRenderMode,
     pub data_dir: Arc<SinomoDataDir>,
     /// Live status line for the title-bar indicator while connecting.
@@ -428,7 +430,8 @@ impl AppState {
     pub fn connecting() -> Self {
         let data_dir = Arc::new(app_config::default_data_dir());
         let theme_mode = app_config::load_theme(&data_dir);
-        let text_scale = app_config::load_text_scale(&data_dir);
+        let preferences = app_config::load_theme_preferences(&data_dir);
+        let text_scale = preferences.text_scale;
         let render_mode = app_config::load_render_mode(&data_dir);
         Self {
             #[cfg(all(feature="desktop", any(target_os="linux",target_os="windows",target_os="macos")))]
@@ -458,6 +461,8 @@ impl AppState {
             system_appearance: crate::system_appearance::detect(),
             system_appearance_rx: None,
             text_scale,
+            accent: preferences.accent,
+            density: preferences.density,
             render_mode,
             data_dir,
             status: "Starting…".to_string(),
@@ -475,7 +480,8 @@ impl AppState {
     pub fn ready(backend: Backend) -> Self {
         let data_dir = backend.data_dir.clone();
         let theme_mode = app_config::load_theme(&data_dir);
-        let text_scale = app_config::load_text_scale(&data_dir);
+        let preferences = app_config::load_theme_preferences(&data_dir);
+        let text_scale = preferences.text_scale;
         let render_mode = app_config::load_render_mode(&data_dir);
         let connection_health = ConnectionHealth::from_backend(&backend);
         Self {
@@ -502,6 +508,8 @@ impl AppState {
             system_appearance: None,
             system_appearance_rx: None,
             text_scale,
+            accent: preferences.accent,
+            density: preferences.density,
             render_mode,
             data_dir,
             status: backend.mode_label(),
@@ -531,7 +539,16 @@ impl AppState {
 
     /// The resolved widget theme for the current mode.
     pub fn theme(&self) -> DefaultTheme {
-        resolve_theme_with_preferences(self.effective_theme_mode(), self.text_scale)
+        resolve_theme_with_preferences(self.effective_theme_mode(), self.theme_preferences())
+    }
+
+    /// The text scale, accent, and density the theme is drawn with.
+    pub(crate) fn theme_preferences(&self) -> crate::theme::ThemePreferences {
+        crate::theme::ThemePreferences {
+            text_scale: self.text_scale,
+            accent: self.accent,
+            density: self.density,
+        }
     }
 
     pub fn render_options(&self) -> WindowRenderOptions {
@@ -609,6 +626,12 @@ pub struct AppSignals {
     pub(crate) panel_drag_ended: Signal<u64>,
     /// Whether the panel drawer is open.
     pub(crate) panel_drawer_open: Signal<bool>,
+    /// The shortcut editor's state: a revision that changes whenever the saved shortcuts
+    /// do, and the command whose new shortcut is being typed. App shortcuts are held back
+    /// while one is.
+    pub(crate) shortcut_editor: Signal<(u64, Option<String>)>,
+    /// The custom layout being renamed, while its prompt is open.
+    pub(crate) layout_rename: Signal<Option<u64>>,
     pub ready: Signal<bool>,
     pub status_text: Signal<String>,
     pub connection: Signal<ConnectionHealthView>,
@@ -644,6 +667,8 @@ impl AppSignals {
             workspace_visibility: Signal::named("workspace panels on screen", 0),
             panel_drag_ended: Signal::named("panel drags ended", 0),
             panel_drawer_open: Signal::named("panel drawer open", false),
+            layout_rename: Signal::named("layout being renamed", None),
+            shortcut_editor: Signal::named("shortcut editor", (0, None)),
             ready: Signal::named("app ready", state.is_ready()),
             status_text: Signal::named("app status text", status_text_for(state)),
             connection: Signal::named(
@@ -856,7 +881,11 @@ impl Shared {
     /// The current theme at a contextual control size.
     pub fn theme_sized(&self, size: sui::ControlSize) -> DefaultTheme {
         let state = self.state.borrow();
-        crate::theme::resolve_sized_theme(state.effective_theme_mode(), state.text_scale, size)
+        crate::theme::resolve_sized_theme(
+            state.effective_theme_mode(),
+            state.theme_preferences(),
+            size,
+        )
     }
 
     pub fn render_options(&self) -> WindowRenderOptions {
@@ -1301,7 +1330,8 @@ impl Shared {
                 ConnectEvent::Connected(mut ready) => {
                     let data_dir = ready.backend.data_dir.clone();
                     let theme_mode = app_config::load_theme(&data_dir);
-                    let text_scale = app_config::load_text_scale(&data_dir);
+                    let preferences = app_config::load_theme_preferences(&data_dir);
+                    let text_scale = preferences.text_scale;
                     let render_mode = app_config::load_render_mode(&data_dir);
                     let connection_health = ConnectionHealth::from_backend(&ready.backend);
                     let workspace_mode = app_config::load_workspace_mode(&data_dir);
@@ -1309,6 +1339,8 @@ impl Shared {
                     state.workspace_mode = workspace_mode;
                     state.theme_mode = theme_mode;
                     state.text_scale = text_scale;
+                    state.accent = preferences.accent;
+                    state.density = preferences.density;
                     state.render_mode = render_mode;
                     restored_workspace = ready.restored_workspace.take();
                     if let Some(snapshot) = restored_workspace.as_ref() {
@@ -1781,6 +1813,46 @@ impl Shared {
         };
         if let Err(error) = app_config::save_text_scale(&data_dir, scale) {
             tracing::warn!(%error, "failed to persist app text-scale preference");
+        }
+        self.signals.theme.set(self.theme());
+        self.publish_all_surface_signals();
+    }
+
+    pub(crate) fn accent(&self) -> crate::theme::AppAccent {
+        self.state.borrow().accent
+    }
+
+    pub(crate) fn set_accent(&self, accent: crate::theme::AppAccent) {
+        let data_dir = {
+            let mut state = self.state.borrow_mut();
+            if state.accent == accent {
+                return;
+            }
+            state.accent = accent;
+            state.data_dir.clone()
+        };
+        if let Err(error) = app_config::save_accent(&data_dir, accent) {
+            tracing::warn!(%error, "failed to persist app accent preference");
+        }
+        self.signals.theme.set(self.theme());
+        self.publish_all_surface_signals();
+    }
+
+    pub(crate) fn density(&self) -> crate::theme::AppDensity {
+        self.state.borrow().density
+    }
+
+    pub(crate) fn set_density(&self, density: crate::theme::AppDensity) {
+        let data_dir = {
+            let mut state = self.state.borrow_mut();
+            if state.density == density {
+                return;
+            }
+            state.density = density;
+            state.data_dir.clone()
+        };
+        if let Err(error) = app_config::save_density(&data_dir, density) {
+            tracing::warn!(%error, "failed to persist app density preference");
         }
         self.signals.theme.set(self.theme());
         self.publish_all_surface_signals();

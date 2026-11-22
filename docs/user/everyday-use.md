@@ -81,6 +81,11 @@ tab itself. Escape cancels a drag. Dropping it on the tab or button itself adds 
 that layout in its usual place. The panel leaves the layout it came from, and a
 layout tab left without a surface closes.
 
+A layout tab is named after its panel. To give it a name of your own,
+right-click the layout tabs and choose **Rename layout…**, or run **Workspace:
+Rename this layout**; a blank name returns to the panel's. The same menu resets
+or closes the layout on screen.
+
 Each layout is found as you left it, including after a restart. To return a
 destination's layout to its starting arrangement, right-click its title-bar
 button (touch and hold on a touch screen) and choose **Reset layout**, or run
@@ -95,6 +100,22 @@ need room side by side; widening it brings the panels back. To always work that
 way, set **Settings → Appearance → Workspace** to **Tabs**, or run **Workspace:
 Tabs** from the command search. Chat and Files then keep their side panes
 inside the surface.
+
+### Appearance of the graphical app
+
+**Settings → Appearance** sets how the app looks:
+
+- **Theme**: Light, Dark, Void (true black for OLED screens), or System, which
+  follows your operating system.
+- **Accent**: the color of selection, primary buttons, keyboard focus and links.
+  Default is the theme's own; the others are tuned for each theme.
+- **Text size**: scales reading text in messages, files and settings without
+  resizing controls.
+- **Density**: Compact makes buttons, fields and rows smaller to fit more on
+  screen.
+
+Each choice applies at once, is remembered on this device, and is also a
+command, such as **Accent: Violet** or **Density: Compact**.
 
 ### Commands and shortcuts in the graphical app
 
@@ -117,9 +138,16 @@ shortcut when it has one.
 
 On macOS, Cmd replaces Ctrl in every shortcut except the two tab-switching ones.
 
-To change a shortcut, create `$SINOMO_DATA_DIR/configs/app/keymap.json` and
-restart the app. The file maps a command ID to a shortcut, or to `null` to
-leave the command without one:
+To change a shortcut, open **Settings → Shortcuts**, which lists every command
+with its shortcut. Select a shortcut and press the keys for the new one.
+Backspace leaves the command without a shortcut, Escape keeps the old one, and
+**Reset** returns a changed shortcut to its default. A shortcut another command
+already uses is refused, with that command's name, so change that one first.
+Changes take effect at once.
+
+The page saves to `$SINOMO_DATA_DIR/configs/app/keymap.json`, which you can
+also edit by hand; restart the app after doing so. The file maps a command ID
+to a shortcut, or to `null` to leave the command without one:
 
 ```json
 {

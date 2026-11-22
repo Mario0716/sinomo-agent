@@ -857,6 +857,41 @@ fn arrangement_for(
     arrangement
 }
 
+/// The prompt that names a custom layout.
+fn rename_prompt(shared: &Shared, id: u64) -> sui::Dialog {
+    use std::{cell::RefCell, rc::Rc};
+
+    // The field holds the name the layout was given. One that has none shows, as a hint,
+    // the panel title its tab uses instead.
+    let current = shared.layout_name(id).unwrap_or_default();
+    let fallback = { shared.rename_layout_title_without_name(id) };
+    let draft = Rc::new(RefCell::new(current.clone()));
+    let typed = draft.clone();
+    let submit = shared.clone();
+    let field_theme = shared.clone();
+    let field = sui::TextInput::new("Layout name")
+        .value(current)
+        .placeholder(fallback)
+        .theme_when(move || field_theme.theme())
+        .on_change(move |text| *typed.borrow_mut() = text)
+        .on_submit(move |text| submit.finish_layout_rename(Some(text)));
+    let theme = shared.clone();
+    let rename = shared.clone();
+    let cancel = shared.clone();
+    let dismiss = shared.clone();
+    sui::Dialog::new("Rename layout", field)
+        .description("Leave it blank to name the tab after the layout's panel.")
+        .max_width(420.0)
+        .theme_when(move || theme.theme())
+        .dismiss_on_scrim(true)
+        .secondary_action("Cancel", move || cancel.finish_layout_rename(None))
+        .primary_action("Rename", move || {
+            let name = draft.borrow().clone();
+            rename.finish_layout_rename(Some(&name));
+        })
+        .on_dismiss(move || dismiss.finish_layout_rename(None))
+}
+
 /// Hosts the dock workspace and keeps it in step with application state.
 pub(super) struct DockHost {
     shared: Shared,
@@ -876,6 +911,8 @@ pub(super) struct DockHost {
     chat_focus: Signal<WorkspaceSelection>,
     /// The chat tab drawn without a close button: the Chat layout's only chat, which stays.
     kept_chat: Option<WorkspaceTabId>,
+    /// The prompt for a custom layout's new name, while one is being renamed.
+    rename: Option<(u64, WidgetPod)>,
     /// What an empty layout shows in place of panels.
     empty_hint: WidgetPod,
     hint_size: Size,
@@ -1019,6 +1056,7 @@ impl DockHost {
                 super::kit::TextSize::Base,
             )),
             kept_chat: None,
+            rename: None,
             hint_size: Size::ZERO,
             empty: false,
         }
@@ -1153,6 +1191,15 @@ impl DockHost {
         }
     }
 
+    /// Show or drop the rename prompt as a layout starts or stops being renamed.
+    fn sync_rename_prompt(&mut self, ctx: &mut MeasureCtx) {
+        let renaming = ctx.observe(&self.shared.signals().layout_rename);
+        if renaming == self.rename.as_ref().map(|(id, _)| *id) {
+            return;
+        }
+        self.rename = renaming.map(|id| (id, WidgetPod::new(rename_prompt(&self.shared, id))));
+    }
+
     /// Settle a panel drag that has ended. A drop in the workspace is already applied; a
     /// drop on a layout's tab or button is placed here, in that layout.
     fn settle_panel_drag(&mut self) {
@@ -1267,7 +1314,11 @@ impl Drop for DockHost {
 impl Widget for DockHost {
     fn measure(&mut self, ctx: &mut MeasureCtx, constraints: Constraints) -> Size {
         self.sync_from_app(ctx);
+        self.sync_rename_prompt(ctx);
         let size = self.dock.measure(ctx, constraints);
+        if let Some((_, prompt)) = &mut self.rename {
+            prompt.measure(ctx, Constraints::tight(size));
+        }
         self.sync_to_app();
         self.empty = is_empty(&self.state.snapshot());
         self.hint_size = self.empty_hint.measure(
@@ -1279,6 +1330,9 @@ impl Widget for DockHost {
 
     fn arrange(&mut self, ctx: &mut ArrangeCtx, bounds: Rect) {
         self.dock.arrange(ctx, bounds);
+        if let Some((_, prompt)) = &mut self.rename {
+            prompt.arrange(ctx, bounds);
+        }
         let hint = self.hint_size;
         self.empty_hint.arrange(
             ctx,
@@ -1296,6 +1350,9 @@ impl Widget for DockHost {
         if self.empty {
             self.empty_hint.paint(ctx);
         }
+        if let Some((_, prompt)) = &self.rename {
+            prompt.paint(ctx);
+        }
     }
 
     fn semantics(&self, ctx: &mut SemanticsCtx) {
@@ -1303,16 +1360,25 @@ impl Widget for DockHost {
         if self.empty {
             self.empty_hint.semantics(ctx);
         }
+        if let Some((_, prompt)) = &self.rename {
+            prompt.semantics(ctx);
+        }
     }
 
     fn visit_children(&self, visitor: &mut dyn WidgetPodVisitor) {
         visitor.visit(&self.dock);
         visitor.visit(&self.empty_hint);
+        if let Some((_, prompt)) = &self.rename {
+            visitor.visit(prompt);
+        }
     }
 
     fn visit_children_mut(&mut self, visitor: &mut dyn WidgetPodMutVisitor) {
         visitor.visit(&mut self.dock);
         visitor.visit(&mut self.empty_hint);
+        if let Some((_, prompt)) = &mut self.rename {
+            visitor.visit(prompt);
+        }
     }
 }
 
@@ -2237,6 +2303,54 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn a_custom_layout_can_be_named_and_keeps_its_name_across_a_restart() -> sui::Result<()> {
+        let shared = docked_shared();
+        let app = shell_app(&shared)?;
+        let window = app.main_window()?;
+        shared.new_empty_layout();
+        app.run_until_idle()?;
+        show_panel(&shared, DrawerPanel::Tool(ToolPanel::Logs));
+        app.run_until_idle()?;
+        let LayoutId::Custom(id) = shared.active_layout() else {
+            panic!("a custom layout is on screen");
+        };
+        assert_eq!(shared.layout_tabs()[0].1, "Cluster logs");
+
+        // The command opens a prompt holding the tab's current title.
+        let registry = crate::ui::commands::CommandRegistry::builtin();
+        assert!(registry.run(&shared, "workspace.rename-layout"));
+        app.run_until_idle()?;
+        assert_eq!(shared.signals().layout_rename.get(), Some(id));
+        let field = window
+            .get_by_role(SemanticsRole::TextInput)
+            .with_name("Layout name");
+        field.expect().to_be_visible()?;
+        field.fill("Operations")?;
+        window
+            .get_by_role(SemanticsRole::Button)
+            .with_name("Rename")
+            .click()?;
+        app.run_until_idle()?;
+        assert_eq!(shared.signals().layout_rename.get(), None);
+        assert_eq!(shared.layout_tabs()[0].1, "Operations");
+
+        // The name is saved with the layout.
+        let (_, snapshot) = crate::restoration::capture(&shared).expect("capture");
+        let bytes = serde_json::to_vec(&snapshot).expect("serialize");
+        let restored = docked_shared();
+        restored.restore_workspace_tabs(serde_json::from_slice(&bytes).expect("deserialize"));
+        assert_eq!(restored.layout_tabs()[0].1, "Operations");
+
+        // A blank name goes back to the panel's title, and destinations are not renamed.
+        shared.rename_layout(id, "   ");
+        assert_eq!(shared.layout_tabs()[0].1, "Cluster logs");
+        shared.set_active_tab(Tab::Settings);
+        app.run_until_idle()?;
+        assert!(!registry.run(&shared, "workspace.rename-layout"));
+        Ok(())
+    }
+
     /// Prints where a frame goes while a divider is dragged, per layout. Run with
     /// `SUI_PROFILE_WIDGET_TIMINGS=1` for the widgets behind each phase.
     #[test]
@@ -2388,6 +2502,26 @@ mod tests {
         let path = dir.join("sinomo-app-layout-empty.png");
         app.main_window()?.capture_screenshot()?.write_png(&path)?;
         println!("wrote {}", path.display());
+
+        let shared = docked_shared();
+        shared.set_theme_mode(crate::theme::AppThemeMode::Dark);
+        shared.set_accent(crate::theme::AppAccent::Violet);
+        shared.set_density(crate::theme::AppDensity::Compact);
+        shared.set_active_tab(Tab::Settings);
+        capture(&shared, "accent-violet-compact")?;
+        let shared = docked_shared();
+        shared.set_theme_mode(crate::theme::AppThemeMode::Light);
+        shared.set_accent(crate::theme::AppAccent::Teal);
+        shared.set_active_tab(Tab::Files);
+        capture(&shared, "accent-teal-light")?;
+
+        let shared = docked_shared();
+        shared.set_theme_mode(crate::theme::AppThemeMode::Dark);
+        shared.set_active_tab(Tab::Settings);
+        shared
+            .settings_mut()
+            .open(crate::ui::settings::SettingsSection::Shortcuts);
+        capture(&shared, "shortcuts")?;
 
         // A panel held over another layout's button, before that layout opens.
         let shared = docked_shared();

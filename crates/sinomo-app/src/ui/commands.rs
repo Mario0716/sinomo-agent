@@ -20,7 +20,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sinomo_runtime::local::SinomoDataDir;
 use sui::{
     ArrangeCtx, CommandPalette, Constraints, Event, EventCtx, EventPhase, IconGlyph, KeyState,
@@ -29,7 +29,7 @@ use sui::{
 };
 
 use crate::backend::app_config::{FilesViewMode, WorkspaceMode, ui_config_file};
-use crate::state::{Shared, Tab, WorkspaceTabKind};
+use crate::state::{LayoutId, Shared, Tab, WorkspaceTabKind};
 use crate::theme::{AppTextScale, AppThemeMode};
 use crate::ui::cluster::{self, ClusterSubview};
 use crate::ui::dock::{self, ToolPanel};
@@ -97,6 +97,36 @@ impl KeyChord {
             ));
         }
         Ok(chord)
+    }
+
+    /// The chord a key press makes, for setting a shortcut by pressing it. `None` for a
+    /// modifier pressed on its own. A chord every shortcut must satisfy is not checked here;
+    /// see [`Self::is_bindable`].
+    pub(crate) fn from_event(event: &KeyboardEvent) -> Option<Self> {
+        if matches!(
+            event.key.as_str(),
+            "Control" | "Shift" | "Alt" | "Meta" | "Super" | "AltGraph" | "CapsLock" | "Fn"
+        ) || event.key.is_empty()
+        {
+            return None;
+        }
+        let modifiers = event.modifiers;
+        // With a modifier held some platforms report a different character; the physical
+        // key names the one meant.
+        let key = code_key(&event.code).unwrap_or_else(|| normalize_key(&event.key));
+        Some(Self {
+            control: modifiers.control,
+            shift: modifiers.shift,
+            alt: modifiers.alt,
+            meta: modifiers.meta,
+            key,
+        })
+    }
+
+    /// Whether the chord may be a shortcut: it holds Control, Alt, or Command, or is a
+    /// function key, so it never takes a character someone is typing.
+    pub(crate) fn is_bindable(&self) -> bool {
+        self.control || self.alt || self.meta || is_function_key(&self.key)
     }
 
     /// Whether a key press is this chord.
@@ -388,6 +418,28 @@ impl CommandRegistry {
                 .keywords("appearance color"),
             );
         }
+        for accent in crate::theme::AppAccent::ALL {
+            commands.push(
+                Command::new(
+                    format!("accent.{}", slug(accent.label())),
+                    "Accent",
+                    accent.label(),
+                    move |shared| shared.set_accent(accent),
+                )
+                .keywords("appearance color theme highlight"),
+            );
+        }
+        for density in crate::theme::AppDensity::ALL {
+            commands.push(
+                Command::new(
+                    format!("density.{}", slug(density.label())),
+                    "Density",
+                    density.label(),
+                    move |shared| shared.set_density(density),
+                )
+                .keywords("appearance size spacing compact comfortable"),
+            );
+        }
         for mode in WorkspaceMode::ALL {
             commands.push(
                 Command::new(
@@ -410,6 +462,24 @@ impl CommandRegistry {
             )
             .keywords("panels add show list docking")
             .enabled_when(|shared| shared.borrow().dock.is_some()),
+        );
+        commands.push(
+            Command::new(
+                "workspace.rename-layout",
+                "Workspace",
+                "Rename this layout",
+                |shared| {
+                    if let LayoutId::Custom(id) = shared.active_layout() {
+                        shared.begin_layout_rename(id);
+                    }
+                },
+            )
+            .keywords("layout tab name title")
+            // Destinations keep their names; the prompt lives in the docked workspace.
+            .enabled_when(|shared| {
+                shared.borrow().dock.is_some()
+                    && matches!(shared.active_layout(), LayoutId::Custom(_))
+            }),
         );
         commands.push(
             Command::new(
@@ -567,10 +637,134 @@ pub(crate) struct Keymap {
     bindings: Vec<(KeyChord, String)>,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Default, Deserialize, Serialize)]
 struct KeymapFile {
     #[serde(default)]
-    bindings: HashMap<String, Option<String>>,
+    bindings: std::collections::BTreeMap<String, Option<String>>,
+}
+
+/// The shortcut overrides saved on this device: a command id mapped to its chord, or to
+/// `None` when the command is left without a shortcut.
+pub(crate) fn load_overrides(data_dir: &SinomoDataDir) -> HashMap<String, Option<String>> {
+    let path = keymap_file(data_dir);
+    match std::fs::read_to_string(&path) {
+        Ok(text) => match serde_json::from_str::<KeymapFile>(&text) {
+            Ok(file) => file.bindings.into_iter().collect(),
+            Err(error) => {
+                tracing::warn!(path = %path.display(), %error, "ignoring unreadable keymap");
+                HashMap::new()
+            }
+        },
+        Err(_) => HashMap::new(),
+    }
+}
+
+fn save_overrides(
+    data_dir: &SinomoDataDir,
+    overrides: &HashMap<String, Option<String>>,
+) -> Result<(), String> {
+    let path = keymap_file(data_dir);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    let file = KeymapFile {
+        bindings: overrides
+            .iter()
+            .map(|(id, chord)| (id.clone(), chord.clone()))
+            .collect(),
+    };
+    let text = serde_json::to_string_pretty(&file).map_err(|error| error.to_string())?;
+    std::fs::write(&path, text).map_err(|error| error.to_string())
+}
+
+/// A command as the shortcut editor lists it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ShortcutRow {
+    pub id: String,
+    pub category: &'static str,
+    pub title: String,
+    /// The shortcut in effect, as shown.
+    pub shortcut: Option<String>,
+    /// Whether the shortcut was changed from the command's default.
+    pub changed: bool,
+}
+
+/// Every command with the shortcut in effect on this device.
+pub(crate) fn shortcut_rows(shared: &Shared) -> Vec<ShortcutRow> {
+    let registry = CommandRegistry::builtin();
+    let overrides = load_overrides(&shared.borrow().data_dir);
+    let (keymap, _) = Keymap::new(&registry, &overrides);
+    registry
+        .commands
+        .iter()
+        .map(|command| ShortcutRow {
+            id: command.id.clone(),
+            category: command.category,
+            title: command.title.clone(),
+            shortcut: keymap.label_for(&command.id),
+            changed: overrides.contains_key(&command.id),
+        })
+        .collect()
+}
+
+/// What to do with a command's shortcut.
+pub(crate) enum ShortcutChange {
+    /// Run the command with this chord.
+    Set(KeyChord),
+    /// Leave the command without a shortcut.
+    Clear,
+    /// Go back to the command's default.
+    Reset,
+}
+
+/// Change a command's shortcut and save it. A chord another command already uses is
+/// refused, naming that command, so no shortcut is taken away silently.
+pub(crate) fn change_shortcut(
+    shared: &Shared,
+    id: &str,
+    change: ShortcutChange,
+) -> Result<(), String> {
+    let registry = CommandRegistry::builtin();
+    if registry.get(id).is_none() {
+        return Err(format!("unknown command \"{id}\""));
+    }
+    let data_dir = shared.borrow().data_dir.clone();
+    let mut overrides = load_overrides(&data_dir);
+    match change {
+        ShortcutChange::Set(chord) => {
+            if !chord.is_bindable() {
+                return Err(format!(
+                    "{} needs Ctrl, Alt, or Cmd unless it is a function key",
+                    chord.label()
+                ));
+            }
+            let (keymap, _) = Keymap::new(&registry, &overrides);
+            let taken = keymap
+                .bindings
+                .iter()
+                .find(|(bound, command)| *bound == chord && command != id)
+                .and_then(|(_, command)| registry.get(command));
+            if let Some(other) = taken {
+                return Err(format!(
+                    "{} is already the shortcut of \"{}: {}\"",
+                    chord.label(),
+                    other.category,
+                    other.title
+                ));
+            }
+            overrides.insert(id.to_string(), Some(chord.label()));
+        }
+        ShortcutChange::Clear => {
+            overrides.insert(id.to_string(), None);
+        }
+        ShortcutChange::Reset => {
+            overrides.remove(id);
+        }
+    }
+    save_overrides(&data_dir, &overrides)?;
+    let signal = &shared.signals().shortcut_editor;
+    signal.set((signal.get().0.wrapping_add(1), None));
+    Ok(())
 }
 
 /// Where a person's shortcut overrides live.
@@ -629,16 +823,7 @@ impl Keymap {
     /// The keymap for this device: defaults plus the overrides file, if there is one.
     pub(crate) fn load(registry: &CommandRegistry, data_dir: &SinomoDataDir) -> Self {
         let path = keymap_file(data_dir);
-        let overrides = match std::fs::read_to_string(&path) {
-            Ok(text) => match serde_json::from_str::<KeymapFile>(&text) {
-                Ok(file) => file.bindings,
-                Err(error) => {
-                    tracing::warn!(path = %path.display(), %error, "ignoring unreadable keymap");
-                    HashMap::new()
-                }
-            },
-            Err(_) => HashMap::new(),
-        };
+        let overrides = load_overrides(data_dir);
         let (keymap, problems) = Self::new(registry, &overrides);
         for problem in problems {
             tracing::warn!(path = %path.display(), %problem, "ignoring keymap entry");
@@ -971,6 +1156,256 @@ impl Widget for PodHost {
     }
 }
 
+/// The Shortcuts page of Settings: every command with its shortcut, which a click lets the
+/// person replace by pressing a new one.
+pub(crate) fn shortcuts_section(shared: &Shared, reader: &ThemeReader) -> impl Widget + use<> {
+    let notice = Signal::named("shortcut editor notice", String::new());
+    let build_shared = shared.clone();
+    let build_reader = Rc::clone(reader);
+    let build_notice = notice.clone();
+    // The list is rebuilt when a shortcut is saved and when one starts or stops being typed.
+    let list = RebuildOnChange::key_from(
+        shared.signals().shortcut_editor.clone(),
+        move |(_, capturing)| {
+            WidgetPod::new(shortcut_cards(
+                &build_shared,
+                &build_reader,
+                &build_notice,
+                capturing.as_deref(),
+            ))
+        },
+    );
+    let hint = muted_label_with_token(
+        shared,
+        "Select a shortcut, then press the keys for the new one. Backspace leaves the command \
+         without a shortcut and Escape keeps the old one. A shortcut holds Ctrl, Alt, or Cmd, \
+         or is a function key.",
+        TextSize::Sm,
+    );
+    let problem_color = shared.clone();
+    // The problem line takes no room until there is one to show.
+    let shown = notice.select_named("shortcut editor notice shown", |text| {
+        usize::from(!text.is_empty())
+    });
+    let problem = sui::SwitchView::new()
+        .selected_from(shown)
+        .with_child(sui::SizedBox::new())
+        .with_child(
+            sui::Label::new(notice.get())
+                .text_from(notice)
+                .color_when(move || problem_color.theme().palette.danger),
+        );
+    Column::new(reader, |_| space::LG)
+        .with_child(hint)
+        .with_child(problem)
+        .with_child(list)
+}
+
+fn shortcut_cards(
+    shared: &Shared,
+    reader: &ThemeReader,
+    notice: &Signal<String>,
+    capturing: Option<&str>,
+) -> impl Widget + use<> {
+    use crate::ui::kit::{SectionCard, SettingRow};
+
+    let rows = shortcut_rows(shared);
+    let mut categories: Vec<&'static str> = Vec::new();
+    for row in &rows {
+        if !categories.contains(&row.category) {
+            categories.push(row.category);
+        }
+    }
+    let mut column = Column::new(reader, |_| space::LG);
+    for category in categories {
+        let mut card = SectionCard::new(category);
+        for row in rows.iter().filter(|row| row.category == category) {
+            let control = if capturing == Some(row.id.as_str()) {
+                crate::ui::widgets::Boxed::new(ShortcutCapture::new(shared, &row.id, notice))
+            } else {
+                crate::ui::widgets::Boxed::new(shortcut_buttons(shared, reader, row, notice))
+            };
+            card = card.row(
+                SettingRow::new(row.title.clone())
+                    .control(control)
+                    .build(shared),
+            );
+        }
+        column.push(card.build(shared, reader));
+    }
+    column
+}
+
+/// A command's shortcut as a button that starts typing a new one, with Reset beside it when
+/// the shortcut is not the default.
+fn shortcut_buttons(
+    shared: &Shared,
+    reader: &ThemeReader,
+    row: &ShortcutRow,
+    notice: &Signal<String>,
+) -> impl Widget + use<> {
+    let label = row.shortcut.clone().unwrap_or_else(|| "None".to_string());
+    let begin = shared.clone();
+    let begin_notice = notice.clone();
+    let id = row.id.clone();
+    let change = sui::Button::new(label)
+        .semantic_name(format!("Shortcut of {}", row.title))
+        .appearance(sui::ButtonAppearance::Outline)
+        .theme_when(clone_reader(reader))
+        .on_press(move || {
+            begin_notice.set(String::new());
+            let signal = &begin.signals().shortcut_editor;
+            signal.set((signal.get().0, Some(id.clone())));
+        });
+    let mut buttons = sui::Flex::horizontal()
+        .gap(space::SM)
+        .align_items(sui::Alignment::Center);
+    if row.changed {
+        let reset = shared.clone();
+        let reset_notice = notice.clone();
+        let id = row.id.clone();
+        buttons = buttons.with_child(
+            sui::Button::new("Reset")
+                .semantic_name(format!("Reset the shortcut of {}", row.title))
+                .appearance(sui::ButtonAppearance::Ghost)
+                .theme_when(clone_reader(reader))
+                .on_press(move || {
+                    let result = change_shortcut(&reset, &id, ShortcutChange::Reset);
+                    reset_notice.set(result.err().unwrap_or_default());
+                }),
+        );
+    }
+    buttons.with_child(change)
+}
+
+/// The field that takes the keys of a command's new shortcut.
+struct ShortcutCapture {
+    shared: Shared,
+    id: String,
+    notice: Signal<String>,
+    label: WidgetPod,
+    focus_pending: bool,
+}
+
+impl ShortcutCapture {
+    fn new(shared: &Shared, id: &str, notice: &Signal<String>) -> Self {
+        let color = shared.clone();
+        let style = shared.clone();
+        let label = sui::Label::new("Press the new shortcut…")
+            .text_style_when(move || crate::ui::kit::body_text_style(&style, TextSize::Base))
+            .color_when(move || color.theme().palette.accent_soft_text);
+        Self {
+            shared: shared.clone(),
+            id: id.to_string(),
+            notice: notice.clone(),
+            label: WidgetPod::new(
+                sui::SemanticRegion::new(
+                    "New shortcut",
+                    sui::containers::Padding::symmetric(10.0, 5.0, label),
+                )
+                .description("Press the keys of the new shortcut")
+                .role(sui::SemanticsRole::Button),
+            ),
+            focus_pending: true,
+        }
+    }
+
+    fn finish(&self) {
+        let signal = &self.shared.signals().shortcut_editor;
+        let (revision, capturing) = signal.get();
+        if capturing.as_deref() == Some(self.id.as_str()) {
+            signal.set((revision, None));
+        }
+    }
+}
+
+impl Widget for ShortcutCapture {
+    fn event(&mut self, ctx: &mut EventCtx, event: &Event) {
+        match event {
+            Event::Wake(sui::WakeEvent::AnimationFrame { .. }) if self.focus_pending => {
+                self.focus_pending = false;
+                ctx.request_focus();
+            }
+            Event::Keyboard(key) if ctx.is_focused() && key.state == KeyState::Pressed => {
+                ctx.set_handled();
+                let plain = !(key.modifiers.control || key.modifiers.alt || key.modifiers.meta);
+                let change = match key.key.as_str() {
+                    "Escape" if plain => {
+                        self.notice.set(String::new());
+                        self.finish();
+                        return;
+                    }
+                    "Backspace" | "Delete" if plain => ShortcutChange::Clear,
+                    _ => match KeyChord::from_event(key) {
+                        Some(chord) => ShortcutChange::Set(chord),
+                        // A modifier on its own: wait for the key.
+                        None => return,
+                    },
+                };
+                // On a problem the field stays open for another try.
+                let problem = change_shortcut(&self.shared, &self.id, change)
+                    .err()
+                    .unwrap_or_default();
+                self.notice.set(problem);
+                ctx.request_measure();
+            }
+            _ => {}
+        }
+    }
+
+    fn accepts_focus(&self) -> bool {
+        true
+    }
+
+    fn focus_changed(&mut self, ctx: &mut EventCtx, focused: bool) {
+        if !focused && !self.focus_pending {
+            // Clicking elsewhere keeps the old shortcut.
+            self.finish();
+        }
+        ctx.request_paint();
+    }
+
+    fn measure(&mut self, ctx: &mut MeasureCtx, constraints: Constraints) -> Size {
+        if self.focus_pending {
+            // Focus moves in an event pass, so ask for one.
+            ctx.request_animation_frame();
+        }
+        self.label.measure(ctx, constraints)
+    }
+
+    fn arrange(&mut self, ctx: &mut ArrangeCtx, bounds: Rect) {
+        self.label.arrange(ctx, bounds);
+    }
+
+    fn paint(&self, ctx: &mut PaintCtx) {
+        let theme = self.shared.theme();
+        crate::ui::widgets::fill_round_rect(
+            ctx,
+            ctx.bounds(),
+            theme.palette.accent_soft,
+            theme.radius.md,
+        );
+        ctx.stroke(
+            sui::Path::rounded_rect(ctx.bounds().inflate(-0.75, -0.75), theme.radius.md),
+            theme.palette.accent,
+            sui::StrokeStyle::new(1.5),
+        );
+        self.label.paint(ctx);
+    }
+
+    fn semantics(&self, ctx: &mut SemanticsCtx) {
+        self.label.semantics(ctx);
+    }
+
+    fn visit_children(&self, visitor: &mut dyn WidgetPodVisitor) {
+        visitor.visit(&self.label);
+    }
+
+    fn visit_children_mut(&mut self, visitor: &mut dyn WidgetPodMutVisitor) {
+        visitor.visit(&mut self.label);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1179,6 +1614,164 @@ mod tests {
             .dispatch_event(Event::Keyboard(press("k", mod_only())))?;
         app.advance_time(0.05)?;
         app.run_until_idle()
+    }
+
+    fn row(shared: &Shared, id: &str) -> ShortcutRow {
+        shortcut_rows(shared)
+            .into_iter()
+            .find(|row| row.id == id)
+            .unwrap_or_else(|| panic!("command {id} is listed"))
+    }
+
+    #[test]
+    fn shortcuts_are_changed_cleared_and_reset_and_a_taken_one_is_refused() {
+        let shared = ready_shared();
+        let data_dir = shared.borrow().data_dir.clone();
+        assert_eq!(
+            row(&shared, "tabs.close").shortcut.as_deref(),
+            Some("Ctrl+W")
+        );
+        assert!(!row(&shared, "tabs.close").changed);
+        let revision = shared.signals().shortcut_editor.get().0;
+
+        let chord = KeyChord::parse("Ctrl+F4").unwrap();
+        change_shortcut(&shared, "tabs.close", ShortcutChange::Set(chord)).expect("free chord");
+        assert_eq!(
+            row(&shared, "tabs.close").shortcut.as_deref(),
+            Some("Ctrl+F4")
+        );
+        assert!(row(&shared, "tabs.close").changed);
+        assert_ne!(shared.signals().shortcut_editor.get().0, revision);
+        // It is saved where the keymap is read from.
+        let registry = CommandRegistry::builtin();
+        let keymap = Keymap::load(&registry, &data_dir);
+        let ctrl = Modifiers {
+            control: true,
+            ..Modifiers::NONE
+        };
+        assert_eq!(keymap.command_for(&press("F4", ctrl)), Some("tabs.close"));
+        assert_eq!(keymap.command_for(&press("w", ctrl)), None);
+
+        // Another command's shortcut is not taken away: the change is refused and names it.
+        let taken = KeyChord::parse("Ctrl+F4").unwrap();
+        let problem = change_shortcut(&shared, "tabs.new-chat", ShortcutChange::Set(taken))
+            .expect_err("the chord is in use");
+        assert!(
+            problem.contains("Ctrl+F4") && problem.contains("Close tab"),
+            "{problem}"
+        );
+        assert!(!row(&shared, "tabs.new-chat").changed);
+        // A key that could be typed into a field is refused too.
+        let typed = KeyChord::from_event(&press("j", Modifiers::NONE)).unwrap();
+        assert!(change_shortcut(&shared, "tabs.new-chat", ShortcutChange::Set(typed)).is_err());
+
+        change_shortcut(&shared, "tabs.close", ShortcutChange::Clear).unwrap();
+        assert_eq!(row(&shared, "tabs.close").shortcut, None);
+        assert!(row(&shared, "tabs.close").changed);
+
+        change_shortcut(&shared, "tabs.close", ShortcutChange::Reset).unwrap();
+        assert_eq!(
+            row(&shared, "tabs.close").shortcut.as_deref(),
+            Some("Ctrl+W")
+        );
+        assert!(!row(&shared, "tabs.close").changed);
+    }
+
+    #[test]
+    fn a_chord_is_read_from_the_keys_pressed() {
+        let ctrl_shift = Modifiers {
+            control: true,
+            shift: true,
+            ..Modifiers::NONE
+        };
+        let chord = KeyChord::from_event(&press("P", ctrl_shift)).expect("a key with modifiers");
+        assert_eq!(chord.label(), "Ctrl+Shift+P");
+        assert!(chord.is_bindable());
+        assert_eq!(KeyChord::parse(&chord.label()).unwrap(), chord);
+        // A modifier on its own is not a chord yet.
+        assert_eq!(KeyChord::from_event(&press("Control", ctrl_shift)), None);
+        // A function key needs no modifier; a letter does.
+        assert!(
+            KeyChord::from_event(&press("F6", Modifiers::NONE))
+                .unwrap()
+                .is_bindable()
+        );
+        assert!(
+            !KeyChord::from_event(&press("a", Modifiers::NONE))
+                .unwrap()
+                .is_bindable()
+        );
+    }
+
+    #[test]
+    fn the_shortcuts_page_sets_a_shortcut_by_pressing_it() -> sui::Result<()> {
+        let shared = ready_shared();
+        shared.set_active_tab(Tab::Settings);
+        shared.settings_mut().open(SettingsSection::Shortcuts);
+        let app = shell_app(&shared)?;
+        let window = app.main_window()?;
+        let key = |event: KeyboardEvent| -> sui::Result<()> {
+            window.root().dispatch_event(Event::Keyboard(event))?;
+            app.run_until_idle()?;
+            app.pump_frames(2)?;
+            app.run_until_idle()
+        };
+        let shortcut = || {
+            window
+                .get_by_role(sui::SemanticsRole::Button)
+                .with_name("Shortcut of Close tab")
+        };
+        let ctrl = Modifiers {
+            control: true,
+            ..Modifiers::NONE
+        };
+
+        shortcut().click()?;
+        app.pump_frames(2)?;
+        app.run_until_idle()?;
+        assert_eq!(
+            shared.signals().shortcut_editor.get().1.as_deref(),
+            Some("tabs.close")
+        );
+        // While a shortcut is being typed, the keys set it rather than running a command.
+        key(press("k", mod_only()))?;
+        assert_eq!(
+            shared.signals().shortcut_editor.get().1.as_deref(),
+            Some("tabs.close"),
+            "a chord in use keeps the field open"
+        );
+        key(press("F4", ctrl))?;
+        assert_eq!(shared.signals().shortcut_editor.get().1, None);
+        assert_eq!(
+            row(&shared, "tabs.close").shortcut.as_deref(),
+            Some("Ctrl+F4")
+        );
+        shortcut().expect().to_be_visible()?;
+
+        // The new shortcut works at once.
+        let open = shared
+            .new_workspace_tab(WorkspaceTabKind::Files)
+            .expect("open a tab");
+        app.run_until_idle()?;
+        key(press("F4", ctrl))?;
+        assert!(
+            shared.workspace_scope(open).is_none(),
+            "Ctrl+F4 closed the tab"
+        );
+
+        // Reset brings the default back.
+        shared.set_active_tab(Tab::Settings);
+        app.run_until_idle()?;
+        window
+            .get_by_role(sui::SemanticsRole::Button)
+            .with_name("Reset the shortcut of Close tab")
+            .click()?;
+        app.run_until_idle()?;
+        assert_eq!(
+            row(&shared, "tabs.close").shortcut.as_deref(),
+            Some("Ctrl+W")
+        );
+        Ok(())
     }
 
     #[test]

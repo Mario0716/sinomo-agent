@@ -90,6 +90,10 @@ pub struct AppUiConfig {
     pub render_mode: AppRenderMode,
     #[serde(default)]
     pub text_scale: AppTextScale,
+    #[serde(default)]
+    pub accent: crate::theme::AppAccent,
+    #[serde(default)]
+    pub density: crate::theme::AppDensity,
     /// Device selectors are local to the app host because that node owns the
     /// physical microphone, speaker, and camera.
     #[serde(default)]
@@ -105,6 +109,8 @@ impl Default for AppUiConfig {
             theme: AppThemeMode::System,
             render_mode: default_render_mode(),
             text_scale: AppTextScale::default(),
+            accent: crate::theme::AppAccent::default(),
+            density: crate::theme::AppDensity::default(),
             media: AppMediaPreferences::default(),
         }
     }
@@ -225,6 +231,34 @@ pub fn save_render_mode(
 pub fn save_text_scale(data_dir: &SinomoDataDir, text_scale: AppTextScale) -> Result<(), String> {
     let mut config = load_ui_config(data_dir);
     config.text_scale = text_scale;
+    save_ui_config(data_dir, &config)
+}
+
+/// The text scale, accent, and density chosen in Settings.
+pub fn load_theme_preferences(data_dir: &SinomoDataDir) -> crate::theme::ThemePreferences {
+    let config = load_ui_config(data_dir);
+    crate::theme::ThemePreferences {
+        text_scale: config.text_scale,
+        accent: config.accent,
+        density: config.density,
+    }
+}
+
+pub fn save_accent(
+    data_dir: &SinomoDataDir,
+    accent: crate::theme::AppAccent,
+) -> Result<(), String> {
+    let mut config = load_ui_config(data_dir);
+    config.accent = accent;
+    save_ui_config(data_dir, &config)
+}
+
+pub fn save_density(
+    data_dir: &SinomoDataDir,
+    density: crate::theme::AppDensity,
+) -> Result<(), String> {
+    let mut config = load_ui_config(data_dir);
+    config.density = density;
     save_ui_config(data_dir, &config)
 }
 

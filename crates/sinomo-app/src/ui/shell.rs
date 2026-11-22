@@ -306,6 +306,8 @@ pub struct Shell {
     palette_focus_timer: Cell<Option<TimerToken>>,
     /// Whether the keymap was read from the connected data directory.
     keymap_loaded: Cell<bool>,
+    /// The saved shortcuts the keymap was last read at.
+    keymap_revision: Cell<u64>,
 }
 
 impl Shell {
@@ -367,6 +369,7 @@ impl Shell {
             window_occluded: Cell::new(false),
             body_rect: Rect::ZERO,
             keymap_loaded: Cell::new(shared_ready),
+            keymap_revision: Cell::new(0),
             commands,
             palette,
             palette_focus_timer: Cell::new(None),
@@ -381,9 +384,17 @@ impl Shell {
     /// Run the command bound to a key press. While the palette is open only its own shortcut
     /// applies, so a chord typed into the search field does not act on the app behind it.
     fn handle_shortcut(&self, ctx: &mut EventCtx, key: &sui::KeyboardEvent) -> bool {
-        if !self.keymap_loaded.get() && self.shared.is_ready() {
+        let (revision, capturing) = self.shared.signals().shortcut_editor.get();
+        if self.shared.is_ready()
+            && (!self.keymap_loaded.get() || self.keymap_revision.get() != revision)
+        {
             self.keymap_loaded.set(true);
+            self.keymap_revision.set(revision);
             self.commands.reload_keymap(&self.shared);
+        }
+        // A key typed into the shortcut editor is the shortcut being set, not a command.
+        if capturing.is_some() {
+            return false;
         }
         let Some(id) = self.commands.command_for(key) else {
             return false;
