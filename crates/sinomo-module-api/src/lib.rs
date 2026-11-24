@@ -5,6 +5,7 @@
 //! service implementation dependency.
 
 pub mod agent;
+pub mod app;
 pub mod cli;
 mod component;
 mod extension;

@@ -590,6 +590,15 @@ schemas for native-rendered content or logical providers; a payload is content
 for a contributed surface, not a general rendered-tree patch format. The
 application owns rendering, accessibility, focus, theming, input, and user
 layout preferences; the daemon mediates logical query and command operations.
+A contributed panel is offered to the user, who decides which layouts hold it
+and where; a contribution cannot place itself. A contributed command runs one
+of its module's logical operations with the module's own authority, and may
+return a bounded list of typed application effects. The application applies
+them only in answer to the user running that command, and each effect is
+something the user could do in the application directly, so a command reaches
+no further into the application than its user does. A suggested shortcut never
+displaces a built-in binding or a user's choice, and install order does not
+settle a conflict between modules.
 A module cannot load Rust/SUI widgets, name arbitrary routes, mutate child
 indexes, or gain authority through presentation metadata. A custom-surface
 contribution may instead reference an immutable, verified UI component
