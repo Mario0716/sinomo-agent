@@ -361,29 +361,45 @@ pub(super) fn panel_drawer(shared: &Shared, trigger: impl Widget + 'static) -> P
 
     let open = shared.signals().panel_drawer_open.clone();
     let host = Rc::new(Cell::new(None));
-    let reader = super::kit::shared_reader(shared);
-    let mut rows = super::kit::Column::new(&reader, |_| 2.0);
-    let mut tools_started = false;
-    let order = Rc::new(RefCell::new(Vec::new()));
-    for (index, panel) in DrawerPanel::all().into_iter().enumerate() {
-        if matches!(panel, DrawerPanel::Tool(_)) && !tools_started {
-            tools_started = true;
-            let theme = shared.clone();
-            rows.push(Padding::symmetric(
-                0.0,
-                4.0,
-                sui::Separator::horizontal().theme_when(move || theme.theme()),
-            ));
-        }
-        rows.push(DrawerRow::new(
-            shared,
-            panel,
-            open.clone(),
-            index,
-            order.clone(),
-            host.clone(),
-        ));
-    }
+    let order: Rc<RefCell<Vec<Option<sui::WidgetId>>>> = Rc::new(RefCell::new(Vec::new()));
+    // The rows are rebuilt when the modules' panels change.
+    let rows = {
+        let shared = shared.clone();
+        let open = open.clone();
+        let order = order.clone();
+        let host = host.clone();
+        sui::RebuildOnChange::key_from(shared.signals().modules.clone(), move |_| {
+            let reader = super::kit::shared_reader(&shared);
+            let mut rows = super::kit::Column::new(&reader, |_| 2.0);
+            order.borrow_mut().clear();
+            let mut section = 0;
+            for (index, panel) in DrawerPanel::all(&shared).into_iter().enumerate() {
+                let this = match panel {
+                    DrawerPanel::Surface(_) => 0,
+                    DrawerPanel::Tool(_) => 1,
+                    DrawerPanel::Module(_) => 2,
+                };
+                if this != section {
+                    section = this;
+                    let theme = shared.clone();
+                    rows.push(Padding::symmetric(
+                        0.0,
+                        4.0,
+                        sui::Separator::horizontal().theme_when(move || theme.theme()),
+                    ));
+                }
+                rows.push(DrawerRow::new(
+                    &shared,
+                    panel,
+                    open.clone(),
+                    index,
+                    order.clone(),
+                    host.clone(),
+                ));
+            }
+            WidgetPod::new(rows)
+        })
+    };
     let theme = shared.clone();
     let changed = open.clone();
     let by_pointer = Rc::new(Cell::new(false));
@@ -445,7 +461,7 @@ impl Widget for PanelDrawer {
         let scope = self.shared.borrow().panel_drag_scope.clone();
         let panel = request.panel.panel();
         let payload = panel.drag_payload();
-        let label = request.panel.title().to_string();
+        let label = request.panel.title(&self.shared);
         let session = ctx.begin_drag(
             scope.id(),
             request.pointer_id,
@@ -609,7 +625,8 @@ impl DrawerRow {
     ) -> Self {
         let style = shared.clone();
         let color = shared.clone();
-        let label = sui::Label::new(panel.title())
+        let title = panel.title(shared);
+        let label = sui::Label::new(title.clone())
             .text_style_when(move || {
                 super::kit::body_text_style(&style, super::kit::TextSize::Base)
             })
@@ -621,7 +638,7 @@ impl DrawerRow {
             index,
             order,
             label: WidgetPod::new(
-                sui::SemanticRegion::new(panel.title(), Padding::symmetric(10.0, 6.0, label))
+                sui::SemanticRegion::new(title, Padding::symmetric(10.0, 6.0, label))
                     .description("Show this panel, or drag it into the workspace")
                     .role(sui::SemanticsRole::Button),
             ),

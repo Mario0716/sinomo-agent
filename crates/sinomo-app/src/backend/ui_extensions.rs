@@ -67,6 +67,46 @@ pub(crate) fn session_panel_at_address(
     Ok(response)
 }
 
+pub(crate) fn workspace_panel_at_address(
+    address: &str,
+    request: &sinomo_runtime::module_api::app::WorkspacePanelRequest,
+) -> Result<sinomo_runtime::module_api::panels::PanelRenderResponse, String> {
+    let response = module_surface_call(
+        address,
+        sinomo_runtime::module_api::app::WORKSPACE_PANEL_ROUTE,
+        request,
+    )?;
+    sinomo_runtime::module_api::panels::validate_response(&response)?;
+    Ok(response)
+}
+
+pub(crate) fn app_command_at_address(
+    address: &str,
+    request: &sinomo_runtime::module_api::app::AppCommandRequest,
+) -> Result<sinomo_runtime::module_api::app::AppCommandResponse, String> {
+    let response: sinomo_runtime::module_api::app::AppCommandResponse = module_surface_call(
+        address,
+        sinomo_runtime::module_api::app::APP_COMMAND_ROUTE,
+        request,
+    )?;
+    response.validate()?;
+    Ok(response)
+}
+
+fn module_surface_call<Request: serde::Serialize, Response: serde::de::DeserializeOwned>(
+    address: &str,
+    route: &str,
+    request: &Request,
+) -> Result<Response, String> {
+    let rpc = ObjectRpcRequest::encode_body(route, "module.app-surface", request)
+        .map_err(|e| e.to_string())?;
+    let response = DaemonApiClient::at_address(address)
+        .with_timeout(UI_EXTENSION_CATALOG_TIMEOUT)
+        .call_request(&rpc)
+        .map_err(|e| e.to_string())?;
+    response.decode_body().map_err(|e| e.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

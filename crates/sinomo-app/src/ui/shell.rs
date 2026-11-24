@@ -308,6 +308,10 @@ pub struct Shell {
     keymap_loaded: Cell<bool>,
     /// The saved shortcuts the keymap was last read at.
     keymap_revision: Cell<u64>,
+    /// Watches the daemon for module contributions and brings module command results back.
+    modules: RefCell<super::module_panels::ModuleWatch>,
+    /// The module contributions the command registry was last built from.
+    modules_revision: Cell<u64>,
 }
 
 impl Shell {
@@ -370,6 +374,8 @@ impl Shell {
             body_rect: Rect::ZERO,
             keymap_loaded: Cell::new(shared_ready),
             keymap_revision: Cell::new(0),
+            modules: RefCell::new(super::module_panels::ModuleWatch::new()),
+            modules_revision: Cell::new(0),
             commands,
             palette,
             palette_focus_timer: Cell::new(None),
@@ -379,6 +385,20 @@ impl Shell {
             shell.shared.chat_mut().start_session_list_load(waker);
         }
         shell
+    }
+
+    /// Adopt what the module watch brought back, and rebuild the commands when the modules'
+    /// contributions changed.
+    fn sync_modules(&self) {
+        let registry = self.commands.registry();
+        let shared = self.shared.clone();
+        self.modules
+            .borrow_mut()
+            .sync(&self.shared, &|id| registry.run(&shared, id));
+        let revision = self.shared.signals().modules.get();
+        if self.modules_revision.replace(revision) != revision {
+            self.commands.reload_keymap(&self.shared);
+        }
     }
 
     /// Run the command bound to a key press. While the palette is open only its own shortcut
@@ -409,7 +429,7 @@ impl Shell {
             }
             return true;
         }
-        !self.commands.is_open() && self.commands.registry.run(&self.shared, &id)
+        !self.commands.is_open() && self.commands.registry().run(&self.shared, &id)
     }
 
     fn schedule_connect_status_timer(&self, ctx: &mut EventCtx) {
@@ -867,6 +887,8 @@ impl Widget for Shell {
     }
 
     fn measure(&mut self, ctx: &mut MeasureCtx, constraints: Constraints) -> Size {
+        ctx.observe(&self.shared.signals().modules);
+        self.sync_modules();
         // Starting/resuming observation must not depend on a platform redraw event.
         ctx.observe(&self.shared.signals().active_tab);
         ctx.observe(&self.shared.signals().workspace_visibility);
@@ -1049,6 +1071,7 @@ impl Widget for Shell {
     }
 
     fn event(&mut self, ctx: &mut EventCtx, event: &Event) {
+        self.sync_modules();
         #[cfg(all(target_os = "android", feature = "mobile"))]
         if ctx.phase() == EventPhase::Target
             && let Event::Window(WindowEvent::Focused(interactive)) = event

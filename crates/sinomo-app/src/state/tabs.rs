@@ -217,7 +217,8 @@ impl Shared {
             };
             ids.push(self.insert_workspace_tab(kind, content, true));
         }
-        if let Some(saved) = snapshot.layouts {
+        if let Some(mut saved) = snapshot.layouts {
+            self.restore_module_panels(std::mem::take(&mut saved.module_panels));
             self.restore_layouts(saved, &ids);
         }
         let current_chat = snapshot

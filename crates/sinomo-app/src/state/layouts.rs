@@ -44,6 +44,16 @@ pub(crate) struct LayoutSet {
     pub revision: u64,
 }
 
+impl LayoutSet {
+    /// Every layout's arrangement that differs from its default.
+    pub(crate) fn arrangements(&self) -> impl Iterator<Item = &DockWorkspaceSnapshot> {
+        self.builtin
+            .iter()
+            .flatten()
+            .chain(self.custom.iter().map(|layout| &layout.arrangement))
+    }
+}
+
 impl Default for LayoutSet {
     fn default() -> Self {
         Self {

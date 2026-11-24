@@ -52,8 +52,8 @@ of panels. One layout is on screen at a time.
   everything opened in it, after the usual prompt for a document with unsaved
   changes. **New tab** also offers **Empty layout**: a layout with no panels,
   to fill from the panel drawer or by dragging panels into it.
-- **The panel drawer.** The Sinomo icon lists the other destinations' surfaces
-  and the side panels. Click one to add it
+- **The panel drawer.** The Sinomo icon lists the other destinations' surfaces,
+  the side panels, and the panels that active modules add. Click one to add it
   to the layout on screen, or drag it out of the drawer and drop it where you
   want it: for example **Cluster logs**, which then stays in view along the
   bottom beside a conversation and keeps collecting while it is on screen.
@@ -94,6 +94,11 @@ button (touch and hold on a touch screen) and choose **Reset layout**, or run
 Conversations, Locations and Selection info describe the chat or file browser
 you selected last, so the same panels serve every layout. Live views, such as
 Cluster metrics and logs, keep updating while their panel is on screen.
+
+A module can add panels of its own. Some describe the chat you selected last,
+like Conversations; others belong to the whole workspace. A panel whose module
+is turned off keeps its place in your layouts and says that it is unavailable;
+close its tab to remove it.
 
 A window narrower than 620 pixels shows one surface at a time, because panels
 need room side by side; widening it brings the panels back. To always work that
@@ -137,6 +142,10 @@ shortcut when it has one.
 | Next or previous tab | Ctrl+Tab, Ctrl+Shift+Tab |
 
 On macOS, Cmd replaces Ctrl in every shortcut except the two tab-switching ones.
+
+Commands that modules add are listed under **Modules**. A module may suggest a
+shortcut for its command; it applies only while no app command and no shortcut
+of yours uses the same keys.
 
 To change a shortcut, open **Settings → Shortcuts**, which lists every command
 with its shortcut. Select a shortcut and press the keys for the new one.

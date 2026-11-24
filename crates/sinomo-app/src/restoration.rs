@@ -54,6 +54,9 @@ pub(crate) struct SavedLayouts {
     /// The names given to custom layouts, in the order of `custom`.
     #[serde(default)]
     pub custom_names: Vec<Option<String>>,
+    /// The module panels the layouts place, with the identities they are saved under.
+    #[serde(default)]
+    pub module_panels: Vec<crate::state::ModulePanel>,
 }
 
 #[derive(Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
@@ -151,6 +154,7 @@ pub(crate) fn capture(shared: &Shared) -> Result<(SinomoDataDir, WorkspaceSnapsh
                     .iter()
                     .map(|layout| layout.name.clone())
                     .collect(),
+                module_panels: shared.module_panels_to_save(),
             }
         }),
     };

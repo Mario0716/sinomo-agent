@@ -39,7 +39,10 @@ use sui::{
 };
 
 use super::{chat, cluster, evolution, files, settings};
-use crate::state::{LayoutId, Shared, Tab, WorkspaceSelection, WorkspaceTabId, WorkspaceTabKind};
+use crate::state::{
+    LayoutId, MODULE_PANEL_BASE, MODULE_PANEL_END, Shared, Tab, WorkspaceSelection, WorkspaceTabId,
+    WorkspaceTabKind,
+};
 
 /// Open tabs take panel identities above every destination and tool panel.
 const OPEN_PANEL_BASE: u64 = 1_000;
@@ -129,11 +132,31 @@ impl ToolPanel {
     }
 }
 
+fn module_options(title: String) -> DockPanelOptions {
+    DockPanelOptions::new(title)
+        .icon(IconGlyph::Blocks)
+        .closable(true)
+        .min_size(Size::new(180.0, 160.0))
+}
+
+/// The module panel a dock identity names, if it is one.
+fn module_panel(panel: DockPanelId) -> Option<u64> {
+    (MODULE_PANEL_BASE..MODULE_PANEL_END)
+        .contains(&panel.get())
+        .then(|| panel.get())
+}
+
+/// Whether an arrangement shows a module panel, docked or floating.
+pub(crate) fn places(arrangement: &DockWorkspaceSnapshot, panel: u64) -> bool {
+    placed_on_screen(arrangement, DockPanelId::new(panel))
+}
+
 /// Whether a panel identity below the open tabs names a destination or a tool panel. Chat is
 /// not one: a layout saved when it had a surface of its own drops that panel, and the Chat
 /// layout takes a chat tab in its place.
 fn fixed_panel(panel: DockPanelId) -> bool {
     ToolPanel::of(panel).is_some()
+        || module_panel(panel).is_some()
         || matches!(
             selection_of(panel),
             Some(WorkspaceSelection::Pinned(tab)) if tab != Tab::Sinomo
@@ -498,12 +521,58 @@ fn show_surface(state: &DockWorkspaceState, panel: DockPanelId) {
 /// Dock a tool panel to its side of the workspace at its starting width, or beside a tool
 /// panel that is already docked on that side.
 fn dock_tool(state: &DockWorkspaceState, tool: ToolPanel) {
-    let panel = tool.panel();
-    let (docked, _) = layout_panels(&state.snapshot());
-    let neighbor = ToolPanel::ALL
+    let neighbors = ToolPanel::ALL
         .into_iter()
         .filter(|other| *other != tool && other.zone() == tool.zone())
         .map(ToolPanel::panel)
+        .collect::<Vec<_>>();
+    dock_side(state, tool.panel(), tool.zone(), tool.share(), &neighbors);
+}
+
+/// Where a module panel docks when it is first shown: a chat's panel under the chat, a
+/// workspace panel at the right.
+fn module_zone(follows_chat: bool) -> DockZone {
+    if follows_chat {
+        DockZone::Bottom
+    } else {
+        DockZone::Right
+    }
+}
+
+/// Dock a module panel to its side, beside the module panels already there.
+fn dock_module(shared: &Shared, state: &DockWorkspaceState, panel: u64) {
+    let (zone, neighbors) = {
+        let app = shared.borrow();
+        let Some(this) = app.modules.panel(panel) else {
+            return;
+        };
+        let zone = module_zone(this.follows_chat);
+        let neighbors = app
+            .modules
+            .panels
+            .iter()
+            .filter(|other| other.panel != panel && module_zone(other.follows_chat) == zone)
+            .map(|other| DockPanelId::new(other.panel))
+            .collect::<Vec<_>>();
+        (zone, neighbors)
+    };
+    let share = if zone == DockZone::Bottom { 0.34 } else { 0.3 };
+    dock_side(state, DockPanelId::new(panel), zone, share, &neighbors);
+}
+
+/// Dock a panel to a side of the workspace at a share of its size, or beside one of
+/// `neighbors` that is already docked.
+fn dock_side(
+    state: &DockWorkspaceState,
+    panel: DockPanelId,
+    zone: DockZone,
+    share: f32,
+    neighbors: &[DockPanelId],
+) {
+    let (docked, _) = layout_panels(&state.snapshot());
+    let neighbor = neighbors
+        .iter()
+        .copied()
         .find(|other| docked.contains(other));
     if let Some(neighbor) = neighbor {
         if let Err(error) = state.dock(panel, neighbor, DockZone::Center) {
@@ -511,7 +580,7 @@ fn dock_tool(state: &DockWorkspaceState, tool: ToolPanel) {
         }
         return;
     }
-    if let Err(error) = state.dock_to_root(panel, tool.zone()) {
+    if let Err(error) = state.dock_to_root(panel, zone) {
         tracing::warn!(%error, "failed to show a tool panel");
         return;
     }
@@ -521,21 +590,18 @@ fn dock_tool(state: &DockWorkspaceState, tool: ToolPanel) {
     } = &mut layout.root
     {
         let tool_first = matches!(&**first, DockNode::Tabs { panels, .. } if *panels == [panel]);
-        *fraction = if tool_first {
-            tool.share()
-        } else {
-            1.0 - tool.share()
-        };
+        *fraction = if tool_first { share } else { 1.0 - share };
         let _ = state.apply_snapshot(layout);
     }
 }
 
 /// Put a panel where the layout on screen would put it by default: a surface among the
 /// surfaces, a tool panel at its side.
-fn place_default(state: &DockWorkspaceState, panel: DockPanelId) {
-    match ToolPanel::of(panel) {
-        Some(tool) => dock_tool(state, tool),
-        None => show_surface(state, panel),
+fn place_default(shared: &Shared, state: &DockWorkspaceState, panel: DockPanelId) {
+    match (ToolPanel::of(panel), module_panel(panel)) {
+        (Some(tool), _) => dock_tool(state, tool),
+        (None, Some(module)) => dock_module(shared, state, module),
+        (None, None) => show_surface(state, panel),
     }
 }
 
@@ -687,11 +753,26 @@ pub(crate) fn reset_arrangement(shared: &Shared) {
 pub(crate) enum DrawerPanel {
     Surface(Tab),
     Tool(ToolPanel),
+    /// A panel a module contributes, by its dock identity.
+    Module(u64),
 }
 
 impl DrawerPanel {
-    /// Every panel the drawer lists, destinations first.
-    pub(crate) fn all() -> Vec<Self> {
+    /// Every panel the drawer lists: destinations, tool panels, then the panels of active
+    /// modules.
+    pub(crate) fn all(shared: &Shared) -> Vec<Self> {
+        let modules: Vec<Self> = shared
+            .borrow()
+            .modules
+            .panels
+            .iter()
+            .filter(|panel| panel.entry.is_some())
+            .map(|panel| Self::Module(panel.panel))
+            .collect();
+        Self::builtin().into_iter().chain(modules).collect()
+    }
+
+    fn builtin() -> Vec<Self> {
         Tab::ALL
             .into_iter()
             // Chats are opened from the Conversations panel and the New tab menu.
@@ -701,10 +782,16 @@ impl DrawerPanel {
             .collect()
     }
 
-    pub(crate) fn title(self) -> &'static str {
+    pub(crate) fn title(self, shared: &Shared) -> String {
         match self {
-            Self::Surface(tab) => tab.title(),
-            Self::Tool(tool) => tool.title(),
+            Self::Surface(tab) => tab.title().to_string(),
+            Self::Tool(tool) => tool.title().to_string(),
+            Self::Module(panel) => shared
+                .borrow()
+                .modules
+                .panel(panel)
+                .map(|panel| panel.title.clone())
+                .unwrap_or_default(),
         }
     }
 
@@ -712,6 +799,7 @@ impl DrawerPanel {
         match self {
             Self::Surface(tab) => panel_id(WorkspaceSelection::Pinned(tab)),
             Self::Tool(tool) => tool.panel(),
+            Self::Module(panel) => DockPanelId::new(panel),
         }
     }
 }
@@ -742,6 +830,10 @@ pub(crate) fn show_panel(shared: &Shared, panel: DrawerPanel) {
             let _ = state.activate(tool.panel());
         }
         DrawerPanel::Tool(tool) => dock_tool(&state, tool),
+        DrawerPanel::Module(module) if panel_shown(shared, panel) => {
+            let _ = state.activate(DockPanelId::new(module));
+        }
+        DrawerPanel::Module(module) => dock_module(shared, &state, module),
     }
 }
 
@@ -892,6 +984,33 @@ fn rename_prompt(shared: &Shared, id: u64) -> sui::Dialog {
         .on_dismiss(move || dismiss.finish_layout_rename(None))
 }
 
+/// What the prompt over the workspace is for.
+#[derive(Clone, PartialEq)]
+enum Prompt {
+    /// Naming a custom layout.
+    Rename(u64),
+    /// A message from a module command.
+    Notice(String),
+}
+
+/// The message a module command left, until it is dismissed.
+fn notice_prompt(shared: &Shared, text: &str) -> sui::Dialog {
+    let theme = shared.clone();
+    let style = shared.clone();
+    let color = shared.clone();
+    let ok = shared.clone();
+    let dismiss = shared.clone();
+    let message = sui::Label::new(text.to_string())
+        .text_style_when(move || super::kit::body_text_style(&style, super::kit::TextSize::Base))
+        .color_when(move || super::kit::palette(&color).text);
+    sui::Dialog::new("Module message", message)
+        .max_width(420.0)
+        .theme_when(move || theme.theme())
+        .dismiss_on_scrim(true)
+        .primary_action("OK", move || ok.dismiss_module_notice())
+        .on_dismiss(move || dismiss.dismiss_module_notice())
+}
+
 /// Hosts the dock workspace and keeps it in step with application state.
 pub(super) struct DockHost {
     shared: Shared,
@@ -899,6 +1018,8 @@ pub(super) struct DockHost {
     dock: WidgetPod,
     /// The open tabs that have panels, with the titles their tabs show.
     open: Vec<(WorkspaceTabId, String)>,
+    /// The module panels that are registered, with the titles their tabs show.
+    modules: Vec<(u64, String)>,
     /// The selection the dock was last brought in step with.
     selection: WorkspaceSelection,
     /// The layout whose arrangement the dock shows, with the revision it was applied at.
@@ -911,8 +1032,8 @@ pub(super) struct DockHost {
     chat_focus: Signal<WorkspaceSelection>,
     /// The chat tab drawn without a close button: the Chat layout's only chat, which stays.
     kept_chat: Option<WorkspaceTabId>,
-    /// The prompt for a custom layout's new name, while one is being renamed.
-    rename: Option<(u64, WidgetPod)>,
+    /// The prompt over the workspace, while there is one.
+    rename: Option<(Prompt, WidgetPod)>,
     /// What an empty layout shows in place of panels.
     empty_hint: WidgetPod,
     hint_size: Size,
@@ -930,8 +1051,15 @@ impl DockHost {
             .zip(titles.into_iter().chain(std::iter::repeat(String::new())))
             .collect();
 
+        let modules: Vec<(u64, String)> = shared
+            .borrow()
+            .modules
+            .panels
+            .iter()
+            .map(|panel| (panel.panel, panel.title.clone()))
+            .collect();
         let shown = shared.signals().active_layout.get();
-        let panels = Self::panels(&open);
+        let panels = Self::panels(&open, &modules);
         let arrangement =
             arrangement_for(&shared, shown.0, &|panel| panels.contains(&panel), &panels);
         let state = DockWorkspaceState::new(arrangement).unwrap_or_else(|error| {
@@ -1000,14 +1128,24 @@ impl DockHost {
                 ),
             );
         }
+        for (panel, title) in &modules {
+            dock = dock.with_panel(
+                DockPanelId::new(*panel),
+                module_options(title.clone()),
+                super::module_panels::ModulePanelBody::new(&shared, *panel),
+            );
+        }
         let build = shared.clone();
         let close = shared.clone();
         let close_state = state.clone();
         let dock = dock
             .panel_builder(move |panel| -> Box<dyn Widget> {
-                match selection_of(panel) {
-                    Some(selection) => Box::new(LazySurface::new(&build, selection)),
-                    None => Box::new(sui::SizedBox::new()),
+                match (selection_of(panel), module_panel(panel)) {
+                    (_, Some(module)) => {
+                        Box::new(super::module_panels::ModulePanelBody::new(&build, module))
+                    }
+                    (Some(selection), None) => Box::new(LazySurface::new(&build, selection)),
+                    (None, None) => Box::new(sui::SizedBox::new()),
                 }
             })
             .on_close_request(move |panel| match selection_of(panel) {
@@ -1043,6 +1181,7 @@ impl DockHost {
             state,
             dock,
             open,
+            modules,
             selection,
             shown,
             layout: None,
@@ -1063,12 +1202,13 @@ impl DockHost {
     }
 
     /// Every registered panel: the destinations, the tool panels, and the open tabs.
-    fn panels(open: &[(WorkspaceTabId, String)]) -> Vec<DockPanelId> {
+    fn panels(open: &[(WorkspaceTabId, String)], modules: &[(u64, String)]) -> Vec<DockPanelId> {
         Tab::ALL
             .into_iter()
             .filter(|tab| *tab != Tab::Sinomo)
             .map(|tab| panel_id(WorkspaceSelection::Pinned(tab)))
             .chain(ToolPanel::ALL.into_iter().map(ToolPanel::panel))
+            .chain(modules.iter().map(|(panel, _)| DockPanelId::new(*panel)))
             .chain(
                 open.iter()
                     .map(|(id, _)| panel_id(WorkspaceSelection::Open(*id))),
@@ -1083,6 +1223,8 @@ impl DockHost {
         let layout = ctx.observe(&self.shared.signals().active_layout);
         let selection = ctx.observe(&self.shared.signals().workspace_selection);
         ctx.observe(&self.shared.signals().panel_drag_ended);
+        ctx.observe(&self.shared.signals().modules);
+        self.sync_module_panels();
 
         self.open.retain(|(id, _)| {
             let keep = tabs.contains(id);
@@ -1133,7 +1275,7 @@ impl DockHost {
         }
         if layout != self.shown {
             self.shown = layout;
-            let panels = Self::panels(&self.open);
+            let panels = Self::panels(&self.open, &self.modules);
             let arrangement = arrangement_for(
                 &self.shared,
                 layout.0,
@@ -1191,13 +1333,65 @@ impl DockHost {
         }
     }
 
-    /// Show or drop the rename prompt as a layout starts or stops being renamed.
+    /// Register the panels of modules that became known, and keep their titles current. A
+    /// panel stays registered while its module is away, so the layouts that place it keep it.
+    fn sync_module_panels(&mut self) {
+        let panels: Vec<(u64, String)> = self
+            .shared
+            .borrow()
+            .modules
+            .panels
+            .iter()
+            .map(|panel| (panel.panel, panel.title.clone()))
+            .collect();
+        for (panel, title) in panels {
+            let id = DockPanelId::new(panel);
+            match self.modules.iter_mut().find(|(known, _)| *known == panel) {
+                Some((_, shown)) if *shown == title => {}
+                Some((_, shown)) => {
+                    *shown = title.clone();
+                    let _ = self
+                        .state
+                        .update_panel(id, move |options| options.title = title);
+                }
+                None => {
+                    match self.state.add_panel(
+                        id,
+                        module_options(title.clone()),
+                        DockPlacement::Hidden,
+                    ) {
+                        Ok(()) => self.modules.push((panel, title)),
+                        Err(error) => tracing::warn!(%error, "failed to add a module panel"),
+                    }
+                }
+            }
+        }
+    }
+
+    /// Show or drop the prompt over the workspace: the rename prompt while a layout is being
+    /// renamed, otherwise the message a module command left.
     fn sync_rename_prompt(&mut self, ctx: &mut MeasureCtx) {
         let renaming = ctx.observe(&self.shared.signals().layout_rename);
-        if renaming == self.rename.as_ref().map(|(id, _)| *id) {
+        let wanted = match renaming {
+            Some(id) => Some(Prompt::Rename(id)),
+            None => self
+                .shared
+                .borrow()
+                .modules
+                .notice
+                .clone()
+                .map(Prompt::Notice),
+        };
+        if wanted.as_ref() == self.rename.as_ref().map(|(prompt, _)| prompt) {
             return;
         }
-        self.rename = renaming.map(|id| (id, WidgetPod::new(rename_prompt(&self.shared, id))));
+        self.rename = wanted.map(|prompt| {
+            let dialog = match &prompt {
+                Prompt::Rename(id) => rename_prompt(&self.shared, *id),
+                Prompt::Notice(text) => notice_prompt(&self.shared, text),
+            };
+            (prompt, WidgetPod::new(dialog))
+        });
     }
 
     /// Settle a panel drag that has ended. A drop in the workspace is already applied; a
@@ -1214,7 +1408,7 @@ impl DockHost {
         if let Some(panel) = dropped
             && !placed_on_screen(&self.state.snapshot(), panel)
         {
-            place_default(&self.state, panel);
+            place_default(&self.shared, &self.state, panel);
         }
         if let Some(drag) = drag
             && self.shown.0 != drag.origin
@@ -1688,6 +1882,92 @@ mod tests {
             .collect();
         assert_eq!(docked(&restored), expected);
         assert_eq!(restored.layout_tabs().len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_modules_panel_docks_from_the_drawer_and_keeps_its_place_while_the_module_is_away()
+    -> sui::Result<()> {
+        use crate::state::modules_fixtures::{catalog, workspace_panel};
+
+        let shared = docked_shared();
+        let app = shell_app(&shared)?;
+        assert!(
+            !DrawerPanel::all(&shared)
+                .iter()
+                .any(|panel| matches!(panel, DrawerPanel::Module(_)))
+        );
+
+        shared.adopt_module_catalog(catalog(1, vec![workspace_panel("module.a", "Dashboard")]));
+        app.run_until_idle()?;
+        let panel = shared.borrow().modules.panels[0].panel;
+        let drawer = DrawerPanel::Module(panel);
+        assert!(DrawerPanel::all(&shared).contains(&drawer));
+        assert_eq!(drawer.title(&shared), "Dashboard");
+        assert!(!panel_shown(&shared, drawer));
+
+        show_panel(&shared, drawer);
+        app.run_until_idle()?;
+        assert!(panel_shown(&shared, drawer));
+        dock_tab(&app.main_window()?, "Dashboard")?;
+
+        // The module goes away: the drawer stops offering the panel, and the layout keeps
+        // it, saying why it is empty.
+        shared.adopt_module_catalog(catalog(2, Vec::new()));
+        app.run_until_idle()?;
+        assert!(!DrawerPanel::all(&shared).contains(&drawer));
+        assert!(panel_shown(&shared, drawer));
+        app.main_window()?
+            .get_by_text("Dashboard is unavailable because its module is not active.")
+            .expect()
+            .to_be_visible()?;
+
+        // A restart finds the panel where it was, before the catalog is known again.
+        let (_, snapshot) = crate::restoration::capture(&shared).expect("capture");
+        let bytes = serde_json::to_vec(&snapshot).expect("serialize");
+        let restored = docked_shared();
+        restored.restore_workspace_tabs(serde_json::from_slice(&bytes).expect("deserialize"));
+        let restored_app = shell_app(&restored)?;
+        restored_app.run_until_idle()?;
+        assert!(panel_shown(&restored, drawer));
+        restored.adopt_module_catalog(catalog(3, vec![workspace_panel("module.a", "Dashboard")]));
+        restored_app.run_until_idle()?;
+        assert_eq!(restored.borrow().modules.panels[0].panel, panel);
+        assert!(DrawerPanel::all(&restored).contains(&drawer));
+        Ok(())
+    }
+
+    #[test]
+    fn a_module_commands_notice_is_shown_until_it_is_dismissed() -> sui::Result<()> {
+        use sinomo_runtime::module_api::app::{AppCommandResponse, AppEffect};
+
+        let shared = docked_shared();
+        let app = shell_app(&shared)?;
+        shared.apply_module_effects(
+            "module.a",
+            Ok(AppCommandResponse {
+                effects: vec![AppEffect::Notice {
+                    text: "Export finished".into(),
+                }],
+            }),
+            &|_| false,
+        );
+        app.run_until_idle()?;
+        let window = app.main_window()?;
+        window
+            .get_by_text("Export finished")
+            .expect()
+            .to_be_visible()?;
+        window
+            .get_by_role(sui::SemanticsRole::Button)
+            .with_name("OK")
+            .click()?;
+        app.run_until_idle()?;
+        assert_eq!(shared.borrow().modules.notice, None);
+        window
+            .get_by_text("Export finished")
+            .expect()
+            .to_be_hidden()?;
         Ok(())
     }
 

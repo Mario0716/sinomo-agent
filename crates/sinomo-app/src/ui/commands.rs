@@ -244,6 +244,7 @@ fn code_key(code: &str) -> Option<String> {
 }
 
 /// A named action a person can run from the palette or a shortcut.
+#[derive(Clone)]
 pub(crate) struct Command {
     /// Stable dotted identifier, used by the keymap file.
     pub(crate) id: String,
@@ -253,6 +254,11 @@ pub(crate) struct Command {
     /// Extra words the palette search matches.
     keywords: &'static str,
     default_chords: &'static [&'static str],
+    /// The chord a module suggests for its command. It is bound only while nothing else
+    /// wants the same keys.
+    suggested_chord: Option<String>,
+    /// Extra search words that are not known until the app runs.
+    extra_keywords: String,
     enabled: Rc<dyn Fn(&Shared) -> bool>,
     run: Rc<dyn Fn(&Shared)>,
 }
@@ -270,6 +276,8 @@ impl Command {
             category,
             keywords: "",
             default_chords: &[],
+            suggested_chord: None,
+            extra_keywords: String::new(),
             enabled: Rc::new(|_| true),
             run: Rc::new(run),
         }
@@ -301,6 +309,23 @@ pub(crate) struct CommandRegistry {
 }
 
 impl CommandRegistry {
+    /// The app's own commands, then the commands of the active modules.
+    pub(crate) fn for_app(shared: &Shared) -> Self {
+        let mut registry = Self::builtin();
+        let modules = shared.borrow().modules.commands.clone();
+        for module in modules {
+            let id = module.id.clone();
+            let mut command = Command::new(module.id, "Modules", module.title, move |shared| {
+                super::module_panels::run_module_command(shared, &id);
+            })
+            .enabled_when(Shared::is_ready);
+            command.suggested_chord = module.suggested_shortcut;
+            command.extra_keywords = format!("{} {}", module.keywords, module.entry.module_id);
+            registry.commands.push(command);
+        }
+        registry
+    }
+
     /// The app's own commands.
     pub(crate) fn builtin() -> Self {
         let mut commands = vec![
@@ -569,9 +594,10 @@ impl CommandRegistry {
             .filter_map(|(order, command)| {
                 let title = command.title.to_lowercase();
                 let haystack = format!(
-                    "{} {title} {}",
+                    "{} {title} {} {}",
                     command.category.to_lowercase(),
-                    command.keywords
+                    command.keywords,
+                    command.extra_keywords.to_lowercase()
                 );
                 if !words.iter().all(|word| haystack.contains(word)) {
                     return None;
@@ -691,7 +717,7 @@ pub(crate) struct ShortcutRow {
 
 /// Every command with the shortcut in effect on this device.
 pub(crate) fn shortcut_rows(shared: &Shared) -> Vec<ShortcutRow> {
-    let registry = CommandRegistry::builtin();
+    let registry = CommandRegistry::for_app(shared);
     let overrides = load_overrides(&shared.borrow().data_dir);
     let (keymap, _) = Keymap::new(&registry, &overrides);
     registry
@@ -724,7 +750,7 @@ pub(crate) fn change_shortcut(
     id: &str,
     change: ShortcutChange,
 ) -> Result<(), String> {
-    let registry = CommandRegistry::builtin();
+    let registry = CommandRegistry::for_app(shared);
     if registry.get(id).is_none() {
         return Err(format!("unknown command \"{id}\""));
     }
@@ -788,7 +814,10 @@ impl Keymap {
         ids.sort();
         for id in ids {
             if registry.get(id).is_none() {
-                problems.push(format!("unknown command \"{id}\""));
+                // A shortcut chosen for a module command is kept while its module is away.
+                if !id.starts_with(crate::state::MODULE_COMMAND_PREFIX) {
+                    problems.push(format!("unknown command \"{id}\""));
+                }
                 continue;
             }
             match &overrides[id] {
@@ -815,6 +844,25 @@ impl Keymap {
                 if !bindings.iter().any(|(taken, _)| *taken == chord) {
                     bindings.push((chord, command.id.clone()));
                 }
+            }
+        }
+        // A module's suggestion is taken only when the keys are free and no other module
+        // suggests them too: which module was installed first never decides.
+        let suggestions: Vec<(KeyChord, &str)> = registry
+            .commands
+            .iter()
+            .filter(|command| !replaced.contains(&command.id.as_str()))
+            .filter_map(|command| {
+                let chord = KeyChord::parse(command.suggested_chord.as_deref()?).ok()?;
+                chord.is_bindable().then_some((chord, command.id.as_str()))
+            })
+            .collect();
+        for (chord, id) in &suggestions {
+            let contested = suggestions
+                .iter()
+                .any(|(other, other_id)| other == chord && other_id != id);
+            if !contested && !bindings.iter().any(|(taken, _)| taken == chord) {
+                bindings.push((chord.clone(), id.to_string()));
             }
         }
         (Self { bindings }, problems)
@@ -853,7 +901,7 @@ impl Keymap {
 
 /// The registry, the keymap, and the palette's state, shared by the shell and the palette view.
 pub(crate) struct CommandCenter {
-    pub(crate) registry: CommandRegistry,
+    registry: RefCell<Rc<CommandRegistry>>,
     keymap: RefCell<Keymap>,
     open: Cell<bool>,
     query: RefCell<String>,
@@ -873,10 +921,10 @@ pub(crate) struct CommandCenter {
 
 impl CommandCenter {
     pub(crate) fn new(shared: &Shared) -> Rc<Self> {
-        let registry = CommandRegistry::builtin();
+        let registry = CommandRegistry::for_app(shared);
         let keymap = Keymap::load(&registry, &shared.borrow().data_dir);
         Rc::new(Self {
-            registry,
+            registry: RefCell::new(Rc::new(registry)),
             keymap: RefCell::new(keymap),
             open: Cell::new(false),
             query: RefCell::new(String::new()),
@@ -906,9 +954,17 @@ impl CommandCenter {
         self.open_requests_handled.replace(requested) != requested
     }
 
-    /// Read the overrides again, after the data directory is known or the file changed.
+    /// The commands the app offers now.
+    pub(crate) fn registry(&self) -> Rc<CommandRegistry> {
+        self.registry.borrow().clone()
+    }
+
+    /// Read the commands and the overrides again: after the data directory is known, the
+    /// keymap file changed, or the modules' commands did.
     pub(crate) fn reload_keymap(&self, shared: &Shared) {
-        *self.keymap.borrow_mut() = Keymap::load(&self.registry, &shared.borrow().data_dir);
+        let registry = Rc::new(CommandRegistry::for_app(shared));
+        *self.keymap.borrow_mut() = Keymap::load(&registry, &shared.borrow().data_dir);
+        *self.registry.borrow_mut() = registry;
         self.bump();
     }
 
@@ -945,11 +1001,12 @@ impl CommandCenter {
         self.bump();
     }
 
-    fn matches<'a>(&'a self, shared: &Shared) -> Vec<&'a Command> {
-        self.registry
+    fn matches(&self, shared: &Shared) -> Vec<Command> {
+        self.registry()
             .search(shared, &self.query.borrow())
             .into_iter()
             .filter(|command| command.id != PALETTE_COMMAND)
+            .cloned()
             .collect()
     }
 
@@ -974,7 +1031,7 @@ impl CommandCenter {
             .map(|command| command.id.clone());
         self.set_open(false);
         if let Some(id) = id {
-            self.registry.run(shared, &id);
+            self.registry().run(shared, &id);
         }
     }
 }
@@ -1520,6 +1577,114 @@ mod tests {
         assert_eq!(keymap.command_for(&press("4", mod_only())), None);
         assert_eq!(keymap.label_for("view.files"), None);
         assert_eq!(problems.len(), 2, "{problems:?}");
+    }
+
+    #[test]
+    fn a_module_command_is_offered_and_its_suggested_shortcut_never_takes_keys() {
+        use crate::state::modules_fixtures::{catalog, command};
+
+        let shared = ready_shared();
+        shared.adopt_module_catalog(catalog(
+            1,
+            vec![
+                command("module.a", "free", "Refresh timeline", Some("Mod+Shift+L")),
+                command("module.a", "builtin", "Take the palette", Some("Mod+K")),
+                command("module.a", "contested", "One of two", Some("Mod+Shift+J")),
+                command("module.b", "contested", "Two of two", Some("Mod+Shift+J")),
+                command("module.b", "plain", "Needs a modifier", Some("L")),
+            ],
+        ));
+        let registry = CommandRegistry::for_app(&shared);
+        let found = registry.search(&shared, "refresh timeline");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].id, "module/module.a/free");
+        assert_eq!(found[0].category, "Modules");
+        // The module's name finds its commands too.
+        assert_eq!(registry.search(&shared, "module.b").len(), 2);
+
+        let (keymap, problems) = Keymap::new(&registry, &HashMap::new());
+        assert!(problems.is_empty(), "{problems:?}");
+        assert!(keymap.label_for("module/module.a/free").is_some());
+        // A built-in command keeps its keys, two modules that want the same keys both go
+        // without, and a bare letter is never bound.
+        assert_eq!(keymap.label_for("module/module.a/builtin"), None);
+        assert_eq!(keymap.label_for("module/module.a/contested"), None);
+        assert_eq!(keymap.label_for("module/module.b/contested"), None);
+        assert_eq!(keymap.label_for("module/module.b/plain"), None);
+        assert_eq!(
+            keymap.command_for(&press("k", mod_only())),
+            Some(PALETTE_COMMAND)
+        );
+
+        // The user's own choice replaces the suggestion, and is kept quietly while the
+        // module is away.
+        let overrides = HashMap::from([
+            ("module/module.a/free".to_string(), None),
+            (
+                "module/module.gone/command".to_string(),
+                Some("Mod+Shift+G".to_string()),
+            ),
+        ]);
+        let (keymap, problems) = Keymap::new(&registry, &overrides);
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(keymap.label_for("module/module.a/free"), None);
+    }
+
+    #[test]
+    fn a_module_commands_effects_act_as_the_user_would() {
+        use crate::state::modules_fixtures::{catalog, command};
+        use sinomo_runtime::module_api::app::{AppCommandResponse, AppEffect};
+
+        let shared = ready_shared();
+        shared.adopt_module_catalog(catalog(
+            1,
+            vec![command("module.a", "again", "Run again", None)],
+        ));
+        let registry = CommandRegistry::for_app(&shared);
+        let ran = std::cell::RefCell::new(Vec::new());
+        let run = |id: &str| {
+            ran.borrow_mut().push(id.to_string());
+            registry.run(&shared, id)
+        };
+        shared.apply_module_effects(
+            "module.a",
+            Ok(AppCommandResponse {
+                effects: vec![
+                    AppEffect::RunCommand {
+                        command_id: "theme.light".into(),
+                    },
+                    // A module command cannot start a module command.
+                    AppEffect::RunCommand {
+                        command_id: "module/module.a/again".into(),
+                    },
+                    AppEffect::RunCommand {
+                        command_id: "no.such-command".into(),
+                    },
+                    AppEffect::Notice {
+                        text: "Done".into(),
+                    },
+                ],
+            }),
+            &run,
+        );
+        assert_eq!(*ran.borrow(), ["theme.light", "no.such-command"]);
+        assert_eq!(
+            shared.borrow().theme_mode,
+            crate::theme::AppThemeMode::Light
+        );
+        assert_eq!(shared.borrow().modules.notice.as_deref(), Some("Done"));
+        shared.dismiss_module_notice();
+        assert_eq!(shared.borrow().modules.notice, None);
+
+        shared.apply_module_effects("module.a", Err("provider stopped".into()), &run);
+        assert!(
+            shared
+                .borrow()
+                .modules
+                .notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("provider stopped"))
+        );
     }
 
     #[test]

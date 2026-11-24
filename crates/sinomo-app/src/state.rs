@@ -33,7 +33,14 @@ use crate::ui::settings::{
 };
 
 mod layouts;
+mod modules;
 mod tabs;
+pub(crate) use modules::{
+    MODULE_COMMAND_PREFIX, MODULE_PANEL_BASE, MODULE_PANEL_END, ModuleCatalog, ModuleCommandResult,
+    ModulePanel,
+};
+#[cfg(test)]
+pub(crate) use modules::fixtures as modules_fixtures;
 pub(crate) use layouts::{LayoutId, LayoutSet};
 pub(crate) use tabs::{WorkspaceSelection, WorkspaceTab};
 pub use tabs::{WorkspaceTabId, WorkspaceTabKind};
@@ -394,6 +401,8 @@ pub struct AppState {
     /// A panel dropped on a layout's tab or destination button, to be placed in that layout
     /// once the workspace shows it.
     pub(crate) pending_panel_drop: Option<sui::DockPanelId>,
+    /// What the active modules contribute to the shell.
+    pub(crate) modules: ModuleCatalog,
     pub theme_mode: AppThemeMode,
     /// The operating system's light or dark preference, which the System theme follows. `None`
     /// where the platform reports none and in headless rendering, which stays deterministic.
@@ -457,6 +466,7 @@ impl AppState {
             panel_drag_scope: sui::DragDropScope::new(),
             panel_drag: None,
             pending_panel_drop: None,
+            modules: ModuleCatalog::default(),
             theme_mode,
             system_appearance: crate::system_appearance::detect(),
             system_appearance_rx: None,
@@ -504,6 +514,7 @@ impl AppState {
             panel_drag_scope: sui::DragDropScope::new(),
             panel_drag: None,
             pending_panel_drop: None,
+            modules: ModuleCatalog::default(),
             theme_mode,
             system_appearance: None,
             system_appearance_rx: None,
@@ -632,6 +643,8 @@ pub struct AppSignals {
     pub(crate) shortcut_editor: Signal<(u64, Option<String>)>,
     /// The custom layout being renamed, while its prompt is open.
     pub(crate) layout_rename: Signal<Option<u64>>,
+    /// Changes when the modules' panels, commands, or notice do.
+    pub(crate) modules: Signal<u64>,
     pub ready: Signal<bool>,
     pub status_text: Signal<String>,
     pub connection: Signal<ConnectionHealthView>,
@@ -668,6 +681,7 @@ impl AppSignals {
             panel_drag_ended: Signal::named("panel drags ended", 0),
             panel_drawer_open: Signal::named("panel drawer open", false),
             layout_rename: Signal::named("layout being renamed", None),
+            modules: Signal::named("module contributions", 0),
             shortcut_editor: Signal::named("shortcut editor", (0, None)),
             ready: Signal::named("app ready", state.is_ready()),
             status_text: Signal::named("app status text", status_text_for(state)),
