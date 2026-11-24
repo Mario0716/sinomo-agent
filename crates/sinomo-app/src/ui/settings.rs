@@ -16391,7 +16391,7 @@ fn section_page<W>(
 where
     W: Widget + 'static,
 {
-    // The header and the cards share one left-aligned column, so titles and card edges line up.
+    // The header and the cards share one centered column, so titles and card edges line up.
     let column = Stack::vertical()
         .gap(0.0)
         .alignment(Alignment::Stretch)
@@ -16464,6 +16464,8 @@ fn section_group_list(
         let action_sections = sections;
         ListView::new(name)
             .items(section_list_items(sections, &previews.get(), with_preview))
+            // The group is as tall as its rows; the whole menu scrolls, not the group.
+            .scrolls(false)
             .row_height(row_height)
             .theme_when(clone_reader(reader))
             .selected_when({

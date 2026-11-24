@@ -161,46 +161,14 @@ impl TabStrip {
                 }
                 relayout(ctx);
             });
-        let menu_shared = shared.clone();
-        let menu_theme = shared.clone();
         let button_theme = shared.clone();
-        let button_enabled = shared.clone();
-        let menu_enabled = shared.clone();
-        let add = ContextMenu::new(
-            "New tab menu",
+        // New layouts and every panel, in one menu.
+        let add = panel_drawer(
+            &shared,
             IconButton::new(IconGlyph::Add, "New tab")
                 .appearance(sui::ButtonAppearance::Ghost)
-                .enabled_when(move || !button_enabled.borrow().updates.view.busy)
                 .theme_when(move || button_theme.theme()),
-        )
-        .items_when(move || {
-            let app = menu_enabled.borrow();
-            let busy = app.updates.view.busy;
-            vec![
-                MenuItem::new("Chat").enabled(!busy),
-                MenuItem::new("Files").enabled(!busy),
-                // A layout to fill from the panel drawer, which needs the docked workspace.
-                MenuItem::new("Empty layout")
-                    .enabled(app.dock.is_some())
-                    .separator_before(true),
-            ]
-        })
-        .activation_button(PointerButton::Primary)
-        .anchor_to_pointer(false)
-        .theme_when(move || menu_theme.theme())
-        .on_activate_path_with_ctx(move |ctx, path, _| {
-            match path.as_slice() {
-                [0] => {
-                    menu_shared.new_workspace_tab(WorkspaceTabKind::Chat);
-                }
-                [1] => {
-                    menu_shared.new_workspace_tab(WorkspaceTabKind::Files);
-                }
-                [2] => menu_shared.new_empty_layout(),
-                _ => {}
-            }
-            relayout(ctx);
-        });
+        );
         let scroll_state = ScrollState::new();
         let selected_bounds = Rc::new(Cell::new(None));
         let tabs = MeasuredTabs {
@@ -352,10 +320,50 @@ fn title_bar_tools(
     Padding::symmetric(2.0, 4.0, search)
 }
 
-/// The panel drawer: every panel the app has, opened from the brand icon. Clicking a panel
-/// adds it to the layout on screen and brings it forward; dragging one out places it where it
-/// is dropped. From the keyboard, the arrow keys move between panels and Enter or Space shows
-/// the focused one.
+/// What a row of the add menu does.
+#[derive(Clone, Copy, PartialEq)]
+enum DrawerEntry {
+    /// Open a tab in a layout of its own.
+    NewTab(WorkspaceTabKind),
+    /// Open a layout with no panels.
+    EmptyLayout,
+    /// Add a panel to the layout on screen.
+    Panel(super::dock::DrawerPanel),
+}
+
+impl DrawerEntry {
+    fn title(self, shared: &Shared) -> String {
+        match self {
+            Self::NewTab(WorkspaceTabKind::Files) => "Files tab".into(),
+            Self::NewTab(_) => "Chat tab".into(),
+            Self::EmptyLayout => "Empty layout".into(),
+            Self::Panel(panel) => panel.title(shared),
+        }
+    }
+
+    fn description(self) -> &'static str {
+        match self {
+            Self::NewTab(_) => "Open a new tab in a layout of its own",
+            Self::EmptyLayout => "Open a layout with no panels",
+            Self::Panel(_) => "Show this panel, or drag it into the workspace",
+        }
+    }
+
+    /// Whether the row can be used now. Panels and empty layouts need the docked
+    /// workspace, and a new tab waits for an update to finish.
+    fn available(self, shared: &Shared) -> bool {
+        let app = shared.borrow();
+        match self {
+            Self::NewTab(_) => !app.updates.view.busy,
+            Self::EmptyLayout | Self::Panel(_) => app.dock.is_some(),
+        }
+    }
+}
+
+/// The add menu, opened from the + button: new layouts first, then every panel the app has.
+/// Clicking a panel adds it to the layout on screen and brings it forward; dragging one out
+/// places it where it is dropped. From the keyboard, the arrow keys move between rows and
+/// Enter or Space chooses the focused one.
 pub(super) fn panel_drawer(shared: &Shared, trigger: impl Widget + 'static) -> PanelDrawer {
     use super::dock::DrawerPanel;
 
@@ -372,25 +380,52 @@ pub(super) fn panel_drawer(shared: &Shared, trigger: impl Widget + 'static) -> P
             let reader = super::kit::shared_reader(&shared);
             let mut rows = super::kit::Column::new(&reader, |_| 2.0);
             order.borrow_mut().clear();
+            let heading = |text: &'static str| {
+                Padding::symmetric(
+                    10.0,
+                    4.0,
+                    super::kit::muted_text(
+                        &shared,
+                        sui::Label::new(text),
+                        super::kit::TextSize::Sm,
+                    ),
+                )
+            };
+            let entries = [
+                DrawerEntry::NewTab(WorkspaceTabKind::Chat),
+                DrawerEntry::NewTab(WorkspaceTabKind::Files),
+                DrawerEntry::EmptyLayout,
+            ]
+            .into_iter()
+            .chain(
+                DrawerPanel::all(&shared)
+                    .into_iter()
+                    .map(DrawerEntry::Panel),
+            );
+            rows.push(heading("New layout"));
             let mut section = 0;
-            for (index, panel) in DrawerPanel::all(&shared).into_iter().enumerate() {
-                let this = match panel {
-                    DrawerPanel::Surface(_) => 0,
-                    DrawerPanel::Tool(_) => 1,
-                    DrawerPanel::Module(_) => 2,
+            for (index, entry) in entries.enumerate() {
+                let this = match entry {
+                    DrawerEntry::NewTab(_) | DrawerEntry::EmptyLayout => 0,
+                    DrawerEntry::Panel(DrawerPanel::Surface(_)) => 1,
+                    DrawerEntry::Panel(DrawerPanel::Tool(_)) => 2,
+                    DrawerEntry::Panel(DrawerPanel::Module(_)) => 3,
                 };
                 if this != section {
-                    section = this;
                     let theme = shared.clone();
                     rows.push(Padding::symmetric(
                         0.0,
                         4.0,
                         sui::Separator::horizontal().theme_when(move || theme.theme()),
                     ));
+                    if section == 0 {
+                        rows.push(heading("Add panel"));
+                    }
+                    section = this;
                 }
                 rows.push(DrawerRow::new(
                     &shared,
-                    panel,
+                    entry,
                     open.clone(),
                     index,
                     order.clone(),
@@ -405,13 +440,11 @@ pub(super) fn panel_drawer(shared: &Shared, trigger: impl Widget + 'static) -> P
     let by_pointer = Rc::new(Cell::new(false));
     let opened_by_pointer = by_pointer.clone();
     let popover = sui::Popover::new(
-        "Panel drawer",
-        sui::SemanticRegion::new("Panels", trigger)
-            .description("Open the panel drawer")
-            .role(sui::SemanticsRole::Button),
+        "Add menu",
+        trigger,
         sui::SizedBox::new().width(220.0).child(rows),
     )
-    .alignment(sui::PopoverAlignment::Start)
+    .alignment(sui::PopoverAlignment::End)
     .theme_when(move || theme.theme())
     .open_from(open.clone())
     // The popover reports the changes it makes itself: a click on the icon, or a dismissal.
@@ -597,11 +630,11 @@ impl Widget for PanelDrawer {
     }
 }
 
-/// One panel in the drawer. A click shows the panel; a press that travels drags it into the
-/// workspace or onto a layout's tab.
+/// One row of the add menu. A click chooses it; a press on a panel that travels drags the
+/// panel into the workspace or onto a layout's tab.
 struct DrawerRow {
     shared: Shared,
-    panel: super::dock::DrawerPanel,
+    entry: DrawerEntry,
     drawer_open: Signal<bool>,
     /// This row's place among the rows, and every row's widget in order.
     index: usize,
@@ -617,7 +650,7 @@ struct DrawerRow {
 impl DrawerRow {
     fn new(
         shared: &Shared,
-        panel: super::dock::DrawerPanel,
+        entry: DrawerEntry,
         drawer_open: Signal<bool>,
         index: usize,
         order: Rc<RefCell<Vec<Option<sui::WidgetId>>>>,
@@ -625,7 +658,7 @@ impl DrawerRow {
     ) -> Self {
         let style = shared.clone();
         let color = shared.clone();
-        let title = panel.title(shared);
+        let title = entry.title(shared);
         let label = sui::Label::new(title.clone())
             .text_style_when(move || {
                 super::kit::body_text_style(&style, super::kit::TextSize::Base)
@@ -633,13 +666,13 @@ impl DrawerRow {
             .color_when(move || super::kit::palette(&color).text);
         Self {
             shared: shared.clone(),
-            panel,
+            entry,
             drawer_open,
             index,
             order,
             label: WidgetPod::new(
                 sui::SemanticRegion::new(title, Padding::symmetric(10.0, 6.0, label))
-                    .description("Show this panel, or drag it into the workspace")
+                    .description(entry.description())
                     .role(sui::SemanticsRole::Button),
             ),
             hovered: false,
@@ -656,7 +689,13 @@ impl DrawerRow {
     }
 
     fn show(&mut self, ctx: &mut EventCtx) {
-        super::dock::show_panel(&self.shared, self.panel);
+        match self.entry {
+            DrawerEntry::NewTab(kind) => {
+                self.shared.new_workspace_tab(kind);
+            }
+            DrawerEntry::EmptyLayout => self.shared.new_empty_layout(),
+            DrawerEntry::Panel(panel) => super::dock::show_panel(&self.shared, panel),
+        }
         self.drawer_open.set(false);
         relayout(ctx);
     }
@@ -686,6 +725,9 @@ impl DrawerRow {
 
     /// Hand the press to the drawer as a drag of the row's panel.
     fn begin_drag(&mut self, ctx: &mut EventCtx, pointer_id: u64, start: Point) {
+        let DrawerEntry::Panel(panel) = self.entry else {
+            return;
+        };
         let Some(host) = self.host.get() else {
             return;
         };
@@ -695,7 +737,7 @@ impl DrawerRow {
             host,
             DRAWER_BEGIN_DRAG,
             DrawerDragRequest {
-                panel: self.panel,
+                panel,
                 pointer_id,
                 start,
             },
@@ -706,8 +748,7 @@ impl DrawerRow {
 
 impl Widget for DrawerRow {
     fn event(&mut self, ctx: &mut EventCtx, event: &Event) {
-        // The drawer needs the docked workspace to put a panel into.
-        if self.shared.borrow().dock.is_none() {
+        if !self.entry.available(&self.shared) {
             return;
         }
         let pointer = match event {
@@ -1095,8 +1136,8 @@ mod tests {
             .with_name("New tab")
             .click()?;
         window
-            .get_by_role(SemanticsRole::MenuItem)
-            .with_name("Chat")
+            .get_by_role(SemanticsRole::Button)
+            .with_name("Chat tab")
             .click()?;
         assert_eq!(shared.layout_tabs().len(), 1);
         shared.active_scope().chat_mut().input = "tab draft".into();
@@ -1105,8 +1146,8 @@ mod tests {
             .with_name("New tab")
             .click()?;
         window
-            .get_by_role(SemanticsRole::MenuItem)
-            .with_name("Files")
+            .get_by_role(SemanticsRole::Button)
+            .with_name("Files tab")
             .click()?;
         assert_eq!(shared.layout_tabs().len(), 2);
         assert_eq!(

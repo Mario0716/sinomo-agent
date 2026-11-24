@@ -46,19 +46,22 @@ of panels. One layout is on screen at a time.
   open. To keep two conversations side by side, Ctrl-click or middle-click one
   (Command-click on macOS): it opens in a new chat tab beside the current one,
   which you can drag to split the area.
-- **Layout tabs.** **New tab** opens a chat or a file browser in a layout of its
-  own, with a tab in the title bar, and so does opening a document. Select the
-  tab to return to that layout. Closing the tab closes the layout and
-  everything opened in it, after the usual prompt for a document with unsaved
-  changes. **New tab** also offers **Empty layout**: a layout with no panels,
-  to fill from the panel drawer or by dragging panels into it.
-- **The panel drawer.** The Sinomo icon lists the other destinations' surfaces,
-  the side panels, and the panels that active modules add. Click one to add it
-  to the layout on screen, or drag it out of the drawer and drop it where you
-  want it: for example **Cluster logs**, which then stays in view along the
-  bottom beside a conversation and keeps collecting while it is on screen.
-  **Workspace: Open the panel drawer** opens it from the keyboard: the arrow
-  keys choose a panel, Enter or Space adds it, and Escape closes the drawer.
+- **Layout tabs.** The **+** button in the title bar opens the add menu. Under
+  **New layout**, **Chat tab** and **Files tab** open a chat or a file browser
+  in a layout of its own, with a tab in the title bar, and so does opening a
+  document. Select the tab to return to that layout. Closing the tab closes
+  the layout and everything opened in it, after the usual prompt for a document
+  with unsaved changes. **Empty layout** opens a layout with no panels, to fill
+  from the add menu or by dragging panels into it.
+- **Panels.** Under **Add panel**, the add menu lists the other destinations'
+  surfaces, the side panels, and the panels that active modules add. Click one
+  to add it to the layout on screen, or drag it out of the menu and drop it
+  where you want it: for example **Cluster logs**, which then stays in view
+  along the bottom beside a conversation and keeps collecting while it is on
+  screen. **Workspace: Open the add menu** opens it from the keyboard: the
+  arrow keys choose a row, Enter or Space takes it, and Escape closes the menu.
+- **The app menu.** The Sinomo icon opens it. **About Sinomo** shows the
+  version, platform and connection on the System page of Settings.
 
 Inside a layout:
 
@@ -66,7 +69,7 @@ Inside a layout:
   join it, or away from every group to float the panel inside the window.
 - Drag a tab along its header to reorder it, and drag the divider between two
   areas to resize them.
-- Close a panel's tab to take it out of the layout; the panel drawer brings it
+- Close a panel's tab to take it out of the layout; the add menu brings it
   back. A destination's layout keeps its last surface. A layout tab closes
   when its last surface does, or its last panel if it never held a surface.
 - A layout that holds one panel shows no panel tabs: its title-bar tab or

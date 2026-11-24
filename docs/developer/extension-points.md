@@ -358,7 +358,7 @@ sessions, and invokes it on a worker. A workspace panel is not tied to a
 conversation and receives no grant from the app.
 
 In the docked workspace a contributed panel is a panel like the app's own. The
-panel drawer lists it while its module is active, the user docks it in any
+add menu lists it while its module is active, the user docks it in any
 layout, and saved layouts keep its place. A panel whose module is not active
 stays where the user put it and says that it is unavailable. A contribution
 cannot choose its own placement. A window without a docked workspace shows

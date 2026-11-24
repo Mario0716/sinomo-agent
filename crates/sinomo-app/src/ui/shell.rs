@@ -314,10 +314,39 @@ pub struct Shell {
     modules_revision: Cell<u64>,
 }
 
+/// The app menu, opened from the app icon.
+fn app_menu<W: Widget + 'static>(shared: &Shared, icon: W) -> impl Widget + use<W> {
+    let theme = shared.clone();
+    let action = shared.clone();
+    sui::ContextMenu::new(
+        "App menu",
+        sui::SemanticRegion::new("Sinomo menu", icon)
+            .description("Open the app menu")
+            .role(sui::SemanticsRole::Button),
+    )
+    .items([sui::MenuItem::new("About Sinomo")])
+    .activation_button(sui::PointerButton::Primary)
+    .anchor_to_pointer(false)
+    .theme_when(move || theme.theme())
+    .on_activate_path_with_ctx(move |ctx, path, _| {
+        // The version, platform and connection are on the System page.
+        if path.as_slice() == [0] && action.is_ready() {
+            action
+                .settings_mut()
+                .open(super::settings::SettingsSection::System);
+            action.set_active_tab(Tab::Settings);
+        }
+        ctx.request_measure();
+        ctx.request_arrange();
+        ctx.request_paint();
+        ctx.request_semantics();
+    })
+}
+
 impl Shell {
     pub fn new(shared: Shared) -> Self {
         let titlebar = WidgetPod::new(build_titlebar_surface(&shared));
-        let logo = WidgetPod::new(super::workspace::panel_drawer(
+        let logo = WidgetPod::new(app_menu(
             &shared,
             Image::new(logo_image_handle())
                 .fit(ImageFit::Contain)

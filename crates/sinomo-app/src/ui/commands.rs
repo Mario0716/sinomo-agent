@@ -480,12 +480,12 @@ impl CommandRegistry {
             Command::new(
                 "workspace.panel-drawer",
                 "Workspace",
-                "Open the panel drawer",
+                "Open the add menu",
                 |shared| {
                     shared.signals().panel_drawer_open.set(true);
                 },
             )
-            .keywords("panels add show list docking")
+            .keywords("panels drawer new layout add show list docking")
             .enabled_when(|shared| shared.borrow().dock.is_some()),
         );
         commands.push(

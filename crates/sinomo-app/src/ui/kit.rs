@@ -768,7 +768,8 @@ impl Widget for ThemedHeight {
     }
 }
 
-/// Caps a page at the theme's form section width, so settings read as one column.
+/// Caps a page at the theme's form section width and centers it in the room it is given, so
+/// settings read as one column in the middle of the page.
 pub(crate) struct PageColumn {
     reader: ThemeReader,
     child: WidgetPod,
@@ -800,10 +801,9 @@ impl Widget for PageColumn {
     fn arrange(&mut self, ctx: &mut ArrangeCtx, bounds: Rect) {
         // A stretching parent can arrange this wider than it measured; keep the child capped.
         let width = bounds.width().min(self.max_width());
-        self.child.arrange(
-            ctx,
-            Rect::new(bounds.x(), bounds.y(), width, bounds.height()),
-        );
+        let x = bounds.x() + ((bounds.width() - width) * 0.5).max(0.0);
+        self.child
+            .arrange(ctx, Rect::new(x, bounds.y(), width, bounds.height()));
     }
 
     fn paint(&self, ctx: &mut PaintCtx) {

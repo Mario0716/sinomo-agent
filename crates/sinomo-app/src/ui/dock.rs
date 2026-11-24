@@ -1190,7 +1190,7 @@ impl DockHost {
             empty_hint: WidgetPod::new(super::kit::muted_text(
                 &hint_shared,
                 sui::Label::new(
-                    "This layout is empty. Add panels from the panel drawer, or drag them here.",
+                    "This layout is empty. Add panels from the + button, or drag them here.",
                 ),
                 super::kit::TextSize::Base,
             )),
@@ -2031,10 +2031,10 @@ mod tests {
         let app = shell_app(&shared)?;
         let window = app.main_window()?;
 
-        // The brand icon lists every panel; choosing one adds it to the layout on screen.
+        // The + button lists every panel; choosing one adds it to the layout on screen.
         window
             .get_by_role(SemanticsRole::Button)
-            .with_name("Panels")
+            .with_name("New tab")
             .click()?;
         window
             .get_by_role(SemanticsRole::Button)
@@ -2266,7 +2266,7 @@ mod tests {
         let window = app.main_window()?;
         window
             .get_by_role(SemanticsRole::Button)
-            .with_name("Panels")
+            .with_name("New tab")
             .click()?;
         app.run_until_idle()?;
         let row = node_bounds(&window, "the Cluster logs row", |node| {
@@ -2291,7 +2291,7 @@ mod tests {
         // A drag that never reaches the workspace leaves the panel in the drawer.
         window
             .get_by_role(SemanticsRole::Button)
-            .with_name("Panels")
+            .with_name("New tab")
             .click()?;
         app.run_until_idle()?;
         let row = node_bounds(&window, "the Evolution row", |node| {
@@ -2417,9 +2417,58 @@ mod tests {
         app.run_until_idle()?;
         app.pump_frames(2)?;
         app.run_until_idle()?;
-        key("ArrowDown")?;
+        // The new-layout rows come first, then the panels.
+        for _ in 0..4 {
+            key("ArrowDown")?;
+        }
         key(" ")?;
         assert!(docked(&shared).contains(&pinned(Tab::Evolution)));
+        Ok(())
+    }
+
+    #[test]
+    fn the_app_icon_opens_the_app_menu_and_about_shows_the_system_page() -> sui::Result<()> {
+        let shared = docked_shared();
+        let app = shell_app(&shared)?;
+        let window = app.main_window()?;
+        window
+            .get_by_role(SemanticsRole::Button)
+            .with_name("Sinomo menu")
+            .click()?;
+        app.run_until_idle()?;
+        // The app icon no longer opens the panels.
+        assert!(!shared.signals().panel_drawer_open.get());
+        window
+            .get_by_role(SemanticsRole::MenuItem)
+            .with_name("About Sinomo")
+            .click()?;
+        app.run_until_idle()?;
+        assert_eq!(shared.active_tab(), Tab::Settings);
+        assert_eq!(
+            shared.settings().selected,
+            Some(crate::ui::settings::SettingsSection::System)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_add_menu_opens_new_layouts_as_well_as_panels() -> sui::Result<()> {
+        let shared = docked_shared();
+        let app = shell_app(&shared)?;
+        let window = app.main_window()?;
+        let layouts = shared.layout_tabs().len();
+        window
+            .get_by_role(SemanticsRole::Button)
+            .with_name("New tab")
+            .click()?;
+        app.run_until_idle()?;
+        window
+            .get_by_role(SemanticsRole::Button)
+            .with_name("Files tab")
+            .click()?;
+        app.run_until_idle()?;
+        assert_eq!(shared.layout_tabs().len(), layouts + 1);
+        assert!(!shared.signals().panel_drawer_open.get());
         Ok(())
     }
 
@@ -2433,7 +2482,7 @@ mod tests {
             .with_name("New tab")
             .click()?;
         window
-            .get_by_role(SemanticsRole::MenuItem)
+            .get_by_role(SemanticsRole::Button)
             .with_name("Empty layout")
             .click()?;
         app.run_until_idle()?;
@@ -2449,7 +2498,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["New layout"]
         );
-        let hint = "This layout is empty. Add panels from the panel drawer, or drag them here.";
+        let hint = "This layout is empty. Add panels from the + button, or drag them here.";
         assert!(window.get_by_text(hint).count()? > 0);
 
         // It is filled from the drawer, and a tool panel alone is enough to keep it.
@@ -2530,7 +2579,7 @@ mod tests {
         let open_with_pointer = || -> sui::Result<()> {
             window
                 .get_by_role(SemanticsRole::Button)
-                .with_name("Panels")
+                .with_name("New tab")
                 .click()?;
             settle()
         };
@@ -2544,9 +2593,12 @@ mod tests {
         assert!(!shared.signals().panel_drawer_open.get());
         assert_eq!(docked(&shared), before);
 
-        // An arrow key brings focus to the first row, which Enter then shows.
+        // An arrow key brings focus to the first row; the first panel is past the three
+        // new-layout rows, and Enter shows it.
         open_with_pointer()?;
-        key("ArrowDown")?;
+        for _ in 0..4 {
+            key("ArrowDown")?;
+        }
         key("Enter")?;
         assert!(!shared.signals().panel_drawer_open.get());
         assert!(docked(&shared).contains(&pinned(Tab::Cluster)));
@@ -2566,7 +2618,7 @@ mod tests {
         };
         window
             .get_by_role(SemanticsRole::Button)
-            .with_name("Panels")
+            .with_name("New tab")
             .click()?;
         settle()?;
         assert!(shared.signals().panel_drawer_open.get());
@@ -2824,7 +2876,7 @@ mod tests {
         let window = app.main_window()?;
         window
             .get_by_role(SemanticsRole::Button)
-            .with_name("Panels")
+            .with_name("New tab")
             .click()?;
         app.run_until_idle()?;
         let row = node_bounds(&window, "the Cluster logs row", |node| {

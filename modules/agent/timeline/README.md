@@ -6,7 +6,7 @@ subagents module. Native channel participants and their recorded tool calls and
 messages appear in separate lanes. Related sessions appear automatically when
 present, including sessions created by the subagents module.
 
-After normal verified module activation, open the panel drawer and add
+After normal verified module activation, open the add menu and add
 **Agent timeline**, or run the **Show agent timeline** command, which also
 shows **Timeline legend**: a workspace panel that explains the colors and keys.
 In a window without a docked workspace, open a conversation and select
