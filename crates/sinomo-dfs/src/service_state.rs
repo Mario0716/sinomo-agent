@@ -848,6 +848,28 @@ pub struct NetworkedDfsService<T> {
     pub(crate) next_message_id: Arc<AtomicU64>,
     pub(crate) next_request_id: u64,
     pub(crate) cancellation: Option<DfsCancellationFlag>,
+    /// The mounted adapter call running on this service, which waits for a
+    /// newer shard record with its mount's lock released.
+    pub(crate) mounted_call: Option<Box<crate::mounted_call_replay::DfsMountedCallScope>>,
+    /// A background pass runs on this service: a read that would wait for a
+    /// newer shard record is parked instead.
+    pub(crate) record_waits_parked: bool,
+    /// An attribute read is in progress that plans again when a shard
+    /// record it reads changes: its metadata queries follow their records.
+    pub(crate) attribute_read_replans: bool,
+    /// The re-send timer of that attribute read, carried across its runs
+    /// while it waits for a shard whose answer it needs.
+    pub(crate) attribute_read_resend: Option<crate::service_record_follow::DfsRecordFollowResend>,
+    /// The node this requester runs on, for the network verdicts its held
+    /// writes watch. `None` for a service that is not a node's requester.
+    pub(crate) node_data_dir: Option<sinomo_core::local::SinomoDataDir>,
+    /// The routed write a settle that is not a mounted call holds, and what
+    /// watches it (see [`crate::held_write_watch`]).
+    pub(crate) held_write: Option<(String, crate::held_write_watch::DfsHeldWriteWatch)>,
+    /// For a client outside Main: Main's announcements of answers no owner
+    /// claimed (see [`crate::held_write_watch`]).
+    pub(crate) unclaimed_answers:
+        Option<std::sync::Arc<dyn crate::held_write_watch::DfsUnclaimedAnswerSource>>,
     pub(crate) writes: DfsWriteState,
     pub(crate) reads: DfsReadState,
     pub(crate) replication: DfsReplicationState,
@@ -883,7 +905,8 @@ pub struct DfsCommittedWork {
 }
 
 impl DfsCommittedWork {
-    pub(crate) fn merge(&mut self, work: Self) {
+    /// Add the work edges `work` records to these.
+    pub fn merge(&mut self, work: Self) {
         self.publish_metadata |= work.publish_metadata;
         self.repair_maintenance |= work.repair_maintenance;
         self.namespace_maintenance |= work.namespace_maintenance;

@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Compare actual AppImage and CLI setup against the same offline desktop payload."""
 import argparse
+import ctypes
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
+import select
 import subprocess
 import tarfile
 
@@ -18,9 +21,19 @@ def main():
     root = args.output.resolve()
     root.mkdir(parents=True, exist_ok=False)
     subprocess.run([str(image), "--appimage-extract"], cwd=root, check=True, stdout=subprocess.DEVNULL)
+    appimage_bin = root / "squashfs-root/usr/bin"
+    for name in ("sinomo", "sinomo-app", "sinomo-ui-extension-host"):
+        if (appimage_bin / name).exists():
+            raise RuntimeError(f"AppImage contains a loose copy of {name}")
     payload = root / "desktop-payload"
-    with tarfile.open(root / "squashfs-root/usr/bin/sinomo-payload.tar") as archive:
+    with tarfile.open(appimage_bin / "sinomo-payload.tar") as archive:
         archive.extractall(payload, filter="data")
+    with tarfile.open(payload / "initial-payload.tar") as bootstrap:
+        if any(name.startswith("lib/") for name in bootstrap.getnames()):
+            raise RuntimeError("Bootstrap archive duplicates package libraries")
+        inventory = json.load(bootstrap.extractfile("initial-payload.json"))["libraries"]
+    if {item["file"] for item in inventory} != {p.name for p in (payload / "lib").iterdir()}:
+        raise RuntimeError("Package lib directory differs from the bootstrap manifest")
 
     def digest(path):
         with path.open("rb") as stream:
@@ -49,6 +62,8 @@ def main():
         else:
             run("install", [payload / "sinomo", "install", "--install-dir", setup, "--data-dir", data])
         cli = data / "bin/sinomo"
+        # Exercise the keyboard library the GUI loads dynamically on X11.
+        ctypes.CDLL(str(data / "bin/lib/libxkbcommon-x11.so.0"))
         receipt = json.loads((setup / "sinomo-install.json").read_text())
         if (setup / "sinomo").exists() or (setup / "Sinomo.AppImage").exists():
             raise RuntimeError("Setup retained a second executable distribution")
@@ -74,7 +89,17 @@ def main():
         run("configure-off", [cli, "install", "--no-add-to-path", "--no-menu-shortcut", "--no-desktop-shortcut", "--startup"])
 
         for role in (["daemon", "shadow"], ["daemon"]):
-            run("stop-before-repair-" + "-".join(role), [cli, *role, "stop"])
+            status = run("status-before-repair-" + "-".join(role), [cli, *role, "status"])
+            pid = int(re.search(r"^  pid: (\d+)$", status, re.MULTILINE)[1])
+            # A stop response acknowledges the request. The daemon still has to
+            # append its shutdown event before we snapshot the retained files.
+            pidfd = os.pidfd_open(pid)
+            try:
+                run("stop-before-repair-" + "-".join(role), [cli, *role, "stop"])
+                if not select.select([pidfd], [], [], 30)[0]:
+                    raise RuntimeError(f"{' '.join(role)} pid {pid} did not exit before repair")
+            finally:
+                os.close(pidfd)
         sentinel = data / "repair-retained-data"
         sentinel.write_bytes(b"application data survives binary repair")
         excluded = ("bin/", "module/", "rollout/", "daemon/", "shadow-daemon/", "boot/")
@@ -88,8 +113,9 @@ def main():
             run("repair", [payload / "sinomo", "install", "--repair", "--no-start", "--install-dir", setup, "--data-dir", data])
         if digest(cli) != initial_digest or digest(data / "bin/sinomo-shadow") != initial_digest:
             raise RuntimeError("Repair did not restore packaged daemon binaries")
-        if any(digest(data / p) != value for p, value in retained.items()):
-            raise RuntimeError("Repair changed retained application data or source")
+        for path, before in retained.items():
+            if digest(data / path) != before:
+                raise RuntimeError(f"Repair changed retained file: {path}")
         run("start-after-repair", [cli, "install"])
 
         # Content identity is independent of chosen paths and fallback listener ports.

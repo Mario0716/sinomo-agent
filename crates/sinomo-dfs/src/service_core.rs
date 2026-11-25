@@ -26,6 +26,7 @@ impl<T> NetworkedDfsService<T> {
         target_node_id: &NodeId,
         message: DfsNetworkMessage,
     ) -> DfsRoutedMessage {
+        self.note_mounted_call_send(&message);
         build_dfs_routed_message(
             &self.node_id,
             target_node_id,
@@ -92,6 +93,13 @@ impl<T: DfsTransportIdentity> NetworkedDfsService<T> {
             next_message_id: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1)),
             next_request_id: 1,
             cancellation: None,
+            mounted_call: None,
+            record_waits_parked: false,
+            attribute_read_replans: false,
+            attribute_read_resend: None,
+            node_data_dir: None,
+            held_write: None,
+            unclaimed_answers: None,
         }
     }
 }
@@ -260,6 +268,16 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         }
     }
 
+    /// Name the node this requester runs on, whose network verdicts its held
+    /// writes watch.
+    pub(crate) fn with_node_data_dir(
+        mut self,
+        data_dir: sinomo_core::local::SinomoDataDir,
+    ) -> Self {
+        self.node_data_dir = Some(data_dir);
+        self
+    }
+
     /// Install a cooperative cancellation flag. Distributed wait/retry loops
     /// (write settling, remote reads, routed namespace sync) observe the flag
     /// and stop with [`DfsError::Cancelled`] once it flips — the caller's way
@@ -364,7 +382,8 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         {
             return Err(DfsError::Cancelled { operation });
         }
-        Ok(())
+        // A mounted call's run that handed its record wait back is over.
+        self.check_mounted_call_running()
     }
 
     pub fn with_control_plane(mut self, kv: impl DfsControlPlaneKvClient + 'static) -> Self {

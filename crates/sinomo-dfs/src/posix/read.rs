@@ -5,10 +5,7 @@
 //! facade. Write paths may reuse the read-through helper when they need the
 //! current file bytes before applying a range patch.
 
-use super::{
-    POSIX_READ_FRESHNESS_SYNC_TIMEOUT, POSIX_REMOTE_READ_IDLE_WAIT_INITIAL,
-    POSIX_REMOTE_READ_IDLE_WAIT_MAX, POSIX_REMOTE_READ_TIMEOUT, now_unix_nanos,
-};
+use super::{POSIX_REMOTE_READ_IDLE_WAIT_INITIAL, POSIX_REMOTE_READ_IDLE_WAIT_MAX, now_unix_nanos};
 use crate::namespace::next_version;
 use crate::posix_model::{
     DfsPosixDistributedFilePrefixReadOutcome, DfsPosixDistributedFileReadOutcome,
@@ -28,7 +25,7 @@ use crate::{
 use sinomo_core::events::EventId;
 use sinomo_core::node::NodeId;
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy)]
 enum RangeReadContext {
@@ -338,25 +335,37 @@ fn validate_inline_namespace_range(
     validate_posix_range_content_identity(object, data)
 }
 
+/// How long one pass of a remote content read waits for incoming work: its
+/// idle interval, ended sooner by a due retry or the caller's deadline, and
+/// never shorter than the initial idle interval while time remains.
+fn posix_remote_read_wait(
+    idle_wait: Duration,
+    until_retry: Option<Duration>,
+    deadline: Option<Instant>,
+    now: Instant,
+) -> Duration {
+    let remaining = deadline.map(|deadline| deadline.saturating_duration_since(now));
+    let floor = remaining.map_or(POSIX_REMOTE_READ_IDLE_WAIT_INITIAL, |remaining| {
+        POSIX_REMOTE_READ_IDLE_WAIT_INITIAL.min(remaining)
+    });
+    [remaining, until_retry]
+        .into_iter()
+        .flatten()
+        .fold(idle_wait, Duration::min)
+        .max(floor)
+}
+
 impl<T: DfsMessageTransport> NetworkedDfsService<T> {
+    /// Run one content read that may fetch from a remote replica. The read
+    /// adds no deadline of its own: `operation` receives the deadline its
+    /// caller installed, if any. Without one the read ends on its answer, on
+    /// a definite outcome, when no source is left to ask, or on cancellation.
     fn with_posix_remote_read_deadline<R>(
         &mut self,
-        operation: impl FnOnce(&mut Self, Instant) -> Result<R>,
+        operation: impl FnOnce(&mut Self, Option<Instant>) -> Result<R>,
     ) -> Result<R> {
-        let requested_deadline = Instant::now() + POSIX_REMOTE_READ_TIMEOUT;
-        let previous_deadline = self
-            .transport
-            .set_operation_deadline(Some(requested_deadline));
-        let effective_deadline = previous_deadline
-            .filter(|existing| *existing < requested_deadline)
-            .unwrap_or(requested_deadline);
-        if effective_deadline != requested_deadline {
-            self.transport
-                .set_operation_deadline(Some(effective_deadline));
-        }
-        let result = operation(self, effective_deadline);
-        self.transport.set_operation_deadline(previous_deadline);
-        result
+        let deadline = self.transport.operation_deadline();
+        operation(self, deadline)
     }
 
     fn posix_file_content_object(
@@ -1005,67 +1014,54 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         &mut self,
         paths: &[String],
     ) -> BTreeMap<String, DfsObjectMetadata> {
-        if paths.len() <= 1 {
+        let Ok(Some(shards)) = self.refresh_sifs_metadata_shards() else {
             return BTreeMap::new();
+        };
+        // A plain path and its ancestors can be read together at their shard
+        // owners. Share exact directory observations across sibling inputs.
+        // Special paths retain the ordinary component and link resolver.
+        let mut components = BTreeSet::new();
+        for path in paths {
+            if normalize_posix_path(path).ok().as_ref() != Some(path) || path == "/" {
+                continue;
+            }
+            for (end, _) in path.match_indices('/').skip(1) {
+                components.insert(path[..end].to_owned());
+            }
+            components.insert(path.clone());
         }
-        let trace_started = Instant::now();
-        let mut grouped = BTreeMap::<NodeId, Vec<String>>::new();
-        let mut seen = BTreeSet::<(NodeId, String)>::new();
-        let mut prefetched = BTreeMap::new();
-        for input_path in paths {
-            let resolved = match self.resolve_existing_posix_path_distributed(input_path, true) {
-                Ok(resolved) => resolved,
-                Err(DfsPosixError::NotFound { .. }) => {
-                    let Ok(normalized) = normalize_posix_path(input_path) else {
-                        continue;
-                    };
-                    normalized
-                }
-                Err(_) => continue,
+        let components: Vec<_> = components.into_iter().collect();
+        let Ok(records) = self.prefetch_exact_path_components(&components, Some(&shards)) else {
+            // A speculative batch cannot decide an error for an unrelated
+            // input. Each read obtains its own authoritative outcome below.
+            return BTreeMap::new();
+        };
+        let mut files = BTreeMap::new();
+        for path in paths {
+            let Some(Some(file)) = records.get(path) else {
+                continue;
             };
-            if self.lookup_sifs_path(&resolved).ok().flatten().is_some() {
+            if !matches!(file.kind, DfsObjectKind::File | DfsObjectKind::Artifact) {
                 continue;
             }
-            let Ok(Some(shard)) = self.routed_namespace_shard_for_path(&resolved) else {
-                continue;
-            };
-            if !self.is_local_metadata_replica_for_shard(&shard) {
-                continue;
-            }
-            let key = (shard.primary_node_id.clone(), resolved.clone());
-            if seen.insert(key) {
-                grouped
-                    .entry(shard.primary_node_id)
-                    .or_default()
-                    .push(resolved);
-            }
-        }
-        if grouped.is_empty() {
-            return prefetched;
-        }
-        let mut requested_paths = 0_usize;
-        let mut returned_objects = 0_usize;
-        for (primary_node_id, lookup_paths) in grouped {
-            requested_paths = requested_paths.saturating_add(lookup_paths.len());
-            if let Ok(objects) = self.route_namespace_lookup_paths_to_metadata_primary(
-                sifs_file_system_id(),
-                primary_node_id,
-                lookup_paths,
-                POSIX_READ_FRESHNESS_SYNC_TIMEOUT,
-            ) {
-                returned_objects = returned_objects.saturating_add(objects.len());
-                for object in objects {
-                    prefetched.insert(object.path.clone(), object);
+            let parents = path.match_indices('/').skip(1).map(|(end, _)| &path[..end]);
+            if parents.clone().all(|parent| {
+                records
+                    .get(parent)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|row| row.kind == DfsObjectKind::Directory)
+            }) {
+                for selected in parents.chain(std::iter::once(path.as_str())) {
+                    self.namespace_execution.observe_path(
+                        &file.file_system_id,
+                        selected,
+                        records[selected].as_ref(),
+                    );
                 }
+                files.insert(path.clone(), file.clone());
             }
         }
-        crate::dfs_perf_trace(format_args!(
-            "bulk-read-prefetch paths={} objects={} elapsed_ms={}",
-            requested_paths,
-            returned_objects,
-            trace_started.elapsed().as_millis()
-        ));
-        prefetched
+        files
     }
 
     fn prepare_posix_bulk_read(
@@ -1074,34 +1070,21 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         index: usize,
         prefetched_objects: &BTreeMap<String, DfsObjectMetadata>,
     ) -> Result<PosixBulkReadPlan> {
-        let resolved = match self.resolve_existing_posix_path_distributed(input_path, true) {
-            Ok(resolved) => resolved,
-            Err(DfsPosixError::NotFound { .. }) => {
-                return match self.distributed_posix_file_content_object_outcome(input_path, true)? {
-                    DistributedPosixFileContentObjectOutcome::Found { path, object } => {
-                        self.prepare_posix_bulk_read_for_object(path, object, index)
-                    }
-                    DistributedPosixFileContentObjectOutcome::NotFound { path } => {
-                        Ok(PosixBulkReadPlan::Immediate(
-                            DfsPosixDistributedFileReadOutcome::NotFound { path },
-                        ))
-                    }
-                    DistributedPosixFileContentObjectOutcome::ContentUnavailable {
-                        path,
-                        detail,
-                    } => Ok(PosixBulkReadPlan::Immediate(
-                        DfsPosixDistributedFileReadOutcome::ContentUnavailable { path, detail },
-                    )),
-                };
-            }
-            Err(error) => return Err(error),
-        };
-        let candidate = match prefetched_objects.get(&resolved) {
-            Some(object) => {
-                self.posix_file_content_object_candidate_outcome(resolved, object.clone())?
-            }
-            None => self.distributed_posix_file_content_object_outcome(input_path, true)?,
-        };
+        if let Some(file) = prefetched_objects.get(input_path) {
+            return self.prepare_posix_bulk_read_for_object(
+                input_path.to_owned(),
+                file.clone(),
+                index,
+            );
+        }
+        let path = self.resolve_posix_dot_components_distributed(input_path)?;
+        let lookup = path_after_dot_resolution(input_path, &path);
+        let candidate =
+            self.with_local_primary_metadata_read_snapshot(&path, |service, shards| {
+                service.distributed_posix_file_content_object_outcome_from_snapshot(
+                    &lookup, true, shards,
+                )
+            })?;
         match candidate {
             DistributedPosixFileContentObjectOutcome::Found { path, object } => {
                 self.prepare_posix_bulk_read_for_object(path, object, index)
@@ -1187,7 +1170,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         &mut self,
         source_node_id: &NodeId,
         pending_reads: &[PosixPendingBulkRead],
-        deadline: Instant,
+        deadline: Option<Instant>,
     ) -> Result<Vec<DfsBulkReadItemResponse>> {
         let request_id = format!("dfs_bulk_read_batch_{}", EventId::generate());
         let request = DfsBulkReadRequest {
@@ -1232,10 +1215,10 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 }
             }
             let now = Instant::now();
-            if now >= deadline {
+            if deadline.is_some_and(|deadline| now >= deadline) {
                 break;
             }
-            let wait = idle_wait.min(deadline.saturating_duration_since(now));
+            let wait = posix_remote_read_wait(idle_wait, None, deadline, now);
             if self
                 .transport
                 .wait_for_incoming(wait)
@@ -1626,7 +1609,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
     fn read_current_object_or_fetch_remote_with_deadline(
         &mut self,
         object_id: &DfsObjectId,
-        deadline: Instant,
+        deadline: Option<Instant>,
     ) -> Result<NetworkedDfsReadOutcome> {
         let initial = self.read_local_object_with_state(object_id, false)?;
         if !matches!(initial, NetworkedDfsReadOutcome::PendingReplication { .. }) {
@@ -1648,7 +1631,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 return Ok(current);
             }
             if !self.has_pending_remote_read_for_current_object(object_id)? {
-                if Instant::now() >= deadline {
+                if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                     return Ok(current);
                 }
                 if self.request_remote_object_read(object_id)?.is_empty() {
@@ -1658,21 +1641,16 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 continue;
             }
             let now = Instant::now();
-            if now >= deadline {
+            if deadline.is_some_and(|deadline| now >= deadline) {
                 return Ok(current);
             }
-            let remaining = deadline.saturating_duration_since(now);
             let until_retry = self
                 .next_pending_remote_read_retry_for_current_object(object_id)?
-                .map(|next_retry_at| next_retry_at.saturating_duration_since(now))
-                .unwrap_or(remaining);
+                .map(|next_retry_at| next_retry_at.saturating_duration_since(now));
             // An already-due retry must still pace the loop: on a degraded link
             // every retry fails fast and stays due, and a zero wait here spun
-            // this loop at a full core until the read timeout.
-            let wait = idle_wait
-                .min(remaining)
-                .min(until_retry)
-                .max(POSIX_REMOTE_READ_IDLE_WAIT_INITIAL.min(remaining));
+            // this loop at a full core.
+            let wait = posix_remote_read_wait(idle_wait, until_retry, deadline, now);
             if self
                 .transport
                 .wait_for_incoming(wait)
@@ -1700,7 +1678,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
     fn read_object_metadata_or_fetch_remote_without_cache_with_deadline(
         &mut self,
         object: &DfsObjectMetadata,
-        deadline: Instant,
+        deadline: Option<Instant>,
     ) -> Result<NetworkedDfsReadOutcome> {
         // `object` came from the authoritative routed namespace lookup.
         // No-cache reads deliberately reuse it instead of re-resolving through a
@@ -1742,7 +1720,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 return Ok(current);
             }
             if !self.has_pending_remote_read_for_metadata(&object) {
-                if Instant::now() >= deadline {
+                if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                     return Ok(current);
                 }
                 if self
@@ -1755,20 +1733,15 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 continue;
             }
             let now = Instant::now();
-            if now >= deadline {
+            if deadline.is_some_and(|deadline| now >= deadline) {
                 return Ok(current);
             }
-            let remaining = deadline.saturating_duration_since(now);
             let until_retry = self
                 .next_pending_remote_read_retry_for_metadata(&object)
-                .map(|next_retry_at| next_retry_at.saturating_duration_since(now))
-                .unwrap_or(remaining);
+                .map(|next_retry_at| next_retry_at.saturating_duration_since(now));
             // Same pacing floor as `read_current_object_or_fetch_remote`: an
             // always-due retry on a degraded link must not spin this loop hot.
-            let wait = idle_wait
-                .min(remaining)
-                .min(until_retry)
-                .max(POSIX_REMOTE_READ_IDLE_WAIT_INITIAL.min(remaining));
+            let wait = posix_remote_read_wait(idle_wait, until_retry, deadline, now);
             if self
                 .transport
                 .wait_for_incoming(wait)
@@ -1825,7 +1798,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         object: &DfsObjectMetadata,
         offset: u64,
         max_bytes: usize,
-        deadline: Instant,
+        deadline: Option<Instant>,
         context: RangeReadContext,
     ) -> Result<NetworkedDfsRangeReadOutcome> {
         // Preserve the same authoritative metadata for the remote range
@@ -1897,7 +1870,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 return Ok(current);
             }
             let now = Instant::now();
-            if now >= deadline {
+            if deadline.is_some_and(|deadline| now >= deadline) {
                 return Ok(current);
             }
             let next_retry =
@@ -1914,15 +1887,10 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 idle_wait = POSIX_REMOTE_READ_IDLE_WAIT_INITIAL;
             }
             let now = Instant::now();
-            let remaining = deadline.saturating_duration_since(now);
             let until_retry = self
                 .next_pending_remote_range_read_retry_for_metadata(&object, offset, max_bytes)
-                .map(|retry_at| retry_at.saturating_duration_since(now))
-                .unwrap_or(remaining);
-            let wait = idle_wait
-                .min(remaining)
-                .min(until_retry)
-                .max(POSIX_REMOTE_READ_IDLE_WAIT_INITIAL.min(remaining));
+                .map(|retry_at| retry_at.saturating_duration_since(now));
+            let wait = posix_remote_read_wait(idle_wait, until_retry, deadline, now);
             if self
                 .transport
                 .wait_for_incoming(wait)

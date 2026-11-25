@@ -53,16 +53,6 @@ impl MountedSifsCall {
         }
     }
 
-    /// A worker that owes Main a durable handoff finishes it under the handoff
-    /// client's own bound, independently of the syscall that has ended.
-    pub fn finish_handoff<R>(work: impl FnOnce() -> R) -> R {
-        let _restore = Self {
-            previous: MOUNTED_CALL_DEADLINE.replace(None),
-            _thread: std::marker::PhantomData,
-        };
-        work()
-    }
-
     pub fn deadline() -> Option<Instant> {
         MOUNTED_CALL_DEADLINE.get()
     }
@@ -71,28 +61,20 @@ impl MountedSifsCall {
         Self::deadline().into_iter().chain(other).min()
     }
 
-    pub fn lock<T>(mutex: &Mutex<T>) -> std::io::Result<std::sync::MutexGuard<'_, T>> {
-        let poisoned = || std::io::Error::other("mounted filesystem lock poisoned");
-        let Some(deadline) = Self::deadline() else {
-            return mutex.lock().map_err(|_| poisoned());
-        };
-        loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(std::io::ErrorKind::TimedOut.into());
+    /// Take `lock` within this callback's deadline. A callback without a
+    /// deadline waits for the lock's release; one whose deadline has passed
+    /// does not enter.
+    pub fn lock<T>(lock: &MountedSifsLock<T>) -> std::io::Result<MountedSifsLockGuard<'_, T>> {
+        match Self::deadline() {
+            Some(deadline) if deadline <= Instant::now() => {
+                Err(std::io::ErrorKind::TimedOut.into())
             }
-            match mutex.try_lock() {
-                Ok(guard) => return Ok(guard),
-                Err(std::sync::TryLockError::Poisoned(_)) => return Err(poisoned()),
-                Err(std::sync::TryLockError::WouldBlock) => {
-                    std::thread::sleep(remaining.min(Duration::from_millis(2)));
-                }
-            }
+            deadline => lock.lock_until(deadline),
         }
     }
 
     pub fn lock_service(
-        service: &Mutex<MountedSifsService>,
+        service: &MountedSifsLock<MountedSifsService>,
     ) -> std::io::Result<MountedSifsServiceGuard<'_>> {
         let mut service = Self::lock(service)?;
         let deadline = Self::earliest(service.transport.operation_deadline());
@@ -107,8 +89,145 @@ impl Drop for MountedSifsCall {
     }
 }
 
+/// A mutex of a mounted adapter. A waiter sleeps until the holder releases
+/// the lock or the waiter's own deadline passes; nothing polls.
+///
+/// A holder that panics poisons the lock, as [`std::sync::Mutex`] does, and
+/// every later attempt reports it.
+#[derive(Debug)]
+pub struct MountedSifsLock<T> {
+    state: Mutex<MountedSifsLockState<T>>,
+    released: Condvar,
+}
+
+#[derive(Debug)]
+struct MountedSifsLockState<T> {
+    /// The protected value while no guard holds it.
+    value: Option<Box<T>>,
+    poisoned: bool,
+}
+
+impl<T: Default> Default for MountedSifsLock<T> {
+    fn default() -> Self {
+        Self::new(T::default())
+    }
+}
+
+impl<T> MountedSifsLock<T> {
+    pub fn new(value: T) -> Self {
+        Self {
+            state: Mutex::new(MountedSifsLockState {
+                value: Some(Box::new(value)),
+                poisoned: false,
+            }),
+            released: Condvar::new(),
+        }
+    }
+
+    /// Wait for the lock, however long its holder keeps it.
+    pub fn lock(&self) -> std::io::Result<MountedSifsLockGuard<'_, T>> {
+        self.lock_until(None)
+    }
+
+    /// Take the lock only when no guard holds it now.
+    pub fn try_lock(&self) -> std::io::Result<MountedSifsLockGuard<'_, T>> {
+        let mut state = self.state.lock().map_err(|_| Self::poisoned())?;
+        if state.poisoned {
+            return Err(Self::poisoned());
+        }
+        match state.value.take() {
+            Some(value) => Ok(MountedSifsLockGuard {
+                lock: self,
+                value: Some(value),
+            }),
+            None => Err(std::io::ErrorKind::WouldBlock.into()),
+        }
+    }
+
+    /// Wait for the lock until `deadline`; `None` waits for its release.
+    pub fn lock_until(
+        &self,
+        deadline: Option<Instant>,
+    ) -> std::io::Result<MountedSifsLockGuard<'_, T>> {
+        let mut state = self.state.lock().map_err(|_| Self::poisoned())?;
+        loop {
+            if state.poisoned {
+                return Err(Self::poisoned());
+            }
+            if let Some(value) = state.value.take() {
+                return Ok(MountedSifsLockGuard {
+                    lock: self,
+                    value: Some(value),
+                });
+            }
+            state = match deadline {
+                None => self.released.wait(state).map_err(|_| Self::poisoned())?,
+                Some(deadline) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err(std::io::ErrorKind::TimedOut.into());
+                    }
+                    self.released
+                        .wait_timeout(state, remaining)
+                        .map_err(|_| Self::poisoned())?
+                        .0
+                }
+            };
+        }
+    }
+
+    fn poisoned() -> std::io::Error {
+        std::io::Error::other("mounted filesystem lock poisoned")
+    }
+}
+
+/// Exclusive access to the value of a [`MountedSifsLock`]. Dropping the guard
+/// releases the lock and wakes one waiter.
+#[derive(Debug)]
+pub struct MountedSifsLockGuard<'a, T> {
+    lock: &'a MountedSifsLock<T>,
+    value: Option<Box<T>>,
+}
+
+impl<T> std::ops::Deref for MountedSifsLockGuard<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        self.value
+            .as_deref()
+            .expect("a live guard holds the locked value")
+    }
+}
+
+impl<T> std::ops::DerefMut for MountedSifsLockGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        self.value
+            .as_deref_mut()
+            .expect("a live guard holds the locked value")
+    }
+}
+
+impl<T> Drop for MountedSifsLockGuard<'_, T> {
+    fn drop(&mut self) {
+        let mut state = self
+            .lock
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.value = self.value.take();
+        state.poisoned |= std::thread::panicking();
+        drop(state);
+        // Every waiter of a poisoned lock must learn it; otherwise one
+        // release admits one waiter.
+        if std::thread::panicking() {
+            self.lock.released.notify_all();
+        } else {
+            self.lock.released.notify_one();
+        }
+    }
+}
+
 pub struct MountedSifsServiceGuard<'a> {
-    service: std::sync::MutexGuard<'a, MountedSifsService>,
+    service: MountedSifsLockGuard<'a, MountedSifsService>,
     previous: Option<Instant>,
 }
 
@@ -330,16 +449,20 @@ pub fn open_mounted_sifs_service_with_peer_transports_and_default_control_plane_
 ) -> Result<OpenedMountedSifsService, DfsError> {
     let (cluster_paths, cluster_state, local_node_id, peer_node_ids) =
         mounted_sifs_cluster_context(&data_dir)?;
-    let control_plane = if cluster_state.is_some() {
-        Some(Box::new(MountedSifsControlPlaneKvClient::new_authoritative(
+    let client = cluster_state.is_some().then(|| {
+        MountedSifsControlPlaneKvClient::new_authoritative(
             &data_dir,
             Arc::clone(&sync_peer_transport),
             Arc::clone(&async_peer_transport),
-        )) as Box<dyn DfsControlPlaneKvClient>)
-    } else {
-        None
-    };
-    open_mounted_sifs_service_from_context(
+        )
+    });
+    // The feed that announces configuration also announces answers no owner
+    // claimed; this client's held writes hear them there.
+    let unclaimed_answers = client
+        .as_ref()
+        .map(MountedSifsControlPlaneKvClient::unclaimed_answers);
+    let control_plane = client.map(|client| Box::new(client) as Box<dyn DfsControlPlaneKvClient>);
+    let mut opened = open_mounted_sifs_service_from_context(
         &data_dir,
         &cluster_paths,
         cluster_state.as_ref(),
@@ -350,7 +473,9 @@ pub fn open_mounted_sifs_service_with_peer_transports_and_default_control_plane_
         control_plane,
         cancellation,
         None,
-    )
+    )?;
+    opened.service.unclaimed_answers = unclaimed_answers;
+    Ok(opened)
 }
 
 /// Opens mounted SIFS with caller-owned DFS peer transports.
@@ -525,6 +650,9 @@ fn open_mounted_sifs_service_from_context(
         cluster_state.is_some(),
     )?;
     service.set_cancellation(cancellation);
+    if cluster_state.is_some() {
+        service.node_data_dir = Some(data_dir.clone());
+    }
     if cluster_state.is_none() {
         service
             .bootstrap_distributed_sifs()
@@ -704,6 +832,168 @@ mod tests {
         runtime.close().unwrap();
     }
 
+
+    #[test]
+    fn a_mounted_lock_waiter_enters_on_release_and_leaves_at_its_deadline() {
+        let lock = MountedSifsLock::new(0usize);
+        let held = lock.lock().unwrap();
+        // A waiter with a deadline leaves at it, and takes nothing.
+        let started = Instant::now();
+        let timed_out = lock
+            .lock_until(Some(started + Duration::from_millis(40)))
+            .expect_err("the lock is held past the deadline");
+        assert_eq!(timed_out.kind(), std::io::ErrorKind::TimedOut);
+        assert!(started.elapsed() >= Duration::from_millis(40));
+        assert_eq!(
+            lock.try_lock().expect_err("held").kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+
+        // A waiter without one sleeps until the release wakes it.
+        let (entered_tx, entered_rx) = mpsc::channel();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut guard = lock.lock().expect("the release admits the waiter");
+                *guard += 1;
+                entered_tx.send(Instant::now()).unwrap();
+            });
+            assert!(
+                entered_rx.recv_timeout(Duration::from_millis(150)).is_err(),
+                "the waiter cannot enter while the lock is held"
+            );
+            let released = Instant::now();
+            drop(held);
+            let entered = entered_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the waiter entered after the release");
+            assert!(entered >= released);
+        });
+        assert_eq!(*lock.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn a_callback_past_its_deadline_does_not_take_a_free_mounted_lock() {
+        let lock = MountedSifsLock::new(());
+        {
+            let _call = MountedSifsCall::enter(Some(Instant::now()));
+            assert_eq!(
+                MountedSifsCall::lock(&lock)
+                    .expect_err("the deadline passed")
+                    .kind(),
+                std::io::ErrorKind::TimedOut
+            );
+        }
+        // Without a deadline the same lock is taken at once.
+        assert!(MountedSifsCall::lock(&lock).is_ok());
+    }
+
+    #[test]
+    fn a_panicking_holder_poisons_a_mounted_lock_for_every_waiter() {
+        let lock = MountedSifsLock::new(());
+        let panicked = thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let _guard = lock.lock().unwrap();
+                    panic!("holder failed");
+                })
+                .join()
+        });
+        assert!(panicked.is_err());
+        assert!(lock.lock().is_err());
+        assert!(lock.try_lock().is_err());
+        assert!(
+            lock.lock_until(Some(Instant::now() + Duration::from_secs(5)))
+                .is_err()
+        );
+    }
+
+    /// Records the budget each request carries, as the serving node reads it.
+    #[derive(Debug, Default)]
+    struct BudgetRecordingPeerTransport {
+        budgets: Mutex<Vec<Option<Duration>>>,
+    }
+
+    impl DfsPeerTransport for BudgetRecordingPeerTransport {
+        fn call_object_rpc(
+            &self,
+            _target_node_id: &NodeId,
+            call: ObjectRpcCall,
+            _options: DfsObjectRpcSendOptions,
+        ) -> Result<ObjectRpcResult, DfsPeerTransportError> {
+            self.budgets
+                .lock()
+                .unwrap()
+                .push(crate::routes::dfs_request_budget(&call.request));
+            Err(DfsPeerTransportError::new("the budget was recorded"))
+        }
+    }
+
+    impl AsyncDfsPeerTransport for BudgetRecordingPeerTransport {
+        fn call_object_rpc_async<'a>(
+            &'a self,
+            target_node_id: &'a NodeId,
+            call: ObjectRpcCall,
+            options: DfsObjectRpcSendOptions,
+        ) -> DfsPeerTransportFuture<'a, Result<ObjectRpcResult, DfsPeerTransportError>> {
+            let result = self.call_object_rpc(target_node_id, call, options);
+            Box::pin(async move { result })
+        }
+    }
+
+    #[test]
+    fn a_configured_operation_budget_travels_with_each_request_a_callback_sends() {
+        let root = sinomo_testdir::TestDir::new("mounted-operation-budget-request-key");
+        let local = NodeId::from_legacy_named("node_mounted_budget_local").unwrap();
+        let remote = NodeId::from_legacy_named("node_mounted_budget_remote").unwrap();
+        let recorder = Arc::new(BudgetRecordingPeerTransport::default());
+        let transport = DfsNodeTransport::with_peer_transports_for_nodes(
+            local.clone(),
+            vec![remote.clone()],
+            sinomo_core::network::DEFAULT_NETWORK_TIMEOUT,
+            recorder.clone(),
+            recorder.clone(),
+        );
+        let content = crate::LocalContentStore::new(root.path().join("content")).unwrap();
+        let service = MountedSifsLock::new(NetworkedDfsService::new(transport, content));
+        let verification = || {
+            crate::DfsNetworkMessage::PrimaryVerificationRequest(
+                crate::DfsPrimaryVerificationRequest {
+                    file_system_id: crate::sifs_file_system_id(),
+                    shard_id: "root".into(),
+                    epoch: 1,
+                    primary_node_id: remote.clone(),
+                },
+            )
+        };
+
+        // The text a mount's `--operation-budget` flag and its
+        // `operation_budget` configuration field both carry.
+        let budget = crate::parse_mount_operation_budget("30s")
+            .unwrap()
+            .expect("a non-empty budget");
+        assert_eq!(budget, Duration::from_secs(30));
+        {
+            let _call = MountedSifsCall::enter(Instant::now().checked_add(budget));
+            let mut service = MountedSifsCall::lock_service(&service).unwrap();
+            let _ = service.send_dfs_message_if_routable(&remote, verification());
+        }
+        // A mount without a budget stamps none: its request has no deadline.
+        assert_eq!(crate::parse_mount_operation_budget("").unwrap(), None);
+        {
+            let _call = MountedSifsCall::enter(None);
+            let mut service = MountedSifsCall::lock_service(&service).unwrap();
+            let _ = service.send_dfs_message_if_routable(&remote, verification());
+        }
+
+        let budgets = recorder.budgets.lock().unwrap().clone();
+        assert_eq!(budgets.len(), 2, "each callback sent its request");
+        let stamped = budgets[0].expect("the budgeted callback's request carries its budget");
+        assert!(
+            stamped <= budget && stamped > budget - Duration::from_secs(5),
+            "the request carries what is left of the mount's budget: {stamped:?}"
+        );
+        assert_eq!(budgets[1], None, "no budget, no key");
+    }
 
     #[derive(Debug)]
     struct RecordingMountedPeerTransport {
@@ -2700,10 +2990,26 @@ enum MountedSifsConfiguration {
     Unsupported,
 }
 
-#[derive(Debug)]
+/// The held routed writes of a client's calls that hear Main's
+/// announcements of unclaimed answers, by request id.
+type MountedSifsAnswerListeners = std::collections::BTreeMap<
+    String,
+    Vec<(crate::DfsObjectId, std::sync::Weak<dyn Fn() + Send + Sync>)>,
+>;
+
 struct MountedSifsConfigurationShared {
     state: Mutex<(MountedSifsConfiguration, u64)>,
     settled: Condvar,
+    answer_listeners: Mutex<MountedSifsAnswerListeners>,
+}
+
+impl std::fmt::Debug for MountedSifsConfigurationShared {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("MountedSifsConfigurationShared")
+            .field("state", &self.state)
+            .finish_non_exhaustive()
+    }
 }
 
 impl MountedSifsConfigurationShared {
@@ -2711,6 +3017,47 @@ impl MountedSifsConfigurationShared {
         Self {
             state: Mutex::new((MountedSifsConfiguration::Connecting, 0)),
             settled: Condvar::new(),
+            answer_listeners: Mutex::new(std::collections::BTreeMap::new()),
+        }
+    }
+
+    /// Send the held write `answer` names again, if a call of this client
+    /// holds it; an announcement for any other request is ignored.
+    fn answer_unclaimed(&self, answer: &crate::DfsWriteAnswerUnclaimed) {
+        let wakes = self
+            .answer_listeners
+            .lock()
+            .ok()
+            .and_then(|listeners| {
+                listeners.get(&answer.request_id).map(|held| {
+                    held.iter()
+                        .filter(|(object_id, _)| *object_id == answer.object_id)
+                        .filter_map(|(_, wake)| wake.upgrade())
+                        .collect::<Vec<_>>()
+                })
+            })
+            .unwrap_or_default();
+        for wake in wakes {
+            wake();
+        }
+    }
+
+    /// Send every held write of this client's calls again: the stream that
+    /// announces unclaimed answers missed some, or its daemon restarted.
+    fn every_answer_unclaimed(&self) {
+        let wakes = self
+            .answer_listeners
+            .lock()
+            .map(|listeners| {
+                listeners
+                    .values()
+                    .flatten()
+                    .filter_map(|(_, wake)| wake.upgrade())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        for wake in wakes {
+            wake();
         }
     }
 
@@ -2739,7 +3086,11 @@ impl MountedSifsConfigurationShared {
     /// The current state. Only a use before the first subscription settled
     /// waits, and only under one network deadline.
     fn current(&self) -> MountedSifsConfiguration {
-        let Ok(mut state) = MountedSifsCall::lock(&self.state) else {
+        // The state is never held across a wait: the wait below releases it.
+        if MountedSifsCall::deadline().is_some_and(|at| at <= Instant::now()) {
+            return MountedSifsConfiguration::Disconnected;
+        }
+        let Ok(mut state) = self.state.lock() else {
             return MountedSifsConfiguration::Disconnected;
         };
         let network_deadline = Instant::now() + sinomo_core::network::DEFAULT_NETWORK_TIMEOUT;
@@ -2800,6 +3151,8 @@ impl MountedSifsConfigurationShared {
 enum MountedSifsConfigurationItem {
     Ready,
     Published(DfsConfigurationPublication),
+    /// Main announced an answer to a routed write that no owner claimed.
+    AnswerUnclaimed(crate::DfsWriteAnswerUnclaimed),
     Lagged,
 }
 
@@ -2861,6 +3214,15 @@ impl MountedSifsConfigurationEvents {
                         {
                             mounted_sifs_configuration_item(event.envelope.payload.clone())
                         }
+                        Ok(event)
+                            if event.envelope.kind.as_str()
+                                == crate::DFS_WRITE_ANSWER_UNCLAIMED_EVENT_KIND =>
+                        {
+                            match mounted_sifs_answer_item(event.envelope.payload.clone()) {
+                                Some(item) => item,
+                                None => continue,
+                            }
+                        }
                         Ok(_) => continue,
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                             MountedSifsConfigurationItem::Lagged
@@ -2891,6 +3253,14 @@ impl MountedSifsConfigurationEvents {
     }
 }
 
+/// An undecodable unclaimed-answer announcement names no request this client
+/// could hold.
+fn mounted_sifs_answer_item(payload: serde_json::Value) -> Option<MountedSifsConfigurationItem> {
+    serde_json::from_value(payload)
+        .ok()
+        .map(MountedSifsConfigurationItem::AnswerUnclaimed)
+}
+
 /// An undecodable announcement still means "changed".
 fn mounted_sifs_configuration_item(payload: serde_json::Value) -> MountedSifsConfigurationItem {
     match serde_json::from_value(payload) {
@@ -2899,8 +3269,9 @@ fn mounted_sifs_configuration_item(payload: serde_json::Value) -> MountedSifsCon
     }
 }
 
-/// Subscribe to `dfs.configuration.published` on the local daemon's existing
-/// event stream. The authenticated local Main is resolved for each session.
+/// Subscribe to `dfs.configuration.published` and `dfs.write.answer_unclaimed`
+/// on the local daemon's existing event stream. The authenticated local Main
+/// is resolved for each session.
 async fn mounted_sifs_daemon_configuration_events(
     data_dir: &SinomoDataDir,
     items: tokio::sync::mpsc::UnboundedSender<MountedSifsConfigurationItem>,
@@ -2929,7 +3300,7 @@ async fn mounted_sifs_daemon_configuration_events(
     let request = sinomo_core::network::ObjectRpcRequest::encode_body(
         sinomo_api::DAEMON_EVENT_SUBSCRIBE_ROUTE,
         sinomo_api::DAEMON_RPC_CATEGORY,
-        &sinomo_api::DaemonEventSubscribeRequest::for_dfs_configuration(),
+        &sinomo_api::DaemonEventSubscribeRequest::for_dfs_mounted_client(),
     )
     .map_err(|error| error.to_string())?;
     sinomo_api::send_daemon_rpc_stream_from_data_dir_async(
@@ -2951,6 +3322,14 @@ async fn mounted_sifs_daemon_configuration_events(
                     if event.kind.as_str() == crate::DFS_CONFIGURATION_PUBLISHED_EVENT_KIND =>
                 {
                     mounted_sifs_configuration_item(event.payload)
+                }
+                sinomo_api::DaemonEventStreamItem::Event { event }
+                    if event.kind.as_str() == crate::DFS_WRITE_ANSWER_UNCLAIMED_EVENT_KIND =>
+                {
+                    match mounted_sifs_answer_item(event.payload) {
+                        Some(item) => item,
+                        None => return Ok(true),
+                    }
                 }
                 sinomo_api::DaemonEventStreamItem::Event { .. } => return Ok(true),
                 sinomo_api::DaemonEventStreamItem::Lagged { .. } => {
@@ -3067,12 +3446,21 @@ async fn run_mounted_sifs_configuration_session(
         for item in std::iter::once(first).chain(std::iter::from_fn(|| items.try_recv().ok())) {
             match item {
                 MountedSifsConfigurationItem::Ready => {
+                    // A new session: announcements made while the last one
+                    // was down, or before its daemon restarted, were missed.
+                    shared.every_answer_unclaimed();
                     ready = true;
                     refetch = true;
                 }
-                MountedSifsConfigurationItem::Lagged => refetch = true,
+                MountedSifsConfigurationItem::Lagged => {
+                    shared.every_answer_unclaimed();
+                    refetch = true;
+                }
                 MountedSifsConfigurationItem::Published(publication) => {
                     newest = Some(publication);
+                }
+                MountedSifsConfigurationItem::AnswerUnclaimed(answer) => {
+                    shared.answer_unclaimed(&answer);
                 }
             }
         }
@@ -3205,7 +3593,7 @@ pub(crate) fn register_mounted_sifs_test_event_bus(
 }
 
 #[cfg(any(test, feature = "test-support"))]
-fn mounted_sifs_test_event_bus(
+pub(crate) fn mounted_sifs_test_event_bus(
     data_dir: &SinomoDataDir,
 ) -> Option<(
     sinomo_module::ComponentEventBus,
@@ -3513,6 +3901,66 @@ impl MountedSifsControlPlaneKvClient {
     }
 }
 
+/// The announcements of unclaimed answers this client's configuration feed
+/// hears from the local daemon, for the held writes of its calls.
+#[derive(Debug)]
+struct MountedSifsUnclaimedAnswers {
+    configuration: Arc<MountedSifsConfigurationFeed>,
+}
+
+impl crate::held_write_watch::DfsUnclaimedAnswerSource for MountedSifsUnclaimedAnswers {
+    fn watch(
+        &self,
+        request_id: &str,
+        object_id: &crate::DfsObjectId,
+        wake: std::sync::Weak<dyn Fn() + Send + Sync>,
+    ) -> Box<dyn std::any::Any + Send> {
+        if let Ok(mut listeners) = self.configuration.shared.answer_listeners.lock() {
+            listeners
+                .entry(request_id.to_owned())
+                .or_default()
+                .push((object_id.clone(), wake.clone()));
+        }
+        Box::new(MountedSifsAnswerListener {
+            configuration: Arc::clone(&self.configuration),
+            request_id: request_id.to_owned(),
+            wake,
+        })
+    }
+}
+
+impl MountedSifsControlPlaneKvClient {
+    /// What this client's held writes hear of Main's announcements of
+    /// answers no owner claimed.
+    fn unclaimed_answers(&self) -> Arc<dyn crate::held_write_watch::DfsUnclaimedAnswerSource> {
+        Arc::new(MountedSifsUnclaimedAnswers {
+            configuration: Arc::clone(&self.configuration),
+        })
+    }
+}
+
+/// A held write's place among the listeners for unclaimed answers; dropped
+/// when the call no longer holds the write, so a later announcement for it
+/// is ignored.
+struct MountedSifsAnswerListener {
+    configuration: Arc<MountedSifsConfigurationFeed>,
+    request_id: String,
+    wake: std::sync::Weak<dyn Fn() + Send + Sync>,
+}
+
+impl Drop for MountedSifsAnswerListener {
+    fn drop(&mut self) {
+        if let Ok(mut listeners) = self.configuration.shared.answer_listeners.lock()
+            && let Some(held) = listeners.get_mut(&self.request_id)
+        {
+            held.retain(|(_, wake)| !std::sync::Weak::ptr_eq(wake, &self.wake));
+            if held.is_empty() {
+                listeners.remove(&self.request_id);
+            }
+        }
+    }
+}
+
 /// A mounted requester's wait on its configuration feed. It holds the feed,
 /// so the subscription outlives the client's other clones for the wait.
 struct MountedSifsConfigurationChangeWatch {
@@ -3565,6 +4013,23 @@ impl crate::DfsConfigurationChangeWatch for MountedSifsConfigurationChangeWatch 
             drop(configuration.shared.state.lock());
             configuration.shared.settled.notify_all();
         })
+    }
+
+    fn held_shard_record(
+        &self,
+        file_system_id: &crate::DfsFileSystemId,
+        shard_id: &str,
+    ) -> Option<crate::DfsMetadataShardConfig> {
+        let state = self.configuration.shared.state.lock().ok()?;
+        let MountedSifsConfiguration::Published(snapshot) = &state.0 else {
+            return None;
+        };
+        snapshot
+            .metadata_shards(file_system_id)
+            .ok()
+            .flatten()?
+            .into_iter()
+            .find(|shard| shard.shard_id == shard_id)
     }
 }
 
