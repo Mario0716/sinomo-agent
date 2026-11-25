@@ -782,8 +782,12 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             // caller. It may run ordinary catch-up under its original budget;
             // this event does not authorize snapshot repair or count as proof.
             let rejected = match &response.result {
+                // A holder without its content is behind in content, not in
+                // journal: the round sends the content again and no catch-up
+                // can help.
                 DfsMetadataJournalBatchResult::Rejected { reason, code }
-                    if *code != DfsMetadataRejectionCode::PrimaryMismatch =>
+                    if *code != DfsMetadataRejectionCode::PrimaryMismatch
+                        && *code != DfsMetadataRejectionCode::HolderContentMissing =>
                 {
                     Some(NetworkedDfsServiceEvent::MetadataJournalBatchRejected {
                         request_id: response.request_id.clone(),
@@ -807,7 +811,8 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             }
             if let DfsMetadataJournalBatchResult::Rejected { code, .. } = &response.result
                 && (code.refuses_source_epoch()
-                    || *code == DfsMetadataRejectionCode::EpochAlignmentRequired)
+                    || *code == DfsMetadataRejectionCode::EpochAlignmentRequired
+                    || *code == DfsMetadataRejectionCode::HolderContentMissing)
             {
                 self.replication.metadata_authority_rejections.insert(
                     response.request_id.clone(),
@@ -1498,6 +1503,24 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             });
         }
 
+        if let Some(carried) = command
+            .authority_probe
+            .as_ref()
+            .and_then(|probe| probe.holder_content.as_ref())
+        {
+            // The content precedes the frames. A failed store is answered by
+            // the holder check below, which then finds the content missing.
+            if let Err(error) = crate::single_round::store_holder_content(&self.content, carried)
+            {
+                tracing::warn!(
+                    target: "sinomo.dfs.metadata",
+                    object_id = %carried.object_id,
+                    version = %carried.version,
+                    %error,
+                    "content carried with a prepared change was not stored"
+                );
+            }
+        }
         let apply_result = {
             let mut permit = validated_source.permit.clone();
             permit.acknowledge_replication = command.durable_replication.is_some();
@@ -1588,6 +1611,21 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                             let durable_prefix_proof = apply_report.durable_prefix_proof().cloned().ok_or_else(|| DfsError::Metadata {
                                 message: "authority acknowledgement has no exact durable prefix".into(),
                             })?;
+                            // The frames are durable either way; only the
+                            // acknowledgement is withheld while this holder
+                            // lacks the content it is named for.
+                            if let Some(refusal) = crate::single_round::holder_acknowledgement_refusal(
+                                backend.as_mut(),
+                                &command.batch.journal_frames,
+                                &probe.operation,
+                                &self.node_id,
+                                Some(&self.content),
+                            )? {
+                                return Err(DfsError::MetadataRejection {
+                                    code: refusal.code,
+                                    message: refusal.reason,
+                                });
+                            }
                             apply_report.persist_authority_ack(backend.as_mut(),
                                     &crate::DfsMetadataAuthorityAckFloor {
                                         shard_id: shard_id.clone(),
@@ -1762,7 +1800,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
 
     /// Borrow only the existing host-owned coherent configuration. Missing or
     /// withdrawn evidence is unavailable, never an implicit KV refresh.
-    fn retained_replication_projection(
+    pub(crate) fn retained_replication_projection(
         &self,
     ) -> Result<Option<std::sync::Arc<crate::DfsWriteConfigurationProjection>>, DfsError> {
         let Some(control) = self.control_plane.as_ref() else {

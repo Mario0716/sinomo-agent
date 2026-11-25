@@ -22,6 +22,20 @@ pub(crate) struct DfsWriteState {
     pub(crate) stable_write_reconciliation_results:
         BTreeMap<String, DfsStableWriteOperationReconciliation>,
     pub(crate) stable_write_reconciliation_targets: BTreeMap<String, NodeId>,
+    /// Prepared content writes this process appended and has sent to no
+    /// participant, by operation id. Only these may still be aborted by this
+    /// node alone; a prepared write found after a restart or a takeover may
+    /// have been sent and is resolved by commit.
+    pub(crate) unsent_prepared_writes: BTreeSet<String>,
+    /// Named holders that had not confirmed when a commit round reached its
+    /// commit point with W others, by operation id, until that commit is
+    /// applied and their receipts are withdrawn.
+    pub(crate) unconfirmed_named_holders:
+        BTreeMap<String, (crate::single_round::DfsPreparedWriteHolders, Vec<NodeId>)>,
+    /// Which members advertise the single-round write commit, as of the
+    /// configuration revision it was read at: whether every DFS metadata
+    /// member does, and the members that do.
+    pub(crate) single_round_support: Option<(sinomo_core::kv::KvRevision, bool, BTreeSet<NodeId>)>,
 }
 
 impl DfsWriteState {

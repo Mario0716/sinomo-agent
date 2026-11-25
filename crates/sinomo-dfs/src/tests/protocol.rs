@@ -293,6 +293,7 @@ fn dfs_protocol_binary_payloads_use_native_bytes_codec() {
             object_metadata: None,
             authority_shard: None,
             receipt_generation: 0,
+            confirm_holding: false,
         },
         "bytes",
     );

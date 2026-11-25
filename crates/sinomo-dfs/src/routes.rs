@@ -1210,6 +1210,7 @@ mod tests {
             object_metadata: None,
             authority_shard: Some(authority_shard(&file_system_id, "scope-transfer-shard")),
             receipt_generation: 0,
+            confirm_holding: false,
         };
 
         assert_eq!(

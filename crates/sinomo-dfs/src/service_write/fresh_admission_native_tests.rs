@@ -128,6 +128,13 @@ fn native_fresh_background_write_keeps_n_three_with_two_content_receipts_and_hea
             }).collect::<Vec<_>>()),
             "fixture_published_path_observations": false,
         });
+        // A member that does not advertise the single-round write commit
+        // keeps the primary on the staged transfer: A's content then travels
+        // only on the routes denied below, so the write commits at W without
+        // A's copy and leaves the deficit this test follows to its repair.
+        runtime
+            .withhold_single_round_write_commit_capability(&a)
+            .unwrap();
         for route in [
             crate::DFS_DATA_STAGE_BLOB_ROUTE,
             crate::DFS_DATA_STAGE_PATCH_ROUTE,

@@ -233,10 +233,45 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         let mut timing = StageBlobPhaseTrace::new(&command, mode);
         let validation = self.validate_stage_blob_command(&requester_node_id, &command);
         timing.mark(&self.node_id, "validation", validation.is_ok());
-        let storage_result =
-            validation.and_then(|()| self.store_stage_command_content(&command, blob));
+        let storage_result = validation.and_then(|()| {
+            if command.confirm_holding {
+                self.confirm_stage_command_content_held(&command)
+            } else {
+                self.store_stage_command_content(&command, blob)
+            }
+        });
         timing.mark(&self.node_id, "content-persistence", storage_result.is_ok());
         self.finish_stage_blob(requester_node_id, command, storage_result)
+    }
+
+    /// A holder a prepared write names outside the write set answers for
+    /// itself: `Durable` only while it durably holds this exact content. The
+    /// command carries no bytes and nothing is stored.
+    fn confirm_stage_command_content_held(
+        &self,
+        command: &DfsStageBlobCommand,
+    ) -> Result<ContentManifest, DfsError> {
+        let missing = || DfsError::ContentStore {
+            message: format!(
+                "holder does not hold the content of {} {}",
+                command.object_id, command.version
+            ),
+        };
+        if !command.bytes.is_empty() {
+            return Err(DfsError::Distributed {
+                message: "a holding confirmation carries no content".into(),
+            });
+        }
+        let manifest = self
+            .content
+            .read_manifest(command.object_id.as_str(), command.version.as_str())
+            .map_err(|_| missing())?;
+        if manifest.content_hash != command.content_hash
+            || !self.content.manifest_content_available(&manifest)?
+        {
+            return Err(missing());
+        }
+        Ok(manifest)
     }
 
     fn store_stage_command_content(
@@ -893,6 +928,15 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 reason,
             }));
         }
+        if self
+            .writes
+            .pending_writes
+            .get(&response.intent_id)
+            .is_some_and(|pending| pending.collecting_holder_confirmations)
+        {
+            // A commit round asked this holder; that round commits.
+            return self.record_holder_confirmation_answer(response);
+        }
         match response.result {
             DfsBlobTransferResult::Durable { ref content_hash }
             | DfsBlobTransferResult::Committed { ref content_hash } => {
@@ -957,6 +1001,13 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                     &response.request_id,
                     true,
                 )?;
+                if let Some(pending) = self.writes.pending_writes.get_mut(&response.intent_id) {
+                    // The holder answered for itself: the commit this receipt
+                    // makes ready does not ask it again.
+                    pending
+                        .confirmed_holders
+                        .insert(response.replica_node_id.clone());
+                }
                 let event =
                     self.with_placement_intent_authority(&response.intent_id, |service| {
                         service.recover_write_publications_before_receipt(

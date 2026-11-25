@@ -6823,6 +6823,7 @@ mod tests {
                         object_metadata: None,
                         authority_shard: None,
                         receipt_generation: 0,
+                        confirm_holding: false,
                     }),
                 },
                 DfsOutboundAttachment::from_bytes(bytes, content_hash),

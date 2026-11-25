@@ -1,10 +1,11 @@
 # DFS single-round write commit
 
-Status: proposed. A bounded protocol model covers the commit point, restart
-and takeover for one write; the implementation does not meet these
-requirements, and [Current behavior](#current-behavior) lists the differences.
-This plan specifies the target protocol and its obligations. It does not
-certify an implementation or authorize deployment.
+Status: partly implemented. A bounded protocol model covers the commit point,
+restart and takeover for one write. The implementation performs the single
+exchange, the holder rules and the abort rule, and
+[Current behavior](#current-behavior) lists where it still differs from these
+requirements. This plan specifies the target protocol and its obligations. It
+does not certify an implementation or authorize deployment.
 
 A committed replicated write needs two things to be durable: the content on W
 holders and the complete prepared change on every member of the shard's write
@@ -51,20 +52,62 @@ none of their rules.
 
 The implementation differs from these requirements:
 
-- The primary stores the content, then stages it on each remaining W holder and
-  waits for their receipts, and only then builds the prepared change. The
-  prepared change embeds those receipts, so content staging and metadata
-  preparation are two consecutive exchanges even when the same node takes part
-  in both.
-- The primary appends the commit record durably before it reports success.
-- A member acknowledges a prepared change from the frames alone. It does not
-  check that it holds content the change says it holds, because today the
-  primary only names a holder after that holder has confirmed.
-- Prepared-change recovery re-collects the write-set acknowledgements and
-  commits. It does not ask named holders outside the write set whether they
-  still hold the content.
-- A local abort of a pending write does not consider whether members already
-  hold its prepared change.
+- The primary appends the commit record durably before it reports success. The
+  journal certifies every frame it appends as durable before that frame can be
+  replicated or applied, so a commit record that is applied but not yet durable
+  has no representation: reporting success first needs the journal to hold such
+  a record back from replication and to finish it after a restart.
+- The single exchange serves a write whose caller waits for the commit under a
+  stable operation id, whose content W is 2, whose content fits one message and
+  whose primary holds that content. Other replicated writes, and a write whose
+  content only its requester holds, stage the content on their holders before
+  the change is prepared, and join the same commit point.
+- A named holder that cannot store the content, or cannot be reached, leaves
+  the change prepared, and no superseding change substitutes another holder.
+  The resolution that recovery uses accepts a superseding change only when it
+  equals the change it supersedes, its holders included. The one case that
+  needs no substitute is handled: a write-set member that the shard record
+  removes before it confirms is not waited for once W other named holders
+  have confirmed.
+- A primary that takes over requests the recovery of the prepared changes it
+  holds and serves reads meanwhile, so a read can observe the version before
+  a change that the lost primary acknowledged.
+- A caller's retry supplies the bytes again only when it carries them. A
+  retry that names content its requester holds leaves a change whose holders
+  lack that content prepared until a holder is sent it.
+
+The implementation performs the exchange as follows:
+
+- The primary names as holders the copies that are already durable, every
+  desired replica that is a required member of the commit, and further desired
+  replicas only as far as W still needs them. A required member's
+  acknowledgement is awaited anyway, so naming it adds nothing the write waits
+  for.
+- The prepared change seals a receipt for every named holder. A receipt sealed
+  for a holder that has not yet answered carries an identity derived from its
+  own slot, so whoever commits the change can tell a planned holder from one
+  that confirmed before the change named it. A planned receipt is no evidence
+  until the change commits: it restores no durable receipt of the open write
+  and counts toward no W.
+- A member that the change names stores the content carried with the frames
+  before it persists them. It acknowledges only while it holds that content,
+  on every acknowledgement, and otherwise answers that the content is missing;
+  the primary then sends the content with the change again.
+- Whoever commits a prepared change checks its own holding locally, takes a
+  required member's acknowledgement as that member's confirmation, and asks
+  each planned holder outside the required members, sending the content when
+  that holder lacks it and the committing primary holds it. A holder that
+  confirmed before the change named it, the preparing primary included, is not
+  asked.
+- The commit point needs every required member's acknowledgement and W
+  confirmed named holders. A named holder that had not confirmed by then is
+  not a recorded copy: its receipt is withdrawn with the commit, and repair
+  restores that copy.
+- A write is aborted by its primary alone only while the primary knows that
+  its prepared change reached no participant. An abort that arrives later
+  resolves the change by committing it and answers with that commit.
+- A primary uses the exchange only while every DFS metadata member of the
+  cluster advertises it. Otherwise the staged transfer runs unchanged.
 
 These existing properties support the design:
 

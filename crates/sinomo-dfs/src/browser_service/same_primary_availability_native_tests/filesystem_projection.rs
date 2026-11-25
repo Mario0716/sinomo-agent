@@ -308,7 +308,9 @@ fn ordinary_w2_create_and_overwrite_each_publish_one_recoverable_write() {
         let record = records[0];
         assert_eq!(record.status, crate::DfsPreparedOperationStatus::Committed);
         assert!(record.completed_request_completion.is_some());
-        assert_eq!(record.content_receipts.len(), 2);
+        // The one publication names every desired replica that is a member
+        // of the shard: all three hold the content when it commits.
+        assert_eq!(record.content_receipts.len(), 3);
         assert_eq!(
             record.terminal_intent.as_ref().unwrap().target_version,
             object.version

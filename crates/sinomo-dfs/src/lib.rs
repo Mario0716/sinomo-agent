@@ -240,7 +240,9 @@ mod service_sync;
 mod service_sync_flights;
 mod service_trace;
 mod service_write;
+mod service_single_round;
 mod service_write_set_keeping;
+mod single_round;
 pub(crate) use service_write_set_keeping::{DfsWriteSetAlignment, DfsWriteSetJoin};
 mod smoke;
 pub mod takeover_corroboration;
@@ -670,7 +672,8 @@ pub use metadata_replication::{
     prepare_cluster_dfs_metadata_shard_publish_with_backend_and_execution_exclusions,
     prepare_cluster_dfs_metadata_shard_publish_with_execution_exclusions,
     process_cluster_dfs_metadata_journal_batch, process_cluster_dfs_metadata_snapshot_install,
-    process_dfs_metadata_journal_batch, process_dfs_metadata_snapshot_install,
+    process_dfs_metadata_journal_batch, process_dfs_metadata_journal_batch_with_content,
+    process_dfs_metadata_snapshot_install,
     publish_cluster_dfs_metadata_journal, publish_cluster_dfs_metadata_journal_async,
     publish_cluster_dfs_metadata_journal_async_with_execution_exclusions,
     publish_cluster_dfs_metadata_journal_with_async_peer_transport,
@@ -848,7 +851,8 @@ pub use protocol::{
     DfsNamespaceChangePollResponse, DfsNamespaceCommand, DfsNamespaceDestinationPrecondition,
     DfsNamespaceObjectPrecondition, DfsNamespaceOperation, DfsNamespacePosixError,
     DfsNamespaceResponse, DfsNamespaceResult, DfsNamespaceShardCursor, DfsNetworkMessage,
-    DfsOwnerWriteContent, DfsPosixCoordinationResult, DfsPrimaryVerificationRequest, DfsReadData,
+    DfsOwnerWriteContent, DfsPosixCoordinationResult, DfsPreparedHolderContent,
+    DfsPrimaryVerificationRequest, DfsReadData, DFS_SINGLE_ROUND_CONTENT_MAX_BYTES,
     DfsReadRangeData, DfsReadRequest, DfsReadResponse, DfsReadResult, DfsRepairReplicaCommand,
     DfsRepairReplicaResponse, DfsRoutedMessage, DfsStableNamespaceOperationReceipt,
     DfsStableNamespaceOperationReconciliation, DfsStableNamespaceReconciliationRequest,

@@ -1397,6 +1397,11 @@ fn pending_write_whose_primary_is_lost(
         catch_up(&runtime, &config, member);
     }
     keep_with_paths(&runtime, &config, &[&b, &c]);
+    // A member that does not advertise the single-round write commit keeps
+    // the primary on the staged transfer, which the faults below hold.
+    runtime
+        .withhold_single_round_write_commit_capability(&b)
+        .unwrap();
     for target in [&b, &c] {
         for route in [
             crate::DFS_DATA_STAGE_BLOB_ROUTE,
@@ -1493,7 +1498,12 @@ fn native_mounted_pending_write_hands_its_wait_back_and_is_sent_once() {
         catch_up(&runtime, &config, member);
     }
     keep_with_paths(&runtime, &config, &[&b, &c]);
-    // The primary cannot stage a second copy: it holds the write below W.
+    // The primary cannot stage a second copy: it holds the write below W. A
+    // member that does not advertise the single-round write commit keeps the
+    // primary on the staged transfer.
+    runtime
+        .withhold_single_round_write_commit_capability(&b)
+        .unwrap();
     for target in [&b, &c] {
         for route in [
             crate::DFS_DATA_STAGE_BLOB_ROUTE,

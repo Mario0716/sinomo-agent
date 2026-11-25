@@ -98,6 +98,10 @@ pub enum DfsMetadataRejectionCode {
     /// The source names an epoch below the receiver's own record: that
     /// epoch's primary was replaced.
     SourceEpochSuperseded,
+    /// The receiver holds the prepared change but not the content that
+    /// change names it a holder of, so it acknowledges nothing. Nothing is
+    /// repaired; the primary sends the content with the change again.
+    HolderContentMissing,
     /// Explicitly non-repairable here. Unknown future codes fail closed and
     /// never fall back to interpreting the accompanying diagnostic text.
     #[serde(other)]

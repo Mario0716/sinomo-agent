@@ -39,6 +39,14 @@ pub const DFS_METADATA_STORAGE_GENERATION_V1_CAPABILITY: &str =
 /// follower alignment after takeover. Switching still requires every
 /// configured member to advertise the capability.
 pub const DFS_METADATA_WRITE_SET_V1_CAPABILITY: &str = "dfs.metadata.write-set.v1";
+/// Supports the single-round replicated write commit: a prepared change
+/// that names its content holders before they answer, content carried with
+/// the prepared change to a write-set member, an acknowledgement given only
+/// while the member holds the content it is named for, and a holding
+/// confirmation for a named holder outside the write set. A primary uses
+/// that exchange only while every DFS metadata member of the cluster
+/// advertises this in its own member record.
+pub const DFS_WRITE_SINGLE_ROUND_COMMIT_V1_CAPABILITY: &str = "dfs.write.single-round-commit.v1";
 pub const DAEMON_MAIN_CLUSTER_ROLE: &str = "daemon-main";
 pub const DAEMON_SHADOW_CLUSTER_ROLE: &str = "daemon-shadow";
 
@@ -63,6 +71,8 @@ pub fn main_daemon_capabilities(role: &ClusterMemberRole) -> Vec<CapabilityName>
             .expect("valid prepared-operation protocol capability"),
         CapabilityName::new(DFS_METADATA_WRITE_SET_V1_CAPABILITY)
             .expect("valid write-set protocol capability"),
+        CapabilityName::new(DFS_WRITE_SINGLE_ROUND_COMMIT_V1_CAPABILITY)
+            .expect("valid single-round write commit capability"),
     ];
     if matches!(role, ClusterMemberRole::Voter) {
         capabilities.push(CapabilityName::new("cluster.kv.vote").expect("static capability"));

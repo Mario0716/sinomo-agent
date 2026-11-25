@@ -270,6 +270,7 @@ mod tests {
         for capability in [
             DFS_METADATA_PREPARED_OPERATION_V7_CAPABILITY,
             DFS_METADATA_WRITE_SET_V1_CAPABILITY,
+            DFS_WRITE_SINGLE_ROUND_COMMIT_V1_CAPABILITY,
         ] {
             assert!(
                 voter_capabilities

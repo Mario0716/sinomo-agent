@@ -20,7 +20,8 @@ pub(crate) struct DfsReplicationState {
     pub(crate) metadata_authority_probe_results: BTreeMap<String, bool>,
     /// A member's typed rejection of an authority probe that no catch-up can
     /// answer, by request id: it refused the source epoch (with its record
-    /// view), or it must first be aligned with the epoch start.
+    /// view), it must first be aligned with the epoch start, or it lacks the
+    /// content the prepared change names it a holder of.
     pub(crate) metadata_authority_rejections: BTreeMap<
         String,
         (

@@ -1995,6 +1995,42 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         )
     }
 
+    /// Whether `request` retries a write this node's shard still holds open
+    /// while this node has none of its content: the retry's bytes are then
+    /// bound here before the write's prepared change is recovered.
+    fn open_write_lacks_local_content(
+        &self,
+        request: &DfsWriteRequest,
+        operation_id: &str,
+        content_hash: &str,
+    ) -> Result<bool, DfsError> {
+        let intent_id = stable_write_intent_id(
+            &request.requesting_node_id,
+            &request.object_id,
+            operation_id,
+        );
+        let Some(record) = self
+            .metadata_backend
+            .as_ref()
+            .map(|backend| backend.get_intent(&request.object_id, &intent_id))
+            .transpose()?
+            .flatten()
+        else {
+            return Ok(false);
+        };
+        Ok(crate::intent::write_intent_status_is_active(&record.status)
+            && record.publication.is_current()
+            && record.target_version == request.target_version
+            && record.content_hash.as_deref() == Some(content_hash)
+            && self
+                .local_object_version_manifest_size_if_matches(
+                    &request.object_id,
+                    &request.target_version,
+                    content_hash,
+                )
+                .is_none())
+    }
+
     #[allow(clippy::too_many_arguments)]
     #[tracing::instrument(
         target = "sinomo.perf",
@@ -2024,6 +2060,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         let exclusive_create = options.creation.is_exclusive();
         let foreground_replica_repair = options.repair == DfsWriteRepair::Foreground;
         let operation_id = options.operation_id;
+        let mut quarantined_blob = quarantined_blob;
 
         if let Some(operation_id) = operation_id.as_deref() {
             crate::service_routed_write::validate_write_operation_id(operation_id)?;
@@ -2134,6 +2171,19 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 }
             }
             let requester_node_id = request.requesting_node_id.clone();
+            if quarantined_blob.is_some()
+                && self.open_write_lacks_local_content(&request, operation_id, &content_hash)?
+                && let Some(blob) = quarantined_blob.take()
+            {
+                // A retry of a write that is still open supplies its bytes
+                // again: a primary that took the write over, or one that lost
+                // them, holds none to confirm or to send to a holder.
+                self.content.bind_quarantined_blob(
+                    request.object_id.as_str(),
+                    request.target_version.as_str(),
+                    blob,
+                )?;
+            }
             if let Some(outcome) =
                 self.replayed_routed_write_outcome_if_known(&requester_node_id, &replay_command)?
             {
@@ -2229,8 +2279,47 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             && updated_intent.policy.min_commit_replicas == 2
             && self.can_commit_ready_intent_batched(&updated_intent)?;
 
+        // A write whose content fits one message names its holders in its
+        // prepared change and reaches every participant in one exchange.
+        // Larger content, or a participant that does not advertise the
+        // exchange, keeps the staged transfer below.
+        let single_round_holders = match owner_shard.as_ref() {
+            Some(shard) if synchronous_pair => self.single_round_named_holders(
+                &updated_intent,
+                shard,
+                &receipt_node_ids,
+                &content_hash,
+                content_size_bytes,
+            )?,
+            _ => None,
+        };
         let stage_started = Instant::now();
-        let staged = if synchronous_pair {
+        let staged = if let Some(named) = single_round_holders.as_ref() {
+            for node in named {
+                let generation = self.backend_receipt_slot_generation(
+                    &intent.object_id,
+                    &intent.target_version,
+                    node,
+                )?;
+                self.writes
+                    .pending_writes
+                    .get_mut(&intent.intent_id)
+                    .expect("new write")
+                    .planned_receipt_generations
+                    .insert(node.clone(), generation);
+            }
+            let pending = self
+                .writes
+                .pending_writes
+                .get_mut(&intent.intent_id)
+                .expect("new write");
+            pending.named_holders = Some(named.clone());
+            // The copies recorded when the write opened are already durable.
+            pending
+                .confirmed_holders
+                .extend(receipt_node_ids.iter().cloned());
+            Ok(())
+        } else if synchronous_pair {
             for node in &receipt_node_ids {
                 let generation = self.backend_receipt_slot_generation(
                     &intent.object_id,
@@ -2255,7 +2344,36 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         };
         let early_stage_elapsed = stage_started.elapsed();
         let commit_started = Instant::now();
-        if synchronous_pair {
+        if single_round_holders.is_some() {
+            // One exchange: the change is prepared naming its holders, and
+            // its commit round carries the content, collects every member's
+            // acknowledgement and every holder's confirmation, then commits.
+            let result = staged
+                .and_then(|()| self.try_apply_committed_intent_if_ready(&intent.intent_id));
+            let prepared = self
+                .metadata_backend
+                .as_ref()
+                .map(|backend| {
+                    backend.prepared_operation_digest(&format!("write:{}", intent.intent_id))
+                })
+                .transpose()?
+                .flatten()
+                .is_some();
+            if !prepared && let Some(pending) = self.writes.pending_writes.get_mut(&intent.intent_id)
+            {
+                // No change names these holders: the write falls back to
+                // staging its content before it prepares.
+                pending.named_holders = None;
+            }
+            if !result
+                .as_ref()
+                .is_err_and(DfsError::is_commit_outcome_unknown)
+            {
+                self.retain_unfinished_stage_opening(&intent, &content_hash, content_size_bytes)?;
+            }
+            result?;
+            self.record_durable_write_intent_work(&updated_intent, &receipt_node_ids);
+        } else if synchronous_pair {
             // Acknowledgement of a transfer alone never counts. Consume the
             // ordinary authenticated response with its exact request and slot
             // generation, just as the outer synchronous settle loop does.

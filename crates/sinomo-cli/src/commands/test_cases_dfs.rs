@@ -6093,6 +6093,7 @@ fn dfs_protocol_codec_samples(payload: &[u8]) -> Vec<DfsProtocolCodecSample> {
                 object_metadata: None,
                 authority_shard: None,
                 receipt_generation: 0,
+                confirm_holding: false,
             }),
             attachment.clone(),
         ),

@@ -1435,6 +1435,13 @@ pub struct DfsStageBlobCommand {
     /// The receiver echoes it; only a matching slot may publish the receipt.
     #[serde(default, skip_serializing_if = "is_zero_receipt_generation")]
     pub receipt_generation: u64,
+    /// The command carries no bytes: the receiver answers `Durable` only
+    /// while it already holds this exact content durably, and stores nothing.
+    /// Sent by a primary that commits a prepared write naming the receiver as
+    /// a holder outside the write set, and only to a receiver that advertises
+    /// the single-round write commit. Omitted otherwise.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub confirm_holding: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
@@ -1705,7 +1712,40 @@ pub struct DfsMetadataAuthorityProbe {
     pub expected_shard: DfsMetadataShardConfig,
     pub operation: DfsMetadataAuthorityOperation,
     pub prepared_prefix: DfsMetadataPrefixProof,
+    /// The content of the write the probed operation prepares, sent to a
+    /// member that operation names as a content holder. The receiver stores
+    /// it before it validates and persists the frames. Sent only when every
+    /// participant advertises the single-round write commit; omitted
+    /// otherwise, so other probes keep their encoding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder_content: Option<DfsPreparedHolderContent>,
 }
+
+/// The exact content one prepared write names its holders for.
+#[derive(Clone, Serialize, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct DfsPreparedHolderContent {
+    pub object_id: DfsObjectId,
+    pub version: DfsVersion,
+    pub content_hash: String,
+    pub bytes: bytes::Bytes,
+}
+
+impl std::fmt::Debug for DfsPreparedHolderContent {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("DfsPreparedHolderContent")
+            .field("object_id", &self.object_id)
+            .field("version", &self.version)
+            .field("content_hash", &self.content_hash)
+            .field("size_bytes", &self.bytes.len())
+            .finish()
+    }
+}
+
+/// Largest content one prepared-change message carries to a holder. Larger
+/// content is transferred to its holders before the change is prepared.
+pub const DFS_SINGLE_ROUND_CONTENT_MAX_BYTES: u64 = DFS_NAMESPACE_INLINE_CONTENT_MAX_BYTES as u64;
 
 /// Exact canonical mutation covered by a metadata-shard authority probe.
 ///

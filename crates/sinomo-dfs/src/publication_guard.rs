@@ -1508,6 +1508,9 @@ impl<T: crate::DfsMessageTransport> crate::NetworkedDfsService<T> {
         }
         let completes_request =
             payload.completed_request.is_some() || payload.completed_request_completion.is_some();
+        // Only a body this call appends is known to have reached no one.
+        let prepares_content_write =
+            payload.prepared_intent.is_some() && existing_prepare.is_none();
         #[cfg(test)]
         if payload.prepared_intent.as_ref().is_some_and(|intent| {
             intent.touch_parent_on_create
@@ -1565,6 +1568,13 @@ impl<T: crate::DfsMessageTransport> crate::NetworkedDfsService<T> {
             })?
             .prepare_operation(payload, source_witness.as_deref())
             .map_err(|error| predecessor_refusal(error, operation_id, predecessors))?;
+        if prepares_content_write {
+            // Appended here and sent to no participant yet: until its commit
+            // round starts, this node alone may still abort it.
+            self.writes
+                .unsent_prepared_writes
+                .insert(digest.operation_id.clone());
+        }
         // Record actual durable custody BEFORE authorization can fail or lose
         // a response. A retained request-owned prepare is not DefinitelyNotSent.
         if completes_request {
@@ -1798,6 +1808,17 @@ impl<T: crate::DfsMessageTransport> crate::NetworkedDfsService<T> {
             .as_mut()
             .expect("prepared backend")
             .commit_prepared_operation(digest, guard)?;
+        self.writes
+            .unsent_prepared_writes
+            .remove(&digest.operation_id);
+        if let Some((write, unconfirmed)) = self
+            .writes
+            .unconfirmed_named_holders
+            .remove(&digest.operation_id)
+            && committed.published
+        {
+            self.withdraw_unconfirmed_holder_receipts(&write, &unconfirmed);
+        }
         if !committed.published {
             self.refresh_recorded_prepared_rows(&payload)?;
         } else if let Some(witness) = source_witness {
@@ -1906,6 +1927,10 @@ impl<T: crate::DfsMessageTransport> crate::NetworkedDfsService<T> {
             }
             let requirement = self.metadata_commit_requirement(&context, &payload)?;
             let shard = context.shard;
+            // A content write commits only with its named holders confirmed;
+            // the round below collects that beside the acknowledgements.
+            let mut holders =
+                self.plan_holder_round(&requirement.required_node_ids(&shard), &payload)?;
             let batch = self
                 .metadata_backend
                 .as_ref()
@@ -1924,6 +1949,7 @@ impl<T: crate::DfsMessageTransport> crate::NetworkedDfsService<T> {
                 &requirement,
                 &operation,
                 &batch,
+                holders.as_mut(),
             )?)
         } else {
             None

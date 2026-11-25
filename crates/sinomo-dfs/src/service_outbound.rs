@@ -520,6 +520,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                         object_metadata: object_metadata.clone(),
                         authority_shard: authority_shard.clone(),
                         receipt_generation,
+                        confirm_holding: false,
                     };
                     if self
                         .coordinator
@@ -545,6 +546,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                             object_metadata: object_metadata.clone(),
                             authority_shard: authority_shard.clone(),
                             receipt_generation,
+                            confirm_holding: false,
                         })
                     } else {
                         DfsNetworkMessage::RepairReplica(DfsRepairReplicaCommand {
