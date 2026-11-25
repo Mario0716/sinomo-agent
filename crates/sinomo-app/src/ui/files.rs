@@ -16580,31 +16580,6 @@ fn compact_local_place_path(path: &str) -> String {
     middle_short(&display, 30)
 }
 
-fn local_root_path(path: &str) -> Option<String> {
-    let mut root = PathBuf::new();
-    let mut saw_prefix = false;
-    for component in Path::new(path).components() {
-        match component {
-            std::path::Component::Prefix(prefix) => {
-                root.push(prefix.as_os_str());
-                saw_prefix = true;
-            }
-            std::path::Component::RootDir => {
-                root.push(std::path::MAIN_SEPARATOR.to_string());
-                let label = root.to_string_lossy().into_owned();
-                return (!label.is_empty()).then_some(display_local_path(label));
-            }
-            _ => break,
-        }
-    }
-    if saw_prefix {
-        let label = root.to_string_lossy().into_owned();
-        (!label.is_empty()).then_some(display_local_path(label))
-    } else {
-        None
-    }
-}
-
 fn display_local_path(path: String) -> String {
     #[cfg(windows)]
     {
@@ -16633,20 +16608,20 @@ fn local_root_label(path: &str) -> String {
         .unwrap_or_else(|| trimmed.to_string())
 }
 
-fn system_drive_path() -> Option<String> {
+/// The roots of this device's storage: every drive on Windows, the filesystem root elsewhere.
+fn local_storage_roots() -> Vec<String> {
     #[cfg(windows)]
     {
-        std::env::var_os("SystemDrive").map(|drive| {
-            let mut path = drive.to_string_lossy().into_owned();
-            if !path.ends_with('\\') && !path.ends_with('/') {
-                path.push('\\');
-            }
-            path
-        })
+        // SAFETY: the call takes no arguments and returns a bitmask of drive letters.
+        let drives = unsafe { windows_sys::Win32::Storage::FileSystem::GetLogicalDrives() };
+        (0..26u8)
+            .filter(|bit| drives & (1 << bit) != 0)
+            .map(|bit| format!("{}:\\", char::from(b'A' + bit)))
+            .collect()
     }
     #[cfg(not(windows))]
     {
-        None
+        vec!["/".to_string()]
     }
 }
 
@@ -16695,18 +16670,9 @@ fn files_places(files: &FilesState) -> Vec<FilePlace> {
         IconGlyph::Search,
         FilePlaceAction::OpenPathPrompt,
     );
-    push_unique_place(
-        &mut places,
-        if files.source == FilesSourceKind::Local {
-            "Current folder"
-        } else {
-            "Last local folder"
-        },
-        compact_local_place_path(&files.local_path),
-        FilesSourceKind::Local,
-        files.local_path.clone(),
-        IconGlyph::Folder,
-    );
+    // The device's own places are the same whatever is open: only the storage under them
+    // changes the list. The folder last opened is the one entry that follows the browser.
+    let last_local = places.len();
     if let Some(home) = local_home_path() {
         push_unique_place(
             &mut places,
@@ -16726,7 +16692,7 @@ fn files_places(files: &FilesState) -> Vec<FilePlace> {
         data_dir,
         IconGlyph::Folder,
     );
-    if let Some(root) = local_root_path(&files.local_path) {
+    for root in local_storage_roots() {
         push_unique_place(
             &mut places,
             local_root_label(&root),
@@ -16736,16 +16702,17 @@ fn files_places(files: &FilesState) -> Vec<FilePlace> {
             IconGlyph::Storage,
         );
     }
-    if let Some(system_drive) = system_drive_path() {
-        push_unique_place(
-            &mut places,
-            local_root_label(&system_drive),
-            system_drive.clone(),
-            FilesSourceKind::Local,
-            system_drive,
-            IconGlyph::Storage,
-        );
-    }
+    places.insert(
+        last_local,
+        FilePlace {
+            label: "Last local folder".to_string(),
+            detail: compact_local_place_path(&files.local_path),
+            source: FilesSourceKind::Local,
+            path: files.local_path.clone(),
+            glyph: IconGlyph::Folder,
+            action: FilePlaceAction::OpenPath,
+        },
+    );
     push_unique_place_with_action(
         &mut places,
         "Browse…",
@@ -31121,6 +31088,49 @@ mod tests {
     }
 
     #[test]
+    fn the_device_places_stay_the_same_whatever_is_open() {
+        let backend = Backend::local_fallback();
+        let mut state = FilesState::new(&backend);
+        let root = files_test_temp_dir("places-fixed");
+        state.local_path = root.to_string_lossy().into_owned();
+        let fixed = |state: &FilesState| {
+            files_places(state)
+                .into_iter()
+                .filter(|place| place.label != "Last local folder")
+                // A prompt starts from the folder on screen; it is still the same row.
+                .map(|place| match place.action {
+                    FilePlaceAction::OpenPath => (place.label, place.path),
+                    FilePlaceAction::OpenPathPrompt => (place.label, String::new()),
+                })
+                .collect::<Vec<_>>()
+        };
+        let before = fixed(&state);
+        assert!(!local_storage_roots().is_empty());
+
+        // Opening a place that is itself on the list takes nothing off it.
+        let mut opened = vec![state.data_dir.root().to_string_lossy().into_owned()];
+        opened.extend(local_home_path());
+        opened.extend(local_storage_roots());
+        for path in opened {
+            state.source = FilesSourceKind::Local;
+            state.local_path = path.clone();
+            state.path = path.clone();
+            assert_eq!(fixed(&state), before, "after opening {path}");
+            let places = files_places(&state);
+            assert!(places.iter().any(|place| {
+                place.label == "Last local folder" && place.path == path
+            }));
+            let active = file_place_active_index(&state, &places).expect("an active place");
+            assert_ne!(
+                places[active].label, "Last local folder",
+                "the fixed place is the one marked for {path}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn files_places_include_sifs_and_local_targets() {
         let root = files_test_temp_dir("places-model");
         let backend = Backend::local_fallback();
@@ -31157,14 +31167,15 @@ mod tests {
                 && place.source == FilesSourceKind::Local
                 && place.path == root.to_string_lossy()
         }));
-        let current_root = local_root_path(&state.local_path).expect("temp dir has root");
-        assert!(places.iter().any(|place| {
-            place.label == local_root_label(&current_root)
-                && place.detail == current_root
-                && place.source == FilesSourceKind::Local
-                && place.path == current_root
-                && place.action == FilePlaceAction::OpenPath
-        }));
+        for root in local_storage_roots() {
+            assert!(places.iter().any(|place| {
+                place.label == local_root_label(&root)
+                    && place.detail == root
+                    && place.source == FilesSourceKind::Local
+                    && place.path == root
+                    && place.action == FilePlaceAction::OpenPath
+            }));
+        }
         assert!(places.iter().any(|place| {
             place.label == "Browse…"
                 && place.source == FilesSourceKind::Local
