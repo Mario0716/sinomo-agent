@@ -1406,6 +1406,12 @@ pub enum DfsNamespacePosixError {
         cause: crate::DfsShardStorageClosedCause,
         detail: String,
     },
+    /// Retriable: the operation's body was computed before earlier prepared
+    /// bodies over its rows were finished, and nothing of it was prepared.
+    PredecessorFinished {
+        operation_id: String,
+        predecessors: Vec<String>,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]

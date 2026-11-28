@@ -185,6 +185,9 @@ impl From<DfsPosixError> for FuseMountedMutationError {
             DfsPosixError::Dfs(DfsError::ShardStorageClosed { .. }) => {
                 "dfs-posix-shard-storage-closed"
             }
+            DfsPosixError::Dfs(DfsError::PredecessorFinished { .. }) => {
+                "dfs-posix-predecessor-finished"
+            }
             DfsPosixError::Dfs(_) => "dfs-posix-dfs-error",
             DfsPosixError::Metadata(_) => "dfs-posix-metadata-error",
         };
@@ -5462,6 +5465,10 @@ fn errno_for_posix_error(error: DfsPosixError) -> libc::c_int {
         // A shard whose storage is closed for preparation or conversion
         // refused before any effect; the application tries again later.
         DfsPosixError::Dfs(DfsError::ShardStorageClosed { .. }) => libc::EAGAIN,
+        // A change computed before an earlier prepared change over its rows
+        // was finished, refused before any effect: the application tries
+        // again and the change is computed from the rows as they are now.
+        DfsPosixError::Dfs(DfsError::PredecessorFinished { .. }) => libc::EAGAIN,
         // An unknown outcome is what is left once the call has followed its
         // shard's record for as long as its caller allowed: the change may
         // still commit. It is reported as an I/O error; the mount keeps
@@ -8019,6 +8026,17 @@ mod errno_tests {
 
     fn live_local_lease_deadline() -> Option<Instant> {
         Instant::now().checked_add(Duration::from_secs(60))
+    }
+
+    #[test]
+    fn a_change_computed_before_a_finished_predecessor_maps_to_eagain() {
+        assert_eq!(
+            errno_for_posix_error(DfsPosixError::Dfs(DfsError::PredecessorFinished {
+                operation_id: "object-metadata:second".to_string(),
+                predecessors: vec!["object-metadata:first".to_string()],
+            })),
+            libc::EAGAIN
+        );
     }
 
     #[test]

@@ -904,6 +904,27 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         content_hash: &str,
         generation: u64,
     ) -> Result<bool, DfsError> {
+        self.publish_from_current_rows(|service| {
+            service.put_metadata_receipt_once(
+                file_system_id,
+                object_id,
+                version,
+                replica_node_id,
+                content_hash,
+                generation,
+            )
+        })
+    }
+
+    fn put_metadata_receipt_once(
+        &mut self,
+        file_system_id: &DfsFileSystemId,
+        object_id: &DfsObjectId,
+        version: &DfsVersion,
+        replica_node_id: &NodeId,
+        content_hash: &str,
+        generation: u64,
+    ) -> Result<bool, DfsError> {
         let object = self.metadata_receipt_object_at_generation(
             file_system_id,
             object_id,
@@ -978,6 +999,16 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
     }
 
     pub(crate) fn put_metadata_intent(
+        &mut self,
+        intent: &DistributedWriteIntent,
+        content_hash: Option<&str>,
+    ) -> Result<(), DfsError> {
+        self.publish_from_current_rows(|service| {
+            service.put_metadata_intent_once(intent, content_hash)
+        })
+    }
+
+    fn put_metadata_intent_once(
         &mut self,
         intent: &DistributedWriteIntent,
         content_hash: Option<&str>,
@@ -1145,6 +1176,23 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
     }
 
     pub(crate) fn put_metadata_intent_and_receipts_with_planning_shard(
+        &mut self,
+        intent: &DistributedWriteIntent,
+        content_hash: &str,
+        replica_node_ids: &[NodeId],
+        planning_shard: Option<&DfsMetadataShardConfig>,
+    ) -> Result<(), DfsError> {
+        self.publish_from_current_rows(|service| {
+            service.put_metadata_intent_and_receipts_once(
+                intent,
+                content_hash,
+                replica_node_ids,
+                planning_shard,
+            )
+        })
+    }
+
+    fn put_metadata_intent_and_receipts_once(
         &mut self,
         intent: &DistributedWriteIntent,
         content_hash: &str,
@@ -1456,38 +1504,6 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             advisory_lock_states: Vec::new(), created_at: OffsetDateTime::now_utc(),
         })?;
         Ok(true)
-    }
-
-    /// Finish every body still prepared over the row of `object`, as
-    /// publishing `object` would before preparing it. A writer cut short
-    /// after preparing leaves its body for the row's next writer, and a
-    /// successor computed from the row before that body is finished is
-    /// refused. Returns whether one was finished: the caller computes its
-    /// successor from the current row again.
-    pub(crate) fn finish_prepared_writes_of_object(
-        &mut self,
-        object: &DfsObjectMetadata,
-    ) -> Result<bool, DfsError> {
-        let scope = self.metadata_effect_scope_for_object(
-            object,
-            format!("object-metadata:{}", sinomo_core::Id::generate()),
-        )?;
-        let footprint = DfsPreparedOperationPayload::for_metadata_effects(
-            scope,
-            vec![DfsNamespaceObjectVersionExpectation {
-                object_id: object.object_id.clone(),
-                expected_version: None,
-            }],
-            vec![DfsNamespacePathOccupantExpectation {
-                path: object.path.clone(),
-                expected_object_id: Some(object.object_id.clone()),
-            }],
-            vec![DfsPreparedMetadataEffect::PutObject {
-                object: object.clone(),
-            }],
-            time::OffsetDateTime::now_utc(),
-        )?;
-        Ok(self.finish_prepared_bodies_overlapping(&footprint)?)
     }
 
     pub(crate) fn put_visible_object_and_version_in_metadata_backend(

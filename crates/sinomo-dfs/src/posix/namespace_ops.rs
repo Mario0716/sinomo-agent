@@ -188,6 +188,10 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
 
     pub(crate) fn posix_unlink_local(&mut self, path: &str) -> Result<DfsStat> {
         let _namespace_plan = self.namespace_execution.begin_planning();
+        self.publish_from_current_rows(|service| service.posix_unlink_local_once(path))
+    }
+
+    fn posix_unlink_local_once(&mut self, path: &str) -> Result<DfsStat> {
         let path = self.resolve_existing_posix_path_distributed(path, false)?;
         self.ensure_resolved_path_not_in_cross_shard_flight(&path)?;
         let object = self
@@ -308,6 +312,16 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         expected: &DfsNamespaceObjectPrecondition,
     ) -> Result<DfsStat> {
         let _namespace_plan = self.namespace_execution.begin_planning();
+        self.publish_from_current_rows(|service| {
+            service.posix_unlink_local_if_generation_once(path, expected)
+        })
+    }
+
+    fn posix_unlink_local_if_generation_once(
+        &mut self,
+        path: &str,
+        expected: &DfsNamespaceObjectPrecondition,
+    ) -> Result<DfsStat> {
         let resolved = self.resolve_existing_posix_path_distributed(path, false)?;
         let current = self.lookup_sifs_path(&resolved)?;
         if current.as_ref().is_none_or(|object| {
@@ -401,6 +415,10 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
 
     pub(crate) fn posix_rmdir_local(&mut self, path: &str) -> Result<DfsStat> {
         let _namespace_plan = self.namespace_execution.begin_planning();
+        self.publish_from_current_rows(|service| service.posix_rmdir_local_once(path))
+    }
+
+    fn posix_rmdir_local_once(&mut self, path: &str) -> Result<DfsStat> {
         let path = self.resolve_posix_dot_components_distributed(path)?;
         let path = self.resolve_posix_path_distributed(&path, false)?;
         self.ensure_resolved_path_not_in_cross_shard_flight(&path)?;
@@ -471,6 +489,16 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         expected: &DfsNamespaceObjectPrecondition,
     ) -> Result<DfsStat> {
         let _namespace_plan = self.namespace_execution.begin_planning();
+        self.publish_from_current_rows(|service| {
+            service.posix_rmdir_local_if_generation_once(path, expected)
+        })
+    }
+
+    fn posix_rmdir_local_if_generation_once(
+        &mut self,
+        path: &str,
+        expected: &DfsNamespaceObjectPrecondition,
+    ) -> Result<DfsStat> {
         let normalized = self.resolve_posix_dot_components_distributed(path)?;
         let resolved = self.resolve_posix_path_distributed(&normalized, false)?;
         let current = self.lookup_sifs_path(&resolved)?;
@@ -485,7 +513,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 current.as_ref(),
             ));
         }
-        self.posix_rmdir_local(&resolved)
+        self.posix_rmdir_local_once(&resolved)
     }
 
     pub fn posix_rename(&mut self, from: &str, to: &str) -> Result<DfsStat> {
@@ -797,6 +825,21 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
 
     pub(crate) fn posix_rename_local(&mut self, from: &str, to: &str) -> Result<DfsStat> {
         let _namespace_plan = self.namespace_execution.begin_planning();
+        let own_publication = std::cell::Cell::new(true);
+        self.publish_from_current_rows_while(
+            || own_publication.get(),
+            |service| service.posix_rename_local_once(from, to, &own_publication),
+        )
+    }
+
+    /// One run of a rename. `own_publication` is cleared once the run hands
+    /// the move to a cross-shard or directory job, whose drivers run it.
+    fn posix_rename_local_once(
+        &mut self,
+        from: &str,
+        to: &str,
+        own_publication: &std::cell::Cell<bool>,
+    ) -> Result<DfsStat> {
         let (from, from_requires_directory) = normalize_posix_path_with_trailing_directory(from)?;
         let (to, to_requires_directory) = normalize_posix_path_with_trailing_directory(to)?;
         let from = self.resolve_posix_path_distributed(&from, false)?;
@@ -826,10 +869,12 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         }
         self.ensure_parent_directory(&to)?;
         if self.hardlink_alias_target_requires_cross_shard_coordination(&from, &to)? {
+            own_publication.set(false);
             self.coordinate_cross_shard_rename(&from, &to, self.node_id.clone())?;
             return self.stat_routed_namespace_result(&to, true);
         }
         if source.kind == DfsObjectKind::Directory {
+            own_publication.set(false);
             let child_prefix = format!("{}/", from.trim_end_matches('/'));
             if to.starts_with(&child_prefix) {
                 return Err(DfsPosixError::InvalidPath {
@@ -1002,6 +1047,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             created_at: time::OffsetDateTime::now_utc(),
         };
         if source_hardlink_requires_coordination {
+            own_publication.set(false);
             self.coordinate_cross_primary_hardlink_alias_mutation(
                 &source_generation,
                 &source.path,
@@ -1026,6 +1072,29 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         expected_destination: &DfsNamespaceDestinationPrecondition,
     ) -> Result<DfsStat> {
         let _namespace_plan = self.namespace_execution.begin_planning();
+        let own_publication = std::cell::Cell::new(true);
+        self.publish_from_current_rows_while(
+            || own_publication.get(),
+            |service| {
+                service.posix_rename_local_if_generation_once(
+                    from,
+                    to,
+                    expected_source,
+                    expected_destination,
+                    &own_publication,
+                )
+            },
+        )
+    }
+
+    fn posix_rename_local_if_generation_once(
+        &mut self,
+        from: &str,
+        to: &str,
+        expected_source: &DfsNamespaceObjectPrecondition,
+        expected_destination: &DfsNamespaceDestinationPrecondition,
+        own_publication: &std::cell::Cell<bool>,
+    ) -> Result<DfsStat> {
         let (from, _) = normalize_posix_path_with_trailing_directory(from)?;
         let (to, _) = normalize_posix_path_with_trailing_directory(to)?;
         let from = self.resolve_posix_path_distributed(&from, false)?;
@@ -1080,7 +1149,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             }
             _ => {}
         }
-        self.posix_rename_local(&from, &to)
+        self.posix_rename_local_once(&from, &to, own_publication)
     }
 
     fn unlink_canonical_with_hardlinks(

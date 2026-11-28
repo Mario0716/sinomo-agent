@@ -213,6 +213,18 @@ pub enum DfsError {
     DirectoryNotEmpty { path: String },
     #[error("path already exists: {path}")]
     AlreadyExists { path: String },
+    /// Publication finished earlier bodies still prepared over the rows of
+    /// `operation_id` and then refused that operation's body, which was
+    /// computed before they took effect. Nothing of it was prepared; its
+    /// producer computes it again from the current rows. A caller that sees
+    /// it tries again.
+    #[error(
+        "prepared operation {operation_id} was computed before earlier prepared operations {predecessors:?} over its rows were finished; it is computed again from the current rows"
+    )]
+    PredecessorFinished {
+        operation_id: String,
+        predecessors: Vec<String>,
+    },
     #[error(
         "directory {path} changed before the namespace batch committed: expected version {expected_version}, current version {current_version}"
     )]
@@ -311,6 +323,13 @@ impl std::fmt::Display for DfsCommitOutcomeUnknownCause {
 }
 
 impl DfsError {
+    /// Whether publication refused a body computed before earlier prepared
+    /// bodies over its rows were finished (see
+    /// [`DfsError::PredecessorFinished`]).
+    pub fn is_predecessor_finished(&self) -> bool {
+        matches!(self, Self::PredecessorFinished { .. })
+    }
+
     /// Whether this error reports a durably prepared change whose outcome is
     /// not yet known.
     pub fn is_commit_outcome_unknown(&self) -> bool {
@@ -481,6 +500,13 @@ impl From<MetadataBackendError> for DfsError {
                 current,
             },
             MetadataBackendError::AlreadyExists { path } => Self::AlreadyExists { path },
+            MetadataBackendError::PredecessorFinished {
+                operation_id,
+                predecessors,
+            } => Self::PredecessorFinished {
+                operation_id,
+                predecessors,
+            },
             MetadataBackendError::DirectoryNotEmpty { path } => Self::DirectoryNotEmpty { path },
             MetadataBackendError::SourceFamilyFenced { path } => Self::Busy { path },
             error => Self::Metadata {

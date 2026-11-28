@@ -1357,6 +1357,16 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         data: &DfsReadData,
         size_bytes: u64,
     ) -> Result<(), DfsError> {
+        self.publish_from_current_rows(|service| {
+            service.store_remote_read_manifest_once(data, size_bytes)
+        })
+    }
+
+    fn store_remote_read_manifest_once(
+        &mut self,
+        data: &DfsReadData,
+        size_bytes: u64,
+    ) -> Result<(), DfsError> {
         let object = self.current_read_object_metadata(&data.object_id)?;
         if object.version != data.version {
             return Err(DfsError::ContentHashMismatch {

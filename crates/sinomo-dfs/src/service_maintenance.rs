@@ -200,10 +200,41 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                     actual_size,
                 )?;
                 object.content_size_bytes = Some(actual_size);
-                self.put_visible_object_and_version_in_metadata_backend(
-                    &object,
-                    Some(actual_size),
-                )?;
+                // A run after publication finished an earlier body over the
+                // row sets the size on the row as it is now, if it still
+                // names this version and content.
+                let mut scanned = Some(object.clone());
+                let Some(published) = self.publish_from_current_rows(|service| {
+                    let current = match scanned.take() {
+                        Some(scanned) => scanned,
+                        None => match service
+                            .metadata_backend
+                            .as_ref()
+                            .map(|backend| backend.get_object(&object.object_id))
+                            .transpose()?
+                            .flatten()
+                        {
+                            Some(mut row)
+                                if row.version == object.version
+                                    && row.content_hash.as_deref()
+                                        == Some(content_hash.as_str()) =>
+                            {
+                                row.content_size_bytes = Some(actual_size);
+                                row
+                            }
+                            _ => return Ok(None),
+                        },
+                    };
+                    service.put_visible_object_and_version_in_metadata_backend(
+                        &current,
+                        Some(actual_size),
+                    )?;
+                    Ok::<_, DfsError>(Some(current))
+                })?
+                else {
+                    continue;
+                };
+                object = published;
                 self.metadata.add_object(object.clone())?;
                 report.stale_local_location_count =
                     report.stale_local_location_count.saturating_add(1);

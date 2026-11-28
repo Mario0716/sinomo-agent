@@ -1606,6 +1606,7 @@ mod namespace_prepare;
 mod namespace_requests;
 mod patch_writes;
 mod placement;
+mod predecessor_finished;
 mod protocol;
 mod reads;
 mod recovery;

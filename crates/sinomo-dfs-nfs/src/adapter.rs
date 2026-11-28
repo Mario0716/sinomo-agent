@@ -1113,11 +1113,14 @@ fn map_posix_error(error: DfsPosixError) -> nfsstat3 {
         | DfsPosixError::SymlinkContentPending { .. }
         | DfsPosixError::PartialBulkCommit { .. } => nfsstat3::NFS3ERR_JUKEBOX,
         DfsPosixError::Conflict { .. } => nfsstat3::NFS3ERR_NOT_SYNC,
-        // A path moving between shards, or a shard whose storage is closed
-        // for preparation or conversion, refused before any effect; the
-        // client tries again later.
+        // A path moving between shards, a shard whose storage is closed for
+        // preparation or conversion, or a change computed before an earlier
+        // prepared change over its rows was finished, refused before any
+        // effect; the client tries again later.
         DfsPosixError::Dfs(
-            dfs::DfsError::Busy { .. } | dfs::DfsError::ShardStorageClosed { .. },
+            dfs::DfsError::Busy { .. }
+            | dfs::DfsError::ShardStorageClosed { .. }
+            | dfs::DfsError::PredecessorFinished { .. },
         ) => nfsstat3::NFS3ERR_JUKEBOX,
         // An unknown outcome is what is left once the call has followed its
         // shard's record for as long as its caller allowed. It is an I/O
@@ -1171,6 +1174,17 @@ mod tests {
         assert_eq!(
             map_posix_error(DfsPosixError::Dfs(dfs::DfsError::Busy {
                 path: "/users/moving".into(),
+            })),
+            nfsstat3::NFS3ERR_JUKEBOX
+        );
+    }
+
+    #[test]
+    fn a_change_computed_before_a_finished_predecessor_is_retried_later() {
+        assert_eq!(
+            map_posix_error(DfsPosixError::Dfs(dfs::DfsError::PredecessorFinished {
+                operation_id: "object-metadata:second".into(),
+                predecessors: vec!["object-metadata:first".into()],
             })),
             nfsstat3::NFS3ERR_JUKEBOX
         );

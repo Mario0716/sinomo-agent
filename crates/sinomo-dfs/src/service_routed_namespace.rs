@@ -940,6 +940,7 @@ fn namespace_execution_error_is_retriable(error: &posix_model::DfsPosixError) ->
                 MetadataBackendError::Io { .. }
                     | MetadataBackendError::MembershipHandoffFrozen { .. }
                     | MetadataBackendError::Conflict { .. }
+                    | MetadataBackendError::PredecessorFinished { .. }
             )
             | posix_model::DfsPosixError::Dfs(
                 DfsError::Network { .. }
@@ -951,6 +952,9 @@ fn namespace_execution_error_is_retriable(error: &posix_model::DfsPosixError) ->
                     | DfsError::Busy { .. }
                     | DfsError::ShardStorageClosed { .. }
                     | DfsError::Cancelled { .. }
+                    // A body computed before an earlier one over its rows
+                    // was finished; nothing of it was prepared.
+                    | DfsError::PredecessorFinished { .. }
                     // A durably prepared change that may still commit.
                     | DfsError::MetadataCommitOutcomeUnknown { .. }
             )

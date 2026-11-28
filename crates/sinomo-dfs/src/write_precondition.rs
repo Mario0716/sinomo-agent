@@ -423,6 +423,16 @@ impl<T: crate::DfsMessageTransport> crate::NetworkedDfsService<T> {
         intent_id: &str,
         failure: F,
     ) -> Result<(), crate::DfsError> {
+        self.publish_from_current_rows(|service| {
+            service.fail_current_write_precondition_once(intent_id, failure.clone())
+        })
+    }
+
+    fn fail_current_write_precondition_once(
+        &mut self,
+        intent_id: &str,
+        failure: F,
+    ) -> Result<(), crate::DfsError> {
         use crate::{DfsError, DfsWriteIntentState as S, DfsWriteIntentStatus as Status};
         let original =
             self.coordinator

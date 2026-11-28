@@ -306,6 +306,21 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         link_path: &str,
     ) -> Result<DfsStat> {
         let _namespace_plan = self.namespace_execution.begin_planning();
+        let own_publication = std::cell::Cell::new(true);
+        self.publish_from_current_rows_while(
+            || own_publication.get(),
+            |service| service.posix_hardlink_local_once(existing_path, link_path, &own_publication),
+        )
+    }
+
+    /// One run of a hardlink. `own_publication` is cleared once the run
+    /// hands the link to another primary or to a cross-shard job.
+    fn posix_hardlink_local_once(
+        &mut self,
+        existing_path: &str,
+        link_path: &str,
+        own_publication: &std::cell::Cell<bool>,
+    ) -> Result<DfsStat> {
         let (existing_path, existing_requires_directory) =
             normalize_posix_path_with_trailing_directory(existing_path)?;
         let existing_path = self.resolve_posix_path_distributed(&existing_path, false)?;
@@ -356,12 +371,14 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             _ => {}
         }
         if let Some(primary) = self.routed_namespace_primary_for_path(&target.path)? {
+            own_publication.set(false);
             self.route_namespace_operation(primary, DfsNamespaceOperation::Hardlink {
                 existing_path: target.path.clone(), link_path: link_path.clone(),
             })?;
             return self.stat_routed_namespace_result(&link_path, false);
         }
         if self.hardlink_alias_target_requires_cross_shard_coordination(&link_path, &target.path)? {
+            own_publication.set(false);
             self.coordinate_cross_shard_hardlink(&target.path, &link_path, self.node_id.clone())?;
             return self.stat_routed_namespace_result(&link_path, false);
         }

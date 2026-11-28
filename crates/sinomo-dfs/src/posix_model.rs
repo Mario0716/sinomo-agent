@@ -447,6 +447,17 @@ pub(crate) fn namespace_posix_error_for(error: &DfsPosixError) -> Option<DfsName
             cause: cause.clone(),
             current_primary_node_id: current_primary_node_id.clone(),
         }),
+        DfsPosixError::Dfs(DfsError::PredecessorFinished {
+            operation_id,
+            predecessors,
+        })
+        | DfsPosixError::Metadata(MetadataBackendError::PredecessorFinished {
+            operation_id,
+            predecessors,
+        }) => Some(DfsNamespacePosixError::PredecessorFinished {
+            operation_id: operation_id.clone(),
+            predecessors: predecessors.clone(),
+        }),
         error @ (DfsPosixError::Dfs(_) | DfsPosixError::Metadata(_)) => {
             closed_shard_storage_refusal(error)
         }
@@ -507,6 +518,13 @@ pub(crate) fn posix_error_for_namespace_rejection(
         Some(DfsNamespacePosixError::ShardStorageClosed { cause, detail }) => {
             DfsPosixError::Dfs(DfsError::ShardStorageClosed { cause, detail })
         }
+        Some(DfsNamespacePosixError::PredecessorFinished {
+            operation_id,
+            predecessors,
+        }) => DfsPosixError::Dfs(DfsError::PredecessorFinished {
+            operation_id,
+            predecessors,
+        }),
         Some(DfsNamespacePosixError::CommitOutcomeUnknown {
             file_system_id,
             shard_id,
@@ -529,6 +547,29 @@ pub(crate) fn posix_error_for_namespace_rejection(
 #[cfg(test)]
 mod commit_outcome_unknown_tests {
     use super::*;
+
+    #[test]
+    fn routed_namespace_rejection_keeps_a_finished_predecessor_typed() {
+        for refused in [
+            DfsPosixError::Dfs(DfsError::PredecessorFinished {
+                operation_id: "namespace:second".into(),
+                predecessors: vec!["object-metadata:first".into()],
+            }),
+            DfsPosixError::Metadata(MetadataBackendError::PredecessorFinished {
+                operation_id: "namespace:second".into(),
+                predecessors: vec!["object-metadata:first".into()],
+            }),
+        ] {
+            let wire = namespace_posix_error_for(&refused).expect("typed on the wire");
+            let encoded = serde_json::to_vec(&wire).unwrap();
+            let decoded = serde_json::from_slice::<DfsNamespacePosixError>(&encoded).unwrap();
+            assert_eq!(decoded, wire);
+            assert!(matches!(
+                posix_error_for_namespace_rejection(refused.to_string(), Some(decoded)),
+                DfsPosixError::Dfs(DfsError::PredecessorFinished { .. })
+            ));
+        }
+    }
 
     #[test]
     fn routed_namespace_rejection_keeps_an_unknown_outcome_typed() {

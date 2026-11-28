@@ -308,30 +308,43 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         roots: &BTreeSet<(DfsObjectId, DfsVersion)>,
     ) -> Result<(), DfsError> {
         for (object_id, generation) in roots {
-            let Some(backend) = self.metadata_backend.as_ref() else {
-                continue;
-            };
-            let Some(mut version) = backend.get_version(object_id, generation)? else {
-                continue;
-            };
-            if version.content_durability.is_some() {
-                continue;
-            }
-            let object = backend
-                .get_object(object_id)?
-                .ok_or_else(|| grant_error("retained rule capture lost its object"))?;
-            if !version.retention.is_empty() || object.version != version.version {
-                return Err(grant_error(
-                    "historical or retained version has no complete durability; storage conversion is required",
-                ));
-            }
-            version.content_durability =
-                Some(self.establish_file_history_durability(&object, &version)?);
-            self.publish_object_metadata_effects(
-                &object,
-                vec![crate::DfsPreparedMetadataEffect::PutVersion { version }],
-            )?;
+            // The capture of each root is computed from its rows as they are
+            // when its receipts and version are published.
+            self.publish_from_current_rows(|service| {
+                service.establish_rule_capture_durability_of(object_id, generation)
+            })?;
         }
+        Ok(())
+    }
+
+    fn establish_rule_capture_durability_of(
+        &mut self,
+        object_id: &DfsObjectId,
+        generation: &DfsVersion,
+    ) -> Result<(), DfsError> {
+        let Some(backend) = self.metadata_backend.as_ref() else {
+            return Ok(());
+        };
+        let Some(mut version) = backend.get_version(object_id, generation)? else {
+            return Ok(());
+        };
+        if version.content_durability.is_some() {
+            return Ok(());
+        }
+        let object = backend
+            .get_object(object_id)?
+            .ok_or_else(|| grant_error("retained rule capture lost its object"))?;
+        if !version.retention.is_empty() || object.version != version.version {
+            return Err(grant_error(
+                "historical or retained version has no complete durability; storage conversion is required",
+            ));
+        }
+        version.content_durability =
+            Some(self.establish_file_history_durability(&object, &version)?);
+        self.publish_object_metadata_effects(
+            &object,
+            vec![crate::DfsPreparedMetadataEffect::PutVersion { version }],
+        )?;
         Ok(())
     }
 }

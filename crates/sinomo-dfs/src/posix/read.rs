@@ -1585,16 +1585,19 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         object_id: &DfsObjectId,
         path: &str,
     ) -> Result<()> {
-        let mut current = self
-            .object_by_id(object_id)?
-            .filter(|current| current.kind != DfsObjectKind::Tombstone)
-            .ok_or_else(|| DfsPosixError::NotFound {
-                path: path.to_string(),
-            })?;
-        current.accessed_at_unix_nanos = now_unix_nanos();
-        current.version = next_version(&current.version);
-        self.add_object_metadata(current)?;
-        Ok(())
+        // The access time is set on the row as it is when published.
+        self.publish_from_current_rows(|service| {
+            let mut current = service
+                .object_by_id(object_id)?
+                .filter(|current| current.kind != DfsObjectKind::Tombstone)
+                .ok_or_else(|| DfsPosixError::NotFound {
+                    path: path.to_string(),
+                })?;
+            current.accessed_at_unix_nanos = now_unix_nanos();
+            current.version = next_version(&current.version);
+            service.add_object_metadata(current)?;
+            Ok(())
+        })
     }
 
     pub(super) fn read_current_object_or_fetch_remote(

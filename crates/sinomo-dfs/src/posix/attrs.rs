@@ -284,30 +284,34 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         &mut self,
         path: &str,
         follow_final: bool,
-        update: F,
+        mut update: F,
     ) -> Result<DfsStat>
     where
-        F: FnOnce(&mut DfsObjectMetadata) -> bool,
+        F: FnMut(&mut DfsObjectMetadata) -> bool,
     {
         let _namespace_plan = self.namespace_execution.begin_planning();
         let path = self.resolve_existing_posix_path_distributed(path, follow_final)?;
         self.ensure_resolved_path_not_in_cross_shard_flight(&path)?;
-        let object = self
-            .lookup_sifs_path(&path)?
-            .ok_or_else(|| DfsPosixError::NotFound { path: path.clone() })?;
-        if object.kind == DfsObjectKind::Tombstone {
-            return Err(DfsPosixError::NotFound { path });
-        }
-        let mut target = self.resolve_hardlink_target(&object)?;
-        if target.kind == DfsObjectKind::Tombstone {
-            return Err(DfsPosixError::NotFound { path });
-        }
-        if !update(&mut target) {
-            return self.stat_object_for_path(&target, &path);
-        }
-        target.changed_at_unix_nanos = now_unix_nanos();
-        target.version = next_version(&target.version);
-        self.add_object_metadata(target.clone())?;
+        // The updated row is computed from the row as it is when published.
+        let target = self.publish_from_current_rows(|service| {
+            let object = service
+                .lookup_sifs_path(&path)?
+                .ok_or_else(|| DfsPosixError::NotFound { path: path.clone() })?;
+            if object.kind == DfsObjectKind::Tombstone {
+                return Err(DfsPosixError::NotFound { path: path.clone() });
+            }
+            let mut target = service.resolve_hardlink_target(&object)?;
+            if target.kind == DfsObjectKind::Tombstone {
+                return Err(DfsPosixError::NotFound { path: path.clone() });
+            }
+            if !update(&mut target) {
+                return Ok(target);
+            }
+            target.changed_at_unix_nanos = now_unix_nanos();
+            target.version = next_version(&target.version);
+            service.add_object_metadata(target.clone())?;
+            Ok(target)
+        })?;
         self.stat_object_for_path(&target, &path)
     }
 }
