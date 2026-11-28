@@ -1009,6 +1009,16 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         attrs: DfsPosixCreateAttrs,
     ) -> Result<DfsStat> {
         let _namespace_plan = self.namespace_execution.begin_planning();
+        self.publish_from_current_rows(|service| {
+            service.posix_mkdir_local_with_create_attrs_once(path, attrs)
+        })
+    }
+
+    fn posix_mkdir_local_with_create_attrs_once(
+        &mut self,
+        path: &str,
+        attrs: DfsPosixCreateAttrs,
+    ) -> Result<DfsStat> {
         let path = self.resolve_posix_dot_components_distributed(path)?;
         let path = self.resolve_posix_path_distributed(&path, false)?;
         self.posix_mkdir_local_at_normalized_path(&path, attrs)
@@ -1036,6 +1046,23 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         attrs: DfsPosixCreateAttrs,
     ) -> Result<DfsStat> {
         let _namespace_plan = self.namespace_execution.begin_planning();
+        self.publish_from_current_rows(|service| {
+            service.posix_mkdir_at_no_links_local_once(
+                path,
+                expected_parent_object_id,
+                expected_parent_version,
+                attrs,
+            )
+        })
+    }
+
+    fn posix_mkdir_at_no_links_local_once(
+        &mut self,
+        path: &str,
+        expected_parent_object_id: &DfsObjectId,
+        expected_parent_version: &DfsVersion,
+        attrs: DfsPosixCreateAttrs,
+    ) -> Result<DfsStat> {
         let path = normalize_posix_path(path)?;
         let parent = parent_posix_path(&path)
             .ok_or_else(|| DfsPosixError::InvalidPath { path: path.clone() })?;
@@ -1411,6 +1438,10 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
 
     pub(crate) fn posix_mkdir_all_local(&mut self, path: &str) -> Result<()> {
         let _namespace_plan = self.namespace_execution.begin_planning();
+        self.publish_from_current_rows(|service| service.posix_mkdir_all_local_once(path))
+    }
+
+    fn posix_mkdir_all_local_once(&mut self, path: &str) -> Result<()> {
         let path = self.resolve_posix_dot_components_distributed(path)?;
         let resolved = self.resolve_posix_path_distributed_for_mkdir_all(&path)?;
         let path = resolved.path;

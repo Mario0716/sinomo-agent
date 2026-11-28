@@ -837,6 +837,23 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         content_hash: &Option<String>,
         source_node_id: &NodeId,
     ) -> Result<(), DfsError> {
+        self.publish_from_current_rows(|service| {
+            service.mark_remote_read_location_missing_once(
+                object_id,
+                version,
+                content_hash,
+                source_node_id,
+            )
+        })
+    }
+
+    fn mark_remote_read_location_missing_once(
+        &mut self,
+        object_id: &DfsObjectId,
+        version: &DfsVersion,
+        content_hash: &Option<String>,
+        source_node_id: &NodeId,
+    ) -> Result<(), DfsError> {
         self.record_transient_remote_read_location_prune(
             object_id,
             version,

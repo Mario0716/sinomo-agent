@@ -1360,13 +1360,14 @@ impl<T: crate::DfsMessageTransport> crate::NetworkedDfsService<T> {
     }
 
     /// Finish every earlier body still prepared over the rows `payload`
-    /// writes or expects. Returns whether one was finished: a producer that
-    /// computed `payload` from those rows computes it again from the rows the
-    /// finished bodies leave.
-    pub(crate) fn finish_prepared_bodies_overlapping(
+    /// writes or expects. Returns the operation ids of the bodies finished.
+    /// The rows they wrote are no longer held as first observations of the
+    /// current planning: a producer that computes its body again reads them
+    /// as they are now.
+    fn finish_prepared_bodies_overlapping(
         &mut self,
         payload: &crate::DfsPreparedOperationPayload,
-    ) -> Result<bool> {
+    ) -> Result<Vec<String>> {
         let mut reservations = self
             .metadata_backend
             .as_ref()
@@ -1375,7 +1376,7 @@ impl<T: crate::DfsMessageTransport> crate::NetworkedDfsService<T> {
             })?
             .prepared_operation_reservations(payload)?;
         reservations.sort_by_key(|record| record.digest.prepare_sequence);
-        let mut finished = false;
+        let mut finished = Vec::new();
         for record in reservations {
             if record.owner_epoch > payload.owner_epoch || payload.metadata_effects.iter().any(|effect|
                 matches!(effect, crate::DfsPreparedMetadataEffect::ResolvePreparedOperation {digest,..} if digest == &record.digest)) {
@@ -1388,15 +1389,63 @@ impl<T: crate::DfsMessageTransport> crate::NetworkedDfsService<T> {
             // recovery path validates the current primary, original readset and
             // full shard proof; it never rebases either operation's payload.
             let original_operation_id = record.operation_id.clone();
-            finished |= self.recover_one_prepared_operation(record)
+            let mut written = record.payload.transaction.objects.clone();
+            written.extend(record.payload.metadata_effects.iter().filter_map(
+                |effect| match effect {
+                    crate::DfsPreparedMetadataEffect::PutObject { object } => Some(object.clone()),
+                    _ => None,
+                },
+            ));
+            if self.recover_one_prepared_operation(record)
                 .map_err(|error| {
                     MetadataBackendError::Serde(format!(
                         "namespace prepare {} overlaps active prepare {}: original recovery failed: {error}",
                         payload.operation_id, original_operation_id
                     ))
-                })?;
+                })?
+            {
+                self.namespace_execution.publication_completed(&written);
+                finished.push(original_operation_id);
+            }
         }
         Ok(finished)
+    }
+
+    /// Run `produce`, one producer's reads of its rows, the successor it
+    /// computes from them and its publication, again while publication
+    /// reports that it finished earlier bodies over those rows and refused
+    /// the successor computed before them. Each further run reads the rows
+    /// those bodies left. A run that finds nothing to finish reports its own
+    /// outcome, so every repeat follows a finished body. `produce` covers only
+    /// its own publication, never an effect an earlier step already made.
+    pub(crate) fn publish_from_current_rows<R, E: PredecessorFinishedError>(
+        &mut self,
+        produce: impl FnMut(&mut Self) -> std::result::Result<R, E>,
+    ) -> std::result::Result<R, E> {
+        self.publish_from_current_rows_while(|| true, produce)
+    }
+
+    /// [`Self::publish_from_current_rows`] for a producer that can hand its
+    /// work to a job: `again` says whether the run that was refused still
+    /// covers only the producer's own publication. A run that handed its work
+    /// to a job reports the refusal instead, and the job's drivers run it.
+    pub(crate) fn publish_from_current_rows_while<R, E: PredecessorFinishedError>(
+        &mut self,
+        mut again: impl FnMut() -> bool,
+        mut produce: impl FnMut(&mut Self) -> std::result::Result<R, E>,
+    ) -> std::result::Result<R, E> {
+        loop {
+            match produce(self) {
+                Err(error) if error.predecessor_finished() && again() => {
+                    tracing::debug!(
+                        target: "sinomo.dfs.metadata",
+                        "publication finished earlier prepared bodies over a producer's rows; computing its successor again"
+                    );
+                    self.clear_metadata_lookup_cache();
+                }
+                outcome => return outcome,
+            }
+        }
     }
 
     pub(crate) fn prepare_payload_for_publication_with_file_system(
@@ -1404,7 +1453,7 @@ impl<T: crate::DfsMessageTransport> crate::NetworkedDfsService<T> {
         mut payload: crate::DfsPreparedOperationPayload,
         configured_file_system: Option<&crate::DfsFileSystem>,
     ) -> Result<DfsPreparedOperationDigest> {
-        self.finish_prepared_bodies_overlapping(&payload)?;
+        let predecessors = self.finish_prepared_bodies_overlapping(&payload)?;
         self.rebind_prepared_publication_instance_if_frozen(&payload)
             .map_err(|error| MetadataBackendError::Serde(error.to_string()))?;
         let (stored_file_system, existing_prepare) = self
@@ -1505,6 +1554,7 @@ impl<T: crate::DfsMessageTransport> crate::NetworkedDfsService<T> {
         } else {
             None
         };
+        let operation_id = payload.operation_id.clone();
         let digest = self
             .metadata_backend
             .as_mut()
@@ -1513,7 +1563,8 @@ impl<T: crate::DfsMessageTransport> crate::NetworkedDfsService<T> {
                     "prepared publication requires a durable backend".into(),
                 )
             })?
-            .prepare_operation(payload, source_witness.as_deref())?;
+            .prepare_operation(payload, source_witness.as_deref())
+            .map_err(|error| predecessor_refusal(error, operation_id, predecessors))?;
         // Record actual durable custody BEFORE authorization can fail or lose
         // a response. A retained request-owned prepare is not DefinitelyNotSent.
         if completes_request {
@@ -2416,5 +2467,67 @@ mod tests {
             scheduler.try_admit_global().is_some(),
             "unwind must not leave detached execution custody"
         );
+    }
+}
+
+/// The kernel's refusal of a body prepared after this publication finished
+/// `predecessors`, earlier bodies over its rows. A refusal of its read set or
+/// of the state it carries is reported as
+/// [`MetadataBackendError::PredecessorFinished`]: the body was computed before
+/// they took effect, and its producer computes it again. The body itself is
+/// neither changed nor prepared. A typed outcome the producer acts on, and any
+/// refusal when nothing was finished, is reported as it is; a refusal that the
+/// finished bodies did not cause is met again by the producer's next run,
+/// which finds nothing to finish.
+fn predecessor_refusal(
+    error: MetadataBackendError,
+    operation_id: String,
+    predecessors: Vec<String>,
+) -> MetadataBackendError {
+    if predecessors.is_empty() {
+        return error;
+    }
+    match error {
+        MetadataBackendError::Conflict { .. } | MetadataBackendError::Serde(_) => {
+            MetadataBackendError::PredecessorFinished {
+                operation_id,
+                predecessors,
+            }
+        }
+        MetadataBackendError::Rejected {
+            code: crate::DfsMetadataRejectionCode::ReplicaDiverged,
+            ..
+        } => MetadataBackendError::PredecessorFinished {
+            operation_id,
+            predecessors,
+        },
+        error => error,
+    }
+}
+
+/// An error that can report [`MetadataBackendError::PredecessorFinished`].
+pub(crate) trait PredecessorFinishedError {
+    fn predecessor_finished(&self) -> bool;
+}
+
+impl PredecessorFinishedError for MetadataBackendError {
+    fn predecessor_finished(&self) -> bool {
+        matches!(self, Self::PredecessorFinished { .. })
+    }
+}
+
+impl PredecessorFinishedError for crate::DfsError {
+    fn predecessor_finished(&self) -> bool {
+        self.is_predecessor_finished()
+    }
+}
+
+impl PredecessorFinishedError for crate::posix_model::DfsPosixError {
+    fn predecessor_finished(&self) -> bool {
+        match self {
+            Self::Dfs(error) => error.is_predecessor_finished(),
+            Self::Metadata(error) => error.predecessor_finished(),
+            _ => false,
+        }
     }
 }

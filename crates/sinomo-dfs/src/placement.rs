@@ -2573,6 +2573,38 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         planning_shard: Option<&DfsMetadataShardConfig>,
     ) -> Result<(), DfsError> {
         let _namespace_plan = self.namespace_execution.begin_planning();
+        // Each step reads the object again, so a run computes every
+        // publication from the rows as they are.
+        self.publish_from_current_rows(|service| {
+            service.reconcile_object_placement_under_authority_once(
+                job,
+                accepted_config,
+                path,
+                object_id,
+                expected_version,
+                object_policy.clone(),
+                replication_policy.clone(),
+                desired_replica_node_ids,
+                replaced_repair_intent,
+                planning_shard,
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn reconcile_object_placement_under_authority_once(
+        &mut self,
+        job: &DfsPlacementReconciliationJob,
+        accepted_config: &DfsFileSystemConfig,
+        path: &str,
+        object_id: &DfsObjectId,
+        expected_version: &DfsVersion,
+        object_policy: DfsObjectPolicy,
+        replication_policy: DfsReplicationPolicy,
+        desired_replica_node_ids: &[NodeId],
+        replaced_repair_intent: Option<&str>,
+        planning_shard: Option<&DfsMetadataShardConfig>,
+    ) -> Result<(), DfsError> {
         validate_replication_plan(desired_replica_node_ids, &replication_policy)?;
         let mut object = self.current_read_object_metadata(object_id)?;
         if object.path != path || object.version != *expected_version {

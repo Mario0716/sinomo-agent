@@ -512,15 +512,35 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             return Ok(false);
         };
         if intent.owner_epoch < shard.epoch {
-            let mut adopted = intent.clone();
-            adopted.owner_epoch = shard.epoch;
-            adopted.updated_at = Some(OffsetDateTime::now_utc());
-            self.publish_object_metadata_effects(
-                &object,
-                vec![DfsPreparedMetadataEffect::PutIntent {
-                    intent: adopted.clone(),
-                }],
-            )?;
+            // A run after publication finished an earlier body over the
+            // intent's row adopts the row as that body left it.
+            let mut supplied = Some(intent.clone());
+            let (object_id, intent_id) = (intent.object_id.clone(), intent.intent_id.clone());
+            let adopted = self.publish_from_current_rows(|service| {
+                let mut adopted = match supplied.take() {
+                    Some(supplied) => supplied,
+                    None => service
+                        .metadata_backend
+                        .as_ref()
+                        .expect("recovery backend")
+                        .get_intent(&object_id, &intent_id)?
+                        .ok_or_else(|| DfsError::Metadata {
+                            message: "adopted intent lost its durable row".into(),
+                        })?,
+                };
+                if adopted.owner_epoch >= shard.epoch {
+                    return Ok::<_, DfsError>(adopted);
+                }
+                adopted.owner_epoch = shard.epoch;
+                adopted.updated_at = Some(OffsetDateTime::now_utc());
+                service.publish_object_metadata_effects(
+                    &object,
+                    vec![DfsPreparedMetadataEffect::PutIntent {
+                        intent: adopted.clone(),
+                    }],
+                )?;
+                Ok(adopted)
+            })?;
             *intent = adopted;
         }
         Ok(intent.owner_epoch == shard.epoch)

@@ -552,6 +552,19 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 };
                 if latest.status == DfsNamespaceJobStatus::Running {
                     resume(&latest.job_id);
+                    // A step refused for having been computed before an
+                    // earlier prepared body over its rows was finished made
+                    // no change of its own: the job runs again now.
+                    if !cut_short
+                        && !rerun
+                        && matches!(&error, DfsPosixError::Dfs(error) if error.is_predecessor_finished())
+                        && let Some(root) = reads
+                    {
+                        crate::read_handoff::resume(
+                            root,
+                            &crate::read_handoff::DfsReadOwner::Job(latest.job_id.clone()),
+                        );
+                    }
                     // A step another move's guard or a fence refused as busy,
                     // and that does not wait for a shard's activation, runs
                     // again on the end that clears it.
@@ -576,7 +589,10 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                         report.completed_job_count = report.completed_job_count.saturating_add(1);
                     }
                     // A durably prepared step whose commit outcome is
-                    // unknown may still commit; the job keeps running.
+                    // unknown may still commit, and a step refused for
+                    // having been computed before an earlier body over its
+                    // rows was finished made no change: the job keeps
+                    // running.
                     DfsNamespaceJobStatus::Running
                         if cancelled
                             || namespace_job_kind_is_cross_shard(&latest.kind)
@@ -586,6 +602,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                                     crate::DfsError::Cancelled { .. }
                                         | crate::DfsError::MetadataCommitOutcomeUnknown { .. }
                                         | crate::DfsError::StaleOwnerEpoch { .. }
+                                        | crate::DfsError::PredecessorFinished { .. }
                                 )
                             ) =>
                     {

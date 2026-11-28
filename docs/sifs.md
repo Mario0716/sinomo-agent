@@ -157,10 +157,14 @@ SIFS is POSIX-like, with deliberate distributed-system differences:
   call that reaches its budget without a result returns `EIO`
   (`NFS3ERR_IO`): the change was not delivered, or its outcome is unknown and
   it can still commit. A definite refusal returns its own error; a path
-  moving between metadata shards, or a shard whose storage is closed for
-  preparation or conversion, refuses with `EAGAIN` (`NFS3ERR_JUKEBOX`). No
-  such error unmounts or fences the mount, which
-  serves the next call.
+  moving between metadata shards, a shard whose storage is closed for
+  preparation or conversion, or a change computed before an earlier change
+  left unfinished on the same entries was completed refuses with `EAGAIN`
+  (`NFS3ERR_JUKEBOX`). The primary computes its own changes again from the
+  entries the earlier change left, so a mount meets the last case only for a
+  change computed elsewhere, such as a batch its writer prepared or a step of
+  a job. No such error unmounts or fences the mount, which serves the next
+  call.
 - A FUSE mount or NFS export keeps serving while the local daemon does not
   answer. Each mutation hands its work to the daemon through a durable
   marker; a step the daemon has not acknowledged is sent again until it is,

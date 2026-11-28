@@ -1995,18 +1995,22 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 self.metadata.add_file_system(file_system);
             }
         }
-        if let Some(backend) = self.metadata_backend.as_ref()
-            && let Some(existing) = backend.get_object(&object.object_id)?
-        {
-            self.metadata.add_object(existing)?;
-        } else if self.metadata.object(&object.object_id).is_none() {
-            if persist_authoritative_metadata {
-                self.add_object_metadata(object.clone())?;
-            } else {
-                self.add_transient_object_metadata(object.clone())?;
+        // A run after publication finished an earlier body over the row
+        // finds the row that body left.
+        self.publish_from_current_rows(|service| {
+            if let Some(backend) = service.metadata_backend.as_ref()
+                && let Some(existing) = backend.get_object(&object.object_id)?
+            {
+                service.metadata.add_object(existing)?;
+            } else if service.metadata.object(&object.object_id).is_none() {
+                if persist_authoritative_metadata {
+                    service.add_object_metadata(object.clone())?;
+                } else {
+                    service.add_transient_object_metadata(object.clone())?;
+                }
             }
-        }
-        Ok(())
+            Ok::<_, DfsError>(())
+        })
     }
 
     pub(crate) fn command_authority_shard_for_object(
@@ -2146,10 +2150,21 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 content_hash,
             )?;
         }
-        let object =
-            self.commit_local_metadata(object_id, version, content_hash, dfs_now_unix_nanos())?;
+        let committed_at = dfs_now_unix_nanos();
         if persist_authoritative_metadata {
-            self.put_visible_object_in_metadata_backend(&object)?;
+            // The committed row is computed from the row as it is when
+            // published.
+            self.publish_from_current_rows(|service| {
+                let object = service.commit_local_metadata(
+                    object_id,
+                    version,
+                    content_hash,
+                    committed_at,
+                )?;
+                service.put_visible_object_in_metadata_backend(&object)
+            })?;
+        } else {
+            self.commit_local_metadata(object_id, version, content_hash, committed_at)?;
         }
         Ok(())
     }

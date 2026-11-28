@@ -1754,18 +1754,17 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
 
     /// Advance the directory's modification time from its current row. A
     /// writer of the row cut short after preparing, such as a job step whose
-    /// driver yielded, leaves its body for the next writer: the touch
-    /// finishes that body first and touches the row it leaves.
+    /// driver yielded, leaves its body for the next writer: publication
+    /// finishes that body, and the touch is computed again from the row it
+    /// leaves.
     pub(super) fn touch_directory_modified(&mut self, path: &str) -> Result<()> {
         let _namespace_plan = self.namespace_execution.begin_independent_planning();
-        loop {
-            self.clear_metadata_lookup_cache();
-            let object = self.directory_modified_metadata(path)?;
-            if !self.finish_prepared_writes_of_object(&object)? {
-                self.add_object_metadata(object)?;
-                return Ok(());
-            }
-        }
+        self.clear_metadata_lookup_cache();
+        self.publish_from_current_rows(|service| {
+            let object = service.directory_modified_metadata(path)?;
+            service.add_object_metadata(object)?;
+            Ok(())
+        })
     }
 
     pub(super) fn directory_modified_metadata(&mut self, path: &str) -> Result<DfsObjectMetadata> {

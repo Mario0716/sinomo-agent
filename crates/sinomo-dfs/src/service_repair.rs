@@ -52,6 +52,23 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         after: Option<&DfsWriteIntentPageCursor>,
         limit: usize,
     ) -> Result<(Vec<String>, Option<DfsWriteIntentPageCursor>), DfsError> {
+        self.publish_from_current_rows(|service| {
+            service.publish_superseded_placement_intent_receipts_once(
+                object,
+                replacement_id,
+                after,
+                limit,
+            )
+        })
+    }
+
+    fn publish_superseded_placement_intent_receipts_once(
+        &mut self,
+        object: &DfsObjectMetadata,
+        replacement_id: &str,
+        after: Option<&DfsWriteIntentPageCursor>,
+        limit: usize,
+    ) -> Result<(Vec<String>, Option<DfsWriteIntentPageCursor>), DfsError> {
         let backend = self
             .metadata_backend
             .as_ref()
@@ -1142,6 +1159,16 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
     /// version. This cold path scans only its object/version family and never
     /// turns a compact terminal retry receipt back into executable work.
     pub(crate) fn reconcile_file_history_repair_root(
+        &mut self,
+        object_id: &DfsObjectId,
+        version: &DfsVersion,
+    ) -> Result<bool, DfsError> {
+        self.publish_from_current_rows(|service| {
+            service.reconcile_file_history_repair_root_once(object_id, version)
+        })
+    }
+
+    fn reconcile_file_history_repair_root_once(
         &mut self,
         object_id: &DfsObjectId,
         version: &DfsVersion,

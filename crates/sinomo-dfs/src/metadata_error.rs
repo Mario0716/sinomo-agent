@@ -114,6 +114,18 @@ pub enum MetadataBackendError {
     AlreadyExists { path: String },
     #[error("directory is not empty: {path}")]
     DirectoryNotEmpty { path: String },
+    /// Publication finished earlier bodies still prepared over the rows of
+    /// `operation_id`, and the kernel then refused that operation's body: it
+    /// was computed before those bodies took effect. Its producer computes it
+    /// again from the rows they left (see
+    /// `NetworkedDfsService::publish_from_current_rows`).
+    #[error(
+        "prepared operation {operation_id} was computed before earlier prepared operations {predecessors:?} over its rows were finished; it is computed again from the current rows"
+    )]
+    PredecessorFinished {
+        operation_id: String,
+        predecessors: Vec<String>,
+    },
     /// A cross-shard move's source holds this family while the move waits on
     /// another node. The caller retries, as for a path in cross-shard flight.
     #[error("path {path} is moving between metadata shards; retry the operation")]
