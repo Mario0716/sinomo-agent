@@ -82,6 +82,13 @@ pub trait DfsAttachmentsExt<T: DfsMessageTransport> {
         shards: &[DfsMetadataShardConfig],
         max_sources: usize,
     ) -> Result<DfsAttachmentMaintenanceReport, DfsError>;
+
+    /// Follow the change feeds without maintaining any source.
+    fn follow_attachment_change_feeds(
+        &mut self,
+        checkpoint: &Path,
+        shards: &[DfsMetadataShardConfig],
+    ) -> Result<DfsAttachmentMaintenanceReport, DfsError>;
 }
 
 impl<T: DfsMessageTransport> DfsAttachmentsExt<T> for NetworkedDfsService<T> {
@@ -122,6 +129,14 @@ impl<T: DfsMessageTransport> DfsAttachmentsExt<T> for NetworkedDfsService<T> {
             shards,
             max_sources,
         )
+    }
+
+    fn follow_attachment_change_feeds(
+        &mut self,
+        checkpoint: &Path,
+        shards: &[DfsMetadataShardConfig],
+    ) -> Result<DfsAttachmentMaintenanceReport, DfsError> {
+        DfsAttachmentService::new(self).follow_attachment_change_feeds(checkpoint, shards)
     }
 }
 

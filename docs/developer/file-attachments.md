@@ -121,10 +121,14 @@ icon until a later listing/viewport retry or namespace refresh.
 
 Large uploads also obtain a durable upload claim before raw object creation.
 Each lease has a fresh payload path; catalog CAS fences superseded uploads.
-Background maintenance checkpoints namespace change cursors and bounded source
-tasks in DFS-owned local state. It is reactive: namespace events, cleanup
+Background maintenance checkpoints its bounded source tasks in DFS-owned local
+state and keeps its namespace change cursors in memory: every process start
+reconciles and resumes at the journal head it finds, so the checkpoint changes
+only with the cleanup work it records. It is reactive: namespace events, cleanup
 notifications from committed mutations, and authority or cluster changes wake
-it. Startup, authority changes and a lagged event stream request a
+it. A pass with no reconciliation, hint, due source or pending scan only follows
+the change feeds of its shards; it reads no quota policy and takes no admission
+permit, and the cleanup work it queues is admitted by the pass that follows. Startup, authority changes and a lagged event stream request a
 managed-directory reconciliation, which pages only the managed attachment roots
 and never scans the ordinary user namespace. Productive passes continue
 immediately; once caught up the worker parks with no feed poll or periodic

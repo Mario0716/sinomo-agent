@@ -17,6 +17,11 @@ const MAX_TASKS: usize = 1024;
 const RETRY_NANOS: u64 = 10 * 1_000_000_000;
 #[derive(Clone, Debug, Default, Serialize, Deserialize, Eq, PartialEq)]
 struct State {
+    // Each process starts with a reconciliation, which discards every feed
+    // and resumes at the journal head it finds. A cursor on disk is never
+    // resumed from, so the checkpoint does not carry one: it then changes
+    // only with the cleanup work it records, not with every namespace change.
+    #[serde(default, skip_serializing)]
     feeds: BTreeMap<String, Feed>,
     tasks: VecDeque<Task>,
     scan_root: usize,
@@ -272,6 +277,24 @@ pub fn deadline(data_dir: &sinomo_core::local::SinomoDataDir) -> Result<Option<u
     Ok(due)
 }
 
+/// Whether the next pass has cleanup work to admit: a reconciliation, a
+/// hinted source, a source whose time has come or a managed-directory scan.
+/// A pass without any only follows its shards' change feeds, which takes no
+/// attachment resource and therefore neither the quota policy nor a permit.
+pub fn pass_has_cleanup_work(data_dir: &sinomo_core::local::SinomoDataDir) -> bool {
+    let Ok(cache) = cached(&state_path(data_dir)) else {
+        return true;
+    };
+    if cache.reconcile.load(Ordering::Acquire) || !cache.hints.lock().unwrap().is_empty() {
+        return true;
+    }
+    let now = crate::dfs_now_unix_nanos();
+    let state = cache.state.lock().unwrap();
+    state.tasks.iter().any(|task| task.due <= now)
+        || ((state.scan_root < ROOTS.len() || !state.frames.is_empty())
+            && state.scan_retry_at.is_none_or(|due| due <= now))
+}
+
 /// Match the durable feed consumer: ordinary source upserts do not change
 /// cleanup obligations. Source deletion and managed catalog/payload mutations do.
 pub fn object_affects_cleanup(object: &DfsObjectMetadata) -> bool {
@@ -343,6 +366,29 @@ impl<T: DfsMessageTransport> DfsAttachmentService<'_, T> {
         )
     }
 
+    /// Follow the change feeds of this node's shards and queue the sources
+    /// they name, without maintaining any. A source, scan, hint or
+    /// reconciliation this leaves pending makes the next pass due at once,
+    /// and that pass is admitted like any other cleanup work.
+    #[tracing::instrument(
+        target = "sinomo.perf",
+        level = "trace",
+        name = "dfs.attachments.feed",
+        skip_all,
+        fields(stage = "dfs.attachments.feed")
+    )]
+    pub fn follow_attachment_change_feeds(
+        &mut self,
+        checkpoint: &Path,
+        shards: &[DfsMetadataShardConfig],
+    ) -> Result<DfsAttachmentMaintenanceReport, DfsError> {
+        let now = crate::dfs_now_unix_nanos();
+        self.with_record_waits_parked(|service| {
+            DfsAttachmentService::new(service)
+                .maintain_file_attachments_parked(checkpoint, shards, 0, now, false)
+        })
+    }
+
     #[tracing::instrument(target = "sinomo.perf", level = "trace", name = "dfs.attachments.maintenance", skip_all, fields(stage = "dfs.attachments.maintenance", outcome = tracing::field::Empty))]
     pub(crate) fn maintain_file_attachments_bounded_at(
         &mut self,
@@ -360,16 +406,21 @@ impl<T: DfsMessageTransport> DfsAttachmentService<'_, T> {
                 shards,
                 max_sources,
                 now,
+                true,
             )
         })
     }
 
+    /// One pass. Without `cleanup` it only follows the change feeds: it
+    /// consumes no reconciliation and no hint, scans no managed directory
+    /// and maintains no source.
     fn maintain_file_attachments_parked(
         &mut self,
         checkpoint: &Path,
         shards: &[DfsMetadataShardConfig],
         max_sources: usize,
         now: u64,
+        cleanup: bool,
     ) -> Result<DfsAttachmentMaintenanceReport, DfsError> {
         let cache = cached(checkpoint)?;
         if cache.running.swap(true, Ordering::AcqRel) {
@@ -390,8 +441,12 @@ impl<T: DfsMessageTransport> DfsAttachmentService<'_, T> {
         }
         let mut observation =
             crate::background_observation::DfsBackgroundObservation::new("attachments", "cleanup");
-        let reconcile = cache.reconcile.swap(false, Ordering::AcqRel);
-        let hints = std::mem::take(&mut *cache.hints.lock().unwrap());
+        let reconcile = cleanup && cache.reconcile.swap(false, Ordering::AcqRel);
+        let hints = if cleanup {
+            std::mem::take(&mut *cache.hints.lock().unwrap())
+        } else {
+            Vec::new()
+        };
         let result = (|| {
             if reconcile {
                 state.scan_retry_at = None;
@@ -542,7 +597,8 @@ impl<T: DfsMessageTransport> DfsAttachmentService<'_, T> {
             // Reconciliation covers missed hints, compaction gaps and late orphan
             // uploads. It scans only managed directories, never the user namespace.
             for _ in 0..16 {
-                if state.tasks.len() >= MAX_TASKS
+                if !cleanup
+                    || state.tasks.len() >= MAX_TASKS
                     || state.scan_retry_at.is_some_and(|due| due > now)
                 {
                     break;
@@ -600,7 +656,11 @@ impl<T: DfsMessageTransport> DfsAttachmentService<'_, T> {
                     }
                 }
             }
-            let tasks = state.tasks.len().min(max_sources.min(32));
+            let tasks = if cleanup {
+                state.tasks.len().min(max_sources.min(32))
+            } else {
+                0
+            };
             for _ in 0..tasks {
                 let mut task = state.tasks.pop_front().unwrap();
                 if task.due > now {
@@ -655,6 +715,14 @@ impl<T: DfsMessageTransport> DfsAttachmentService<'_, T> {
             if parked && publications != read_at {
                 // A publication arrived after this pass read its shard
                 // records: compare the parked records with the newer ones.
+                cache.wake.store(true, Ordering::Release);
+            }
+            if !cleanup
+                && (cache.reconcile.load(Ordering::Acquire)
+                    || !cache.hints.lock().unwrap().is_empty())
+            {
+                // A reconciliation or hint that arrived after this pass was
+                // found to have no cleanup work is still pending.
                 cache.wake.store(true, Ordering::Release);
             }
             Ok(report)

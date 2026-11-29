@@ -1231,6 +1231,111 @@ fn last_generic_source_reference_release_wakes_catalog_cleanup_from_durable_feed
     runtime.close().unwrap();
 }
 
+/// An ordinary write only moves its shard's change feed. Following the feed
+/// takes no cleanup admission and rewrites no checkpoint; a removed source
+/// still becomes cleanup work, which the next admitted pass performs.
+#[test]
+fn following_the_change_feed_admits_and_persists_only_cleanup_work() {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let _root = temp_root("feed-only-pass");
+    let node = NodeId::from_legacy_named("feed-only-pass").unwrap();
+    let (mut runtime, mut dfs) = native_attachment_service(
+        "following_the_change_feed_admits_and_persists_only_cleanup_work",
+        node.clone(),
+    );
+    let stat = dfs
+        .posix_write_file("/users/source", b"source", options(&node))
+        .unwrap();
+    let source = source(&stat);
+    dfs.file_attachment(
+        DfsAttachmentRequest::Put {
+            source: source.clone(),
+            metadata: metadata(None, "small"),
+            expected: None,
+            operation_id: "attachment-before-feed".into(),
+            bytes: vec![42],
+        },
+        Some(options(&node)),
+    )
+    .unwrap();
+    let data = runtime.data_dir(&node).clone();
+    let shards = runtime.metadata_shards().unwrap();
+    let checkpoint = crate::attachment_maintenance::checkpoint_path(&data);
+    let catalog = format!("{}/catalog.sobj", dfs_attachment_catalog_directory(&source));
+    let start = crate::dfs_now_unix_nanos();
+    for step in 0..4 {
+        runtime
+            .with_main_maintenance_service(&node, |main| {
+                main.maintain_file_attachments_bounded_at(
+                    &checkpoint,
+                    &shards,
+                    8,
+                    start + step * 30_000_000_000,
+                )
+            })
+            .unwrap()
+            .unwrap();
+    }
+    let settled = crate::attachment_maintenance::deadline(&data).unwrap();
+    assert!(!crate::attachment_maintenance::pass_has_cleanup_work(&data));
+    let written = std::fs::metadata(&checkpoint).unwrap().ino();
+
+    for round in 0..3 {
+        dfs.posix_write_file(
+            "/users/ordinary",
+            format!("ordinary {round}").as_bytes(),
+            options(&node),
+        )
+        .unwrap();
+        crate::attachment_maintenance::notify(&data);
+        assert!(!crate::attachment_maintenance::pass_has_cleanup_work(&data));
+        crate::attachment_maintenance::begin_pass(&data);
+        runtime
+            .with_main_maintenance_service(&node, |main| {
+                main.follow_attachment_change_feeds(&checkpoint, &shards)
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            crate::attachment_maintenance::deadline(&data).unwrap(),
+            settled
+        );
+        assert_eq!(
+            std::fs::metadata(&checkpoint).unwrap().ino(),
+            written,
+            "an ordinary write must not rewrite the cleanup checkpoint"
+        );
+    }
+
+    dfs.posix_unlink(&source.path).unwrap();
+    crate::attachment_maintenance::notify(&data);
+    crate::attachment_maintenance::begin_pass(&data);
+    runtime
+        .with_main_maintenance_service(&node, |main| {
+            main.follow_attachment_change_feeds(&checkpoint, &shards)
+        })
+        .unwrap()
+        .unwrap();
+    assert!(
+        dfs.posix_stat_distributed(&catalog).is_ok(),
+        "following the feed maintains no source"
+    );
+    assert!(crate::attachment_maintenance::pass_has_cleanup_work(&data));
+    assert!(
+        crate::attachment_maintenance::deadline(&data)
+            .unwrap()
+            .is_some()
+    );
+    assert_ne!(
+        std::fs::metadata(&checkpoint).unwrap().ino(),
+        written,
+        "queued cleanup work is durable"
+    );
+    drop(dfs);
+    runtime.close().unwrap();
+}
+
 /// A cleanup read parked on an unreachable shard primary is sent again as
 /// soon as that shard's record changes, before its retry time. A
 /// configuration publication that leaves the record as it was sends nothing.
