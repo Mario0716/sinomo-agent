@@ -2287,7 +2287,6 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             Some(shard) if synchronous_pair => self.single_round_named_holders(
                 &updated_intent,
                 shard,
-                &receipt_node_ids,
                 &content_hash,
                 content_size_bytes,
             )?,

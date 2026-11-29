@@ -6,14 +6,14 @@
 //! controls.
 
 use super::commit_native_tests::{
-    catch_up, directory, durable_prefix, fail_journal_calls, hold_replies, primary, raise_n,
-    release, shard_root, shrink, switched_with_kv_voters,
+    catch_up, directory, durable_prefix, fail_journal_calls, hold_replies, members, primary,
+    raise_n, release, shard_root, shrink, switched_with_kv_voters,
 };
 use super::takeover_driver_native_tests::{event_log, keep_with_paths, lose};
 use super::takeover_loss_native_tests::{record_from, wait_until};
 use super::takeover_native_tests::shard_id_of;
 use super::*;
-use crate::single_round::{content_store_holds, prepared_write_holders};
+use crate::single_round::prepared_write_holders;
 use crate::test_runtime::{FaultAction, FaultRule, Partition, RpcOrigin, executor};
 use crate::test_support::DfsTestRuntime;
 use crate::{DfsMetadataBackend as _, DfsPreparedOperationRecord, DfsPreparedOperationStatus};
@@ -169,12 +169,13 @@ fn holds_content(
     let store = crate::LocalContentStore::open_for_inspection(
         runtime.data_dir(node).root().join("dfs/content"),
     );
-    content_store_holds(
+    crate::service_content::held_content_size(
         &store,
         &write.object_id,
         &write.version,
         &write.content_hash,
     )
+    .is_some()
 }
 
 /// The calls `from` started to `to` on one of `routes` in the current
@@ -336,6 +337,99 @@ fn native_single_round_sends_content_alone_to_a_holder_outside_the_write_set() {
     runtime.close().unwrap();
 }
 
+/// One authority probe of `record` from the primary to `member`: the
+/// primary's frames past the member's head when `frames`, and the write's
+/// content when `carried`. The primary must be running. Returns the command
+/// and the confirmation its acknowledgement carries.
+fn probe_command(
+    runtime: &DfsTestRuntime,
+    config: &DfsMetadataShardConfig,
+    member: &NodeId,
+    record: &DfsPreparedOperationRecord,
+    label: &str,
+    frames: bool,
+    carried: Option<&[u8]>,
+) -> (crate::DfsMetadataJournalBatchCommand, Option<String>) {
+    let p = &config.primary_node_id;
+    let shard_id = shard_id_of(config);
+    let current = record_from(runtime, config, p).shard;
+    let write = prepared_write_holders(&record.payload).expect("a content write");
+    let service = primary(runtime);
+    let backend = service.metadata_backend().unwrap();
+    let prefix = backend.metadata_prefix_proof(&shard_id).unwrap().unwrap();
+    let held =
+        durable_prefix(runtime, member, config).map_or(0, |prefix| prefix.journal_sequence);
+    let journal_frames = if frames && held < prefix.journal_sequence {
+        let batch = backend
+            .journal_batch_for_shard_since_limited(&shard_id, held, 64, usize::MAX)
+            .unwrap()
+            .expect("the primary's journal past the member's head");
+        assert_eq!(batch.next_after_sequence, prefix.journal_sequence);
+        backend.journal_frames_for_batch(&batch).unwrap()
+    } else {
+        Vec::new()
+    };
+    let probe = crate::DfsMetadataAuthorityProbe {
+        probe_id: label.into(),
+        expected_shard: current.clone(),
+        operation: crate::DfsMetadataAuthorityOperation::PreparedOperation {
+            operation_id: record.digest.operation_id.clone(),
+            file_system_id: record.digest.file_system_id.clone(),
+            shard_id: record.digest.shard_id.clone(),
+            owner_epoch: record.digest.owner_epoch,
+            prepare_sequence: record.digest.prepare_sequence,
+            payload_digest: record.digest.payload_digest.clone(),
+        },
+        prepared_prefix: prefix.clone(),
+        holder_content: carried.map(|bytes| crate::DfsPreparedHolderContent {
+            object_id: write.object_id.clone(),
+            version: write.version.clone(),
+            content_hash: write.content_hash.clone(),
+            bytes: bytes::Bytes::copy_from_slice(bytes),
+        }),
+    };
+    let command = crate::DfsMetadataJournalBatchCommand {
+        request_id: label.into(),
+        source_node_id: Some(p.clone()),
+        file_system_id: Some(config.file_system_id.clone()),
+        authority_epoch: Some(current.epoch),
+        verify_prefix_only: false,
+        prefix_probe: None,
+        authority_probe: Some(probe.clone()),
+        durable_replication: None,
+        batch: crate::DfsMetadataJournalFrameBatch {
+            shard_id,
+            next_after_sequence: prefix.journal_sequence,
+            journal_frames,
+        },
+    };
+    (
+        command,
+        crate::service_replica::metadata_authority_probe_confirmation_id(&probe),
+    )
+}
+
+/// `member`'s answer to `command` through its daemon, as the primary's
+/// authority round reaches it.
+fn ask_member(
+    runtime: &DfsTestRuntime,
+    p: &NodeId,
+    member: &NodeId,
+    command: &crate::DfsMetadataJournalBatchCommand,
+) -> crate::DfsMetadataJournalBatchResponse {
+    crate::decode_dfs_metadata_journal_batch_rpc_response(
+        &runtime
+            .rpc_request(
+                p,
+                member,
+                crate::dfs_metadata_journal_batch_rpc_request(command).unwrap(),
+                Duration::from_secs(30),
+            )
+            .unwrap(),
+    )
+    .unwrap()
+}
+
 /// Negative control `AcknowledgeWithoutContent`, at the member: a member a
 /// prepared change names a holder persists the frames but withholds its
 /// acknowledgement while it lacks the content, acknowledges once the content
@@ -368,75 +462,17 @@ fn native_named_member_refuses_without_content_and_acknowledges_once_it_is_sent(
     let record = change(&runtime, &p, &config, operation);
     assert_eq!(record.status, DfsPreparedOperationStatus::Prepared);
     assert!(!holds_content(&runtime, &b, &record));
-    let named_write = prepared_write_holders(&record.payload).unwrap();
-    let shard_id = shard_id_of(&config);
-    let current = record_from(&runtime, &config, &p).shard;
     let ask = |member: &NodeId, label: &str, frames: bool, carried: bool| {
-        let service = primary(&runtime);
-        let backend = service.metadata_backend().unwrap();
-        let prefix = backend.metadata_prefix_proof(&shard_id).unwrap().unwrap();
-        let held = durable_prefix(&runtime, member, &config)
-            .map_or(0, |prefix| prefix.journal_sequence);
-        let journal_frames = if frames && held < prefix.journal_sequence {
-            let batch = backend
-                .journal_batch_for_shard_since_limited(&shard_id, held, 64, usize::MAX)
-                .unwrap()
-                .expect("the primary's journal past the member's head");
-            assert_eq!(batch.next_after_sequence, prefix.journal_sequence);
-            backend.journal_frames_for_batch(&batch).unwrap()
-        } else {
-            Vec::new()
-        };
-        let probe = crate::DfsMetadataAuthorityProbe {
-            probe_id: label.into(),
-            expected_shard: current.clone(),
-            operation: crate::DfsMetadataAuthorityOperation::PreparedOperation {
-                operation_id: record.digest.operation_id.clone(),
-                file_system_id: record.digest.file_system_id.clone(),
-                shard_id: record.digest.shard_id.clone(),
-                owner_epoch: record.digest.owner_epoch,
-                prepare_sequence: record.digest.prepare_sequence,
-                payload_digest: record.digest.payload_digest.clone(),
-            },
-            prepared_prefix: prefix.clone(),
-            holder_content: carried.then(|| crate::DfsPreparedHolderContent {
-                object_id: named_write.object_id.clone(),
-                version: named_write.version.clone(),
-                content_hash: named_write.content_hash.clone(),
-                bytes: bytes::Bytes::from_static(bytes),
-            }),
-        };
-        let command = crate::DfsMetadataJournalBatchCommand {
-            request_id: label.into(),
-            source_node_id: Some(p.clone()),
-            file_system_id: Some(config.file_system_id.clone()),
-            authority_epoch: Some(current.epoch),
-            verify_prefix_only: false,
-            prefix_probe: None,
-            authority_probe: Some(probe.clone()),
-            durable_replication: None,
-            batch: crate::DfsMetadataJournalFrameBatch {
-                shard_id: shard_id.clone(),
-                next_after_sequence: prefix.journal_sequence,
-                journal_frames,
-            },
-        };
-        drop(service);
-        let response = crate::decode_dfs_metadata_journal_batch_rpc_response(
-            &runtime
-                .rpc_request(
-                    &p,
-                    member,
-                    crate::dfs_metadata_journal_batch_rpc_request(&command).unwrap(),
-                    Duration::from_secs(30),
-                )
-                .unwrap(),
-        )
-        .unwrap();
-        (
-            response,
-            crate::service_replica::metadata_authority_probe_confirmation_id(&probe),
-        )
+        let (command, confirmation) = probe_command(
+            &runtime,
+            &config,
+            member,
+            &record,
+            label,
+            frames,
+            carried.then_some(bytes.as_slice()),
+        );
+        (ask_member(&runtime, &p, member, &command), confirmation)
     };
     let (refused, _) = ask(&b, "single-round-refusal-frames", true, false);
     assert_eq!(
@@ -1223,5 +1259,1295 @@ fn native_content_larger_than_one_message_keeps_the_staged_transfer() {
     let (read_stat, read_bytes) = read(&runtime, &c, path);
     assert_eq!(read_stat.version, stat.version);
     assert_eq!(read_bytes, bytes);
+    runtime.close().unwrap();
+}
+
+/// W of 2 over every node as a desired replica, waiting for the commit.
+fn every_node(nodes: &[&NodeId]) -> crate::DfsWriteOptions {
+    crate::DfsWriteOptions {
+        policy: crate::DfsReplicationPolicy::new(2, nodes.len()).unwrap(),
+        replica_candidates: nodes.iter().map(|node| (*node).clone()).collect(),
+        wait_for_commit: true,
+        foreground_replica_repair: false,
+    }
+}
+
+/// The holders `node`'s copy of the shard records for `version` of `object`:
+/// its receipts, the object's locations and the version's.
+fn recorded_holders(
+    runtime: &DfsTestRuntime,
+    node: &NodeId,
+    config: &DfsMetadataShardConfig,
+    object: &crate::DfsObjectId,
+    version: &crate::DfsVersion,
+) -> (BTreeSet<NodeId>, BTreeSet<NodeId>, BTreeSet<NodeId>) {
+    let tables = crate::LocalSobjMetadataBackend::open_for_inspection(
+        shard_id_of(config),
+        shard_root(runtime, node, config),
+    )
+    .and_then(|backend| backend.export_table_snapshot())
+    .unwrap()
+    .tables;
+    (
+        tables
+            .receipts
+            .iter()
+            .filter(|receipt| {
+                receipt.receipt.object_id == *object && receipt.receipt.committed_version == *version
+            })
+            .map(|receipt| receipt.replica_node_id.clone())
+            .collect(),
+        tables
+            .objects
+            .iter()
+            .filter(|current| current.object_id == *object && current.version == *version)
+            .flat_map(|current| current.current_locations.iter().cloned())
+            .collect(),
+        tables
+            .versions
+            .iter()
+            .filter(|record| record.object_id == *object && record.version == *version)
+            .flat_map(|record| record.locations.iter().cloned())
+            .collect(),
+    )
+}
+
+/// The members of a three-member shard in takeover order once the primary
+/// is lost: with equal journals the lower node id ranks first.
+fn ranked_members(config: &DfsMetadataShardConfig) -> (NodeId, NodeId) {
+    let mut members = config.replica_node_ids[..2].to_vec();
+    members.sort();
+    (members[0].clone(), members[1].clone())
+}
+
+/// What recovering `record` on `node`'s own copy of the shard answers.
+fn recover_at(
+    runtime: &DfsTestRuntime,
+    config: &DfsMetadataShardConfig,
+    node: &NodeId,
+    record: DfsPreparedOperationRecord,
+    purpose: &str,
+) -> Result<bool, crate::DfsError> {
+    let current = record_from(runtime, config, node).shard;
+    assert_eq!(current.primary_node_id, *node, "{node} serves the shard");
+    crate::runtime_host::with_daemon_dfs_exact_shard_service(
+        runtime.data_dir(node),
+        &runtime.runtime_handle(),
+        &current,
+        purpose,
+        |service| service.recover_one_prepared_operation(record),
+    )
+    .expect("the shard's primary opens its service")
+}
+
+/// The confirmed and missing holders a recovery that stayed short of W names.
+fn holders_missing(outcome: &Result<bool, crate::DfsError>) -> Option<(usize, usize, Vec<NodeId>)> {
+    match outcome {
+        Err(crate::DfsError::MetadataCommitOutcomeUnknown {
+            cause:
+                crate::DfsCommitOutcomeUnknownCause::AcknowledgementsMissing {
+                    required,
+                    acknowledged,
+                    missing,
+                },
+            ..
+        }) => Some((*required, *acknowledged, missing.clone())),
+        _ => None,
+    }
+}
+
+/// Whether `node` holds a committed change for `operation`.
+fn committed_at(
+    runtime: &DfsTestRuntime,
+    node: &NodeId,
+    config: &DfsMetadataShardConfig,
+    operation: &str,
+) -> bool {
+    changes(runtime, node, config, operation)
+        .iter()
+        .any(|held| held.status == DfsPreparedOperationStatus::Committed)
+}
+
+/// The same write under `operation` through `node`'s client until it is
+/// answered: the caller's retry.
+fn retry_until_answered(
+    runtime: &DfsTestRuntime,
+    node: &NodeId,
+    path: &str,
+    bytes: &[u8],
+    options: crate::DfsWriteOptions,
+    operation: &str,
+) -> crate::DfsStat {
+    let started = Instant::now();
+    loop {
+        match write(runtime, node, path, bytes, options.clone(), operation) {
+            Ok(stat) => return stat,
+            Err(error) => assert!(
+                started.elapsed() < EVENT_BOUND,
+                "the retry under {operation} is answered: {error:?}"
+            ),
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// A commit that leaves a named holder unconfirmed records nothing for it:
+/// the commit record lists that holder, and no copy of the shard, after a
+/// restart and after a replay of the journal, holds a receipt or a location
+/// for it. Every desired replica is named; the commit needs W of them.
+#[test]
+fn native_commit_records_no_receipt_for_a_named_holder_that_did_not_confirm() {
+    let (mut runtime, config) = shard("native-single-round-unrecorded");
+    let p = config.primary_node_id.clone();
+    let b = config.replica_node_ids[0].clone();
+    let c = config.replica_node_ids[1].clone();
+    shrink(&runtime, &config, &c, 2);
+    // The content never reaches C, and no repair restores its copy while the
+    // test looks at what the commit recorded.
+    for route in STAGE_ROUTES
+        .into_iter()
+        .chain([crate::DFS_DATA_REPAIR_REPLICA_ROUTE])
+    {
+        runtime.install_fault(FaultRule {
+            source: Some(p.clone()),
+            target: Some(c.clone()),
+            route: Some(route.into()),
+            call_id: None,
+            origin: None,
+            remaining_hits: 32,
+            action: FaultAction::BudgetExhausted,
+        });
+    }
+    let path = "/services/single/unrecorded.bin";
+    let operation = "single-round-unrecorded";
+    let bytes = b"content one named holder never confirmed";
+    let stat = write(&runtime, &p, path, bytes, every_node(&[&p, &b, &c]), operation)
+        .expect("W named holders confirmed: the write commits without the third");
+    let record = change(&runtime, &p, &config, operation);
+    assert_eq!(record.status, DfsPreparedOperationStatus::Committed);
+    let (holders, planned) = named(&record);
+    assert_eq!(
+        holders,
+        [p.clone(), b.clone(), c.clone()].into_iter().collect(),
+        "every desired replica is named"
+    );
+    assert_eq!(planned, [b.clone(), c.clone()].into_iter().collect());
+    assert_eq!(
+        record.committed_entry.as_ref().unwrap().unconfirmed_holders,
+        vec![c.clone()],
+        "the commit record lists the holder it left unconfirmed"
+    );
+    assert!(!holds_content(&runtime, &c, &record));
+    let confirmed = [p.clone(), b.clone()].into_iter().collect::<BTreeSet<_>>();
+    wait_until("every copy of the shard applies the commit", &runtime, &[&b, &c], || {
+        [&b, &c]
+            .into_iter()
+            .all(|node| committed_at(&runtime, node, &config, operation))
+    });
+    // The primary stops after the commit and replays what it wrote.
+    runtime.stop_node(&p).unwrap();
+    runtime.reopen_node(p.clone()).unwrap();
+    for node in [&p, &b, &c] {
+        let (receipts, object_locations, version_locations) =
+            recorded_holders(&runtime, node, &config, &stat.object_id, &stat.version);
+        assert_eq!(receipts, confirmed, "{node} holds no receipt for C");
+        assert_eq!(object_locations, confirmed, "{node} routes no read to C");
+        assert_eq!(version_locations, confirmed, "{node} records no copy on C");
+    }
+    // A replay of the primary's journal from its first entry rebuilds the
+    // same tables: nothing but the commit record decides what it recorded.
+    let entries = crate::LocalSobjMetadataBackend::open_for_inspection(
+        shard_id_of(&config),
+        shard_root(&runtime, &p, &config),
+    )
+    .unwrap()
+    .journal_batch_since_limited(0, usize::MAX, usize::MAX)
+    .unwrap()
+    .expect("the shard journal")
+    .entries;
+    let recorded = |tables: &crate::metadata_tables::DfsMetadataTables| {
+        tables
+            .receipts
+            .keys()
+            .filter(|(object, version, _)| *object == stat.object_id && *version == stat.version)
+            .map(|(_, _, node)| node.clone())
+            .collect::<BTreeSet<_>>()
+    };
+    let mut replayed = crate::metadata_tables::DfsMetadataTables::default();
+    let mut prepared = None;
+    for entry in &entries {
+        if matches!(
+            &entry.mutation,
+            crate::DfsMetadataMutation::CommitPreparedOperationV7 { digest, .. }
+                if *digest == record.digest
+        ) {
+            prepared = Some(replayed.clone());
+        }
+        replayed
+            .apply_checked(crate::metadata_replay::table_op_for_native_journal_entry(entry).unwrap())
+            .unwrap();
+    }
+    assert_eq!(
+        recorded(&replayed),
+        confirmed,
+        "the replayed journal records a receipt for no unconfirmed holder"
+    );
+    // The metadata kernel is a gate of its own. While the change is only
+    // prepared it records the receipt of the holder that had confirmed and
+    // no planned one; a commit may leave only planned holders unrecorded,
+    // and only while W named holders remain.
+    let prepared = prepared.expect("the journal holds the change's commit");
+    assert_eq!(recorded(&prepared), [p.clone()].into_iter().collect());
+    let body = prepared
+        .prepared_operations_v7
+        .get(&record.digest.operation_id)
+        .expect("the prepared change")
+        .clone();
+    let commit = |unconfirmed: &[&NodeId]| {
+        let mut unconfirmed = unconfirmed
+            .iter()
+            .map(|node| (*node).clone())
+            .collect::<Vec<_>>();
+        unconfirmed.sort();
+        crate::metadata_backend::prepared_operation::validate_prepared_operation_commit(
+            &prepared,
+            &body,
+            &unconfirmed,
+        )
+    };
+    commit(&[&c]).expect("W holders remain confirmed");
+    commit(&[]).expect("every named holder may be recorded");
+    assert!(
+        matches!(commit(&[&b, &c]), Err(crate::MetadataBackendError::Serde(message))
+            if message == "prepared operation lacks its content W threshold"),
+        "the kernel counts W without the unconfirmed holders"
+    );
+    assert!(
+        matches!(commit(&[&p]), Err(crate::MetadataBackendError::Serde(message))
+            if message == "commit leaves a recorded content holder unconfirmed"),
+        "a receipt recorded with the prepare stays recorded"
+    );
+    // A commit record that names no unconfirmed holder keeps its encoding.
+    let commit_entry = entries
+        .iter()
+        .find(|entry| {
+            matches!(
+                &entry.mutation,
+                crate::DfsMetadataMutation::CommitPreparedOperationV7 { digest, .. }
+                    if *digest == record.digest
+            )
+        })
+        .unwrap();
+    let encoded = serde_json::to_value(&commit_entry.mutation).unwrap();
+    assert_eq!(
+        encoded["unconfirmed_holders"],
+        serde_json::json!([c.to_string()])
+    );
+    let mut every_holder = commit_entry.mutation.clone();
+    if let crate::DfsMetadataMutation::CommitPreparedOperationV7 {
+        unconfirmed_holders,
+        ..
+    } = &mut every_holder
+    {
+        unconfirmed_holders.clear();
+    }
+    assert!(
+        serde_json::to_value(&every_holder)
+            .unwrap()
+            .get("unconfirmed_holders")
+            .is_none()
+    );
+    let (read_stat, read_bytes) = read(&runtime, &b, path);
+    assert_eq!(read_stat.version, stat.version);
+    assert_eq!(read_bytes, bytes);
+    assert!(!read_stat.current_locations.contains(&c));
+    runtime.clear_faults();
+    runtime.close().unwrap();
+}
+
+/// A change a successor holds as a named holder without the content: the
+/// frames reached that member without the content, as a recovery round sends
+/// them, the member refused its acknowledgement, and the primary is lost.
+struct SuccessorWithoutContent {
+    runtime: DfsTestRuntime,
+    config: DfsMetadataShardConfig,
+    /// The member the change names, which takes the shard over.
+    holder: NodeId,
+    /// The other member, which acknowledged the frames and requested the
+    /// write.
+    requester: NodeId,
+    record: DfsPreparedOperationRecord,
+    path: &'static str,
+    operation: &'static str,
+    bytes: &'static [u8],
+    options: crate::DfsWriteOptions,
+}
+
+fn successor_named_a_holder_without_the_content(
+    name: &str,
+    path: &'static str,
+    operation: &'static str,
+) -> SuccessorWithoutContent {
+    let (runtime, config) = shard(name);
+    let p = config.primary_node_id.clone();
+    let (holder, requester) = ranked_members(&config);
+    keep_with_paths(&runtime, &config, &[&holder, &requester]);
+    // The change and its content never reach the member it names.
+    fail_journal_calls(&runtime, &config, &holder);
+    let bytes: &'static [u8] = b"content its successor was named for and never received";
+    let options = options(&[&p, &holder]);
+    let first = write_from(
+        &runtime,
+        &requester,
+        path,
+        bytes,
+        options.clone(),
+        operation,
+        Duration::from_secs(4),
+    )
+    .recv_timeout(EVENT_BOUND)
+    .expect("the caller's budget ends the first attempt");
+    assert!(first.is_err(), "the named member acknowledged nothing: {first:?}");
+    runtime.clear_faults();
+    let record = change(&runtime, &p, &config, operation);
+    assert_eq!(record.status, DfsPreparedOperationStatus::Prepared);
+    let (holders, planned) = named(&record);
+    assert_eq!(holders, [p.clone(), holder.clone()].into_iter().collect());
+    assert_eq!(planned, [holder.clone()].into_iter().collect());
+    // A recovery round sends the frames without the content: the member
+    // persists them and refuses its acknowledgement.
+    let (command, _) = probe_command(
+        &runtime,
+        &config,
+        &holder,
+        &record,
+        "single-round-frames-only",
+        true,
+        None,
+    );
+    let refused = ask_member(&runtime, &p, &holder, &command);
+    assert_eq!(
+        refused.result.rejection_code(),
+        Some(crate::DfsMetadataRejectionCode::HolderContentMissing),
+        "{refused:?}"
+    );
+    // The frames are durable on the member all the same: an empty
+    // confirmation finds the change there and is refused for the content.
+    let (confirmation, _) = probe_command(
+        &runtime,
+        &config,
+        &holder,
+        &record,
+        "single-round-frames-held",
+        false,
+        None,
+    );
+    let refused_again = ask_member(&runtime, &p, &holder, &confirmation);
+    assert_eq!(
+        refused_again.result.rejection_code(),
+        Some(crate::DfsMetadataRejectionCode::HolderContentMissing),
+        "the member holds the change it did not acknowledge: {refused_again:?}"
+    );
+    assert!(!holds_content(&runtime, &holder, &record));
+    runtime.partition_node(
+        &p,
+        Partition {
+            kv: true,
+            dfs: true,
+        },
+    );
+    lose(&runtime, &[&holder, &requester], &p);
+    let successor = taken_over(&runtime, &config, &p, &holder, &requester);
+    assert_eq!(successor, holder, "the named member ranks first and takes over");
+    SuccessorWithoutContent {
+        runtime,
+        config,
+        holder,
+        requester,
+        record,
+        path,
+        operation,
+        bytes,
+        options,
+    }
+}
+
+impl SuccessorWithoutContent {
+    /// The successor's recovery of the change leaves it prepared: the old
+    /// primary is confirmed by the change, the successor is not, and no
+    /// member's acknowledgement stands in for a second copy.
+    fn recovery_leaves_the_change_prepared(&self, purpose: &str) {
+        let outcome = recover_at(
+            &self.runtime,
+            &self.config,
+            &self.holder,
+            self.record.clone(),
+            purpose,
+        );
+        assert_eq!(
+            holders_missing(&outcome),
+            Some((2, 1, vec![self.holder.clone()])),
+            "a successor without the content does not confirm itself: {outcome:?}"
+        );
+        for member in [&self.holder, &self.requester] {
+            assert!(
+                !committed_at(&self.runtime, member, &self.config, self.operation),
+                "{member} holds no commit of a change with one copy"
+            );
+        }
+        let current = record_from(&self.runtime, &self.config, &self.holder).shard;
+        let visible = crate::runtime_host::with_daemon_dfs_exact_shard_service(
+            self.runtime.data_dir(&self.holder),
+            &self.runtime.runtime_handle(),
+            &current,
+            purpose,
+            |service| service.lookup_sifs_path(self.path),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(visible.is_none(), "the version is not visible");
+    }
+
+    /// The caller's retry supplies the bytes: the successor then holds the
+    /// content and commits the change it held.
+    fn retry_supplies_the_content_and_commits(&self) {
+        let stat = retry_until_answered(
+            &self.runtime,
+            &self.requester,
+            self.path,
+            self.bytes,
+            self.options.clone(),
+            self.operation,
+        );
+        assert!(committed_at(
+            &self.runtime,
+            &self.holder,
+            &self.config,
+            self.operation
+        ));
+        assert!(
+            holds_content(&self.runtime, &self.holder, &self.record),
+            "the successor commits only once it holds the content"
+        );
+        // The other copy is on the lost primary: the successor serves its own.
+        let (read_stat, read_bytes) = read(&self.runtime, &self.holder, self.path);
+        assert_eq!(read_stat.version, stat.version);
+        assert_eq!(read_bytes, self.bytes);
+    }
+}
+
+/// Negative control `SelfConfirmWithoutContent`: the member that takes over
+/// is a named holder that never received the content. It does not count
+/// itself, so the change, whose only copy is on the lost primary, stays
+/// prepared and invisible until the caller's retry supplies the bytes.
+#[test]
+fn native_successor_named_a_holder_without_the_content_does_not_commit() {
+    let case = successor_named_a_holder_without_the_content(
+        "native-single-round-successor-lacks",
+        "/services/single/successor-lacks.bin",
+        "single-round-successor-lacks",
+    );
+    case.recovery_leaves_the_change_prepared("single-round-successor-lacks");
+    case.retry_supplies_the_content_and_commits();
+    case.runtime.close().unwrap();
+}
+
+/// The same position after a restart: a primary that restarts as a named
+/// holder without the content confirms itself no more than a successor does.
+#[test]
+fn native_restarted_primary_named_a_holder_without_the_content_does_not_commit() {
+    let mut case = successor_named_a_holder_without_the_content(
+        "native-single-round-restart-lacks",
+        "/services/single/restart-lacks.bin",
+        "single-round-restart-lacks",
+    );
+    case.recovery_leaves_the_change_prepared("single-round-restart-lacks-before");
+    case.runtime.stop_node(&case.holder).unwrap();
+    case.runtime.reopen_node(case.holder.clone()).unwrap();
+    case.recovery_leaves_the_change_prepared("single-round-restart-lacks-after");
+    case.retry_supplies_the_content_and_commits();
+    case.runtime.close().unwrap();
+}
+
+/// Model witness `LostMemberMessageLeavesNothingToRecover`: the prepared
+/// change reached no member before its primary was lost. The member that
+/// takes over holds nothing of it, so nothing commits and nothing is visible.
+#[test]
+fn native_lost_member_message_leaves_the_successor_nothing_to_recover() {
+    let (runtime, config) = shard("native-single-round-lost-message");
+    let p = config.primary_node_id.clone();
+    let (first_ranked, requester) = ranked_members(&config);
+    keep_with_paths(&runtime, &config, &[&first_ranked, &requester]);
+    for member in [&first_ranked, &requester] {
+        fail_journal_calls(&runtime, &config, member);
+    }
+    let path = "/services/single/lost-message.bin";
+    let operation = "single-round-lost-message";
+    let bytes: &'static [u8] = b"content of a change that reached no member";
+    let first = write_from(
+        &runtime,
+        &requester,
+        path,
+        bytes,
+        options(&[&p, &first_ranked]),
+        operation,
+        Duration::from_secs(4),
+    )
+    .recv_timeout(EVENT_BOUND)
+    .expect("the caller's budget ends the first attempt");
+    assert!(first.is_err(), "no member acknowledged: {first:?}");
+    assert_eq!(
+        change(&runtime, &p, &config, operation).status,
+        DfsPreparedOperationStatus::Prepared,
+        "the primary prepared the change"
+    );
+    runtime.clear_faults();
+    runtime.partition_node(
+        &p,
+        Partition {
+            kv: true,
+            dfs: true,
+        },
+    );
+    lose(&runtime, &[&first_ranked, &requester], &p);
+    let successor = taken_over(&runtime, &config, &p, &first_ranked, &requester);
+    let current = record_from(&runtime, &config, &successor).shard;
+    let (pending, visible) = crate::runtime_host::with_daemon_dfs_exact_shard_service(
+        runtime.data_dir(&successor),
+        &runtime.runtime_handle(),
+        &current,
+        operation,
+        |service| {
+            // Recovery of everything the successor holds finds no change of
+            // this write.
+            service
+                .recover_durable_namespace_prepares_until_cancelled(&|| false)
+                .expect("the successor recovers what it holds");
+            (
+                service
+                    .metadata_backend()
+                    .unwrap()
+                    .prepared_operations_on_shard(&shard_id_of(&config))
+                    .unwrap(),
+                service.lookup_sifs_path(path).unwrap(),
+            )
+        },
+    )
+    .unwrap();
+    assert!(
+        pending.iter().all(|held| {
+            held.terminal_intent
+                .as_ref()
+                .is_none_or(|intent| intent.operation_id.as_deref() != Some(operation))
+        }),
+        "the successor holds no change of the write"
+    );
+    assert!(visible.is_none(), "nothing of the write is visible");
+    for member in [&first_ranked, &requester] {
+        assert!(changes(&runtime, member, &config, operation).is_empty());
+    }
+    runtime.close().unwrap();
+}
+
+/// A shard of the primary and two members on the write-set protocol that
+/// accepts content W of 2, with a fourth node that is no member of the shard:
+/// a content holder beside a write set that still meets its floor once the
+/// primary is lost, and that no write-set change brings into it. Returns the
+/// member that takes over then, the other member and the outside node.
+fn shard_with_outside_node(name: &str) -> (DfsTestRuntime, DfsMetadataShardConfig, [NodeId; 3]) {
+    let (runtime, service, config) =
+        crate::test_support::current_native_metadata_service_with_kv_voters(name, 4, "/services")
+            .unwrap();
+    drop(service);
+    assert!(runtime.kv_voters());
+    let (runtime, config) =
+        super::commit_native_tests::switch_services(runtime, config, Some((2, 3)));
+    raise_n(&runtime, &config, 2);
+    {
+        let mut service = primary(&runtime);
+        directory(&mut service, "/services/single");
+    }
+    for member in &config.replica_node_ids {
+        catch_up(&runtime, &config, member);
+    }
+    let outside = config.replica_node_ids[2].clone();
+    let removal = build_metadata_write_set_remove(
+        &super::commit_native_tests::cut(&runtime, &config),
+        &[outside.clone()].into_iter().collect(),
+        &DfsMetadataShardBounds { w_floor: 2, n: 3 },
+        3,
+        false,
+    )
+    .unwrap();
+    super::commit_native_tests::submit(&runtime, &config, &removal);
+    // A node that does not advertise the write-set protocol is never
+    // recruited: the outside node stays a content holder only.
+    runtime
+        .withhold_metadata_write_set_capability(&outside)
+        .unwrap();
+    for node in members(&config) {
+        runtime.wait_published_configuration_current(&node).unwrap();
+    }
+    let (successor, other) = ranked_members(&config);
+    (runtime, config, [successor, other, outside])
+}
+
+/// A change its primary could not commit, on a write set of the primary and
+/// two members with its second holder outside the write set, once the
+/// primary is lost and the first-ranked member has taken over.
+struct SuccessorWithOutsideHolder {
+    runtime: DfsTestRuntime,
+    config: DfsMetadataShardConfig,
+    successor: NodeId,
+    requester: NodeId,
+    outside: NodeId,
+    record: DfsPreparedOperationRecord,
+    base: crate::DfsStat,
+    path: &'static str,
+    operation: &'static str,
+    bytes: &'static [u8],
+    options: crate::DfsWriteOptions,
+}
+
+/// What the successor finds of the holder outside the write set.
+enum OutsideHolder {
+    /// It stores the content, and its answers to the members are held at
+    /// the returned gate.
+    AnswersHeld,
+    /// It never received the content.
+    WithoutContent,
+    /// It stores the content and no node can reach it.
+    Unreachable,
+}
+
+fn successor_with_a_holder_outside_the_write_set(
+    name: &str,
+    path: &'static str,
+    operation: &'static str,
+    found: OutsideHolder,
+) -> (SuccessorWithOutsideHolder, Arc<tokio::sync::Semaphore>) {
+    let stored = !matches!(found, OutsideHolder::WithoutContent);
+    let (runtime, config, [first_ranked, requester, outside]) = shard_with_outside_node(name);
+    let p = config.primary_node_id.clone();
+    let options = options(&[&p, &outside]);
+    let base = write(
+        &runtime,
+        &requester,
+        path,
+        b"before",
+        options.clone(),
+        "single-round-base",
+    )
+    .expect("the base version commits");
+    for member in [&first_ranked, &requester] {
+        catch_up(&runtime, &config, member);
+    }
+    keep_with_paths(&runtime, &config, &[&first_ranked, &requester]);
+    let intent_id = crate::intent::stable_write_intent_id(&requester, &base.object_id, operation);
+    // The primary acknowledges nothing: its commit is held, or its holder
+    // never confirms.
+    let hold = crate::metadata_backend::prepared_operation::hold_prepared_commit(
+        &[shard_root(&runtime, &p, &config)],
+        &format!("write:{intent_id}"),
+    );
+    let stage_fault = |source: &NodeId| {
+        for route in STAGE_ROUTES {
+            runtime.install_fault(FaultRule {
+                source: Some(source.clone()),
+                target: Some(outside.clone()),
+                route: Some(route.into()),
+                call_id: None,
+                origin: None,
+                remaining_hits: 32,
+                action: FaultAction::BudgetExhausted,
+            });
+        }
+    };
+    if !stored {
+        stage_fault(&p);
+    }
+    let bytes: &'static [u8] = b"content whose second holder is outside the write set";
+    let first = write_from(
+        &runtime,
+        &requester,
+        path,
+        bytes,
+        options.clone(),
+        operation,
+        Duration::from_secs(4),
+    )
+    .recv_timeout(EVENT_BOUND)
+    .expect("the caller's budget ends the first attempt");
+    assert!(first.is_err(), "the primary cannot commit: {first:?}");
+    wait_until(
+        "both members hold the prepared change",
+        &runtime,
+        &[&first_ranked, &requester],
+        || {
+            [&first_ranked, &requester].into_iter().all(|member| {
+                changes(&runtime, member, &config, operation)
+                    .first()
+                    .is_some_and(|held| held.status == DfsPreparedOperationStatus::Prepared)
+            })
+        },
+    );
+    let record = change(&runtime, &first_ranked, &config, operation);
+    let (holders, planned) = named(&record);
+    assert_eq!(holders, [p.clone(), outside.clone()].into_iter().collect());
+    assert_eq!(planned, [outside.clone()].into_iter().collect());
+    if stored {
+        wait_until(
+            "the outside holder stores the content",
+            &runtime,
+            &[&first_ranked, &requester],
+            || holds_content(&runtime, &outside, &record),
+        );
+    } else {
+        assert!(!holds_content(&runtime, &outside, &record));
+    }
+    runtime.clear_faults();
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    if matches!(found, OutsideHolder::Unreachable) {
+        runtime.partition_node(
+            &outside,
+            Partition {
+                kv: false,
+                dfs: true,
+            },
+        );
+    }
+    for member in [&first_ranked, &requester] {
+        match found {
+            OutsideHolder::AnswersHeld => {
+                for route in STAGE_ROUTES {
+                    runtime.install_fault(FaultRule {
+                        source: Some(member.clone()),
+                        target: Some(outside.clone()),
+                        route: Some(route.into()),
+                        call_id: None,
+                        origin: None,
+                        remaining_hits: 32,
+                        action: FaultAction::PauseAfterDispatch(Arc::clone(&gate)),
+                    });
+                }
+            }
+            OutsideHolder::WithoutContent | OutsideHolder::Unreachable => {}
+        }
+    }
+    runtime.partition_node(
+        &p,
+        Partition {
+            kv: true,
+            dfs: true,
+        },
+    );
+    lose(&runtime, &[&first_ranked, &requester], &p);
+    let successor = taken_over(&runtime, &config, &p, &first_ranked, &requester);
+    assert_eq!(successor, first_ranked, "the first-ranked member takes over");
+    drop(hold);
+    (
+        SuccessorWithOutsideHolder {
+            runtime,
+            config,
+            successor,
+            requester,
+            outside,
+            record,
+            base,
+            path,
+            operation,
+            bytes,
+            options,
+        },
+        gate,
+    )
+}
+
+impl SuccessorWithOutsideHolder {
+    /// The successor's recovery leaves the change prepared and the previous
+    /// version current: the old primary is confirmed by the change, and the
+    /// holder outside the write set is not.
+    fn recovery_leaves_the_change_prepared(&self) {
+        let outcome = recover_at(
+            &self.runtime,
+            &self.config,
+            &self.successor,
+            self.record.clone(),
+            self.operation,
+        );
+        assert_eq!(
+            holders_missing(&outcome),
+            Some((2, 1, vec![self.outside.clone()])),
+            "every member acknowledged, and the commit still needs W confirmed holders: {outcome:?}"
+        );
+        for member in [&self.successor, &self.requester] {
+            assert!(!committed_at(
+                &self.runtime,
+                member,
+                &self.config,
+                self.operation
+            ));
+        }
+        let current = record_from(&self.runtime, &self.config, &self.successor).shard;
+        let visible = crate::runtime_host::with_daemon_dfs_exact_shard_service(
+            self.runtime.data_dir(&self.successor),
+            &self.runtime.runtime_handle(),
+            &current,
+            self.operation,
+            |service| service.lookup_sifs_path(self.path),
+        )
+        .unwrap()
+        .unwrap()
+        .expect("the base version");
+        assert_eq!(
+            visible.version, self.base.version,
+            "the change is not visible"
+        );
+    }
+
+    fn committed_and_readable(&self, version: &crate::DfsVersion) {
+        assert!(committed_at(
+            &self.runtime,
+            &self.successor,
+            &self.config,
+            self.operation
+        ));
+        assert!(holds_content(&self.runtime, &self.outside, &self.record));
+        // The other copy is on the lost primary: the holder serves its own.
+        let (read_stat, read_bytes) = read(&self.runtime, &self.outside, self.path);
+        assert_eq!(read_stat.version, *version);
+        assert_eq!(read_bytes, self.bytes);
+    }
+}
+
+/// Model witness `SuccessorConfirmsOutsideHolderBeforeCommit`: the member
+/// that takes over asks the named holder outside the write set, which
+/// already stores the content, and commits on its confirmation without a
+/// second transfer and without the old primary. While the holder's answer is
+/// held the successor's recovery does not commit, whatever its members
+/// acknowledged.
+#[test]
+fn native_successor_confirms_the_holder_outside_the_write_set_before_it_commits() {
+    let (case, answers) = successor_with_a_holder_outside_the_write_set(
+        "native-single-round-successor-asks",
+        "/services/single/successor-asks.bin",
+        "single-round-successor-asks",
+        OutsideHolder::AnswersHeld,
+    );
+    // The successor republishes the change it holds and starts its round.
+    wait_until(
+        "the successor recovers the change it holds",
+        &case.runtime,
+        &[&case.successor, &case.requester],
+        || changes(&case.runtime, &case.successor, &case.config, case.operation).len() >= 2,
+    );
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(
+        !committed_at(&case.runtime, &case.successor, &case.config, case.operation),
+        "the commit waits for the holder outside the write set to answer"
+    );
+    release(&answers);
+    wait_until(
+        "the successor commits on the holder's confirmation",
+        &case.runtime,
+        &[&case.successor, &case.requester],
+        || committed_at(&case.runtime, &case.successor, &case.config, case.operation),
+    );
+    let version = crate::intent::stable_write_target_version(
+        &case.requester,
+        &case.base.object_id,
+        case.operation,
+    );
+    case.committed_and_readable(&version);
+    case.runtime.clear_faults();
+    case.runtime.close().unwrap();
+}
+
+/// Negative control `CommitWithoutHolder` at a successor: every member of
+/// the successor's write set acknowledged, the named holder outside it never
+/// received the content, and the successor holds none to send. The change
+/// stays prepared until the caller's retry supplies the bytes; the successor
+/// then sends them to the holder and commits on its confirmation.
+#[test]
+fn native_successor_does_not_commit_without_the_holder_outside_the_write_set() {
+    let (case, _) = successor_with_a_holder_outside_the_write_set(
+        "native-single-round-successor-waits",
+        "/services/single/successor-waits.bin",
+        "single-round-successor-waits",
+        OutsideHolder::WithoutContent,
+    );
+    case.recovery_leaves_the_change_prepared();
+    let stat = retry_until_answered(
+        &case.runtime,
+        &case.requester,
+        case.path,
+        case.bytes,
+        case.options.clone(),
+        case.operation,
+    );
+    case.committed_and_readable(&stat.version);
+    case.runtime.close().unwrap();
+}
+
+/// Model witness `UnconfirmedOutsideHolderLeavesChangePrepared`, and what
+/// ends it: the successor cannot reach the named holder outside the write
+/// set, so the change stays prepared. The caller's retry waits at the
+/// successor, and when the successor's path to that holder comes back the
+/// round runs again, the holder confirms the content it stores and the
+/// waiting retry is answered with the commit.
+#[test]
+fn native_change_short_of_a_holder_runs_again_when_the_path_to_it_returns() {
+    let (case, _) = successor_with_a_holder_outside_the_write_set(
+        "native-single-round-path-back",
+        "/services/single/path-back.bin",
+        "single-round-path-back",
+        OutsideHolder::Unreachable,
+    );
+    case.recovery_leaves_the_change_prepared();
+    // The retry's budget is longer than the test waits: only the path's
+    // return answers it in time.
+    let waiting = write_from(
+        &case.runtime,
+        &case.requester,
+        case.path,
+        case.bytes,
+        case.options.clone(),
+        case.operation,
+        EVENT_BOUND * 2,
+    );
+    assert!(
+        matches!(
+            waiting.recv_timeout(Duration::from_secs(5)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ),
+        "the retry waits while the holder cannot be reached"
+    );
+    assert!(!committed_at(
+        &case.runtime,
+        &case.successor,
+        &case.config,
+        case.operation
+    ));
+    case.runtime
+        .partition_node(&case.outside, Partition::default());
+    let started = Instant::now();
+    let answered = loop {
+        // The network loses the holder and finds it again.
+        case.runtime.set_peer_verdict(
+            &case.successor,
+            &case.outside,
+            sinomo_core::network::PeerPathVerdict::NoPath,
+            false,
+        );
+        std::thread::sleep(Duration::from_millis(300));
+        case.runtime.set_peer_verdict(
+            &case.successor,
+            &case.outside,
+            sinomo_core::network::PeerPathVerdict::Path,
+            false,
+        );
+        match waiting.recv_timeout(Duration::from_secs(3)) {
+            Ok(answered) => break answered,
+            Err(mpsc::RecvTimeoutError::Timeout) => assert!(
+                started.elapsed() < EVENT_BOUND,
+                "the path's return runs the waiting write again"
+            ),
+            Err(mpsc::RecvTimeoutError::Disconnected) => panic!("the retry ended unanswered"),
+        }
+    };
+    let stat = answered.expect("the holder confirmed and the waiting retry is answered");
+    case.committed_and_readable(&stat.version);
+    case.runtime.close().unwrap();
+}
+
+/// Negative control `AbortAfterSend`, after a restart: a primary that
+/// restarts no longer knows that its prepared change reached no participant,
+/// so it resolves the change by commit and never aborts it alone.
+#[test]
+fn native_abort_after_a_restart_resolves_the_prepared_change_by_commit() {
+    let (mut runtime, config) =
+        switched_with_kv_voters("native-single-round-abort-restart", None);
+    let p = config.primary_node_id.clone();
+    {
+        let mut service = primary(&runtime);
+        directory(&mut service, "/services/single");
+    }
+    for member in &config.replica_node_ids {
+        catch_up(&runtime, &config, member);
+    }
+    for member in config.replica_node_ids.iter().rev() {
+        shrink(&runtime, &config, member, 1);
+    }
+    let path = "/services/single/abort-restart.bin";
+    let operation = "single-round-abort-restart";
+    let root = shard_root(&runtime, &p, &config);
+    let hold = Arc::new(Mutex::new(None));
+    let intent_id = crate::runtime_host::with_daemon_dfs_exact_shard_service(
+        runtime.data_dir(&p),
+        &runtime.runtime_handle(),
+        &config,
+        operation,
+        |service| {
+            let (held, held_root) = (Arc::clone(&hold), root.clone());
+            crate::service_commit::BEFORE_CREATE_PREPARE.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move |payload| {
+                    *held.lock().unwrap() = Some(
+                        crate::metadata_backend::prepared_operation::hold_prepared_commit(
+                            std::slice::from_ref(&held_root),
+                            &payload.operation_id,
+                        ),
+                    );
+                }));
+            });
+            let first = service.posix_write_file_with_operation_id(
+                path,
+                b"content of a change its primary restarted over",
+                crate::DfsWriteOptions {
+                    policy: crate::DfsReplicationPolicy::new(1, 1).unwrap(),
+                    replica_candidates: vec![p.clone()],
+                    wait_for_commit: true,
+                    foreground_replica_repair: false,
+                },
+                operation,
+            );
+            unknown_intent(&first)
+        },
+    )
+    .unwrap();
+    let record = change(&runtime, &p, &config, operation);
+    assert_eq!(record.status, DfsPreparedOperationStatus::Prepared);
+    let object_id = record.terminal_intent.as_ref().unwrap().object_id.clone();
+    runtime.stop_node(&p).unwrap();
+    runtime.reopen_node(p.clone()).unwrap();
+    let refused = crate::runtime_host::with_daemon_dfs_exact_shard_service(
+        runtime.data_dir(&p),
+        &runtime.runtime_handle(),
+        &config,
+        operation,
+        |service| {
+            service
+                .restore_pending_write_for_intent_if_missing(&intent_id, &object_id)
+                .expect("the restarted primary restores the open write");
+            // The commit is still held: an abort that could abort would.
+            service.abort_pending_write(&intent_id)
+        },
+    )
+    .unwrap();
+    assert!(
+        matches!(&refused, Err(error) if error.is_commit_outcome_unknown()),
+        "a restarted primary does not abort a prepared change alone: {refused:?}"
+    );
+    assert_eq!(
+        change(&runtime, &p, &config, operation).status,
+        DfsPreparedOperationStatus::Prepared
+    );
+    drop(hold.lock().unwrap().take());
+    let resolved = crate::runtime_host::with_daemon_dfs_exact_shard_service(
+        runtime.data_dir(&p),
+        &runtime.runtime_handle(),
+        &config,
+        operation,
+        |service| {
+            service
+                .restore_pending_write_for_intent_if_missing(&intent_id, &object_id)
+                .expect("the restarted primary restores the open write");
+            service.abort_pending_write(&intent_id)
+        },
+    )
+    .unwrap();
+    if let Ok(resolved) = &resolved {
+        assert_eq!(resolved.state, crate::DfsWriteIntentState::Committed);
+    }
+    wait_until("the change is resolved by commit", &runtime, &[&p], || {
+        change(&runtime, &p, &config, operation).status == DfsPreparedOperationStatus::Committed
+    });
+    {
+        let mut service = primary(&runtime);
+        assert!(service.lookup_sifs_path(path).unwrap().is_some());
+    }
+    runtime.close().unwrap();
+}
+
+/// A change the primary prepares for `path` that never reaches the member
+/// `b` it names a holder: the member-side paths outside the daemon are
+/// exercised on it.
+fn change_its_named_member_never_received(
+    runtime: &DfsTestRuntime,
+    config: &DfsMetadataShardConfig,
+    path: &str,
+    operation: &str,
+    bytes: &[u8],
+) -> DfsPreparedOperationRecord {
+    let p = config.primary_node_id.clone();
+    let b = config.replica_node_ids[0].clone();
+    fail_journal_calls(runtime, config, &b);
+    let outcome = write_at_authority(runtime, config, path, bytes, options(&[&p, &b]), operation);
+    assert!(
+        unknown_missing(&outcome).is_some_and(|(_, _, missing)| missing == vec![b.clone()]),
+        "{outcome:?}"
+    );
+    runtime.clear_faults();
+    let record = change(runtime, &p, config, operation);
+    assert_eq!(record.status, DfsPreparedOperationStatus::Prepared);
+    assert!(!holds_content(runtime, &b, &record));
+    record
+}
+
+/// Negative control `AcknowledgeWithoutContent` on the member path that owns
+/// a stopped node's shard copy: the frames become durable and the
+/// acknowledgement is refused without the content; content that is not what
+/// the change names is not stored; the change's own content is stored and
+/// then acknowledged.
+#[test]
+fn native_standalone_member_refuses_without_content_and_stores_only_named_content() {
+    let operation = "single-round-standalone-member";
+    let (mut runtime, config) = shard("native-single-round-standalone-member");
+    let bytes: &[u8] = b"content a member outside the daemon path is named for";
+    let record = change_its_named_member_never_received(
+        &runtime,
+        &config,
+        "/services/single/standalone-member.bin",
+        operation,
+        bytes,
+    );
+    let p = config.primary_node_id.clone();
+    let b = config.replica_node_ids[0].clone();
+    let cut = record_from(&runtime, &config, &p);
+    let context = crate::DfsMetadataReplicaShardContext {
+        namespace_catalog: None,
+        local_node_id: b.clone(),
+        shard: cut.shard.clone(),
+        pending_membership_handoff: None,
+        write_set: cut.write_set_state().switched().cloned(),
+    };
+    let (frames_only, _) = probe_command(&runtime, &config, &b, &record, "frames", true, None);
+    let (confirmation_only, _) =
+        probe_command(&runtime, &config, &b, &record, "confirmation", false, None);
+    let (other_content, _) = probe_command(
+        &runtime,
+        &config,
+        &b,
+        &record,
+        "other-content",
+        false,
+        Some(b"bytes the prepared change does not name"),
+    );
+    let (with_content, confirmation) =
+        probe_command(&runtime, &config, &b, &record, "content", false, Some(bytes));
+    runtime.stop_node(&b).unwrap();
+    let answer = |command: &crate::DfsMetadataJournalBatchCommand| {
+        crate::process_cluster_dfs_metadata_journal_batch_with_replica_context_for_test(
+            runtime.data_dir(&b),
+            &p,
+            command.clone(),
+            context.clone(),
+        )
+        .expect("the standalone owner answers")
+    };
+    let refused = answer(&frames_only);
+    assert_eq!(
+        refused.result.rejection_code(),
+        Some(crate::DfsMetadataRejectionCode::HolderContentMissing),
+        "{refused:?}"
+    );
+    assert_eq!(refused.verified_authority_probe_id, None);
+    // The frames are durable all the same: an empty confirmation finds the
+    // change there and is refused for the content.
+    let refused_again = answer(&confirmation_only);
+    assert_eq!(
+        refused_again.result.rejection_code(),
+        Some(crate::DfsMetadataRejectionCode::HolderContentMissing),
+        "{refused_again:?}"
+    );
+    let mismatched = answer(&other_content);
+    assert_eq!(
+        mismatched.result.rejection_code(),
+        Some(crate::DfsMetadataRejectionCode::HolderContentMissing),
+        "content the change does not name is not stored: {mismatched:?}"
+    );
+    assert!(!holds_content(&runtime, &b, &record));
+    let acknowledged = answer(&with_content);
+    assert_eq!(
+        acknowledged.result,
+        crate::DfsMetadataJournalBatchResult::Applied,
+        "{acknowledged:?}"
+    );
+    assert_eq!(acknowledged.verified_authority_probe_id, confirmation);
+    assert!(holds_content(&runtime, &b, &record));
+    runtime.reopen_node(b).unwrap();
+    runtime.close().unwrap();
+}
+
+/// The same control on the service's own handler of a journal batch, the
+/// path a member's service takes outside the daemon's replica operation.
+/// That handler accepts an authority probe only with its frames, so the
+/// content arrives with them: frames alone are refused, and frames with the
+/// content they name are stored and acknowledged.
+#[test]
+fn native_service_member_refuses_without_content_and_acknowledges_with_it() {
+    let (runtime, config) = shard("native-single-round-service-member");
+    let p = config.primary_node_id.clone();
+    let b = config.replica_node_ids[0].clone();
+    // Two changes that share no row: each file has its own directory.
+    {
+        let mut service = primary(&runtime);
+        directory(&mut service, "/services/single/refused");
+        directory(&mut service, "/services/single/stored");
+    }
+    for member in &config.replica_node_ids {
+        catch_up(&runtime, &config, member);
+    }
+    let without: &[u8] = b"content the member's service is never sent";
+    let refused_record = change_its_named_member_never_received(
+        &runtime,
+        &config,
+        "/services/single/refused/member.bin",
+        "single-round-service-member-refused",
+        without,
+    );
+    let current = record_from(&runtime, &config, &p).shard;
+    let mut service = crate::runtime_host::open_dfs_runtime_service_on_local_shard_copy(
+        runtime.data_dir(&b),
+        Some(&runtime.runtime_handle()),
+        &current,
+    )
+    .expect("the member opens its own copy of the shard");
+    let (frames_only, _) =
+        probe_command(&runtime, &config, &b, &refused_record, "frames", true, None);
+    let refused = service
+        .handle_metadata_journal_batch(p.clone(), frames_only)
+        .expect("the member answers");
+    assert!(
+        matches!(
+            &refused,
+            crate::NetworkedDfsServiceEvent::MetadataJournalBatchRejected { reason, .. }
+                if reason.contains("does not hold its content")
+        ),
+        "a named holder without the content acknowledges nothing: {refused:?}"
+    );
+    assert!(!holds_content(&runtime, &b, &refused_record));
+    let with: &[u8] = b"content the member's service is sent with its frames";
+    let stored_record = change_its_named_member_never_received(
+        &runtime,
+        &config,
+        "/services/single/stored/member.bin",
+        "single-round-service-member-stored",
+        with,
+    );
+    let (with_content, _) =
+        probe_command(&runtime, &config, &b, &stored_record, "content", true, Some(with));
+    let acknowledged = service
+        .handle_metadata_journal_batch(p.clone(), with_content)
+        .expect("the member answers");
+    assert!(
+        matches!(
+            &acknowledged,
+            crate::NetworkedDfsServiceEvent::MetadataJournalBatchApplied { .. }
+        ),
+        "the content arrives with the change: {acknowledged:?}"
+    );
+    assert!(holds_content(&runtime, &b, &stored_record));
+    assert!(!holds_content(&runtime, &b, &refused_record));
+    drop(service);
     runtime.close().unwrap();
 }

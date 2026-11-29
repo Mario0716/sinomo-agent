@@ -260,6 +260,7 @@ fn native_parent_supersession_rejects_missing_foreign_forked_and_changed_ancestr
         sequence: terminal_record.digest.prepare_sequence + 1,
         created_at: terminal_record.transaction.created_at,
         digest: terminal_record.digest.clone(),
+        unconfirmed_holders: Vec::new(),
     }));
     terminal_record.validate().unwrap();
     rejects(

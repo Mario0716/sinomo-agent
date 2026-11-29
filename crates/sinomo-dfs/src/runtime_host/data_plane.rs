@@ -1328,17 +1328,20 @@ impl DfsDataPlaneHost for DaemonDfsDataPlaneHost {
             let admitted_context = context.clone();
             let guard_data_dir = Arc::clone(&data_dir);
             // A member a prepared change names a holder stores the content the
-            // change carries before it validates and persists the frames. The
-            // content goes through the node's resident content store, ahead of
-            // the shard's admission, so it waits for no metadata work.
+            // change carries before it validates and persists the frames, and
+            // answers for its own holding from the same content root. Carried
+            // content is stored through the node's resident content store,
+            // inside the shard's replica operation, where the fences a staged
+            // transfer passes are checked against the shard tables. An
+            // authority request without content only reads the root.
             let mut command = command;
-            if let Some(carried) = command
+            let resident_content = if command
                 .authority_probe
-                .as_mut()
-                .and_then(|probe| probe.holder_content.take())
+                .as_ref()
+                .is_some_and(|probe| probe.holder_content.is_some())
             {
                 let cluster_paths = ClusterPaths::new(data_dir.as_ref());
-                let stored = match read_daemon_dfs_replica_owner_snapshot_before(
+                let resident = match read_daemon_dfs_replica_owner_snapshot_before(
                     &cluster_paths,
                     &runtime,
                     None,
@@ -1348,54 +1351,49 @@ impl DfsDataPlaneHost for DaemonDfsDataPlaneHost {
                     Ok(Some(peer_snapshot)) => {
                         let content_data_dir = Arc::clone(&data_dir);
                         let content_runtime = runtime.clone();
-                        let content_owner = Arc::clone(&_data_owner);
-                        // The holder's content write is part of the request
-                        // it answers: its ingest is traced under that request.
-                        let traceparent = crate::service_trace::current_dfs_traceparent();
-                        let content_span = tracing::trace_span!(target: "sinomo.perf",
-                            "dfs.metadata.holder_content", stage = "dfs.metadata.holder_content",
-                            traceparent = traceparent.as_deref().unwrap_or_default());
                         tokio::task::spawn_blocking(move || {
-                            let _entered = content_span.enter();
-                            let _content_owner = content_owner;
-                            sinomo_dfs::with_dfs_traceparent(traceparent.as_deref(), || {
-                                daemon_dfs_message_content_store(
-                                    content_data_dir.as_ref(),
-                                    &cluster_paths,
-                                    &peer_snapshot,
-                                    &content_runtime,
-                                    #[cfg(test)]
-                                    None,
-                                )
-                                .and_then(|content| {
-                                    crate::single_round::store_holder_content(&content, &carried)
-                                        .map_err(crate::DfsError::from)
-                                })
-                            })
+                            daemon_dfs_message_content_store(
+                                content_data_dir.as_ref(),
+                                &cluster_paths,
+                                &peer_snapshot,
+                                &content_runtime,
+                                #[cfg(test)]
+                                None,
+                            )
                         })
                         .await
                         .map_err(|error| error.to_string())
-                        .and_then(|stored| stored.map_err(|error| error.to_string()))
+                        .and_then(|content| content.map_err(|error| error.to_string()))
                     }
                     Ok(None) => Err("this node is in no cluster".to_string()),
                     Err(error) => Err(error.to_string()),
                 };
-                if let Err(error) = stored {
-                    // The holder check below then finds the content missing
-                    // and the member acknowledges nothing.
-                    tracing::warn!(
-                        target: "sinomo.dfs.metadata",
-                        %error,
-                        "content carried with a prepared change was not stored"
-                    );
+                match resident {
+                    Ok(content) => Some(content),
+                    Err(error) => {
+                        // Nothing is stored through a store opened only to
+                        // read: the holder check then finds the content
+                        // missing and the member acknowledges nothing.
+                        tracing::warn!(
+                            target: "sinomo.dfs.metadata",
+                            %error,
+                            "content carried with a prepared change was not stored"
+                        );
+                        if let Some(probe) = command.authority_probe.as_mut() {
+                            probe.holder_content = None;
+                        }
+                        None
+                    }
                 }
-            }
-            // The member answers for its own holding from the same content
-            // root. Only an authority request reads it.
+            } else {
+                None
+            };
             let holder_content = command.authority_probe.is_some().then(|| {
-                sinomo_dfs::LocalContentStore::open_for_inspection(
-                    _data_owner.physical_data_root().join("dfs/content"),
-                )
+                resident_content.unwrap_or_else(|| {
+                    sinomo_dfs::LocalContentStore::open_for_inspection(
+                        _data_owner.physical_data_root().join("dfs/content"),
+                    )
+                })
             });
             #[cfg(any(test, feature = "test-support"))]
             let diagnostic_apply = diagnostic.clone();

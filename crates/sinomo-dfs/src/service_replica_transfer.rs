@@ -30,6 +30,45 @@ fn active_replica_stage_conflicts(
         && active_content_hash != incoming_content_hash
 }
 
+/// Why a replica refuses content for `version` of an object whose head it
+/// knows as `current`: the command was planned on a base the object has moved
+/// past, or it names other bytes for the version that is current. Content is
+/// addressed by hash, so bytes the object currently references are never
+/// stale in a harmful way when only the version label moved.
+pub(crate) fn command_base_refusal(
+    operation: &str,
+    current: &DfsObjectMetadata,
+    expected_base_version: Option<&DfsVersion>,
+    version: &DfsVersion,
+    content_hash: &str,
+) -> Option<DfsError> {
+    let current_hash = current.content_hash.as_deref();
+    if current.version == *version && current_hash == Some(content_hash) {
+        return None;
+    }
+    if let Some(expected_base_version) = expected_base_version
+        && &current.version != expected_base_version
+        && current_hash != Some(content_hash)
+    {
+        return Some(DfsError::Distributed {
+            message: format!(
+                "stale DFS {operation} base for {}: expected {}, current {}, command {}",
+                current.object_id, expected_base_version, current.version, version
+            ),
+        });
+    }
+    if current.version == *version
+        && let Some(current_hash) = current_hash
+        && current_hash != content_hash
+    {
+        return Some(DfsError::ContentHashMismatch {
+            expected: current_hash.to_string(),
+            actual: content_hash.to_string(),
+        });
+    }
+    None
+}
+
 impl<T: DfsMessageTransport> NetworkedDfsService<T> {
     pub(crate) fn ensure_current_replica_publication(
         &self,
@@ -67,37 +106,16 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         let Some(current) = current else {
             return Ok(());
         };
-        if current.version == *version
-            && let Some(current_hash) = current.content_hash.as_deref()
-            && current_hash == content_hash
-        {
-            return Ok(());
+        match command_base_refusal(
+            operation,
+            &current,
+            expected_base_version,
+            version,
+            content_hash,
+        ) {
+            Some(refusal) => Err(refusal),
+            None => Ok(()),
         }
-        if let Some(expected_base_version) = expected_base_version
-            && &current.version != expected_base_version
-        {
-            // Content is addressed by hash, so a repair/stage carrying the exact
-            // bytes the object currently references is never stale in a harmful
-            // way when metadata-only operations have bumped the version label.
-            if current.content_hash.as_deref() != Some(content_hash) {
-                return Err(DfsError::Distributed {
-                    message: format!(
-                        "stale DFS {operation} base for {object_id}: expected {}, current {}, command {}",
-                        expected_base_version, current.version, version
-                    ),
-                });
-            }
-        }
-        if current.version == *version
-            && let Some(current_hash) = current.content_hash.as_deref()
-            && current_hash != content_hash
-        {
-            return Err(DfsError::ContentHashMismatch {
-                expected: current_hash.to_string(),
-                actual: content_hash.to_string(),
-            });
-        }
-        Ok(())
     }
 
     pub(crate) fn patch_base_identity_for_current_object(

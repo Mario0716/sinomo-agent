@@ -13,8 +13,7 @@ use sinomo_core::node::NodeId;
 use crate::content_store::LocalContentStore;
 use crate::{
     DfsFileSystemId, DfsMetadataAuthorityOperation, DfsMetadataBackend, DfsMetadataMutation,
-    DfsObjectId, DfsPreparedHolderContent, DfsPreparedOperationPayload, DfsVersion,
-    MetadataBackendError,
+    DfsObjectId, DfsPreparedOperationPayload, DfsVersion, MetadataBackendError,
 };
 
 /// The content write one prepared change publishes and the holders it names.
@@ -29,6 +28,8 @@ pub(crate) struct DfsPreparedWriteHolders {
     pub(crate) holders: Vec<NodeId>,
     /// Content W of the write.
     pub(crate) min_commit_replicas: usize,
+    /// The version the write replaces, as its prepared intent records it.
+    pub(crate) base_version: Option<DfsVersion>,
     /// The named holders that had not confirmed when the change was
     /// prepared. Every other named holder held the content before the change
     /// named it, the preparing primary included, so the change is the
@@ -65,19 +66,6 @@ pub(crate) fn receipt_is_planned(receipt: &crate::DfsReplicaReceiptRecord) -> bo
         )
 }
 
-/// Whether `receipt` is still only a plan for the open write `intent`: its
-/// holder had not confirmed when the write's change was prepared, and the
-/// change has not committed. The shard tables hold a prepared change's
-/// receipts from the moment it is prepared, so every reader that restores an
-/// open write's durable receipts from them skips these: a planned receipt
-/// serves no read and counts toward no W.
-pub(crate) fn receipt_is_unconfirmed_plan(
-    intent: &crate::DfsWriteIntentRecord,
-    receipt: &crate::DfsReplicaReceiptRecord,
-) -> bool {
-    crate::intent::write_intent_status_is_active(&intent.status) && receipt_is_planned(receipt)
-}
-
 /// The holders `payload` names, when it publishes a current content write.
 ///
 /// Retained-content and repair publications seal receipts their holders
@@ -111,59 +99,167 @@ pub(crate) fn prepared_write_holders(
         content_hash,
         holders: payload.required_replica_node_ids.clone(),
         min_commit_replicas: terminal.policy.min_commit_replicas,
+        base_version: payload
+            .prepared_intent
+            .as_ref()
+            .and_then(|intent| intent.base_version.clone()),
         planned,
     })
 }
 
-/// Whether `content` durably holds exactly this object version's bytes.
-pub(crate) fn content_store_holds(
+/// The manifest under which `content` holds this object version's bytes for
+/// a holder that answers for itself, binding it when the store holds the
+/// bytes only as a blob: a holder a commit records serves that version by
+/// its manifest. A manifest that names other content is never replaced.
+pub(crate) fn bind_held_content(
     content: &LocalContentStore,
     object_id: &DfsObjectId,
     version: &DfsVersion,
     content_hash: &str,
-) -> bool {
-    content
-        .read_manifest(object_id.as_str(), version.as_str())
-        .ok()
-        .is_some_and(|manifest| {
-            manifest.content_hash == content_hash
-                && content
-                    .manifest_content_available(&manifest)
-                    .unwrap_or(false)
-        })
-}
-
-/// Store the content a prepared change carries for this holder. Storing is
-/// idempotent for the same bytes.
-pub(crate) fn store_holder_content(
-    content: &LocalContentStore,
-    carried: &DfsPreparedHolderContent,
-) -> Result<(), crate::content_store::ContentStoreError> {
-    if carried.bytes.len() as u64 > crate::protocol::DFS_SINGLE_ROUND_CONTENT_MAX_BYTES {
-        return Err(crate::content_store::ContentStoreError::InvalidContentLayout {
-            message: "prepared change carries more content than one message admits".into(),
-        });
+) -> Option<crate::ContentManifest> {
+    match content.read_manifest(object_id.as_str(), version.as_str()) {
+        Ok(manifest) => (manifest.content_hash == content_hash
+            && content.manifest_content_available(&manifest).unwrap_or(false))
+        .then_some(manifest),
+        Err(crate::content_store::ContentStoreError::Io { source, .. })
+            if source.kind() == std::io::ErrorKind::NotFound =>
+        {
+            let size_bytes = content.open_blob_stream(content_hash).ok()?.size_bytes();
+            content
+                .put_blob_only_manifest(object_id.as_str(), version.as_str(), content_hash, size_bytes)
+                .ok()
+        }
+        Err(_) => None,
     }
-    content
-        .put_object_version_with_expected_hash(
-            carried.object_id.as_str(),
-            carried.version.as_str(),
-            &carried.content_hash,
-            &carried.bytes,
-        )
-        .map(drop)
 }
 
-/// Whether `operation_id` is the identity of a content write's prepared
-/// change: `write:` followed by the write's intent, or that change
-/// republished by recovery at a later epoch. Every other prepared change
+/// Why this member does not store content a prepared change would have it
+/// hold: the fences a staged transfer of the same content passes before it
+/// is stored. The batch that carries the content is already authenticated as
+/// its shard primary's at the current epoch, which is the authority check;
+/// what remains is that the content is still wanted here and collides with
+/// nothing this member holds for the same version.
+fn holder_content_fence(
+    backend: &dyn DfsMetadataBackend,
+    content: &LocalContentStore,
+    local_node_id: &NodeId,
+    write: &DfsPreparedWriteHolders,
+) -> Result<Option<String>, MetadataBackendError> {
+    // Stale base: the object moved past the version this write replaces and
+    // no longer references these bytes.
+    if let Some(current) = backend.get_object(&write.object_id)?
+        && let Some(refusal) = crate::service_replica_transfer::command_base_refusal(
+            "holder content",
+            &current,
+            write.base_version.as_ref(),
+            &write.version,
+            &write.content_hash,
+        )
+    {
+        return Ok(Some(refusal.to_string()));
+    }
+    // Conflicting write: the same version already names other bytes, in the
+    // shard tables or in this member's content store.
+    if backend
+        .get_version(&write.object_id, &write.version)?
+        .is_some_and(|version| version.content_hash.as_deref() != Some(&write.content_hash))
+        || crate::metadata_receipt::receipt_for_replica_from_backend(
+            backend,
+            &write.object_id,
+            &write.version,
+            local_node_id,
+            crate::DFS_METADATA_OBJECT_RECEIPT_PAGE_SIZE,
+        )?
+        .is_some_and(|receipt| receipt.content_hash.as_deref() != Some(&write.content_hash))
+        || content
+            .read_manifest(write.object_id.as_str(), write.version.as_str())
+            .is_ok_and(|manifest| manifest.content_hash != write.content_hash)
+    {
+        return Ok(Some(format!(
+            "{} {} already names other content on {local_node_id}",
+            write.object_id, write.version
+        )));
+    }
+    Ok(None)
+}
+
+/// The member side of the exchange before the frames are validated and
+/// persisted: store the content an authority probe carries for this member.
+///
+/// Content is stored only for the write the probe names: its object, version
+/// and hash are the ones the prepared change in this batch, or else this
+/// member's durable copy of it, names this member a holder of. It passes
+/// [`holder_content_fence`] first. Content that is not stored leaves the
+/// member without it, and [`holder_acknowledgement_refusal`] then withholds
+/// the acknowledgement.
+pub(crate) fn store_carried_holder_content(
+    backend: &mut dyn DfsMetadataBackend,
+    frames: &[crate::DfsMetadataJournalFrameRecord],
+    probe: &crate::DfsMetadataAuthorityProbe,
+    local_node_id: &NodeId,
+    content: Option<&LocalContentStore>,
+) {
+    let Some(carried) = probe.holder_content.as_ref() else {
+        return;
+    };
+    let stored = (|| -> Result<(), String> {
+        let content = content.ok_or("this member has no content store")?;
+        let write = probed_write_holders(backend, frames, &probe.operation)
+            .map_err(|error| error.to_string())?
+            .ok_or("the probed operation prepares no content write")?;
+        if carried.object_id != write.object_id
+            || carried.version != write.version
+            || carried.content_hash != write.content_hash
+            || !write.holders.contains(local_node_id)
+        {
+            return Err("the content is not what the prepared change names this member for".into());
+        }
+        if carried.bytes.len() as u64 > crate::protocol::DFS_SINGLE_ROUND_CONTENT_MAX_BYTES {
+            return Err("more content than one message admits".into());
+        }
+        if let Some(refusal) = holder_content_fence(backend, content, local_node_id, &write)
+            .map_err(|error| error.to_string())?
+        {
+            return Err(refusal);
+        }
+        // Storing is idempotent for the same bytes. The holder's content
+        // write is part of the request it answers and is traced under it.
+        let traceparent = crate::service_trace::current_dfs_traceparent();
+        let _stored = tracing::trace_span!(target: "sinomo.perf",
+            "dfs.metadata.holder_content", stage = "dfs.metadata.holder_content",
+            traceparent = traceparent.as_deref().unwrap_or_default())
+        .entered();
+        content
+            .put_object_version_with_expected_hash(
+                carried.object_id.as_str(),
+                carried.version.as_str(),
+                &carried.content_hash,
+                &carried.bytes,
+            )
+            .map(drop)
+            .map_err(|error| error.to_string())
+    })();
+    if let Err(error) = stored {
+        tracing::warn!(
+            target: "sinomo.dfs.metadata",
+            object_id = %carried.object_id,
+            version = %carried.version,
+            %error,
+            "content carried with a prepared change was not stored"
+        );
+    }
+}
+
+/// The intent of the content write whose prepared change `operation_id`
+/// names: `write:` followed by the intent, or that change republished by
+/// recovery at later epochs. `None` for every other prepared change, which
 /// names no holder, so a member answers for it without reading its body.
-pub(crate) fn operation_publishes_content_write(operation_id: &str) -> bool {
+pub(crate) fn content_write_intent_id(operation_id: &str) -> Option<&str> {
     let mut original = operation_id;
     while let Some(recovered) = original.strip_prefix("recover:") {
-        original = recovered;
+        original = recovered.rsplit_once(':')?.0;
     }
-    original.starts_with("write:")
+    original.strip_prefix("write:")
 }
 
 /// The write holders of the operation an authority probe names, read from the
@@ -180,7 +276,7 @@ pub(crate) fn probed_write_holders(
         payload_digest,
         ..
     } = operation;
-    if !operation_publishes_content_write(operation_id) {
+    if content_write_intent_id(operation_id).is_none() {
         return Ok(None);
     }
     if let Some(frame) = frames
@@ -218,12 +314,13 @@ pub(crate) fn probed_write_holders(
 }
 
 /// Why this member withholds its acknowledgement of the probed operation, if
-/// that operation names it a holder of content it does not durably hold.
+/// that operation names holders before they answered and names this member a
+/// holder of content it does not durably hold.
 ///
-/// A member answers for itself on every acknowledgement, the first and each
-/// repeated one: its acknowledgement is also its content confirmation. That
-/// holds for a holder named after it confirmed as well, so content it lost
-/// since is found before the change commits.
+/// A member answers for itself on every acknowledgement of such a change, the
+/// first and each repeated one: its acknowledgement is also its content
+/// confirmation. That holds for a holder the change named after it confirmed
+/// as well, so content it lost since is found before the change commits.
 pub(crate) fn holder_acknowledgement_refusal(
     backend: &mut dyn DfsMetadataBackend,
     frames: &[crate::DfsMetadataJournalFrameRecord],
@@ -234,16 +331,20 @@ pub(crate) fn holder_acknowledgement_refusal(
     let Some(write) = probed_write_holders(backend, frames, operation)? else {
         return Ok(None);
     };
-    if !write.holders.contains(local_node_id) {
+    // A change that names every holder after it confirmed comes from the
+    // staged transfer, whose primary expects an acknowledgement from the
+    // frames alone and sends no content with them.
+    if write.planned.is_empty() || !write.holders.contains(local_node_id) {
         return Ok(None);
     }
     if content.is_some_and(|content| {
-        content_store_holds(
+        bind_held_content(
             content,
             &write.object_id,
             &write.version,
             &write.content_hash,
         )
+        .is_some()
     }) {
         return Ok(None);
     }
@@ -256,39 +357,91 @@ pub(crate) fn holder_acknowledgement_refusal(
     )))
 }
 
+/// The capability a member record advertises the exchange with.
+pub(crate) fn member_supports_single_round(record: &sinomo_core::ClusterMemberRecord) -> bool {
+    record.state.is_authorized()
+        && record.capabilities.iter().any(|capability| {
+            capability.as_str() == sinomo_core::node::DFS_WRITE_SINGLE_ROUND_COMMIT_V1_CAPABILITY
+        })
+}
+
 /// Whether every DFS metadata member the configuration names advertises the
 /// single-round write commit. A primary names unconfirmed holders only then:
 /// a member without it acknowledges from the frames alone and, as a successor,
-/// commits without confirming holders.
+/// commits without confirming holders. A metadata member outside one write
+/// can still be recruited and take over, so it gates the exchange too.
 pub(crate) fn members_support_single_round<'a>(
     members: impl IntoIterator<Item = &'a sinomo_core::ClusterMemberRecord>,
-    participants: &std::collections::BTreeSet<NodeId>,
 ) -> bool {
-    let has = |record: &sinomo_core::ClusterMemberRecord, wanted: &str| {
-        record
-            .capabilities
-            .iter()
-            .any(|capability| capability.as_str() == wanted)
-    };
-    let mut seen = std::collections::BTreeSet::new();
-    for record in members {
-        if !record.state.is_authorized() {
-            continue;
+    members.into_iter().all(|record| {
+        !record.state.is_authorized()
+            || !record.capabilities.iter().any(|capability| {
+                capability.as_str()
+                    == sinomo_core::node::DFS_METADATA_PREPARED_OPERATION_V7_CAPABILITY
+            })
+            || member_supports_single_round(record)
+    })
+}
+
+/// One run of a node: its registered runtime host, which a restart replaces.
+/// A service outside a host has the one run `None`.
+pub(crate) type DfsNodeRun = Option<std::sync::Weak<crate::runtime_host::DfsRuntimeHost>>;
+
+fn same_run(noted: &DfsNodeRun, current: &DfsNodeRun) -> bool {
+    match (noted, current) {
+        (None, None) => true,
+        // A host that ended is no run of any service, whatever was allocated
+        // where it lived.
+        (Some(noted), Some(current)) => {
+            noted.upgrade().is_some() && std::sync::Weak::ptr_eq(noted, current)
         }
-        let metadata_member = has(
-            record,
-            sinomo_core::node::DFS_METADATA_PREPARED_OPERATION_V7_CAPABILITY,
-        );
-        let supports = has(
-            record,
-            sinomo_core::node::DFS_WRITE_SINGLE_ROUND_COMMIT_V1_CAPABILITY,
-        );
-        if (metadata_member || participants.contains(&record.node_id)) && !supports {
-            return false;
-        }
-        seen.insert(record.node_id.clone());
+        _ => false,
     }
-    participants.is_subset(&seen)
+}
+
+/// Prepared content writes a node appended and has sent to no participant,
+/// by node and operation id, with the run of the node that appended them.
+/// Only these may still be aborted by that node alone. Every service of the
+/// node reads the same set, so a round one of them starts ends the claim for
+/// all of them. A node that restarts or takes a shard over finds none of its
+/// prepared writes here and resolves them by commit. An entry leaves when a
+/// round of its change starts, when the change commits, when it is aborted
+/// and when a later run of the node appends a prepared write.
+static UNSENT_PREPARED_WRITES: std::sync::Mutex<
+    std::collections::BTreeMap<(NodeId, String), DfsNodeRun>,
+> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+fn unsent_prepared_writes()
+-> std::sync::MutexGuard<'static, std::collections::BTreeMap<(NodeId, String), DfsNodeRun>> {
+    UNSENT_PREPARED_WRITES
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+}
+
+/// `node_id`, in the run `run`, appended the prepared content write
+/// `operation_id` and has sent it to no participant yet.
+pub(crate) fn note_prepared_write_unsent(node_id: &NodeId, run: DfsNodeRun, operation_id: &str) {
+    let mut unsent = unsent_prepared_writes();
+    unsent.retain(|(node, _), noted| node != node_id || same_run(noted, &run));
+    unsent.insert((node_id.clone(), operation_id.to_owned()), run);
+}
+
+/// The prepared write `operation_id` of `node_id` is about to reach a
+/// participant, or is resolved: it is no longer that node's alone to abort.
+pub(crate) fn forget_unsent_prepared_write(node_id: &NodeId, operation_id: &str) {
+    unsent_prepared_writes().remove(&(node_id.clone(), operation_id.to_owned()));
+}
+
+/// Whether `node_id`, in the run `run`, alone still holds the prepared write
+/// `operation_id`.
+pub(crate) fn prepared_write_is_unsent(
+    node_id: &NodeId,
+    run: &DfsNodeRun,
+    operation_id: &str,
+) -> bool {
+    unsent_prepared_writes()
+        .get(&(node_id.clone(), operation_id.to_owned()))
+        .is_some_and(|noted| same_run(noted, run))
 }
 
 #[cfg(test)]
@@ -314,44 +467,37 @@ mod tests {
     #[test]
     fn content_write_changes_are_recognized_through_recovery_republication() {
         let write = "write:dfs_write_op_0123";
-        assert!(operation_publishes_content_write(write));
+        assert_eq!(content_write_intent_id(write), Some("dfs_write_op_0123"));
         let recovered = crate::metadata_records::recovery_operation_id(write, 4);
-        assert!(operation_publishes_content_write(&recovered));
-        assert!(operation_publishes_content_write(
-            &crate::metadata_records::recovery_operation_id(&recovered, 5)
-        ));
+        assert_eq!(
+            content_write_intent_id(&recovered),
+            Some("dfs_write_op_0123")
+        );
+        assert_eq!(
+            content_write_intent_id(&crate::metadata_records::recovery_operation_id(
+                &recovered, 5
+            )),
+            Some("dfs_write_op_0123")
+        );
         for other in ["metadata:write:1", "recover:metadata:1:4", "genesis:fs:root:1"] {
-            assert!(!operation_publishes_content_write(other), "{other}");
+            assert_eq!(content_write_intent_id(other), None, "{other}");
         }
     }
 
     #[test]
-    fn every_metadata_member_and_participant_must_advertise_the_exchange() {
+    fn every_metadata_member_must_advertise_the_exchange() {
         let v7 = sinomo_core::node::DFS_METADATA_PREPARED_OPERATION_V7_CAPABILITY;
         let single = sinomo_core::node::DFS_WRITE_SINGLE_ROUND_COMMIT_V1_CAPABILITY;
         let a = member("single-round-a", &[v7, single]);
         let b = member("single-round-b", &[v7, single]);
         let old = member("single-round-old", &[v7]);
         let bystander = member("single-round-bystander", &[]);
-        let participants = [a.node_id.clone(), b.node_id.clone()]
-            .into_iter()
-            .collect::<std::collections::BTreeSet<_>>();
-        assert!(members_support_single_round(
-            [&a, &b, &bystander],
-            &participants
-        ));
-        // A metadata member outside this write can still be recruited and
+        assert!(members_support_single_round([&a, &b, &bystander]));
+        // A metadata member outside one write can still be recruited and
         // take over, so it gates the exchange too.
-        assert!(!members_support_single_round([&a, &b, &old], &participants));
-        // A participant the configuration does not name is not known to
-        // support anything.
-        assert!(!members_support_single_round([&a], &participants));
-        let with_bystander = [a.node_id.clone(), bystander.node_id.clone()]
-            .into_iter()
-            .collect();
-        assert!(!members_support_single_round(
-            [&a, &b, &bystander],
-            &with_bystander
-        ));
+        assert!(!members_support_single_round([&a, &b, &old]));
+        assert!(member_supports_single_round(&a));
+        assert!(!member_supports_single_round(&old));
+        assert!(!member_supports_single_round(&bystander));
     }
 }

@@ -1033,6 +1033,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         content_hash: Option<&str>,
     ) -> Result<(), DfsError> {
         let mut effects = Vec::new();
+        let mut aborted_operation_id = None;
         if intent.state == DfsWriteIntentState::Aborted {
             let prepared = self
                 .metadata_backend
@@ -1060,6 +1061,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                                 current_primary_node_id: None,
                             });
                         }
+                        aborted_operation_id = Some(prepared.digest.operation_id.clone());
                         effects.push(DfsPreparedMetadataEffect::ResolvePreparedOperation {
                             digest: prepared.digest,
                             status: DfsPreparedOperationStatus::Aborted,
@@ -1127,6 +1129,10 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         if !effects.is_empty() {
             // One existing kernel commit closes the hidden body and its intent.
             self.publish_object_metadata_effects(&object, effects)?;
+        }
+        if let Some(operation_id) = aborted_operation_id {
+            // The aborted change is resolved: nothing is left to claim.
+            crate::single_round::forget_unsent_prepared_write(&self.node_id, &operation_id);
         }
         Ok(())
     }
@@ -2208,9 +2214,9 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                     .cloned();
                 published
             };
-        // The commit round confirmed W named holders. One it left
-        // unconfirmed had its receipt withdrawn with the commit and is not a
-        // location of this version.
+        // The commit round confirmed W named holders. The commit recorded no
+        // receipt for one it left unconfirmed, which is not a location of
+        // this version.
         let mut confirmed_named_holders = Vec::new();
         if named_holders.is_some() {
             for holder in &durable_nodes {

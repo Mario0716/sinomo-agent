@@ -52,6 +52,11 @@ impl DfsMetadataTables {
             );
         }
         for receipt in &record.content_receipts {
+            // A receipt sealed for a holder that has not answered is a plan.
+            // The commit records it, and only for a holder that confirmed.
+            if crate::single_round::receipt_is_planned(receipt) {
+                continue;
+            }
             self.apply_with_rollback(
                 DfsMetadataTableOp::PutReceipt {
                     receipt: receipt.clone(),
@@ -146,8 +151,19 @@ impl DfsMetadataTables {
             return Ok(());
         }
         crate::metadata_backend::prepared_operation::validate_prepared_operation_commit(
-            self, &record,
+            self,
+            &record,
+            &entry.unconfirmed_holders,
         )?;
+        // The commit point counted W confirmed holders without the ones its
+        // record lists: they get no receipt and are no location of the
+        // version, in the same table batch that makes the version visible.
+        let without_unconfirmed =
+            crate::metadata_backend::prepared_operation::committed_transaction_without_unconfirmed_holders(
+                &record,
+                &entry.unconfirmed_holders,
+            );
+        let transaction = without_unconfirmed.as_ref().unwrap_or(&record.transaction);
         rollback.record(
             self,
             &DfsMetadataTableOp::CommitPreparedOperationV7 {
@@ -160,18 +176,30 @@ impl DfsMetadataTables {
                 self, effect, rollback,
             )?;
         }
-        if !record.transaction.objects.is_empty()
-            || !record.transaction.versions.is_empty()
-            || !record.transaction.advisory_lock_states.is_empty()
-            || record.transaction.file_version_pins.is_some()
-            || record.transaction.content_reference_identity.is_some()
+        for receipt in &record.content_receipts {
+            if crate::single_round::receipt_is_planned(receipt)
+                && !entry.unconfirmed_holders.contains(&receipt.replica_node_id)
+            {
+                self.apply_with_rollback(
+                    DfsMetadataTableOp::PutReceipt {
+                        receipt: receipt.clone(),
+                    },
+                    rollback,
+                );
+            }
+        }
+        if !transaction.objects.is_empty()
+            || !transaction.versions.is_empty()
+            || !transaction.advisory_lock_states.is_empty()
+            || transaction.file_version_pins.is_some()
+            || transaction.content_reference_identity.is_some()
         {
             // The commit already owns exclusive mutable tables and a rollback
             // for the complete replay batch. Use the same ordered planner once
             // instead of copying unrelated history and applying its result again.
             crate::metadata_namespace_transaction::preapply_namespace_transaction_table_ops_at(
                 self,
-                &record.transaction,
+                transaction,
                 entry.created_at,
                 None,
                 rollback,

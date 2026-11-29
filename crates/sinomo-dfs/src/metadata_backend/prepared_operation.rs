@@ -640,9 +640,18 @@ impl LocalSobjMetadataBackend {
             .map(|source| source.validate_for(&record.payload, digest))
             .transpose()?
             .flatten();
+        // The commit record names the holders its round left unconfirmed;
+        // the same list is validated here and applied with the commit.
+        let unconfirmed_holders = commit_owner.unconfirmed_holders().to_vec();
         self.tables.validate_parent_count_writes(&record.payload)?;
         validate_metadata_effect_content_bindings(&self.tables, &record, source_family)?;
-        validate_prepared_operation_content(&self.tables, &record)?;
+        validate_prepared_operation_content(
+            &self.tables,
+            &record,
+            PreparedContentHolders::Confirmed {
+                unconfirmed: &unconfirmed_holders,
+            },
+        )?;
         if record.status == DfsPreparedOperationStatus::Prepared {
             let view = &record;
             validate_conditional_write_publication(&self.tables, &record)?;
@@ -670,6 +679,7 @@ impl LocalSobjMetadataBackend {
                 file_system_id: digest.file_system_id.clone(),
                 operation_id: digest.operation_id.clone(),
                 digest: digest.clone(),
+                unconfirmed_holders,
             },
         )?;
         frame.private_projection = projection.is_some();
@@ -973,6 +983,11 @@ pub(crate) fn validate_preparation_against_tables(
             rollback.rollback(tables);
             return Err(error);
         }
+        // A receipt sealed for a holder that has not answered is a plan: the
+        // commit records it, and only for a holder that confirmed.
+        if crate::single_round::receipt_is_planned(receipt) {
+            continue;
+        }
         tables.apply_with_rollback(
             DfsMetadataTableOp::PutReceipt {
                 receipt: receipt.clone(),
@@ -990,19 +1005,28 @@ pub(crate) fn validate_preparation_against_tables(
             &shape.footprint,
         )?;
         validate_namespace_transaction_preconditions(tables, &view.transaction)?;
-        validate_prepared_operation_content(tables, record)?;
+        validate_prepared_operation_content(tables, record, PreparedContentHolders::Named)?;
         validate_metadata_effects(tables, record)
     })();
     rollback.rollback(tables);
     validated
 }
 
+/// Validate the commit of `record` that leaves `unconfirmed_holders`
+/// unrecorded, as its commit record states.
 pub(crate) fn validate_prepared_operation_commit(
     tables: &DfsMetadataTables,
     record: &DfsPreparedOperationRecord,
+    unconfirmed_holders: &[NodeId],
 ) -> Result<()> {
     tables.validate_parent_count_writes(&record.payload)?;
-    validate_prepared_operation_content(tables, record)?;
+    validate_prepared_operation_content(
+        tables,
+        record,
+        PreparedContentHolders::Confirmed {
+            unconfirmed: unconfirmed_holders,
+        },
+    )?;
     let view = record;
     validate_conditional_write_publication(tables, record)?;
     namespace_prepare::validate_prepared_namespace_commit_state(tables, &view)?;
@@ -1011,9 +1035,54 @@ pub(crate) fn validate_prepared_operation_commit(
     validate_metadata_effects(tables, record)
 }
 
+/// Which named holders of a prepared content write a content check counts
+/// toward the write's W.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum PreparedContentHolders<'a> {
+    /// At prepare: every holder the change names. A holder named before it
+    /// answered has confirmed nothing yet, so W named holders is all a
+    /// prepare can establish.
+    Named,
+    /// At commit: the named holders without `unconfirmed`, which the commit
+    /// record lists and the commit leaves without a receipt or location.
+    Confirmed { unconfirmed: &'a [NodeId] },
+}
+
+/// The transaction a commit applies for a content write that leaves
+/// `unconfirmed` holders unrecorded: the sealed one without those holders as
+/// locations of the version it publishes, in the object's row and in the
+/// version's. `None` when the commit records every named holder, so the
+/// sealed transaction is applied as it is. The terminal intent is retained
+/// exactly as sealed: its object is the write's identity, not a location
+/// record, and its desired replicas keep the left-out holders as repair work.
+pub(crate) fn committed_transaction_without_unconfirmed_holders(
+    record: &DfsPreparedOperationRecord,
+    unconfirmed: &[NodeId],
+) -> Option<crate::DfsNamespaceTransaction> {
+    let terminal = record.terminal_intent.as_ref()?;
+    if unconfirmed.is_empty() {
+        return None;
+    }
+    let mut transaction = record.transaction.clone();
+    for object in &mut transaction.objects {
+        if object.object_id == terminal.object_id && object.version == terminal.target_version {
+            object
+                .current_locations
+                .retain(|node| !unconfirmed.contains(node));
+        }
+    }
+    for version in &mut transaction.versions {
+        if version.object_id == terminal.object_id && version.version == terminal.target_version {
+            version.locations.retain(|node| !unconfirmed.contains(node));
+        }
+    }
+    Some(transaction)
+}
+
 pub(crate) fn validate_prepared_operation_content(
     tables: &DfsMetadataTables,
     record: &DfsPreparedOperationRecord,
+    holders: PreparedContentHolders<'_>,
 ) -> Result<()> {
     sealed_local_eventual_batch_versions(tables, record, true)?;
     let payload = &record.payload;
@@ -1128,20 +1197,57 @@ pub(crate) fn validate_prepared_operation_content(
                 ));
             }
         }
+        // The receipt the body seals for `node` when it named that holder
+        // before the holder answered.
+        let planned_receipt = |node: &NodeId| {
+            payload.content_receipts.iter().find(|receipt| {
+                receipt.replica_node_id == *node
+                    && receipt.receipt.object_id == terminal.object_id
+                    && receipt.receipt.committed_version == terminal.target_version
+                    && crate::single_round::receipt_is_planned(receipt)
+            })
+        };
+        let unconfirmed: &[NodeId] = match holders {
+            PreparedContentHolders::Named => &[],
+            PreparedContentHolders::Confirmed { unconfirmed } => unconfirmed,
+        };
+        // A commit leaves unrecorded only holders the change named before
+        // they answered. A receipt recorded with the prepare is a fact.
+        if unconfirmed.iter().any(|node| {
+            !payload.required_replica_node_ids.contains(node) || planned_receipt(node).is_none()
+        }) {
+            return Err(MetadataBackendError::Serde(
+                "commit leaves a recorded content holder unconfirmed".into(),
+            ));
+        }
         let mut receipt_nodes = BTreeSet::new();
         for node in &payload.required_replica_node_ids {
-            let receipt = tables
-                .receipts
-                .get(&(
-                    terminal.object_id.clone(),
-                    terminal.target_version.clone(),
-                    node.clone(),
-                ))
-                .ok_or_else(|| {
-                    MetadataBackendError::Serde(
-                        "prepared operation lacks exact required durable content receipt".into(),
-                    )
-                })?;
+            if unconfirmed.contains(node) {
+                continue;
+            }
+            let receipt = match planned_receipt(node) {
+                // Recorded by the commit itself, at the slot generation the
+                // prepare planned against.
+                Some(planned) => {
+                    if matches!(holders, PreparedContentHolders::Confirmed { .. }) {
+                        tables.validate_receipt_publication(planned)?;
+                    }
+                    planned
+                }
+                None => tables
+                    .receipts
+                    .get(&(
+                        terminal.object_id.clone(),
+                        terminal.target_version.clone(),
+                        node.clone(),
+                    ))
+                    .ok_or_else(|| {
+                        MetadataBackendError::Serde(
+                            "prepared operation lacks exact required durable content receipt"
+                                .into(),
+                        )
+                    })?,
+            };
             if receipt.receipt.file_system_id != terminal.file_system_id
                 || receipt.receipt.object_id != terminal.object_id
                 || receipt.receipt.committed_version != terminal.target_version

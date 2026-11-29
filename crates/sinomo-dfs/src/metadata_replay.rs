@@ -25,7 +25,14 @@ pub(crate) fn require_journal_entry_replay_payloads(entry: &DfsMetadataJournalEn
             file_system_id,
             operation_id,
             digest,
+            unconfirmed_holders,
         } => {
+            // The list is canonical: node order, each holder once.
+            if !unconfirmed_holders.windows(2).all(|pair| pair[0] < pair[1]) {
+                return Err(MetadataBackendError::Serde(
+                    "current commit names its unconfirmed holders out of order".into(),
+                ));
+            }
             if &digest.file_system_id != file_system_id
                 || &digest.operation_id != operation_id
                 || digest.shard_id != entry.shard_id

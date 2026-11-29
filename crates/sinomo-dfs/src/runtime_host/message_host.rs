@@ -6226,6 +6226,8 @@ async fn handle_served_daemon_dfs_message(
                             &original,
                             &write_set,
                             prepared.configuration_pending,
+                            &prepared.awaited_holders,
+                            &data_dir,
                             &host,
                         ),
                     )

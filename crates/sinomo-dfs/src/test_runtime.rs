@@ -7657,6 +7657,7 @@ mod write_fault_filter_tests {
                         file_system_id: digest.file_system_id.clone(),
                         operation_id: operation.into(),
                         digest,
+                        unconfirmed_holders: Vec::new(),
                     },
                 },
             )

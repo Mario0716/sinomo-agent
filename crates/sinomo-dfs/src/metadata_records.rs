@@ -725,6 +725,14 @@ pub enum DfsMetadataMutation {
         file_system_id: DfsFileSystemId,
         operation_id: String,
         digest: DfsPreparedOperationDigest,
+        /// Holders the prepared content write named before they answered that
+        /// had not confirmed their content when this commit was made. The
+        /// commit records no receipt and no location for them: it counted W
+        /// confirmed holders without them. Omitted when every named holder
+        /// confirmed, which is every commit of a change that names its
+        /// holders only after they confirmed.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        unconfirmed_holders: Vec<NodeId>,
     },
 }
 impl DfsMetadataMutation {

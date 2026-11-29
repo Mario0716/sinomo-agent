@@ -121,7 +121,9 @@ fn native_conditional_kernel_seals_original_guard_and_preserves_committed_replay
         })
         .unwrap();
     crate::metadata_backend::prepared_operation::validate_prepared_operation_commit(
-        &ready, &original,
+        &ready,
+        &original,
+        &[],
     )
     .unwrap();
 
@@ -134,7 +136,8 @@ fn native_conditional_kernel_seals_original_guard_and_preserves_committed_replay
     });
     let missing = prepared(missing, original.digest.prepare_sequence);
     assert!(
-        matches!(crate::metadata_backend::prepared_operation::validate_prepared_operation_content(&ready, &missing),
+        matches!(crate::metadata_backend::prepared_operation::validate_prepared_operation_content(&ready, &missing,
+            crate::metadata_backend::prepared_operation::PreparedContentHolders::Named),
         Err(MetadataBackendError::Serde(message)) if message.contains("original predicate"))
     );
 
@@ -149,7 +152,7 @@ fn native_conditional_kernel_seals_original_guard_and_preserves_committed_replay
         apply_entry(&mut later, &entry);
     }
     assert!(
-        matches!(crate::metadata_backend::prepared_operation::validate_prepared_operation_commit(&later, &original),
+        matches!(crate::metadata_backend::prepared_operation::validate_prepared_operation_commit(&later, &original, &[]),
         Err(MetadataBackendError::WritePreconditionFailed { failure: crate::DfsWritePreconditionFailure::Directory { path, actual: Some(actual), .. } })
             if path == parent_path && actual.object_id == changed.object_id && actual.version == changed.version)
     );

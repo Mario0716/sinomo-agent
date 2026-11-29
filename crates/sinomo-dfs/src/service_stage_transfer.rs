@@ -246,7 +246,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
 
     /// A holder a prepared write names outside the write set answers for
     /// itself: `Durable` only while it durably holds this exact content. The
-    /// command carries no bytes and nothing is stored.
+    /// command carries no bytes, and no content is stored.
     fn confirm_stage_command_content_held(
         &self,
         command: &DfsStageBlobCommand,
@@ -262,16 +262,13 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 message: "a holding confirmation carries no content".into(),
             });
         }
-        let manifest = self
-            .content
-            .read_manifest(command.object_id.as_str(), command.version.as_str())
-            .map_err(|_| missing())?;
-        if manifest.content_hash != command.content_hash
-            || !self.content.manifest_content_available(&manifest)?
-        {
-            return Err(missing());
-        }
-        Ok(manifest)
+        crate::single_round::bind_held_content(
+            &self.content,
+            &command.object_id,
+            &command.version,
+            &command.content_hash,
+        )
+        .ok_or_else(missing)
     }
 
     fn store_stage_command_content(

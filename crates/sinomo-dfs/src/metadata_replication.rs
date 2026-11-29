@@ -7622,24 +7622,16 @@ fn process_dfs_metadata_journal_batch_inner(
     if let Some(response) = validate_dfs_metadata_journal_batch_source(context, &command) {
         return response;
     }
-    if let (Some(content), Some(carried)) = (
-        content,
-        command
-            .authority_probe
-            .as_ref()
-            .and_then(|probe| probe.holder_content.as_ref()),
-    ) {
-        // The content precedes the frames. A failed store is answered by the
-        // holder check below, which then finds the content missing.
-        if let Err(error) = crate::single_round::store_holder_content(content, carried) {
-            tracing::warn!(
-                target: "sinomo.dfs.metadata",
-                object_id = %carried.object_id,
-                version = %carried.version,
-                %error,
-                "content carried with a prepared change was not stored"
-            );
-        }
+    if let (Some(context), Some(probe)) = (context, command.authority_probe.as_ref()) {
+        // The content precedes the frames. Content that is not stored is
+        // answered by the holder check below, which then finds it missing.
+        crate::single_round::store_carried_holder_content(
+            backend,
+            &command.batch.journal_frames,
+            probe,
+            &context.local_node_id,
+            content,
+        );
     }
     let shard_id = command.batch.shard_id.clone();
     let next_after_sequence = command.batch.next_after_sequence;

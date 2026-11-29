@@ -2462,6 +2462,7 @@ mod tests {
                 sequence: 2,
                 created_at: timestamp(2),
                 digest: digest.clone(),
+                unconfirmed_holders: Vec::new(),
             })
         });
         DfsPreparedOperationRecord {

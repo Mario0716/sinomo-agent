@@ -738,6 +738,7 @@ mod prepare_chain_tests {
                     sequence: record.digest.prepare_sequence + 1,
                     created_at: time::OffsetDateTime::UNIX_EPOCH,
                     digest: record.digest.clone(),
+                    unconfirmed_holders: Vec::new(),
                 })
             });
             record.validate().unwrap();

@@ -430,6 +430,47 @@ impl DfsPeerVerdicts {
     }
 }
 
+/// Whether a verdict entry says the peer can be reached. A verdict that is
+/// unknown, or a path still being verified, says neither: a watcher waits for
+/// a settled one.
+fn settled_path(entry: (PeerPathVerdict, bool)) -> Option<bool> {
+    match entry {
+        (PeerPathVerdict::Path, false) => Some(true),
+        (PeerPathVerdict::NoPath, _) => Some(false),
+        _ => None,
+    }
+}
+
+/// Completes when this node's verdict for one of `peers` changes back to a
+/// path after that peer could not be reached, read from the same verdicts
+/// the write-set roles read. Never completes for no peers, or outside a
+/// cluster.
+pub(super) async fn peer_path_back(data_dir: &SinomoDataDir, peers: &BTreeSet<NodeId>) {
+    let cluster_paths = ClusterPaths::new(data_dir);
+    let state = match sinomo_core::cluster::read_cluster_state_without_kv_cached_shared(
+        &cluster_paths,
+    ) {
+        Ok(state) if !peers.is_empty() => state,
+        _ => return std::future::pending().await,
+    };
+    let mut verdicts = DfsPeerVerdicts::new(data_dir, &cluster_paths, &state);
+    verdicts.retain(true);
+    let mut unreachable = BTreeSet::new();
+    loop {
+        let snapshot = verdicts.current();
+        for peer in peers {
+            match settled_path(snapshot.entry(peer)) {
+                Some(true) if unreachable.contains(peer) => return,
+                Some(false) => {
+                    unreachable.insert(peer.clone());
+                }
+                _ => {}
+            }
+        }
+        verdicts.changed().await;
+    }
+}
+
 /// Watches this node's verdict for one peer for a requester whose held write
 /// waits on that peer, and calls back each time the verdict changes back to a
 /// path after the peer could not be reached. The watch reads the same
@@ -458,13 +499,6 @@ pub(crate) fn watch_peer_path_back(
     let data_dir = data_dir.clone();
     let stop = Arc::new(tokio::sync::Notify::new());
     let stopped = Arc::clone(&stop);
-    // A verdict that is unknown, or a path still being verified, says
-    // neither: the watch waits for a settled one.
-    let reach = |entry: (PeerPathVerdict, bool)| match entry {
-        (PeerPathVerdict::Path, false) => Some(true),
-        (PeerPathVerdict::NoPath, _) => Some(false),
-        _ => None,
-    };
     std::thread::Builder::new()
         .name("sinomo-dfs-path-back".into())
         .spawn(move || {
@@ -479,7 +513,7 @@ pub(crate) fn watch_peer_path_back(
                 verdicts.retain(true);
                 let mut unreachable = false;
                 loop {
-                    match reach(verdicts.current().entry(&peer)) {
+                    match settled_path(verdicts.current().entry(&peer)) {
                         Some(true) if unreachable => {
                             unreachable = false;
                             let Some(on_path_back) = on_path_back.upgrade() else {

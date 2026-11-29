@@ -790,6 +790,7 @@ mod tests {
                 file_system_id: file_system.file_system_id.clone(),
                 operation_id: digest.operation_id.clone(),
                 digest: digest.clone(),
+                unconfirmed_holders: Vec::new(),
             },
         };
         let mut prefix = dfs_metadata_prefix_proof_genesis(&shard);

@@ -1,12 +1,13 @@
 //! The primary's side of the single-round replicated write commit.
 //!
 //! Whoever commits a prepared content write first re-establishes its commit
-//! point: every required member's acknowledgement, which is also that
-//! member's content confirmation when the change names it a holder, this
-//! node's own holding checked locally, and a confirmation from each named
-//! holder outside the required members. The node that prepared the change
-//! stored the content before it prepared, so the change itself is the
-//! evidence of that node's holding and it is never asked.
+//! point: every required member's acknowledgement and W confirmed named
+//! holders. A holder is confirmed by a receipt the prepare recorded, by its
+//! own answer, or, for a required member the change names, by its
+//! acknowledgement. The committing node of a change that names holders
+//! before they answer confirms itself only from its own content store. The
+//! commit does not wait for the remaining named holders: its record lists
+//! them, and they get no receipt.
 
 use sinomo_core::node::NodeId;
 use std::collections::BTreeSet;
@@ -19,6 +20,7 @@ use crate::*;
 #[derive(Debug)]
 pub(crate) struct DfsHolderRound {
     pub(crate) write: DfsPreparedWriteHolders,
+    local_node_id: NodeId,
     /// The write's bytes, read once from this node's content store when a
     /// holder needs them and they fit one message. `Some(None)` after a read
     /// that found nothing to send.
@@ -30,10 +32,14 @@ pub(crate) struct DfsHolderRound {
     pub(crate) carry_content: bool,
     /// Named holders outside the required members that have yet to confirm.
     pub(crate) outside: BTreeSet<NodeId>,
-    /// Named holders known to hold the content: those that held it before
-    /// the change named them, this node only after its local check, and
-    /// holders whose own answer confirmed it.
-    pub(crate) confirmed: BTreeSet<NodeId>,
+    /// Named holders known to hold the content whatever the members answer:
+    /// those whose receipt the prepare recorded, this node when its own
+    /// content store holds the content, and holders whose own answer
+    /// confirmed it.
+    confirmed: BTreeSet<NodeId>,
+    /// Participants that advertise the exchange. Only they are sent its
+    /// fields, and only their acknowledgement is a content confirmation.
+    supporting: BTreeSet<NodeId>,
     /// The stage command each outside holder is sent, without content.
     stage_template: Option<DfsStageBlobCommand>,
     /// The receipt-slot generation the change seals for each named holder.
@@ -41,19 +47,37 @@ pub(crate) struct DfsHolderRound {
 }
 
 impl DfsHolderRound {
-    /// Named holders that are required members: their acknowledgement is
-    /// their confirmation.
-    pub(crate) fn names_member(&self, node_id: &NodeId) -> bool {
-        self.write.holders.contains(node_id)
+    /// Whether `node_id` is a required member this round sends the content
+    /// with the frames: the change names it a holder and it advertises the
+    /// exchange.
+    pub(crate) fn carries_content_to(&self, node_id: &NodeId) -> bool {
+        self.write.holders.contains(node_id) && self.supporting.contains(node_id)
+    }
+
+    /// Whether `holder` is confirmed once `acknowledged` members have
+    /// answered. A named member's acknowledgement is its confirmation, since
+    /// it acknowledges only while it holds the content. This node is in
+    /// every acknowledged set, which confirms nothing about its content.
+    fn is_confirmed(&self, holder: &NodeId, acknowledged: &BTreeSet<NodeId>) -> bool {
+        self.confirmed.contains(holder)
+            || (*holder != self.local_node_id
+                && acknowledged.contains(holder)
+                && self.supporting.contains(holder))
+    }
+
+    /// An outside holder's own answer confirmed its content.
+    pub(crate) fn confirm_outside(&mut self, holder: &NodeId) {
+        self.outside.remove(holder);
+        self.confirmed.insert(holder.clone());
     }
 
     /// The named holders that have not confirmed once `acknowledged`
-    /// members have answered. A member's acknowledgement is its confirmation.
+    /// members have answered.
     pub(crate) fn unconfirmed(&self, acknowledged: &BTreeSet<NodeId>) -> Vec<NodeId> {
         self.write
             .holders
             .iter()
-            .filter(|holder| !self.confirmed.contains(*holder) && !acknowledged.contains(*holder))
+            .filter(|holder| !self.is_confirmed(holder, acknowledged))
             .cloned()
             .collect()
     }
@@ -75,19 +99,26 @@ impl DfsHolderRound {
         (!self.reaches_w(acknowledged))
             .then(|| (self.write.holders.len() - unconfirmed.len(), unconfirmed))
     }
+
+    /// The holders a commit made now leaves without a receipt: those the
+    /// change named before they answered that are still unconfirmed. A
+    /// receipt the prepare recorded stays a recorded fact.
+    pub(crate) fn unrecorded(&self, acknowledged: &BTreeSet<NodeId>) -> Vec<NodeId> {
+        self.unconfirmed(acknowledged)
+            .into_iter()
+            .filter(|holder| self.write.planned.contains(holder))
+            .collect()
+    }
 }
 
 impl<T: DfsMessageTransport> NetworkedDfsService<T> {
-    /// Whether every DFS metadata member of the cluster and every one of
-    /// `participants` advertises the single-round write commit. Member
+    /// Who advertises the single-round write commit: whether every DFS
+    /// metadata member of the cluster does, and the members that do. Member
     /// records come from the retained configuration this operation already
-    /// holds; nothing here reads KV.
-    pub(crate) fn single_round_commit_supported(
-        &mut self,
-        participants: &BTreeSet<NodeId>,
-    ) -> Result<bool, DfsError> {
+    /// holds; nothing here reads KV. `None` without that configuration.
+    fn single_round_support(&mut self) -> Result<Option<(bool, &BTreeSet<NodeId>)>, DfsError> {
         let Some(projection) = self.retained_replication_projection()? else {
-            return Ok(false);
+            return Ok(None);
         };
         let revision = projection.revision();
         if self
@@ -99,7 +130,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             let Some(entries) =
                 projection.entries(crate::write_configuration_projection::DFS_WRITE_CONFIGURATION_PREFIXES[3])
             else {
-                return Ok(false);
+                return Ok(None);
             };
             let members = entries
                 .iter()
@@ -108,39 +139,50 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 .map_err(DfsError::from)?;
             let supporting = members
                 .iter()
-                .filter(|record| {
-                    record.state.is_authorized()
-                        && record.capabilities.iter().any(|capability| {
-                            capability.as_str()
-                                == sinomo_core::node::DFS_WRITE_SINGLE_ROUND_COMMIT_V1_CAPABILITY
-                        })
-                })
+                .filter(|record| crate::single_round::member_supports_single_round(record))
                 .map(|record| record.node_id.clone())
                 .collect::<BTreeSet<_>>();
-            let every_metadata_member = crate::single_round::members_support_single_round(
-                members.iter(),
-                &BTreeSet::new(),
-            );
+            let every_metadata_member =
+                crate::single_round::members_support_single_round(members.iter());
             self.writes.single_round_support = Some((revision, every_metadata_member, supporting));
         }
         Ok(self
             .writes
             .single_round_support
             .as_ref()
-            .is_some_and(|(_, every_metadata_member, supporting)| {
-                *every_metadata_member && participants.is_subset(supporting)
-            }))
+            .map(|(_, every_metadata_member, supporting)| (*every_metadata_member, supporting)))
+    }
+
+    /// Whether this node's routing has a path to `node_id`, as far as the
+    /// network layer says: only its verdict that the peer has no path counts
+    /// against one. A service outside a runtime host has no verdicts.
+    fn network_has_path_to(&self, node_id: &NodeId) -> bool {
+        *node_id == self.node_id
+            || self
+                .node_data_dir
+                .as_ref()
+                .and_then(|data_dir| {
+                    crate::runtime_host::registered_dfs_runtime_host(data_dir)
+                        .ok()
+                        .flatten()
+                })
+                .is_none_or(|host| {
+                    host.object_rpc.availability(node_id)
+                        != sinomo_core::network::RoutedAvailability::NoPath
+                })
     }
 
     /// Plan the holder side of one authority round for `payload`. `None` for a
     /// body that is not a current content write.
     ///
-    /// A holder the change named after it confirmed is not asked again: the
+    /// A holder whose receipt the prepare recorded is not asked again: the
     /// change is the evidence of its holding. That covers the primary that
     /// prepared the change, which stored the content first, so a successor
     /// needs nothing from the primary it replaced. A holder named before it
     /// answered confirms in every round that would commit the change: a
-    /// required member by its acknowledgement, any other by its own answer.
+    /// required member by its acknowledgement, any other by its own answer,
+    /// and this node, in any change that names a holder that way, only while
+    /// its own content store holds the content.
     pub(crate) fn plan_holder_round(
         &mut self,
         required_members: &BTreeSet<NodeId>,
@@ -155,18 +197,6 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             .filter(|holder| !write.planned.contains(*holder))
             .cloned()
             .collect::<BTreeSet<_>>();
-        // This node's own holding is checked locally whatever the change says.
-        if write.holders.contains(&self.node_id)
-            && self
-                .local_object_version_manifest_size_if_matches(
-                    &write.object_id,
-                    &write.version,
-                    &write.content_hash,
-                )
-                .is_none()
-        {
-            confirmed.remove(&self.node_id);
-        }
         let pending = self
             .writes
             .pending_writes
@@ -197,10 +227,45 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                     .cloned(),
             );
         }
+        // In a change that names holders before they answer, this node
+        // answers for itself from its own content store alone, whatever the
+        // change or an earlier round says about it. A change of the staged
+        // transfer names every holder after it confirmed and commits on
+        // those recorded receipts; a copy this node lost since is found by
+        // the commit's own content check and becomes repair work.
+        if !write.planned.is_empty() {
+            confirmed.remove(&self.node_id);
+            if write.holders.contains(&self.node_id)
+                && self
+                    .local_object_version_manifest_size_if_matches(
+                        &write.object_id,
+                        &write.version,
+                        &write.content_hash,
+                    )
+                    .is_some()
+            {
+                confirmed.insert(self.node_id.clone());
+            }
+        }
+        let supporting = self
+            .single_round_support()?
+            .map(|(_, supporting)| {
+                write
+                    .holders
+                    .iter()
+                    .filter(|holder| supporting.contains(*holder))
+                    .cloned()
+                    .collect::<BTreeSet<_>>()
+            })
+            .unwrap_or_default();
         let outside = write
             .holders
             .iter()
-            .filter(|holder| !required_members.contains(*holder) && !confirmed.contains(*holder))
+            .filter(|holder| {
+                **holder != self.node_id
+                    && !required_members.contains(*holder)
+                    && !confirmed.contains(*holder)
+            })
             .cloned()
             .collect::<BTreeSet<_>>();
         let stage_template = if outside.is_empty() {
@@ -214,7 +279,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 intent_id: write.intent_id.clone(),
                 file_system_id: write.file_system_id.clone(),
                 object_id: write.object_id.clone(),
-                expected_base_version: prepared.and_then(|intent| intent.base_version.clone()),
+                expected_base_version: write.base_version.clone(),
                 version: write.version.clone(),
                 content_hash: write.content_hash.clone(),
                 bytes: Vec::new(),
@@ -240,11 +305,13 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             .collect();
         Ok(Some(DfsHolderRound {
             write,
+            local_node_id: self.node_id.clone(),
             content: None,
             content_size_bytes,
             carry_content,
             outside,
             confirmed,
+            supporting,
             stage_template,
             receipt_generations,
         }))
@@ -307,7 +374,10 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         let Some(mut command) = round.stage_template.clone() else {
             return Ok(None);
         };
-        if with_content {
+        // A holder that does not advertise the exchange is never sent the
+        // question: it is sent the content as an ordinary staged transfer,
+        // when this node holds it, and its durable answer confirms it.
+        if with_content || !round.supporting.contains(target_node_id) {
             let Some(bytes) = self.holder_round_content(round) else {
                 return Ok(None);
             };
@@ -381,46 +451,6 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             Ok(true) => Ok(Some(false)),
             Ok(false) | Err(DfsError::Network { .. } | DfsError::NetworkDelivery { .. }) => Ok(None),
             Err(error) => Err(error),
-        }
-    }
-
-    /// Collect the confirmations of the named holders outside the required
-    /// members when no member is asked in the same round.
-    pub(crate) fn collect_outside_holder_confirmations(
-        &mut self,
-        round: &mut DfsHolderRound,
-    ) -> Result<(), DfsError> {
-        let mut with_content = round.carry_content;
-        loop {
-            let mut asked = Vec::new();
-            for target_node_id in round.outside.clone() {
-                if self
-                    .send_holder_confirmation_request(None, round, &target_node_id, with_content)?
-                    .is_some()
-                {
-                    asked.push(target_node_id);
-                }
-            }
-            if asked.is_empty() {
-                return Ok(());
-            }
-            self.process_incoming()?;
-            let mut missing = false;
-            for target_node_id in asked {
-                match self.holder_confirmation_answer(round, &target_node_id) {
-                    Some(true) => {
-                        round.outside.remove(&target_node_id);
-                        round.confirmed.insert(target_node_id);
-                    }
-                    Some(false) => missing = true,
-                    None => {}
-                }
-            }
-            // A holder that lacks the content is sent it once.
-            if !missing || with_content {
-                return Ok(());
-            }
-            with_content = true;
         }
     }
 
@@ -509,21 +539,19 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         }
     }
 
-    /// The holders a new write's single-round prepared change names: the
-    /// copies already durable, every desired replica that is a required
-    /// member of the commit, and further desired replicas only as far as W
-    /// still needs them. The commit waits for a required member's
-    /// acknowledgement anyway, so naming it makes the write wait for nothing
-    /// more; and a member the shard record removes before it confirms does
-    /// not hold the write back, because W of the named holders is enough.
-    /// `None` when the write cannot use the exchange: its content does not
-    /// fit one message, this node does not hold it, a participant does not
-    /// advertise the exchange, or too few holders can be named.
+    /// The holders a new write's single-round prepared change names: every
+    /// desired replica. A required member among them gets the content with
+    /// its frames and any other gets it in parallel; the commit needs W of
+    /// them and waits for no more, and a holder that has not confirmed by
+    /// then is left to repair. `None` when the write cannot use the exchange:
+    /// its content does not fit one message, this node does not hold it, a
+    /// participant does not advertise the exchange, or the network reports
+    /// no path to all but fewer than W of the holders. The staged transfer
+    /// then runs, which keeps such a write open instead of prepared.
     pub(crate) fn single_round_named_holders(
         &mut self,
         intent: &DistributedWriteIntent,
         shard: &DfsMetadataShardConfig,
-        durable: &[NodeId],
         content_hash: &str,
         content_size_bytes: u64,
     ) -> Result<Option<BTreeSet<NodeId>>, DfsError> {
@@ -554,83 +582,69 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             return Ok(None);
         }
         let w = intent.policy.min_commit_replicas;
-        let required_members = self
-            .metadata_participant_requirement(&context, w)?
-            .required_node_ids(shard);
-        let mut named = durable
+        let named = intent
+            .desired_replica_nodes
             .iter()
-            .filter(|node| intent.desired_replica_nodes.contains(*node))
             .cloned()
             .collect::<BTreeSet<_>>();
-        named.extend(
-            intent
-                .desired_replica_nodes
+        // The network is asked about no more holders than it takes to find W.
+        if named.len() < w
+            || named
                 .iter()
-                .filter(|node| **node != self.node_id && required_members.contains(*node))
-                .cloned(),
-        );
-        for node in &intent.desired_replica_nodes {
-            if named.len() >= w {
-                break;
-            }
-            if *node != self.node_id {
-                named.insert(node.clone());
-            }
-        }
-        if named.len() < w {
+                .filter(|holder| self.network_has_path_to(holder))
+                .take(w)
+                .count()
+                < w
+        {
             return Ok(None);
         }
         let mut participants = named.clone();
-        participants.extend(required_members);
+        participants.extend(
+            self.metadata_participant_requirement(&context, w)?
+                .required_node_ids(shard),
+        );
         participants.insert(shard.primary_node_id.clone());
         participants.extend(shard.replica_node_ids.iter().cloned());
-        if !self.single_round_commit_supported(&participants)? {
-            return Ok(None);
-        }
-        Ok(Some(named))
+        let supported = self
+            .single_round_support()?
+            .is_some_and(|(every_metadata_member, supporting)| {
+                every_metadata_member && participants.is_subset(supporting)
+            });
+        Ok(supported.then_some(named))
     }
 
-    /// Withdraw the receipts a committed change sealed for holders that never
-    /// confirmed: a required member the shard record removed while the
-    /// change was prepared, or a holder whose answer the commit no longer
-    /// needed. The commit counted W confirmed holders without them; their
-    /// slots go back to repair exactly as a location found missing does.
-    pub(crate) fn withdraw_unconfirmed_holder_receipts(
-        &mut self,
-        write: &DfsPreparedWriteHolders,
-        unconfirmed: &[NodeId],
-    ) {
-        for holder in unconfirmed {
-            if let Err(error) = self.mark_remote_read_location_missing(
-                &write.object_id,
-                &write.version,
-                &Some(write.content_hash.clone()),
-                holder,
-            ) {
-                // The slot stays recorded until a read or a repair finds it
-                // missing, as for content a holder lost.
-                tracing::warn!(
-                    target: "sinomo.dfs.metadata",
-                    object_id = %write.object_id,
-                    version = %write.version,
-                    holder = %holder,
-                    %error,
-                    "receipt of an unconfirmed holder was not withdrawn"
-                );
-            }
-        }
+    /// The run of this node that this service belongs to.
+    fn node_run(&self) -> crate::single_round::DfsNodeRun {
+        self.node_data_dir
+            .as_ref()
+            .and_then(|data_dir| {
+                crate::runtime_host::registered_dfs_runtime_host(data_dir)
+                    .ok()
+                    .flatten()
+            })
+            .map(|host| std::sync::Arc::downgrade(&host))
+    }
+
+    /// This call appended the prepared write `operation_id` and has sent it
+    /// to no participant: until a round of it starts, this node alone may
+    /// still abort it.
+    pub(crate) fn note_prepared_write_unsent(&self, operation_id: &str) {
+        crate::single_round::note_prepared_write_unsent(
+            &self.node_id,
+            self.node_run(),
+            operation_id,
+        );
     }
 
     /// Whether the prepared write `operation_id` may still be aborted by this
-    /// node alone: this process appended it and has sent it to no
-    /// participant. After that the change is resolved by commit or by a
-    /// superseding prepared change.
+    /// node alone: this run of the node appended it and no authority round of
+    /// it has started here. After that the change is resolved by commit or by
+    /// a superseding prepared change.
     pub(crate) fn prepared_write_is_unsent(&self, operation_id: &str) -> bool {
-        self.writes.unsent_prepared_writes.contains(operation_id)
-    }
-
-    /// The prepared write `operation_id` is about to reach a participant.
-    pub(crate) fn mark_prepared_write_sent(&mut self, operation_id: &str) {
-        self.writes.unsent_prepared_writes.remove(operation_id);
+        crate::single_round::prepared_write_is_unsent(
+            &self.node_id,
+            &self.node_run(),
+            operation_id,
+        )
     }
 }

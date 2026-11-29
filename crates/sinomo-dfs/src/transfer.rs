@@ -26,12 +26,11 @@ pub(crate) struct PendingNetworkedWrite {
     pub(crate) planned_receipt_generations: BTreeMap<NodeId, u64>,
     /// The holders this write's prepared change names before they have
     /// answered: the single-round commit seals their receipts as a plan and
-    /// commits once they confirm. `None` for a write whose holders confirm
-    /// before its change is prepared.
+    /// commits once W of them confirm. `None` for a write whose holders
+    /// confirm before its change is prepared.
     pub(crate) named_holders: Option<BTreeSet<NodeId>>,
     /// Holders whose own answer to this process confirmed that they durably
-    /// hold the content. Receipts restored from the shard tables are never
-    /// added: a prepared change puts its planned receipts there.
+    /// hold the content, and the copies recorded when the write opened.
     pub(crate) confirmed_holders: BTreeSet<NodeId>,
     /// Holders that answered that they do not hold the content, until it is
     /// sent to them again.

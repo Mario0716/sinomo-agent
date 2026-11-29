@@ -9,6 +9,34 @@ use crate::metadata_pages::walk_metadata_pages;
 use crate::transfer::PendingNetworkedWrite;
 use crate::*;
 
+/// The size of the content `content` durably holds for this object version:
+/// its manifest when that names `expected_hash` and its bytes are readable,
+/// or else a readable blob with that hash. A node's own write is a blob until
+/// its version is published, and a blob is the same bytes whichever version
+/// names them.
+pub(crate) fn held_content_size(
+    content: &LocalContentStore,
+    object_id: &DfsObjectId,
+    version: &DfsVersion,
+    expected_hash: &str,
+) -> Option<u64> {
+    if let Some(size_bytes) = content
+        .read_manifest(object_id.as_str(), version.as_str())
+        .ok()
+        .filter(|manifest| {
+            manifest.content_hash == expected_hash
+                && content.manifest_content_available(manifest).unwrap_or(false)
+        })
+        .map(|manifest| manifest.size_bytes)
+    {
+        return Some(size_bytes);
+    }
+    content
+        .open_blob_stream(expected_hash)
+        .ok()
+        .map(|reader| reader.size_bytes())
+}
+
 impl<T: DfsMessageTransport> NetworkedDfsService<T> {
     pub(crate) fn open_pending_write_blob_stream(
         &self,
@@ -246,25 +274,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         version: &DfsVersion,
         expected_hash: &str,
     ) -> Option<u64> {
-        if let Some(size_bytes) = self
-            .content
-            .read_manifest(object_id.as_str(), version.as_str())
-            .ok()
-            .filter(|manifest| {
-                manifest.content_hash == expected_hash
-                    && self
-                        .content
-                        .manifest_content_available(manifest)
-                        .unwrap_or(false)
-            })
-            .map(|manifest| manifest.size_bytes)
-        {
-            return Some(size_bytes);
-        }
-        self.content
-            .open_blob_stream(expected_hash)
-            .ok()
-            .map(|reader| reader.size_bytes())
+        held_content_size(&self.content, object_id, version, expected_hash)
     }
 
     /// Repair may reuse a content-addressed blob, but its durability receipt

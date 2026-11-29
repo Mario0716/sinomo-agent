@@ -569,9 +569,11 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         ));
         if required_node_ids.is_subset(&acknowledged_node_ids) {
             // The commit point also needs W named holders that durably hold
-            // the content. A member's acknowledgement is its confirmation;
-            // short of W the change stays prepared, and a retry with the
-            // same operation id supplies the bytes again.
+            // the content. A named member's acknowledgement is its
+            // confirmation and this node answers from its own content store;
+            // short of W the change stays prepared. It commits when a holder
+            // the network lost comes back, or when a retry with the same
+            // operation id supplies the bytes again.
             if let Some((confirmed, missing)) = holders
                 .as_deref()
                 .and_then(|round| round.unconfirmed_below_w(&acknowledged_node_ids))
@@ -597,21 +599,6 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                     },
                     current_primary_node_id: None,
                 });
-            }
-            if let Some(round) = holders.as_deref() {
-                // W named holders confirmed. A named holder that did not is
-                // not counted, and its receipt is withdrawn once the change
-                // commits.
-                let DfsMetadataAuthorityOperation::PreparedOperation { operation_id, .. } =
-                    operation;
-                let unconfirmed = round.unconfirmed(&acknowledged_node_ids);
-                if unconfirmed.is_empty() {
-                    self.writes.unconfirmed_named_holders.remove(operation_id);
-                } else {
-                    self.writes
-                        .unconfirmed_named_holders
-                        .insert(operation_id.clone(), (round.write.clone(), unconfirmed));
-                }
             }
             dfs_perf_trace(format_args!(
                 "metadata-authority-confirmation node={} shard={} epoch={} mode=full-shard required={} acknowledged={} probe_ms={} assignment_ms=0 quorum_ms=0 total_ms={}",
@@ -771,12 +758,9 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             // From here the prepared change may reach a participant: it is
             // no longer this node's alone to abort.
             let DfsMetadataAuthorityOperation::PreparedOperation { operation_id, .. } = operation;
-            self.mark_prepared_write_sent(operation_id);
-        }
-        if targets.is_empty() {
-            if let Some(round) = holders.as_deref_mut() {
-                self.collect_outside_holder_confirmations(round)?;
-            }
+            crate::single_round::forget_unsent_prepared_write(&self.node_id, operation_id);
+        } else {
+            // No member and no holder is asked: this node alone answers.
             return Ok(BTreeSet::from([self.node_id.clone()]));
         }
 
@@ -1278,7 +1262,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                         carried_content.is_some()
                             && holders
                                 .as_deref()
-                                .is_some_and(|round| round.names_member(target_node_id))
+                                .is_some_and(|round| round.carries_content_to(target_node_id))
                     });
                 for (target_node_ids, holder_content) in [
                     (target_node_ids, None),
@@ -1420,9 +1404,11 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                         continue;
                     }
                     // Without the bytes here the member stays unacknowledged
-                    // and the change prepared; a retry supplies them.
+                    // and the change prepared; a retry supplies them. Content
+                    // goes only to a member that advertises the exchange.
                     let Some(carried) = holders
                         .as_deref_mut()
+                        .filter(|round| round.carries_content_to(&target_node_id))
                         .and_then(|round| self.holder_round_carried_content(round))
                     else {
                         continue;
@@ -1665,8 +1651,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                     for (target_node_id, ask) in holder_asks.clone() {
                         match self.holder_confirmation_answer(round, &target_node_id) {
                             Some(true) => {
-                                round.outside.remove(&target_node_id);
-                                round.confirmed.insert(target_node_id.clone());
+                                round.confirm_outside(&target_node_id);
                                 holder_asks.remove(&target_node_id);
                             }
                             // It lacks the content: send it once, when this

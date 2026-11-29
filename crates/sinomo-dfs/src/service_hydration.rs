@@ -1216,9 +1216,6 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             {
                 continue;
             }
-            if crate::single_round::receipt_is_unconfirmed_plan(intent_record, receipt) {
-                continue;
-            }
             self.restore_backend_durable_receipt(
                 &intent_record.intent_id,
                 receipt.replica_node_id.clone(),

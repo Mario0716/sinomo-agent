@@ -1,6 +1,7 @@
 //! A live Main request can wait for a committed write-set change after an
-//! unknown prepare. This holds only its original command, digest and response;
-//! the native prepared record remains the durable recovery owner.
+//! unknown prepare, or for a named content holder of that prepare to become
+//! reachable again. This holds only its original command, digest and
+//! response; the native prepared record remains the durable recovery owner.
 use super::*;
 
 pub(super) fn candidate(
@@ -68,11 +69,17 @@ fn candidate_from_snapshot(
 /// Subscription precedes the first check so an already published shrink is
 /// observed as well. Every wake rechecks coherent authority; unrelated deltas
 /// cannot redispatch the write. Shutdown/cancellation drops this request only.
+///
+/// A prepared write that stayed short of W confirmed holders also runs again
+/// when this node's path to one of `awaited_holders` comes back: that holder
+/// may confirm content it already stores, or take it now.
 pub(super) async fn wait(
     authority: &Arc<crate::DfsMetadataAuthorityRuntime>,
     command: &DfsMessageCommand,
     previous: &crate::DfsMetadataShardWriteSet,
     configuration_pending: bool,
+    awaited_holders: &BTreeSet<NodeId>,
+    data_dir: &SinomoDataDir,
     host: &DfsRuntimeHost,
 ) -> bool {
     let mut published = authority.subscribe_configuration_snapshot();
@@ -105,6 +112,7 @@ pub(super) async fn wait(
     // ingesting attachments. A preflight timeout is not a new write budget.
     tokio::select! {
         changed = wait => changed,
+        () = super::super::peer_verdicts::peer_path_back(data_dir, awaited_holders) => true,
         () = host.wait_for_shutdown() => false,
     }
 }

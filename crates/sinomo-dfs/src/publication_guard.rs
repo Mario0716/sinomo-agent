@@ -1031,6 +1031,10 @@ pub struct DfsPublicationGuard {
     fence: Arc<ShardFenceGuard>,
     authority: DfsPublicationAuthority,
     execution: Option<Arc<DfsPublicationExecutionOwners>>,
+    /// Named holders of the content write this guard commits that had not
+    /// confirmed when its round reached the commit point, in node order. The
+    /// kernel writes them into the commit record and counts W without them.
+    unconfirmed_holders: Vec<sinomo_core::node::NodeId>,
     // Last: observe this guard's leases dropping. Source custody can still
     // retain the same writer/fence Arcs; this is not final OS-lock release.
     #[cfg(any(test, feature = "test-support"))]
@@ -1042,6 +1046,10 @@ pub(crate) struct DfsPublicationCommitGuard {
 impl DfsPublicationCommitGuard {
     pub(crate) fn source_witness(&self) -> Option<&crate::DfsSourceAdoptionWitness> {
         self._guard.source_witness.as_deref()
+    }
+    /// The named holders the commit this guard authorizes leaves unrecorded.
+    pub(crate) fn unconfirmed_holders(&self) -> &[sinomo_core::node::NodeId] {
+        &self._guard.unconfirmed_holders
     }
     pub(crate) fn record_source_terminal(
         &self,
@@ -1571,9 +1579,7 @@ impl<T: crate::DfsMessageTransport> crate::NetworkedDfsService<T> {
         if prepares_content_write {
             // Appended here and sent to no participant yet: until its commit
             // round starts, this node alone may still abort it.
-            self.writes
-                .unsent_prepared_writes
-                .insert(digest.operation_id.clone());
+            self.note_prepared_write_unsent(&digest.operation_id);
         }
         // Record actual durable custody BEFORE authorization can fail or lose
         // a response. A retained request-owned prepare is not DefinitelyNotSent.
@@ -1808,17 +1814,7 @@ impl<T: crate::DfsMessageTransport> crate::NetworkedDfsService<T> {
             .as_mut()
             .expect("prepared backend")
             .commit_prepared_operation(digest, guard)?;
-        self.writes
-            .unsent_prepared_writes
-            .remove(&digest.operation_id);
-        if let Some((write, unconfirmed)) = self
-            .writes
-            .unconfirmed_named_holders
-            .remove(&digest.operation_id)
-            && committed.published
-        {
-            self.withdraw_unconfirmed_holder_receipts(&write, &unconfirmed);
-        }
+        crate::single_round::forget_unsent_prepared_write(&self.node_id, &digest.operation_id);
         if !committed.published {
             self.refresh_recorded_prepared_rows(&payload)?;
         } else if let Some(witness) = source_witness {
@@ -1910,7 +1906,7 @@ impl<T: crate::DfsMessageTransport> crate::NetworkedDfsService<T> {
             prepare_sequence: digest.prepare_sequence,
             payload_digest: digest.payload_digest.clone(),
         };
-        let authorization = if self.control_plane.is_some() {
+        let (authorization, unrecorded_holders) = if self.control_plane.is_some() {
             let context = self
                 .retained_metadata_replica_context(&digest.file_system_id, &digest.shard_id)?
                 .ok_or_else(|| crate::DfsError::Metadata {
@@ -1944,15 +1940,30 @@ impl<T: crate::DfsMessageTransport> crate::NetworkedDfsService<T> {
                 .ok_or_else(|| crate::DfsError::Metadata {
                     message: "publication prepare frame is unavailable".into(),
                 })?;
-            Some(self.authorize_metadata_shard_operation(
+            let authorization = self.authorize_metadata_shard_operation(
                 &shard,
                 &requirement,
                 &operation,
                 &batch,
                 holders.as_mut(),
-            )?)
+            )?;
+            // The commit point was reached with W confirmed named holders.
+            // The ones still unconfirmed go into the commit record, which
+            // leaves them without a receipt.
+            let unrecorded_holders = holders.as_ref().map_or_else(Vec::new, |round| {
+                let (crate::DfsCanonicalAuthorization::FullShard {
+                    acknowledged_node_ids,
+                    ..
+                }
+                | crate::DfsCanonicalAuthorization::WriteSet {
+                    acknowledged_node_ids,
+                    ..
+                }) = &authorization;
+                round.unrecorded(&acknowledged_node_ids.iter().cloned().collect())
+            });
+            (Some(authorization), unrecorded_holders)
         } else {
-            None
+            (None, Vec::new())
         };
         let source_witness = self.source_adoption.witness();
         let custody = source_witness
@@ -2166,7 +2177,7 @@ impl<T: crate::DfsMessageTransport> crate::NetworkedDfsService<T> {
         if let Some(witness) = source_witness.as_deref() {
             witness.validate_for(&payload, digest)?;
         }
-        let guard = DfsPublicationGuard::from_authorized(
+        let mut guard = DfsPublicationGuard::from_authorized(
             digest.clone(),
             writer,
             fence,
@@ -2175,6 +2186,7 @@ impl<T: crate::DfsMessageTransport> crate::NetworkedDfsService<T> {
             source_witness,
         )
         .map_err(crate::DfsError::from)?;
+        guard.leave_holders_unconfirmed(unrecorded_holders);
         #[cfg(any(test, feature = "test-support"))]
         if let Some(trace) = native_trace.as_mut() {
             use crate::native_shard_trace::{
@@ -2338,9 +2350,23 @@ impl DfsPublicationGuard {
             fence,
             authority,
             execution,
+            unconfirmed_holders: Vec::new(),
             #[cfg(any(test, feature = "test-support"))]
             _native_trace: None,
         })
+    }
+    /// Name the holders the round that authorized this guard left
+    /// unconfirmed. The kernel accepts only holders the prepared change
+    /// named before they answered, and only while W others remain.
+    pub(crate) fn leave_holders_unconfirmed(
+        &mut self,
+        holders: impl IntoIterator<Item = sinomo_core::node::NodeId>,
+    ) {
+        self.unconfirmed_holders = holders
+            .into_iter()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
     }
     pub(crate) fn consume_for(
         self,

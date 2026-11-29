@@ -1503,22 +1503,46 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             });
         }
 
-        if let Some(carried) = command
-            .authority_probe
-            .as_ref()
-            .and_then(|probe| probe.holder_content.as_ref())
+        if let Some(probe) = command.authority_probe.as_ref()
+            && let Some(carried) = probe.holder_content.as_ref()
         {
-            // The content precedes the frames. A failed store is answered by
-            // the holder check below, which then finds the content missing.
-            if let Err(error) = crate::single_round::store_holder_content(&self.content, carried)
-            {
-                tracing::warn!(
+            // The content precedes the frames. This service's own transfers
+            // of the object are the one fence the shard tables cannot state;
+            // content that is not stored is answered by the holder check
+            // below, which then finds it missing.
+            let DfsMetadataAuthorityOperation::PreparedOperation { operation_id, .. } =
+                &probe.operation;
+            let fenced = crate::single_round::content_write_intent_id(operation_id).map_or(
+                Ok(()),
+                |intent_id| {
+                    self.ensure_no_conflicting_pending_replica_write(
+                        "holder content",
+                        &source_node_id,
+                        intent_id,
+                        &carried.object_id,
+                        &carried.version,
+                        &carried.content_hash,
+                    )
+                },
+            );
+            match fenced {
+                Ok(()) => crate::single_round::store_carried_holder_content(
+                    self.metadata_backend
+                        .as_mut()
+                        .expect("metadata backend checked above")
+                        .as_mut(),
+                    &command.batch.journal_frames,
+                    probe,
+                    &self.node_id,
+                    Some(&self.content),
+                ),
+                Err(error) => tracing::warn!(
                     target: "sinomo.dfs.metadata",
                     object_id = %carried.object_id,
                     version = %carried.version,
                     %error,
                     "content carried with a prepared change was not stored"
-                );
+                ),
             }
         }
         let apply_result = {

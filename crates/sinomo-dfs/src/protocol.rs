@@ -1436,7 +1436,7 @@ pub struct DfsStageBlobCommand {
     #[serde(default, skip_serializing_if = "is_zero_receipt_generation")]
     pub receipt_generation: u64,
     /// The command carries no bytes: the receiver answers `Durable` only
-    /// while it already holds this exact content durably, and stores nothing.
+    /// while it already holds this exact content durably, and stores none.
     /// Sent by a primary that commits a prepared write naming the receiver as
     /// a holder outside the write set, and only to a receiver that advertises
     /// the single-round write commit. Omitted otherwise.
@@ -1714,9 +1714,9 @@ pub struct DfsMetadataAuthorityProbe {
     pub prepared_prefix: DfsMetadataPrefixProof,
     /// The content of the write the probed operation prepares, sent to a
     /// member that operation names as a content holder. The receiver stores
-    /// it before it validates and persists the frames. Sent only when every
-    /// participant advertises the single-round write commit; omitted
-    /// otherwise, so other probes keep their encoding.
+    /// it before it validates and persists the frames. Sent only to a member
+    /// that advertises the single-round write commit; omitted otherwise, so
+    /// other probes keep their encoding.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub holder_content: Option<DfsPreparedHolderContent>,
 }
