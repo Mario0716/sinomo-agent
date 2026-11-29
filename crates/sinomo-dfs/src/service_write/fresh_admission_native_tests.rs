@@ -377,14 +377,28 @@ fn native_fresh_background_write_keeps_n_three_with_two_content_receipts_and_hea
             original_prepared.committed_entry
         );
         assert_eq!(after_prepared.status, original_prepared.status);
-        assert_eq!(
-            runtime
-                .node_metadata(&b)
+        // The replay changes nothing of the write's recorded outcome. The
+        // placement policy applied above left a reconciliation job that the
+        // primary's next full maintenance tick runs; when that tick comes
+        // between the two reads, the job's placement replaces this write's
+        // intent and retires the full row into the terminal receipt that
+        // matches it, which is the same outcome.
+        let after_replay = runtime.node_metadata(&b).unwrap();
+        let recorded = after_replay
+            .get_intent(&original_object, &original_intent)
+            .unwrap();
+        if recorded.as_ref() != Some(&original_record) {
+            let retired = after_replay
+                .get_intent_receipt(&original_object, &original_intent)
                 .unwrap()
-                .get_intent(&original_object, &original_intent)
-                .unwrap(),
-            Some(original_record)
-        );
+                .expect("the write's full intent or the receipt it was retired into");
+            assert!(
+                retired.matches_intent(&original_record),
+                "the retired receipt is the original outcome: {retired:?} for {original_record:?}"
+            );
+            assert_eq!(recorded, Some(retired.to_intent_record()));
+        }
+        drop(after_replay);
         facts["original_sealed_outcome_unchanged_after_replay"] = serde_json::json!(true);
         let expected_receipts = BTreeSet::from([b.clone(), c.clone()]);
         for holder in [&b, &c] {
