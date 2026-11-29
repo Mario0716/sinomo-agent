@@ -1033,7 +1033,6 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         content_hash: Option<&str>,
     ) -> Result<(), DfsError> {
         let mut effects = Vec::new();
-        let mut aborted_operation_id = None;
         if intent.state == DfsWriteIntentState::Aborted {
             let prepared = self
                 .metadata_backend
@@ -1046,26 +1045,19 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             if let Some(prepared) = prepared {
                 match prepared.status {
                     DfsPreparedOperationStatus::Prepared => {
-                        // Once the change may have reached a participant, a
-                        // member can finish it: it is resolved by commit or
+                        // A durable prepared change can be finished by a
+                        // member that holds it. It is resolved by commit or
                         // by a superseding change, never by this node alone.
-                        if !self.prepared_write_is_unsent(&prepared.digest.operation_id) {
-                            return Err(DfsError::MetadataCommitOutcomeUnknown {
-                                file_system_id: prepared.digest.file_system_id.clone(),
-                                shard_id: prepared.digest.shard_id.0.clone(),
-                                epoch: prepared.digest.owner_epoch,
-                                operation_id: prepared.digest.operation_id.clone(),
-                                cause: crate::DfsCommitOutcomeUnknownCause::Interrupted {
-                                    detail: "the prepared write may have reached a participant and can no longer be aborted".into(),
-                                },
-                                current_primary_node_id: None,
-                            });
-                        }
-                        aborted_operation_id = Some(prepared.digest.operation_id.clone());
-                        effects.push(DfsPreparedMetadataEffect::ResolvePreparedOperation {
-                            digest: prepared.digest,
-                            status: DfsPreparedOperationStatus::Aborted,
-                        })
+                        return Err(DfsError::MetadataCommitOutcomeUnknown {
+                            file_system_id: prepared.digest.file_system_id.clone(),
+                            shard_id: prepared.digest.shard_id.0.clone(),
+                            epoch: prepared.digest.owner_epoch,
+                            operation_id: prepared.digest.operation_id.clone(),
+                            cause: crate::DfsCommitOutcomeUnknownCause::Interrupted {
+                                detail: "a durable prepared write can no longer be aborted".into(),
+                            },
+                            current_primary_node_id: None,
+                        });
                     }
                     DfsPreparedOperationStatus::Aborted => {}
                     _ => {
@@ -1129,10 +1121,6 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         if !effects.is_empty() {
             // One existing kernel commit closes the hidden body and its intent.
             self.publish_object_metadata_effects(&object, effects)?;
-        }
-        if let Some(operation_id) = aborted_operation_id {
-            // The aborted change is resolved: nothing is left to claim.
-            crate::single_round::forget_unsent_prepared_write(&self.node_id, &operation_id);
         }
         Ok(())
     }

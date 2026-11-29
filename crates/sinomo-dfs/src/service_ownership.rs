@@ -182,7 +182,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 message: "closed write intent cannot be aborted".into(),
             });
         }
-        if let Some(committed) = self.resolve_sent_prepared_write_before_abort(&original)? {
+        if let Some(committed) = self.resolve_prepared_write_before_abort(&original)? {
             return Ok(committed);
         }
         let content_hash = self
@@ -215,13 +215,12 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         Ok(terminal)
     }
 
-    /// A write is aborted locally only before its prepared change has been
-    /// sent to any participant. After that a member may hold the change and
-    /// finish it, so the abort resolves it by committing instead: the write's
-    /// committed intent is the answer, and a change that still cannot commit
-    /// keeps its unknown outcome. `None` when the write has no prepared change
-    /// or this node alone still holds it.
-    fn resolve_sent_prepared_write_before_abort(
+    /// A write is aborted locally only while it has no durable prepared
+    /// change. Once it has one, a member may hold the change and finish it,
+    /// so the abort resolves it by committing instead: the write's committed
+    /// intent is the answer, and a change that still cannot commit keeps its
+    /// unknown outcome. `None` when the write has no prepared change.
+    fn resolve_prepared_write_before_abort(
         &mut self,
         original: &DistributedWriteIntent,
     ) -> Result<Option<DistributedWriteIntent>, DfsError> {
@@ -237,9 +236,6 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         else {
             return Ok(None);
         };
-        if self.prepared_write_is_unsent(&record.digest.operation_id) {
-            return Ok(None);
-        }
         let digest = record.digest.clone();
         let recovered = self.recover_one_prepared_operation(record)?;
         let committed = self
@@ -258,7 +254,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 operation_id: digest.operation_id.clone(),
                 cause: crate::DfsCommitOutcomeUnknownCause::Interrupted {
                     detail: format!(
-                        "the prepared write may have reached a participant and can no longer be aborted (recovered: {recovered})"
+                        "a durable prepared write can no longer be aborted (recovered: {recovered})"
                     ),
                 },
                 current_primary_node_id: None,

@@ -750,16 +750,11 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             .filter(|node_id| *node_id != &self.node_id)
             .cloned()
             .collect::<BTreeSet<_>>();
-        if !targets.is_empty()
-            || holders
+        if targets.is_empty()
+            && holders
                 .as_deref()
-                .is_some_and(|round| !round.outside.is_empty())
+                .is_none_or(|round| round.outside.is_empty())
         {
-            // From here the prepared change may reach a participant: it is
-            // no longer this node's alone to abort.
-            let DfsMetadataAuthorityOperation::PreparedOperation { operation_id, .. } = operation;
-            crate::single_round::forget_unsent_prepared_write(&self.node_id, operation_id);
-        } else {
             // No member and no holder is asked: this node alone answers.
             return Ok(BTreeSet::from([self.node_id.clone()]));
         }

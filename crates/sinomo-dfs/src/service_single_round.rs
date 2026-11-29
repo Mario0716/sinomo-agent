@@ -612,39 +612,4 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             });
         Ok(supported.then_some(named))
     }
-
-    /// The run of this node that this service belongs to.
-    fn node_run(&self) -> crate::single_round::DfsNodeRun {
-        self.node_data_dir
-            .as_ref()
-            .and_then(|data_dir| {
-                crate::runtime_host::registered_dfs_runtime_host(data_dir)
-                    .ok()
-                    .flatten()
-            })
-            .map(|host| std::sync::Arc::downgrade(&host))
-    }
-
-    /// This call appended the prepared write `operation_id` and has sent it
-    /// to no participant: until a round of it starts, this node alone may
-    /// still abort it.
-    pub(crate) fn note_prepared_write_unsent(&self, operation_id: &str) {
-        crate::single_round::note_prepared_write_unsent(
-            &self.node_id,
-            self.node_run(),
-            operation_id,
-        );
-    }
-
-    /// Whether the prepared write `operation_id` may still be aborted by this
-    /// node alone: this run of the node appended it and no authority round of
-    /// it has started here. After that the change is resolved by commit or by
-    /// a superseding prepared change.
-    pub(crate) fn prepared_write_is_unsent(&self, operation_id: &str) -> bool {
-        crate::single_round::prepared_write_is_unsent(
-            &self.node_id,
-            &self.node_run(),
-            operation_id,
-        )
-    }
 }

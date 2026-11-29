@@ -16,7 +16,7 @@ use super::*;
 use crate::single_round::prepared_write_holders;
 use crate::test_runtime::{FaultAction, FaultRule, Partition, RpcOrigin, executor};
 use crate::test_support::DfsTestRuntime;
-use crate::{DfsMetadataBackend as _, DfsPreparedOperationRecord, DfsPreparedOperationStatus};
+use crate::{DfsPreparedOperationRecord, DfsPreparedOperationStatus};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -621,7 +621,7 @@ fn native_commit_waits_for_the_named_holder_outside_the_write_set() {
     );
     assert!(!holds_content(&runtime, &c, &record));
     {
-        let mut service = primary(&runtime);
+        let service = primary(&runtime);
         assert!(
             service.lookup_sifs_path(path).unwrap().is_none(),
             "a change without its holders' confirmation is not visible"
@@ -1121,76 +1121,6 @@ fn native_abort_after_the_change_was_sent_resolves_it_by_commit() {
     assert_eq!(resolved.state, crate::DfsWriteIntentState::Committed);
     let (_, read_bytes) = read(&runtime, &c, path);
     assert_eq!(read_bytes, bytes);
-    runtime.close().unwrap();
-}
-
-/// Model witness `AbortBeforeSend`: a prepared change that reached no
-/// participant is still aborted by its primary alone. The shard's write set
-/// is the primary, which is the write's only holder, so nothing is sent.
-#[test]
-fn native_abort_before_the_change_was_sent_aborts_it() {
-    let (runtime, config) = switched_with_kv_voters("native-single-round-abort-unsent", None);
-    let p = config.primary_node_id.clone();
-    {
-        let mut service = primary(&runtime);
-        directory(&mut service, "/services/single");
-    }
-    for member in &config.replica_node_ids {
-        catch_up(&runtime, &config, member);
-    }
-    for member in config.replica_node_ids.iter().rev() {
-        shrink(&runtime, &config, member, 1);
-    }
-    let path = "/services/single/abort-unsent.bin";
-    let operation = "single-round-abort-unsent";
-    let root = shard_root(&runtime, &p, &config);
-    let (aborted, intent_id) = crate::runtime_host::with_daemon_dfs_exact_shard_service(
-        runtime.data_dir(&p),
-        &runtime.runtime_handle(),
-        &config,
-        operation,
-        |service| {
-            let hold = Arc::new(Mutex::new(None));
-            let (held, held_root) = (Arc::clone(&hold), root.clone());
-            crate::service_commit::BEFORE_CREATE_PREPARE.with(|hook| {
-                *hook.borrow_mut() = Some(Box::new(move |payload| {
-                    *held.lock().unwrap() = Some(
-                        crate::metadata_backend::prepared_operation::hold_prepared_commit(
-                            std::slice::from_ref(&held_root),
-                            &payload.operation_id,
-                        ),
-                    );
-                }));
-            });
-            let first = service.posix_write_file_with_operation_id(
-                path,
-                b"content of a change that reached no one",
-                crate::DfsWriteOptions {
-                    policy: crate::DfsReplicationPolicy::new(1, 1).unwrap(),
-                    replica_candidates: vec![p.clone()],
-                    wait_for_commit: true,
-                    foreground_replica_repair: false,
-                },
-                operation,
-            );
-            let intent_id = unknown_intent(&first);
-            let aborted = service.abort_pending_write(&intent_id);
-            drop(hold.lock().unwrap().take());
-            (aborted, intent_id)
-        },
-    )
-    .unwrap();
-    let aborted = aborted.expect("a change that reached no participant is aborted");
-    assert_eq!(aborted.intent_id, intent_id);
-    assert_eq!(aborted.state, crate::DfsWriteIntentState::Aborted);
-    assert_eq!(
-        change(&runtime, &p, &config, operation).status,
-        DfsPreparedOperationStatus::Aborted
-    );
-    {
-        let mut service = primary(&runtime);
-        assert!(service.lookup_sifs_path(path).unwrap().is_none());
-    }
     runtime.close().unwrap();
 }
 
@@ -2362,7 +2292,7 @@ fn native_abort_after_a_restart_resolves_the_prepared_change_by_commit() {
         change(&runtime, &p, &config, operation).status == DfsPreparedOperationStatus::Committed
     });
     {
-        let mut service = primary(&runtime);
+        let service = primary(&runtime);
         assert!(service.lookup_sifs_path(path).unwrap().is_some());
     }
     runtime.close().unwrap();

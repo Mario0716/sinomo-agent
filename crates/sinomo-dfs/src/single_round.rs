@@ -383,67 +383,6 @@ pub(crate) fn members_support_single_round<'a>(
     })
 }
 
-/// One run of a node: its registered runtime host, which a restart replaces.
-/// A service outside a host has the one run `None`.
-pub(crate) type DfsNodeRun = Option<std::sync::Weak<crate::runtime_host::DfsRuntimeHost>>;
-
-fn same_run(noted: &DfsNodeRun, current: &DfsNodeRun) -> bool {
-    match (noted, current) {
-        (None, None) => true,
-        // A host that ended is no run of any service, whatever was allocated
-        // where it lived.
-        (Some(noted), Some(current)) => {
-            noted.upgrade().is_some() && std::sync::Weak::ptr_eq(noted, current)
-        }
-        _ => false,
-    }
-}
-
-/// Prepared content writes a node appended and has sent to no participant,
-/// by node and operation id, with the run of the node that appended them.
-/// Only these may still be aborted by that node alone. Every service of the
-/// node reads the same set, so a round one of them starts ends the claim for
-/// all of them. A node that restarts or takes a shard over finds none of its
-/// prepared writes here and resolves them by commit. An entry leaves when a
-/// round of its change starts, when the change commits, when it is aborted
-/// and when a later run of the node appends a prepared write.
-static UNSENT_PREPARED_WRITES: std::sync::Mutex<
-    std::collections::BTreeMap<(NodeId, String), DfsNodeRun>,
-> = std::sync::Mutex::new(std::collections::BTreeMap::new());
-
-fn unsent_prepared_writes()
--> std::sync::MutexGuard<'static, std::collections::BTreeMap<(NodeId, String), DfsNodeRun>> {
-    UNSENT_PREPARED_WRITES
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-}
-
-/// `node_id`, in the run `run`, appended the prepared content write
-/// `operation_id` and has sent it to no participant yet.
-pub(crate) fn note_prepared_write_unsent(node_id: &NodeId, run: DfsNodeRun, operation_id: &str) {
-    let mut unsent = unsent_prepared_writes();
-    unsent.retain(|(node, _), noted| node != node_id || same_run(noted, &run));
-    unsent.insert((node_id.clone(), operation_id.to_owned()), run);
-}
-
-/// The prepared write `operation_id` of `node_id` is about to reach a
-/// participant, or is resolved: it is no longer that node's alone to abort.
-pub(crate) fn forget_unsent_prepared_write(node_id: &NodeId, operation_id: &str) {
-    unsent_prepared_writes().remove(&(node_id.clone(), operation_id.to_owned()));
-}
-
-/// Whether `node_id`, in the run `run`, alone still holds the prepared write
-/// `operation_id`.
-pub(crate) fn prepared_write_is_unsent(
-    node_id: &NodeId,
-    run: &DfsNodeRun,
-    operation_id: &str,
-) -> bool {
-    unsent_prepared_writes()
-        .get(&(node_id.clone(), operation_id.to_owned()))
-        .is_some_and(|noted| same_run(noted, run))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
