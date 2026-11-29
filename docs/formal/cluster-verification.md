@@ -983,23 +983,72 @@ _JAVA_OPTIONS='-Xmx2g -XX:ActiveProcessorCount=2' \
 The `dfs_single_round_write_commit_safety.safety` invariant is a target
 refinement for the [single-round write commit](../plans/dfs-single-round-write-commit.md).
 It models one `W=2` write on a write set of the primary and one member. The
-primary stores the content, prepares a change that names both holders before
-the second has answered, and sends content and frames in one exchange; the
-second holder is either the member or a node outside the write set. The model
-includes success before the commit record is durable, a primary crash between
-any two steps, restart, and takeover by the member. Its invariants require both
-holders' content and the member's frames at every commit, a member
-acknowledgement that implies its content, an acknowledged change that every
-later primary can still commit from durable state, and a local abort only
-before anything was sent. Three broken modes are negative controls: committing
-without holder confirmation, acknowledging without content and aborting after
-sending each reach the state their rule excludes. Storage damage, holder
+primary stores the content, prepares a change that names its holders before
+the others have answered, and sends content and frames in one exchange. The
+change names the primary and, besides it, the member, a node outside the write
+set, or both, so it may name more holders than W. The model includes success
+before the commit record is durable, a primary crash between any two steps,
+restart, and takeover by the member.
+
+The commit point is every write-set member's acknowledgement and W confirmed
+named holders; it does not wait for the remaining ones. Whoever commits counts
+itself only while its own store holds the content. The serving primary counts
+the member by its acknowledgement and the outside holder by its confirmation.
+A successor takes the prepared change as the evidence of the old primary's
+holding, because that primary stored the content before it prepared, and asks
+only the outside holder. The prepared change records the primary's receipt. A
+commit records a receipt for each holder it confirmed and none for the others,
+which its commit record carries as unconfirmed; storing the content afterwards
+gives such a holder no receipt.
+
+A restarted primary re-sends the prepared change without the content, so the
+frames can reach a named member alone. The member persists them and refuses
+its acknowledgement until the content arrives: with the exchange, which the
+primary then makes again, or with a caller's retry once the member itself
+serves. A member that takes over holding the frames alone commits on W other
+confirmed holders, recording no receipt for itself, or leaves the change
+prepared until the content reaches it.
+
+Its invariants, stated for the sound mode, require W named holders' content and
+the member's frames at every commit, a member acknowledgement that implies the
+content it is named for, an acknowledged change that every later primary can
+still commit from durable state, and a local abort only before anything was
+sent. Every recorded receipt belongs to a named holder that durably holds the
+content, the primary's receipt stays recorded from the prepared change on, and
+a recorded commit keeps at least W receipts.
+
+The witnesses cover a commit in one exchange for each two-holder change; a
+three-holder commit that records all three receipts, and one that leaves the
+unconfirmed outside holder without a receipt, which that holder still lacks
+after it stores the content; a crash after success and before the commit record
+is durable, after which the restarted primary and the successor each commit the
+same change; a successor that commits a change whose caller never saw success,
+one that first confirms the outside holder, and one that leaves the change
+prepared while that holder lacks the content; a member that refuses with the
+frames alone and acknowledges once the content arrives; a successor with the
+frames alone that leaves the change prepared, that commits after a caller's
+retry supplies the content, and that commits on the other two holders and stays
+without a receipt after it stores the content; a lost member message that
+leaves the successor nothing to recover; and an abort before sending.
+
+Five broken modes are negative controls, and each reaches the state its rule
+excludes. Committing without W confirmed holders and acknowledging the frames
+without the content each commit with a copy missing. Aborting after sending
+lets the successor commit the aborted change. Recording a receipt for every
+named holder regardless of confirmation leaves a receipt for a holder without
+the content. A successor that counts itself without the content commits with
+fewer than W copies: for a change that names the primary and the member, the
+only copy is on the lost primary.
+
+Storage damage, repair of a holder that a commit left without a receipt, holder
 substitution, content larger than one message and larger write sets are outside
 the model.
 
 The registered case is `dfs-single-round-write-commit`, with default
-verification depth 13 and unrestricted `step`; every witness is reached under
-`coverageStep`.
+verification depth 13 and unrestricted `step`. That depth covers the shortest
+trace of every witness; the longest takes 12 steps. Every witness is reached
+under `coverageStep`, which schedules unchanged `step` actions and does not
+constrain verification.
 
 ```bash
 QUINT_CASE_FILTER=dfs-single-round-write-commit QUINT_REQUIRE_WITNESSES=1 \
