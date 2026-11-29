@@ -612,12 +612,17 @@ fn native_commit_waits_for_the_named_holder_outside_the_write_set() {
     );
     let record = change(&runtime, &p, &config, operation);
     assert_eq!(record.status, DfsPreparedOperationStatus::Prepared);
-    assert_eq!(
-        changes(&runtime, &b, &config, operation)
-            .first()
-            .map(|held| (held.digest.clone(), held.status)),
-        Some((record.digest.clone(), DfsPreparedOperationStatus::Prepared)),
-        "the member holds and acknowledged the change"
+    // A member's copy shows a change a moment after its acknowledgement.
+    wait_until(
+        "the member holds the change it acknowledged",
+        &runtime,
+        &[&b],
+        || {
+            changes(&runtime, &b, &config, operation)
+                .first()
+                .map(|held| (held.digest.clone(), held.status))
+                == Some((record.digest.clone(), DfsPreparedOperationStatus::Prepared))
+        },
     );
     assert!(!holds_content(&runtime, &c, &record));
     {
@@ -902,13 +907,19 @@ fn native_successor_commits_an_acknowledged_change_without_the_old_primary() {
     let bytes = b"content the old primary acknowledged";
     let stat = write(&runtime, &c, path, bytes, options(&[&p, &b]), operation)
         .expect("the primary commits and answers");
+    // A member's copy shows a change a moment after its acknowledgement; its
+    // commit is held back from both.
     for member in [&b, &c] {
-        assert_eq!(
-            changes(&runtime, member, &config, operation)
-                .first()
-                .map(|held| held.status),
-            Some(DfsPreparedOperationStatus::Prepared),
-            "{member} holds the change but not its commit"
+        wait_until(
+            "each member holds the change but not its commit",
+            &runtime,
+            &[&b, &c],
+            || {
+                changes(&runtime, member, &config, operation)
+                    .first()
+                    .map(|held| held.status)
+                    == Some(DfsPreparedOperationStatus::Prepared)
+            },
         );
     }
     runtime.partition_node(
@@ -937,8 +948,9 @@ fn native_successor_commits_an_acknowledged_change_without_the_old_primary() {
         "{successor} commits the version the caller was answered"
     );
     assert_eq!(read_bytes, bytes);
-    let again = write(&runtime, &c, path, bytes, options(&[&p, &b]), operation)
-        .expect("the same operation id is answered from its commit");
+    // The same operation id is answered from its commit. The cluster KV can
+    // still be settling after the old primary's loss, so the caller retries.
+    let again = retry_until_answered(&runtime, &c, path, bytes, options(&[&p, &b]), operation);
     assert_eq!(again.version, stat.version);
     runtime.clear_faults();
     release(&gate);
@@ -1286,6 +1298,35 @@ fn holders_missing(outcome: &Result<bool, crate::DfsError>) -> Option<(usize, us
     }
 }
 
+/// What recovering `record` on `successor` answers once `member`, the other
+/// member of its write set, has answered the round. A recovery asked for
+/// right after a takeover, or after the successor reopens, can run its round
+/// before that member answers. It then names the member as unacknowledged,
+/// which says nothing of the holders, and the successor runs the round again
+/// by itself; such an attempt is asked again here.
+fn recover_once_answered_by(
+    runtime: &DfsTestRuntime,
+    config: &DfsMetadataShardConfig,
+    successor: &NodeId,
+    member: &NodeId,
+    record: &DfsPreparedOperationRecord,
+    purpose: &str,
+) -> Result<bool, crate::DfsError> {
+    let started = Instant::now();
+    loop {
+        let outcome = recover_at(runtime, config, successor, record.clone(), purpose);
+        if !holders_missing(&outcome).is_some_and(|(_, _, missing)| missing.contains(member)) {
+            return outcome;
+        }
+        assert!(
+            started.elapsed() < EVENT_BOUND,
+            "{member} answers {successor}'s recovery round: {outcome:?}\n{}",
+            event_log(runtime, &[successor, member])
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 /// Whether `node` holds a committed change for `operation`.
 fn committed_at(
     runtime: &DfsTestRuntime,
@@ -1607,11 +1648,12 @@ impl SuccessorWithoutContent {
     /// primary is confirmed by the change, the successor is not, and no
     /// member's acknowledgement stands in for a second copy.
     fn recovery_leaves_the_change_prepared(&self, purpose: &str) {
-        let outcome = recover_at(
+        let outcome = recover_once_answered_by(
             &self.runtime,
             &self.config,
             &self.holder,
-            self.record.clone(),
+            &self.requester,
+            &self.record,
             purpose,
         );
         assert_eq!(
@@ -1998,11 +2040,12 @@ impl SuccessorWithOutsideHolder {
     /// version current: the old primary is confirmed by the change, and the
     /// holder outside the write set is not.
     fn recovery_leaves_the_change_prepared(&self) {
-        let outcome = recover_at(
+        let outcome = recover_once_answered_by(
             &self.runtime,
             &self.config,
             &self.successor,
-            self.record.clone(),
+            &self.requester,
+            &self.record,
             self.operation,
         );
         assert_eq!(
