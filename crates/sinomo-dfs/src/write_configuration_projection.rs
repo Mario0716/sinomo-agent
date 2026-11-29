@@ -33,6 +33,24 @@ pub struct DfsWriteConfigurationProjection {
     pub(crate) scopes: [Vec<KvEntry>; DFS_WRITE_CONFIGURATION_SCOPE_COUNT],
     pub(crate) authority: [KvAuthorityProof; DFS_WRITE_CONFIGURATION_SCOPE_COUNT],
     pub(crate) floor: KvLocalRead<Option<KvEntry>>,
+    pub(crate) derived: DfsWriteConfigurationDerived,
+}
+
+/// What the pure consumers derive from one projection's entries, kept from
+/// the first successful derivation so that every write planned from an
+/// unchanged projection decodes its records once. A clone starts without
+/// them: a projection is copied only to be changed.
+#[derive(Debug, Default)]
+pub(crate) struct DfsWriteConfigurationDerived {
+    pub(crate) admitted_content_targets:
+        std::sync::OnceLock<crate::write_configuration_inputs::DfsAdmittedContentTargets>,
+    pub(crate) content_replica_candidates: std::sync::OnceLock<Vec<sinomo_core::node::NodeId>>,
+}
+
+impl Clone for DfsWriteConfigurationDerived {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
 }
 
 impl DfsWriteConfigurationProjection {
@@ -103,6 +121,7 @@ impl DfsWriteConfigurationProjection {
             scopes: validated.try_into().map_err(|_| malformed())?,
             authority,
             floor: wire.floor,
+            derived: DfsWriteConfigurationDerived::default(),
         };
         check_state_bounds(Some(&view), &VecDeque::new())?;
         Ok(view)
@@ -380,6 +399,7 @@ fn validate_bootstrap(
         scopes,
         authority,
         floor,
+        derived: DfsWriteConfigurationDerived::default(),
     })
 }
 
