@@ -739,7 +739,7 @@ pub(super) async fn run_component_maintenance(
         .is_some_and(|delay| delay.is_zero());
         if launch && crate::dfs_maintenance_should_launch(launch, triggered) {
             #[cfg(test)]
-            crate::maintenance::phase_runs::record_launch(
+            let _launch = crate::maintenance::phase_runs::record_launch(
                 &data_root,
                 crate::maintenance::phase_runs::FULL_TICK_LAUNCH,
             );
@@ -824,7 +824,7 @@ pub(super) async fn run_component_maintenance(
             executor_requested = false;
             if crate::repair_executor::repair_executor_work(&data_root).due {
                 #[cfg(test)]
-                crate::maintenance::phase_runs::record_launch(
+                let _launch = crate::maintenance::phase_runs::record_launch(
                     &data_root,
                     crate::maintenance::phase_runs::EXECUTOR_TURN_LAUNCH,
                 );
@@ -866,7 +866,7 @@ pub(super) async fn run_component_maintenance(
             jobs_requested = false;
             if crate::maintenance::job_triggers::jobs_turn_requested(&data_root) {
                 #[cfg(test)]
-                crate::maintenance::phase_runs::record_launch(
+                let _launch = crate::maintenance::phase_runs::record_launch(
                     &data_root,
                     crate::maintenance::phase_runs::JOBS_TURN_LAUNCH,
                 );
@@ -896,7 +896,7 @@ pub(super) async fn run_component_maintenance(
             writes_requested = false;
             if crate::maintenance::stage_wakes::has_due(&data_root, Instant::now()) {
                 #[cfg(test)]
-                crate::maintenance::phase_runs::record_launch(
+                let _launch = crate::maintenance::phase_runs::record_launch(
                     &data_root,
                     crate::maintenance::phase_runs::WRITES_TURN_LAUNCH,
                 );

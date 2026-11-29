@@ -15915,20 +15915,25 @@ fn daemon_dfs_stamped_lookup_is_cold_global_warm_exact_and_read_only() {
         routed
     };
     let runtime = daemon_test_runtime("daemon-dfs-stamped-lookup-lane-safety");
-    let maintenance_turns = || {
+    // Every turn the primary's maintenance loop launched, of any kind, and
+    // how many of them have returned.
+    let launched_turns = || crate::maintenance::phase_runs::launches(&data_dir.root()).len() as u64;
+    let returned_turns = || {
         crate::maintenance::phase_runs::count(
             &data_dir.root(),
-            crate::maintenance::phase_runs::FULL_TICK_LAUNCH,
-        ) + crate::maintenance::phase_runs::count(
-            &data_dir.root(),
-            crate::maintenance::phase_runs::EXECUTOR_TURN_LAUNCH,
+            crate::maintenance::phase_runs::LAUNCH_RETURN,
         )
     };
-    // The primary's own maintenance turns (its startup reconciliation runs in
-    // turns) open the resident cache this step evicts, so a turn running
-    // across the eviction hands a warm cache to the lookup. Evict under the
-    // Main admission every turn holds, and repeat the cold step if a turn
-    // launched before the lookup returned.
+    // The primary's own maintenance turns open the resident cache this step
+    // evicts, so a turn running across the eviction hands a warm cache to the
+    // lookup. The startup reconciliation runs in turns, and each primary
+    // assignment the forming cluster publishes requests a jobs turn. A turn
+    // takes the Main admission only after its preflight, so one that launched
+    // just before this step's hold takes it when the hold ends, ahead of the
+    // lookup. Evict under that admission with no launched turn still to
+    // return, and repeat the cold step if a turn launched before the lookup
+    // returned.
+    let turns_deadline = Instant::now() + Duration::from_secs(60);
     let mut cold_attempt = 0;
     let (
         refreshes_before_cold,
@@ -15940,7 +15945,24 @@ fn daemon_dfs_stamped_lookup_is_cold_global_warm_exact_and_read_only() {
         let quiet_primary = native
             .hold_main_mutation_admission(&local)
             .expect("the primary's actual Main admission");
-        let turns = maintenance_turns();
+        // The returned turns are read first: a turn that returns between
+        // the two reads counts as still running, which only repeats the step.
+        let returned = returned_turns();
+        let turns = launched_turns();
+        if returned != turns {
+            drop(quiet_primary);
+            loop {
+                assert!(
+                    Instant::now() < turns_deadline,
+                    "the primary's maintenance never left a moment without a turn in flight"
+                );
+                if returned_turns() >= turns {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            continue;
+        }
         let refreshes_before_cold = {
             let cache_slot = daemon_dfs_message_service_cache()
                 .root(&data_dir.root())
@@ -15990,7 +16012,7 @@ fn daemon_dfs_stamped_lookup_is_cold_global_warm_exact_and_read_only() {
                 entry.exact_shard_services.is_empty(),
             )
         };
-        if maintenance_turns() == turns {
+        if launched_turns() == turns {
             break observed;
         }
         cold_attempt += 1;
