@@ -2957,6 +2957,7 @@ fn member_record_is_sent_only_with_the_codes_that_name_it() {
         result: DfsMetadataJournalBatchResult::rejected(code, "refused"),
         member_view: None,
         member_record,
+        holder_content_missing: false,
     };
     let plain = serde_json::to_value(response(DfsMetadataRejectionCode::Other, None)).unwrap();
     assert!(plain.get("member_record").is_none(), "{plain}");

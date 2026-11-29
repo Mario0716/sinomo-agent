@@ -220,6 +220,7 @@ fn native_authority_ingress(queued_materialization: bool) {
         },
         prepared_prefix: backend.metadata_prefix_proof(&shard_id).unwrap().unwrap(),
         holder_content: None,
+        holder_statement: false,
     };
     let confirmation_id =
         crate::service_replica::metadata_authority_probe_confirmation_id(&probe).unwrap();

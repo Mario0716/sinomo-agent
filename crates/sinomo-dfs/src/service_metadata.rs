@@ -730,25 +730,7 @@ fn validate_local_eventual_batch_commit_from_view(
 fn metadata_receipt_projection_input(
     effects: &[DfsPreparedMetadataEffect],
 ) -> Option<&DfsReplicaReceiptRecord> {
-    match effects {
-        [DfsPreparedMetadataEffect::PutReceipt { receipt }] => Some(receipt),
-        [
-            DfsPreparedMetadataEffect::PutReceipt { receipt },
-            DfsPreparedMetadataEffect::PutObject { object },
-        ] if object.file_system_id == receipt.receipt.file_system_id
-            && object.object_id == receipt.receipt.object_id
-            && object.version == receipt.receipt.committed_version
-            && object.kind != DfsObjectKind::Tombstone
-            && receipt
-                .content_hash
-                .as_deref()
-                .is_some_and(|hash| object.content_hash.as_deref() == Some(hash))
-            && object.current_locations.contains(&receipt.replica_node_id) =>
-        {
-            Some(receipt)
-        }
-        _ => None,
-    }
+    crate::metadata_records::sole_receipt_effect(effects)
 }
 
 impl<T: DfsMessageTransport> NetworkedDfsService<T> {

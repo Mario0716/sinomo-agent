@@ -7346,6 +7346,7 @@ mod tests {
                     result: crate::DfsMetadataJournalBatchResult::Applied,
                     member_view: None,
                     member_record: None,
+                    holder_content_missing: false,
                 },
             )
             .map(ObjectRpcResult::value)
@@ -7515,6 +7516,7 @@ mod tests {
                 result: crate::DfsMetadataJournalBatchResult::Applied,
                 member_view: None,
                 member_record: None,
+                holder_content_missing: false,
             }
         }
 

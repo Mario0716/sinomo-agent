@@ -667,6 +667,11 @@ pub(crate) enum NativeGuardAuthorityV1 {
         floor: usize,
         authenticated_acknowledged_node_ids: Vec<sinomo_core::node::NodeId>,
     },
+    /// A receipt its primary recorded without an acknowledgement round.
+    RecordedReceipt {
+        expected: crate::DfsMetadataShardConfig,
+        node_id: sinomo_core::node::NodeId,
+    },
 }
 #[derive(Debug, Serialize)]
 pub(crate) struct NativeGuardScopeV1 {

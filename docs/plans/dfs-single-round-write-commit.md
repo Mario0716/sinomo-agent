@@ -1,10 +1,11 @@
 # DFS single-round write commit
 
 Status: partly implemented. A bounded protocol model covers the commit point,
-the receipts a commit records, restart and takeover for one write. The
-implementation performs the exchange, the holder rules and the abort rule for
-writes whose content W is 2; [Current behavior](#current-behavior) lists what
-it does and where it still differs from these requirements. This plan
+the receipts a commit records, a receipt recorded after the commit, restart
+and takeover for one write. The implementation performs the exchange, the
+holder rules and the abort rule for writes whose content W is 1 or 2;
+[Current behavior](#current-behavior) lists what it does and where it still
+differs from these requirements. This plan
 specifies the target protocol and its obligations. It does not certify an
 implementation or authorize deployment.
 
@@ -16,7 +17,8 @@ path between a write reaching its metadata primary and the caller's success.
 
 It builds on the write set, takeover and prepared-change recovery defined in
 [DFS abrupt-node-loss availability](dfs-abrupt-loss-availability.md) and changes
-none of their rules.
+their rules in one place: requirement 7 lets a primary record a receipt
+without the acknowledgement of its write set.
 
 ## Requirements
 
@@ -35,9 +37,12 @@ none of their rules.
    as the write-set commit rule already allows. Nothing can afterwards abort or
    supersede that change with different effects.
 4. **A named holder speaks for itself.** A prepared change names its content
-   holders before they have answered. A node acknowledges a prepared change
-   that names it as a holder only while it durably holds that content, on every
-   acknowledgement including repeated ones.
+   holders before they have answered. A node counts as a holder of that change
+   only by its own statement that it durably holds the content, made with
+   every answer including repeated ones. A write-set member acknowledges the
+   prepared change it durably holds whether or not it holds the content, and
+   its acknowledgement says which: the commit counts it for the write set
+   either way and as a holder only when it says so.
 5. **Recovery re-establishes the commit point.** Whoever commits a prepared
    change — the primary after a restart or a successor after takeover — first
    obtains the same evidence the original primary needed: every write-set
@@ -50,12 +55,22 @@ none of their rules.
    applying it — on the primary, on every member, on replay and in recovery —
    records no receipt and no location for them, in the same step that makes
    the version visible. The metadata kernel counts W without them. A holder
-   left out this way is a missing replica that repair restores.
-7. **No new custody.** The design adds no intent record ahead of the prepared
+   left out this way is a missing replica.
+7. **A later receipt is a fact its primary records alone.** A named holder
+   that confirms after the commit, and a replica that repair restores, gets
+   its receipt and location from the primary without an acknowledgement
+   round: the holder already durably holds the content, so the primary
+   publishes the receipt, applies it and lets ordinary replication carry it
+   to the write set. A receipt lost with its primary leaves the holder a
+   missing replica again, which repair restores. Only receipts and the
+   locations they add are published this way; a change that removes a copy or
+   alters what is visible keeps the write-set commit rule, and a member that
+   acknowledges such a change holds every earlier record of the journal.
+8. **No new custody.** The design adds no intent record ahead of the prepared
    change, no per-write cluster-KV state and no second copy of the content.
    Bytes are stored once on each holder, and the journal still carries only
    their hash and size.
-8. **Larger content keeps its transfer.** Content that does not fit the bounded
+9. **Larger content keeps its transfer.** Content that does not fit the bounded
    message is transferred to its holders first, as it is now, and joins the
    same commit point.
 
@@ -63,14 +78,17 @@ none of their rules.
 
 The implementation performs the exchange as follows:
 
-- A primary uses the exchange for a write whose content W is 2, whose caller
-  waits for the commit under a stable operation id, whose content fits one
-  message and is already stored on the primary, while every DFS metadata
-  member of the cluster and every participant advertises the exchange, and
-  while at least W of the holders it would name are ones the network layer
-  does not report as having no path. Every other replicated write stages its
-  content on its holders before its change is prepared, as before, and joins
-  the same commit point.
+- A primary uses the exchange for a write under a stable operation id whose
+  content fits one message and is already stored on the primary, while every
+  DFS metadata member of the cluster and every participant advertises the
+  exchange, and while at least W of the holders it would name are ones the
+  network layer does not report as having no path. A write whose content W is
+  2 uses it when its caller waits for the commit. A write whose content W is 1
+  uses it when it names a holder besides the primary and every DFS metadata
+  member and participant also advertises the holder statement. Every other
+  replicated write keeps the transfer it had: its content is staged on its
+  holders before its change is prepared, or repaired onto them after its
+  commit, and it joins the same commit point.
 - The prepared change names every desired replica as a holder. It seals a
   receipt for each; a receipt sealed for a holder that has not answered
   carries an identity derived from its own slot, so whoever commits the
@@ -83,16 +101,21 @@ The implementation performs the exchange as follows:
   past the checks a staged transfer of the same content passes: the sender's
   authority over the shard, the version the write replaces, and no other
   content already recorded for the same version.
-- A member that such a change names acknowledges only while it holds the
-  content, on every acknowledgement, and otherwise answers that the content
-  is missing; the primary then sends the content with the change again. A
-  member acknowledges a change that names every holder after it confirmed
-  from the frames alone.
+- A member that such a change names and that advertises the holder statement
+  is asked for it: it acknowledges the change it durably holds, on every
+  acknowledgement, and says when it lacks the content. The primary counts
+  that acknowledgement for the write set alone. With W named holders
+  confirmed it commits without that member; short of W it sends the content
+  with the change again and takes the member's next answer. A member that
+  does not advertise the statement is not asked for it and withholds its
+  acknowledgement while it lacks the content, as does every member towards a
+  sender that does not ask. A member acknowledges a change that names every
+  holder after it confirmed from the frames alone.
 - Whoever commits a change that names holders before they answer counts as
   confirmed the holders whose receipt the prepare recorded, itself only while
-  its own content store holds the content, a named member by its
-  acknowledgement, and a named holder outside the required members by its own
-  answer. It sends the content to a holder that answers that it lacks it when
+  its own content store holds the content, a named member by an
+  acknowledgement that does not say it lacks the content, and a named holder
+  outside the required members by its own answer. It sends the content to a holder that answers that it lacks it when
   it holds the content itself.
 - The commit is made as soon as every required member has acknowledged and W
   named holders are confirmed. Its record lists the planned holders that are
@@ -100,6 +123,14 @@ The implementation performs the exchange as follows:
   holders remain without them. Applying the commit records the receipts of
   the other planned holders and leaves the listed ones without a receipt or
   location.
+- A receipt recorded outside a commit, for a holder a commit left out and for
+  any other replica that repair restores, is published by the primary of a
+  write-set shard alone once repair has confirmed the copy. The change carries
+  that one receipt and, at most, its holder as a location of the unchanged
+  current object row; the metadata kernel accepts no other change without the
+  write set's acknowledgement and checks this one against the rows it holds
+  when it commits. It is committed without an acknowledgement round, and
+  ordinary replication carries its records to the members.
 - With fewer than W confirmed holders the change stays prepared and its
   outcome is unknown. A request that waits at the primary runs the commit
   again when the primary's path to an unconfirmed named holder comes back,
@@ -122,7 +153,11 @@ It differs from these requirements in the following:
 - A primary that starts or takes over requests the recovery of the prepared
   changes it holds and serves reads meanwhile, so a read can observe the
   version before a change that the lost primary acknowledged.
-- A write whose content W is not 2 does not use the exchange.
+- A write whose content W is above 2 does not use the exchange.
+- A named holder that answers the exchange after the commit is recorded only
+  once repair has asked it again.
+- On a shard that every replica must acknowledge, a receipt recorded outside
+  a commit keeps that acknowledgement round.
 - A change of the staged transfer, which names every holder after it
   confirmed, commits on those recorded receipts. The committing node does not
   check its own copy again before that commit; a copy it lost since is found
@@ -155,8 +190,9 @@ in parallel:
 - to a named holder outside the write set, the content.
 
 A member stores the content before it validates and persists the frames, and
-answers once. The primary counts a member's acknowledgement as both its
-write-set acknowledgement and, where it is a named holder, its content
+answers once: it acknowledges the prepared change and, where the change names
+it a holder, says whether it holds the content. The primary counts the
+acknowledgement for the write set and the statement as the member's content
 confirmation. A holder outside the write set answers with the durable
 confirmation it returns today.
 
@@ -166,7 +202,9 @@ The primary commits when every write-set member at the current generation has
 acknowledged and W named holders, itself included, have confirmed, under the
 write-set floor rule. It does not wait for the remaining named holders. The
 commit record lists the named holders that had not confirmed; no receipt and
-no location is recorded for them, and repair restores their copies. It applies
+no location is recorded for them at that commit. One of them that answers
+afterwards is recorded as requirement 7 states, and repair restores the copy
+of one that never does. It applies
 the commit, reports success and appends the commit record without waiting for
 it to be durable. Members learn of the commit through ordinary replication, as
 they do now.
@@ -180,7 +218,7 @@ acknowledged; it finishes that change first.
 
 Recovery keeps its shape: the committing primary sends the prepared change to
 the write set again and commits on their acknowledgements. Requirement 4 makes
-each repeated acknowledgement confirm the member's content as well.
+each repeated acknowledgement state the member's holding again.
 
 A successor needs no answer from the primary it replaced. That primary stored
 the content before it prepared the change, so the prepared change itself is the
@@ -199,8 +237,10 @@ and it never substitutes a holder inside the same prepared change.
 
 ### Holder failure
 
-A holder that cannot store the content, or cannot be reached, leaves the change
-prepared. Substituting a reachable admitted holder publishes a new prepared
+A named holder that cannot store the content, or cannot be reached, is left out
+of the commit when W others confirm; a write-set member among them still
+acknowledges the change it holds. With fewer than W confirmed holders the
+change stays prepared. Substituting a reachable admitted holder publishes a new prepared
 change that supersedes the first, with the same operation identity, through the
 resolution recovery already uses. Substitution therefore costs an additional
 exchange and happens only when a planned holder fails.
@@ -217,9 +257,12 @@ change, never by a local decision.
   recovery, takeover and a caller retry.
 - Requirement 6 holds on every node that applies a commit: the commit record
   alone decides which named holders it records.
-- A member's acknowledgement and its content confirmation cannot diverge: it
-  cannot acknowledge the frames and later be found without the content it was
+- A member states that it holds the content only while it durably does: a
+  commit cannot count a member that is later found without the content it was
   named for, short of storage damage, which repair handles as it does today.
+- Requirement 7 holds for every receipt recorded outside a commit: its holder
+  had confirmed the content, and losing the record changes no visible version
+  and removes no copy.
 - An acknowledged change is committed by every primary that serves afterwards,
   with the same effects and caller identity.
 - A change that was never acknowledged may commit later or be superseded; the
@@ -229,18 +272,24 @@ change, never by a local decision.
 
 ## Validation
 
-The `dfs-single-round-write-commit` model covers one W=2 write on a two-member
-write set that names two or three holders, inside and outside it: the commit
-point, a commit that leaves an unconfirmed named holder without a receipt,
-frames that reach a named member without the content, success before the
-commit record is durable, a crash between any two steps, restart, takeover by
-a member with or without the content, and negative controls that commit
-without holder confirmation, acknowledge without content, abort after sending,
-record a receipt for an unconfirmed holder and let the committing node confirm
-itself without the content. The
+The `dfs-single-round-write-commit` model covers one write whose content W is
+1 or 2, on a two-member write set, that names two or three holders inside and
+outside it: the commit point, a commit that leaves an unconfirmed named holder
+without a receipt, a member that acknowledges the change and says that it
+lacks the content, a receipt that the primary records alone after the commit
+and that is lost before it is durable or never reaches a successor, frames
+that reach a named member without the content, success before the commit
+record is durable, a crash between any two steps, restart, takeover by a
+member with or without the content, and negative controls that commit without
+holder confirmation, count an acknowledgement that stated no content as a
+confirmation, abort after sending, record a receipt for an unconfirmed holder
+at the commit or after it, and let the committing node confirm itself without
+the content. The
 [formal verification reference](../formal/cluster-verification.md) describes
-its invariants and witnesses. Holder substitution and write sets above two
-members are not modelled yet. Further
+its invariants and witnesses. The transfer by which repair brings the content
+to a holder a commit left out, the return of a replaced primary, holder
+substitution, W above two and write sets above two members are not modelled
+yet. Further
 checks stay within the deep-tier time budget by isolating one concern each:
 
 - the prepared change naming holders that have not confirmed, with the commit
@@ -249,9 +298,12 @@ checks stay within the deep-tier time budget by isolating one concern each:
   and by takeover, with recovery confirming holders;
 - success reported before the commit record is durable, followed by a crash,
   with every later primary committing the same change;
+- a receipt recorded after the commit, followed by a crash before it is
+  durable and by takeover with and without it;
 - a failed holder superseded by a substitute;
-- negative controls that commit without holder confirmation, acknowledge
-  without content, and abort after sending.
+- negative controls that commit without holder confirmation, count an
+  acknowledgement without content as a confirmation, record a receipt for a
+  holder that has not confirmed, and abort after sending.
 
 Implementation tests then cover the same cases against the native runtime, and
 the Docker write matrix measures both replication policies on storage that

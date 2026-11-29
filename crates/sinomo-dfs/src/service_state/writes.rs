@@ -23,9 +23,23 @@ pub(crate) struct DfsWriteState {
         BTreeMap<String, DfsStableWriteOperationReconciliation>,
     pub(crate) stable_write_reconciliation_targets: BTreeMap<String, NodeId>,
     /// Which members advertise the single-round write commit, as of the
-    /// configuration revision it was read at: whether every DFS metadata
-    /// member does, and the members that do.
-    pub(crate) single_round_support: Option<(sinomo_core::kv::KvRevision, bool, BTreeSet<NodeId>)>,
+    /// configuration revision it was read at.
+    pub(crate) single_round_support: Option<DfsSingleRoundSupport>,
+}
+
+/// What the cluster's member records advertise of the single-round write
+/// commit at one configuration revision.
+#[derive(Clone, Debug)]
+pub(crate) struct DfsSingleRoundSupport {
+    pub(crate) revision: sinomo_core::kv::KvRevision,
+    /// Every DFS metadata member advertises the exchange.
+    pub(crate) every_metadata_member: bool,
+    /// The members that advertise the exchange.
+    pub(crate) supporting: BTreeSet<NodeId>,
+    /// Every DFS metadata member advertises the holder statement.
+    pub(crate) every_metadata_member_states: bool,
+    /// The members that advertise the holder statement.
+    pub(crate) stating: BTreeSet<NodeId>,
 }
 
 impl DfsWriteState {

@@ -1719,6 +1719,15 @@ pub struct DfsMetadataAuthorityProbe {
     /// other probes keep their encoding.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub holder_content: Option<DfsPreparedHolderContent>,
+    /// The sender takes this member's statement about the content the probed
+    /// operation names it a holder of: a member that durably holds the
+    /// prepared change acknowledges it whether or not it holds that content,
+    /// and its reply says when it does not. Without this a member that lacks
+    /// the content withholds its acknowledgement. Set only for a member that
+    /// advertises the holder statement; omitted otherwise, so other probes
+    /// keep their encoding.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub holder_statement: bool,
 }
 
 /// The exact content one prepared write names its holders for.
@@ -1849,6 +1858,13 @@ pub struct DfsMetadataJournalBatchResponse {
     /// code names its own record view. Omitted otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub member_record: Option<DfsMetadataMemberRecordView>,
+    /// This member acknowledges the probed operation, whose prepared change
+    /// it durably holds, and does not hold the content that change names it
+    /// a holder of. Sent only in answer to a probe that asks for the holder
+    /// statement: the sender counts the acknowledgement for the write set and
+    /// not as a content confirmation.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub holder_content_missing: bool,
 }
 
 impl DfsMetadataJournalBatchResponse {

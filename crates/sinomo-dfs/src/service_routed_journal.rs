@@ -414,6 +414,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 ),
                 member_view: None,
                 member_record: None,
+                holder_content_missing: false,
             }),
         )?;
         Ok(())
