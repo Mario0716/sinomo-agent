@@ -6160,6 +6160,7 @@ mod concurrent_target_publish_tests {
                     result: DfsMetadataJournalBatchResult::Applied,
                     member_view: None,
                     member_record: None,
+                    holder_content_missing: false,
                 })
             })
         };
@@ -6274,6 +6275,7 @@ mod concurrent_target_publish_tests {
                             result: DfsMetadataJournalBatchResult::Applied,
                             member_view: None,
                             member_record: None,
+                            holder_content_missing: false,
                         })
                     })
                 })
@@ -6389,6 +6391,7 @@ mod concurrent_target_publish_tests {
                             result: DfsMetadataJournalBatchResult::Applied,
                             member_view: None,
                             member_record: None,
+                            holder_content_missing: false,
                         })
                     })
                 })
@@ -7410,6 +7413,7 @@ fn align_dfs_metadata_replica_to_epoch(
             member_view: head.and_then(|head| context.member_ack_view(Some(head))),
             result,
             member_record: None,
+            holder_content_missing: false,
         }
     };
     let probe = command
@@ -7658,33 +7662,37 @@ fn process_dfs_metadata_journal_batch_inner(
         let native_before = native_boundary.as_ref().and_then(|_| {
             backend.native_held_snapshot_for_scope(&context.shard.file_system_id, &shard_id)
         });
-        let response =
-            match verify_dfs_metadata_journal_prefix_with_receiver_budget(
-                backend, context, source_node_id, &command,
-            ) {
-                Ok(verified_primary_handoff_id) => DfsMetadataJournalBatchResponse {
-                    member_view: member_ack_view_from_prefix_floor(&*backend, context, &shard_id),
-                    request_id: command.request_id,
-                    shard_id,
-                    next_after_sequence,
-                    applied_entries: 0,
-                    verified_prefix_only: true,
-                    verified_authority_probe_id: verified_primary_handoff_id,
-                    result: DfsMetadataJournalBatchResult::Applied,
-                    member_record: None,
-                },
-                Err(reason) => DfsMetadataJournalBatchResponse {
-                    request_id: command.request_id,
-                    shard_id,
-                    next_after_sequence,
-                    applied_entries: 0,
-                    verified_prefix_only: false,
-                    verified_authority_probe_id: None,
-                    result: DfsMetadataJournalBatchResult::from_rejection(reason),
-                    member_view: None,
-                    member_record: None,
-                },
-            };
+        let response = match verify_dfs_metadata_journal_prefix_with_receiver_budget(
+            backend,
+            context,
+            source_node_id,
+            &command,
+        ) {
+            Ok(verified_primary_handoff_id) => DfsMetadataJournalBatchResponse {
+                member_view: member_ack_view_from_prefix_floor(&*backend, context, &shard_id),
+                request_id: command.request_id,
+                shard_id,
+                next_after_sequence,
+                applied_entries: 0,
+                verified_prefix_only: true,
+                verified_authority_probe_id: verified_primary_handoff_id,
+                result: DfsMetadataJournalBatchResult::Applied,
+                member_record: None,
+                holder_content_missing: false,
+            },
+            Err(reason) => DfsMetadataJournalBatchResponse {
+                request_id: command.request_id,
+                shard_id,
+                next_after_sequence,
+                applied_entries: 0,
+                verified_prefix_only: false,
+                verified_authority_probe_id: None,
+                result: DfsMetadataJournalBatchResult::from_rejection(reason),
+                member_view: None,
+                member_record: None,
+                holder_content_missing: false,
+            },
+        };
         #[cfg(any(test, feature = "test-support"))]
         if matches!(&response.result, DfsMetadataJournalBatchResult::Applied) {
             if let (Some(trace), Some(input)) = (native_boundary.as_mut(), native_input) {
@@ -7734,21 +7742,23 @@ fn process_dfs_metadata_journal_batch_inner(
                 return dfs_metadata_journal_rejection_response(&command, error.to_string());
             }
         };
-        match crate::single_round::holder_acknowledgement_refusal(
+        let holder_content_missing = match crate::single_round::holder_answer(
             backend,
             &[],
-            &probe.operation,
+            probe,
             &context.local_node_id,
             content,
         ) {
-            Ok(None) => {}
-            Ok(Some(refusal)) => {
+            Ok(crate::single_round::DfsHolderAnswer::Acknowledge { content_missing }) => {
+                content_missing
+            }
+            Ok(crate::single_round::DfsHolderAnswer::Refuse(refusal)) => {
                 return dfs_metadata_journal_rejection_response(&command, refusal);
             }
             Err(error) => {
                 return dfs_metadata_journal_rejection_response(&command, error.to_string());
             }
-        }
+        };
         let floor = crate::DfsMetadataAuthorityAckFloor {
             shard_id: shard_id.clone(),
             journal_sequence: next_after_sequence,
@@ -7768,6 +7778,7 @@ fn process_dfs_metadata_journal_batch_inner(
             result: DfsMetadataJournalBatchResult::Applied,
             member_view: context.member_ack_view(Some(&floor.durable_prefix_proof)),
             member_record: None,
+            holder_content_missing,
         };
     }
     let context = context.expect("validated metadata replica ingest has a shard context");
@@ -7839,6 +7850,7 @@ fn process_dfs_metadata_journal_batch_inner(
                         return dfs_metadata_journal_rejection_response(&command, reason);
                     }
                 };
+            let mut holder_content_missing = false;
             let verified_authority_probe_id = if verified_durable_replication_id.is_some() {
                 verified_durable_replication_id
             } else if let Some(probe) = command.authority_probe.as_ref() {
@@ -7864,17 +7876,20 @@ fn process_dfs_metadata_journal_batch_inner(
                         "authority acknowledgement has no exact durable prefix",
                     );
                 };
-                // The frames are durable either way; only the acknowledgement
-                // is withheld while this holder lacks its content.
-                match crate::single_round::holder_acknowledgement_refusal(
+                // The frames are durable either way. A holder that lacks its
+                // content says so to a probe that takes its statement, and
+                // withholds its acknowledgement from one that does not.
+                holder_content_missing = match crate::single_round::holder_answer(
                     backend,
                     &command.batch.journal_frames,
-                    &probe.operation,
+                    probe,
                     &context.local_node_id,
                     content,
                 ) {
-                    Ok(None) => {}
-                    Ok(Some(refusal)) => {
+                    Ok(crate::single_round::DfsHolderAnswer::Acknowledge { content_missing }) => {
+                        content_missing
+                    }
+                    Ok(crate::single_round::DfsHolderAnswer::Refuse(refusal)) => {
                         return dfs_metadata_journal_rejection_response(&command, refusal);
                     }
                     Err(error) => {
@@ -7883,7 +7898,7 @@ fn process_dfs_metadata_journal_batch_inner(
                             error.to_string(),
                         );
                     }
-                }
+                };
                 if let Err(error) = apply_report.persist_authority_ack(
                     backend,
                     &crate::DfsMetadataAuthorityAckFloor {
@@ -7923,6 +7938,7 @@ fn process_dfs_metadata_journal_batch_inner(
                 verified_authority_probe_id,
                 result: DfsMetadataJournalBatchResult::Applied,
                 member_record: None,
+                holder_content_missing,
             };
             #[cfg(any(test, feature = "test-support"))]
             if let Some(trace) = native_trace.as_mut() {
@@ -7958,6 +7974,7 @@ fn process_dfs_metadata_journal_batch_inner(
                 result: DfsMetadataJournalBatchResult::from_rejection(error),
                 member_view: None,
                 member_record: None,
+                holder_content_missing: false,
             }
         }
     }
@@ -9049,6 +9066,7 @@ fn dfs_metadata_journal_rejection_response(
         verified_authority_probe_id: None,
         member_view: None,
         member_record: rejection.member_record.clone(),
+        holder_content_missing: false,
         result: DfsMetadataJournalBatchResult::from_rejection(rejection),
     }
 }

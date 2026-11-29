@@ -2,7 +2,7 @@
 
 mod namespace;
 mod writes;
-pub(crate) use writes::DfsWriteState;
+pub(crate) use writes::{DfsSingleRoundSupport, DfsWriteState};
 mod reads;
 pub(crate) use reads::DfsReadState;
 mod replication;

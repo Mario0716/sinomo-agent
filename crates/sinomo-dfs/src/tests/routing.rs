@@ -1879,6 +1879,7 @@ fn dfs_peer_rpc_helpers_preserve_route_contracts() {
         result: DfsMetadataJournalBatchResult::Applied,
         member_view: None,
         member_record: None,
+        holder_content_missing: false,
     };
     let journal_rpc_response = sinomo_core::network::ObjectRpcResponse::encode_body(
         DFS_METADATA_JOURNAL_BATCH_ROUTE,

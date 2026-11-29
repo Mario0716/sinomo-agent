@@ -819,6 +819,11 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                     (*code, response.member_record.clone()),
                 );
             }
+            if accepted && response.holder_content_missing {
+                self.replication
+                    .metadata_authority_holders_lacking
+                    .insert(response.request_id.clone());
+            }
             self.replication
                 .metadata_authority_probe_results
                 .insert(response.request_id, accepted);
@@ -1491,6 +1496,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                     result: DfsMetadataJournalBatchResult::Applied,
                     member_view: None,
                     member_record: None,
+                    holder_content_missing: false,
                 }),
             )?;
             return Ok(NetworkedDfsServiceEvent::MetadataJournalBatchApplied {
@@ -1617,6 +1623,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                         }
                     }
                 };
+                let mut holder_content_missing = false;
                 let verified_authority_probe_id = if verified_durable_replication_id.is_some() {
                     verified_durable_replication_id
                 } else if let Some(probe) = command.authority_probe.as_ref() {
@@ -1635,20 +1642,26 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                             let durable_prefix_proof = apply_report.durable_prefix_proof().cloned().ok_or_else(|| DfsError::Metadata {
                                 message: "authority acknowledgement has no exact durable prefix".into(),
                             })?;
-                            // The frames are durable either way; only the
-                            // acknowledgement is withheld while this holder
-                            // lacks the content it is named for.
-                            if let Some(refusal) = crate::single_round::holder_acknowledgement_refusal(
+                            // The frames are durable either way. A holder
+                            // that lacks its content says so to a probe that
+                            // takes its statement, and withholds its
+                            // acknowledgement from one that does not.
+                            match crate::single_round::holder_answer(
                                 backend.as_mut(),
                                 &command.batch.journal_frames,
-                                &probe.operation,
+                                probe,
                                 &self.node_id,
                                 Some(&self.content),
                             )? {
-                                return Err(DfsError::MetadataRejection {
-                                    code: refusal.code,
-                                    message: refusal.reason,
-                                });
+                                crate::single_round::DfsHolderAnswer::Acknowledge {
+                                    content_missing,
+                                } => holder_content_missing = content_missing,
+                                crate::single_round::DfsHolderAnswer::Refuse(refusal) => {
+                                    return Err(DfsError::MetadataRejection {
+                                        code: refusal.code,
+                                        message: refusal.reason,
+                                    });
+                                }
                             }
                             apply_report.persist_authority_ack(backend.as_mut(),
                                     &crate::DfsMetadataAuthorityAckFloor {
@@ -1699,6 +1712,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                             result: DfsMetadataJournalBatchResult::Applied,
                             member_view: None,
                             member_record: None,
+                            holder_content_missing,
                         },
                     ),
                 )?;
@@ -1816,6 +1830,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 verified_authority_probe_id: None,
                 member_view: None,
                 member_record: rejection.member_record.clone(),
+                holder_content_missing: false,
                 result: DfsMetadataJournalBatchResult::from_rejection(rejection),
             }),
         )?;
@@ -2257,6 +2272,7 @@ mod response_bookkeeping_tests {
                     },
                     member_view: None,
                     member_record: None,
+                    holder_content_missing: false,
                 },
             )
             .unwrap();
@@ -2308,6 +2324,7 @@ mod response_bookkeeping_tests {
             result: DfsMetadataJournalBatchResult::Applied,
             member_view: None,
             member_record: None,
+            holder_content_missing: false,
         }
     }
 

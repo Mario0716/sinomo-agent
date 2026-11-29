@@ -645,6 +645,7 @@ pub(crate) fn dfs_metadata_journal_rejection_for(
         verified_authority_probe_id: None,
         member_view: None,
         member_record: rejection.member_record.clone(),
+        holder_content_missing: false,
         result: crate::DfsMetadataJournalBatchResult::from_rejection(rejection),
     }
 }
