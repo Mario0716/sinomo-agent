@@ -32,6 +32,18 @@ impl DfsWriteConfigurationProjection {
     /// health only describes current operation readiness; temporary failure
     /// does not revoke a compatible provider's desired-target eligibility.
     pub(crate) fn admitted_content_targets(&self) -> Result<DfsAdmittedContentTargets, KvError> {
+        if let Some(targets) = self.derived.admitted_content_targets.get() {
+            return Ok(targets.clone());
+        }
+        let targets = self.derive_admitted_content_targets()?;
+        Ok(self
+            .derived
+            .admitted_content_targets
+            .get_or_init(|| targets)
+            .clone())
+    }
+
+    fn derive_admitted_content_targets(&self) -> Result<DfsAdmittedContentTargets, KvError> {
         fn invalid(detail: impl Into<String>) -> KvError {
             KvError::Serialization {
                 detail: detail.into(),
@@ -141,12 +153,21 @@ impl DfsWriteConfigurationProjection {
     pub(crate) fn content_replica_candidates(
         &self,
     ) -> Result<Vec<sinomo_core::node::NodeId>, crate::DfsError> {
-        crate::mounted_sifs::content_replica_candidates_from_configuration_entries(
-            self.entries(crate::content_services_prefix())
-                .expect("write projection owns the complete content-service scope"),
-            self.entries(sinomo_core::service::CLUSTER_SERVICES_KV_PREFIX)
-                .expect("write projection owns the complete provider scope"),
-        )
+        if let Some(candidates) = self.derived.content_replica_candidates.get() {
+            return Ok(candidates.clone());
+        }
+        let candidates =
+            crate::mounted_sifs::content_replica_candidates_from_configuration_entries(
+                self.entries(crate::content_services_prefix())
+                    .expect("write projection owns the complete content-service scope"),
+                self.entries(sinomo_core::service::CLUSTER_SERVICES_KV_PREFIX)
+                    .expect("write projection owns the complete provider scope"),
+            )?;
+        Ok(self
+            .derived
+            .content_replica_candidates
+            .get_or_init(|| candidates)
+            .clone())
     }
 }
 
@@ -308,6 +329,37 @@ mod admitted_target_tests {
             .into(),
             final_key_states: vec![ClusterKvCommittedKeyState { key, entry: value }].into(),
         }
+    }
+
+    /// A projection derives its targets and candidates once. A copy made to
+    /// be changed derives its own from the entries it then holds.
+    #[test]
+    fn derived_inputs_are_kept_per_projection_and_not_by_a_changed_copy() {
+        let fixture = InventoryFixture::new();
+        let view = fixture.view();
+        assert!(view.derived.admitted_content_targets.get().is_none());
+        assert_eq!(view.admitted_content_targets().unwrap().targets.len(), 1);
+        assert_eq!(
+            view.content_replica_candidates().unwrap(),
+            vec![fixture.node.clone()]
+        );
+        assert!(view.derived.admitted_content_targets.get().is_some());
+        assert!(view.derived.content_replica_candidates.get().is_some());
+        assert_eq!(view.admitted_content_targets().unwrap().targets.len(), 1);
+
+        let mut changed = (*view).clone();
+        assert!(changed.derived.admitted_content_targets.get().is_none());
+        assert!(changed.derived.content_replica_candidates.get().is_none());
+        changed.scopes[1].clear();
+        assert!(
+            changed
+                .admitted_content_targets()
+                .unwrap()
+                .targets
+                .is_empty()
+        );
+        assert!(changed.content_replica_candidates().unwrap().is_empty());
+        assert_eq!(view.admitted_content_targets().unwrap().targets.len(), 1);
     }
 
     #[test]

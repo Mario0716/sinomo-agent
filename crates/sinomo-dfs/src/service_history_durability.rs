@@ -253,6 +253,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 object_metadata: Some(object.clone()),
                 authority_shard,
                 receipt_generation,
+                confirm_holding: false,
             }),
             DfsOutboundAttachment::from_reader(reader, size, hash),
         )?;

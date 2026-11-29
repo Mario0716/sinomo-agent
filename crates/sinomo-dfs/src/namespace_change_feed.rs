@@ -1217,6 +1217,7 @@ mod tests {
                     file_system_id: digest.file_system_id.clone(),
                     operation_id,
                     digest,
+                    unconfirmed_holders: Vec::new(),
                 },
             },
         ]

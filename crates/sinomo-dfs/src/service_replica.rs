@@ -55,6 +55,9 @@ fn metadata_authority_deadline_passed(deadline: Option<Instant>) -> bool {
 enum MetadataAuthorityDirectReply {
     Acknowledged,
     Rejected,
+    /// The member holds the prepared change but not the content the change
+    /// names it a holder of: it is sent the content, not caught up.
+    HolderContentMissing,
     Unconfirmed,
 }
 
@@ -79,6 +82,11 @@ fn metadata_authority_direct_reply(
             .is_none_or(|probe| metadata_member_view_matches(response.member_view.as_ref(), probe))
     {
         MetadataAuthorityDirectReply::Acknowledged
+    } else if correlated
+        && response.verified_authority_probe_id.is_none()
+        && response.result.rejection_code() == Some(DfsMetadataRejectionCode::HolderContentMissing)
+    {
+        MetadataAuthorityDirectReply::HolderContentMissing
     } else if correlated
         && response.verified_authority_probe_id.is_none()
         && matches!(&response.result,
@@ -130,7 +138,11 @@ fn metadata_authority_hedge_command(
         authority_epoch: command.authority_epoch,
         verify_prefix_only: false,
         prefix_probe: None,
-        authority_probe: command.authority_probe.clone(),
+        // A confirmation carries neither frames nor content.
+        authority_probe: command.authority_probe.clone().map(|mut probe| {
+            probe.holder_content = None;
+            probe
+        }),
         durable_replication: None,
         batch: DfsMetadataJournalFrameBatch {
             shard_id: command.batch.shard_id.clone(),
@@ -138,6 +150,16 @@ fn metadata_authority_hedge_command(
             journal_frames: Vec::new(),
         },
     }
+}
+
+/// One named holder outside the required members that an authority round
+/// has asked to confirm its holding.
+#[derive(Clone, Copy, Debug)]
+struct MetadataAuthorityHolderAsk {
+    /// The request carried the content rather than only the question.
+    with_content: bool,
+    /// Its call has returned, so its answer is already inbound or lost.
+    returned: bool,
 }
 
 /// Where the reply to one routed authority request arrives.
@@ -449,6 +471,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         requirement: &DfsMetadataCommitRequirement,
         operation: &DfsMetadataAuthorityOperation,
         prepared_batch: &DfsMetadataJournalBatch,
+        mut holders: Option<&mut crate::service_single_round::DfsHolderRound>,
     ) -> Result<DfsCanonicalAuthorization, DfsError> {
         let trace_started = Instant::now();
         #[cfg(any(test, feature = "test-support"))]
@@ -499,13 +522,21 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         // change the required participant set.
         let hedge_after = metadata_authority_hedge_after(operation, prepared_batch);
         let probe_started = Instant::now();
+        if let Some(round) = holders.as_deref() {
+            self.set_collecting_holder_confirmations(round, true);
+        }
         let acknowledged_node_ids = self.fresh_metadata_shard_authority_acknowledgements(
             shard,
             &required_node_ids,
             operation,
             prepared_batch,
             hedge_after,
-        )?;
+            holders.as_deref_mut(),
+        );
+        if let Some(round) = holders.as_deref() {
+            self.set_collecting_holder_confirmations(round, false);
+        }
+        let acknowledged_node_ids = acknowledged_node_ids?;
         let trace_probe_ms = probe_started.elapsed().as_millis();
         #[cfg(any(test, feature = "test-support"))]
         if let Some((root, _)) = self.native_publication_owner_for_observation() {
@@ -537,6 +568,38 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             hedge_after.as_millis(),
         ));
         if required_node_ids.is_subset(&acknowledged_node_ids) {
+            // The commit point also needs W named holders that durably hold
+            // the content. A named member's acknowledgement is its
+            // confirmation and this node answers from its own content store;
+            // short of W the change stays prepared. It commits when a holder
+            // the network lost comes back, or when a retry with the same
+            // operation id supplies the bytes again.
+            if let Some((confirmed, missing)) = holders
+                .as_deref()
+                .and_then(|round| round.unconfirmed_below_w(&acknowledged_node_ids))
+            {
+                let DfsMetadataAuthorityOperation::PreparedOperation { operation_id, .. } =
+                    operation;
+                let required = holders
+                    .as_deref()
+                    .map_or(0, |round| round.write.min_commit_replicas);
+                dfs_perf_trace(format_args!(
+                    "metadata-authority-holders-unconfirmed operation={operation_id} primary={} required={required} confirmed={confirmed} missing={missing:?}",
+                    self.node_id,
+                ));
+                return Err(DfsError::MetadataCommitOutcomeUnknown {
+                    file_system_id: shard.file_system_id.clone(),
+                    shard_id: shard.shard_id.clone(),
+                    epoch: shard.epoch,
+                    operation_id: operation_id.clone(),
+                    cause: crate::DfsCommitOutcomeUnknownCause::AcknowledgementsMissing {
+                        required,
+                        acknowledged: confirmed,
+                        missing,
+                    },
+                    current_primary_node_id: None,
+                });
+            }
             dfs_perf_trace(format_args!(
                 "metadata-authority-confirmation node={} shard={} epoch={} mode=full-shard required={} acknowledged={} probe_ms={} assignment_ms=0 quorum_ms=0 total_ms={}",
                 self.node_id,
@@ -678,6 +741,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         operation: &DfsMetadataAuthorityOperation,
         prepared_batch: &DfsMetadataJournalBatch,
         hedge_after: Duration,
+        mut holders: Option<&mut crate::service_single_round::DfsHolderRound>,
     ) -> Result<BTreeSet<NodeId>, DfsError> {
         // Only required members get the prepare. Others receive the journal
         // through ordinary replication.
@@ -686,7 +750,12 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             .filter(|node_id| *node_id != &self.node_id)
             .cloned()
             .collect::<BTreeSet<_>>();
-        if targets.is_empty() {
+        if targets.is_empty()
+            && holders
+                .as_deref()
+                .is_none_or(|round| round.outside.is_empty())
+        {
+            // No member and no holder is asked: this node alone answers.
             return Ok(BTreeSet::from([self.node_id.clone()]));
         }
 
@@ -709,6 +778,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             &mut lagging_node_ids,
             &mut refusals,
             &mut unaligned,
+            holders.as_deref_mut(),
         )?;
         self.check_cancelled("metadata authority result")?;
         // A member that refuses this epoch, or that must first be aligned with
@@ -803,6 +873,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             &mut lagging_again,
             &mut refusals,
             &mut unaligned,
+            holders,
         )?;
         self.check_cancelled("metadata authority refreshed result")?;
         self.end_metadata_authority_attempt_on_refusal(shard, operation, &refusals)?;
@@ -1046,6 +1117,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         lagging_node_ids: &mut BTreeSet<NodeId>,
         refusals: &mut BTreeMap<NodeId, crate::DfsMetadataMemberRecordView>,
         unaligned: &mut BTreeSet<NodeId>,
+        mut holders: Option<&mut crate::service_single_round::DfsHolderRound>,
     ) -> Result<BTreeSet<NodeId>, DfsError> {
         #[cfg(any(test, feature = "test-support"))]
         let diagnostic_root = self.native_publication_owner_for_observation().map(|(root, _)| root)
@@ -1123,6 +1195,12 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             // before the transport could discover that all values were equal.
             let mut authority_groups =
                 Vec::with_capacity(targets_by_replicated_through_sequence.len());
+            // A member the change names a holder gets the content of a new
+            // write in the same message as the frames.
+            let carried_content = match holders.as_deref_mut() {
+                Some(round) if round.carry_content => self.holder_round_carried_content(round),
+                _ => None,
+            };
             for (replicated_through_sequence, target_node_ids) in
                 targets_by_replicated_through_sequence
             {
@@ -1174,32 +1252,50 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                     next_after_sequence: target_batch.next_after_sequence,
                     journal_frames,
                 };
-                let request_id = self.next_request_id();
-                let probe_id = sinomo_core::Id::generate().to_string();
-                let command = DfsMetadataJournalBatchCommand {
-                    request_id,
-                    source_node_id: Some(self.node_id.clone()),
-                    file_system_id: Some(shard.file_system_id.clone()),
-                    authority_epoch: Some(shard.epoch),
-                    verify_prefix_only: false,
-                    prefix_probe: None,
-                    authority_probe: Some(DfsMetadataAuthorityProbe {
-                        probe_id,
-                        expected_shard: shard.clone(),
-                        operation: operation.clone(),
-                        prepared_prefix: prepared_prefix.clone(),
-                    }),
-                    // Include every entry the target has not yet acknowledged,
-                    // through the complete captured current cut. The receiver
-                    // refuses gaps and separately verifies the named original
-                    // preparation's full body, slot, epoch and live status.
-                    durable_replication: None,
-                    batch: wire_batch,
-                };
-                authority_groups.push(DfsMetadataJournalBatchDirectGroup::new(
-                    target_node_ids,
-                    command,
-                ));
+                let (holder_target_node_ids, target_node_ids): (Vec<_>, Vec<_>) =
+                    target_node_ids.into_iter().partition(|target_node_id| {
+                        carried_content.is_some()
+                            && holders
+                                .as_deref()
+                                .is_some_and(|round| round.carries_content_to(target_node_id))
+                    });
+                for (target_node_ids, holder_content) in [
+                    (target_node_ids, None),
+                    (holder_target_node_ids, carried_content.clone()),
+                ] {
+                    if target_node_ids.is_empty() {
+                        continue;
+                    }
+                    let request_id = self.next_request_id();
+                    let probe_id = sinomo_core::Id::generate().to_string();
+                    let command = DfsMetadataJournalBatchCommand {
+                        request_id,
+                        source_node_id: Some(self.node_id.clone()),
+                        file_system_id: Some(shard.file_system_id.clone()),
+                        authority_epoch: Some(shard.epoch),
+                        verify_prefix_only: false,
+                        prefix_probe: None,
+                        authority_probe: Some(DfsMetadataAuthorityProbe {
+                            probe_id,
+                            expected_shard: shard.clone(),
+                            operation: operation.clone(),
+                            prepared_prefix: prepared_prefix.clone(),
+                            holder_content,
+                        }),
+                        // Include every entry the target has not yet acknowledged,
+                        // through the complete captured current cut. The receiver
+                        // refuses gaps and separately verifies the named original
+                        // preparation's full body, slot, epoch and live status.
+                        durable_replication: None,
+                        // Journal frames are shared `Bytes`: a second group
+                        // copies only identities.
+                        batch: wire_batch.clone(),
+                    };
+                    authority_groups.push(DfsMetadataJournalBatchDirectGroup::new(
+                        target_node_ids,
+                        command,
+                    ));
+                }
             }
             #[cfg(any(test, feature = "test-support"))]
             if diagnostic_root.is_some() {
@@ -1266,8 +1362,83 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             let mut routed_prepares = BTreeSet::new();
             let mut fanout_routed_in_flight = BTreeMap::<NodeId, usize>::new();
             let mut routed_acknowledged = Vec::new();
+            // A member that answers that it lacks the content it is named
+            // for is sent the content once, with an empty confirmation.
+            let mut needs_content_prepare = Vec::<NodeId>::new();
+            let mut content_resent = BTreeSet::<NodeId>::new();
+            let mut judged_content_missing = BTreeSet::<String>::new();
+            let mut cursors_recorded = false;
+            // Named holders outside the required members answer in this same
+            // round, in parallel with the members.
+            let mut holder_asks = BTreeMap::<NodeId, MetadataAuthorityHolderAsk>::new();
+            if let Some(round) = holders.as_deref_mut() {
+                for target_node_id in round.outside.clone() {
+                    let with_content = round.carry_content;
+                    if let Some(on_fanout) = self.send_holder_confirmation_request(
+                        fanout.as_mut(),
+                        round,
+                        &target_node_id,
+                        with_content,
+                    )? {
+                        holder_asks.insert(
+                            target_node_id,
+                            MetadataAuthorityHolderAsk {
+                                with_content,
+                                returned: !on_fanout,
+                            },
+                        );
+                    }
+                }
+            }
             loop {
                 self.check_cancelled("metadata authority acknowledgement")?;
+                for target_node_id in std::mem::take(&mut needs_content_prepare) {
+                    if acknowledged_node_ids.contains(&target_node_id)
+                        || !content_resent.insert(target_node_id.clone())
+                    {
+                        continue;
+                    }
+                    // Without the bytes here the member stays unacknowledged
+                    // and the change prepared; a retry supplies them. Content
+                    // goes only to a member that advertises the exchange.
+                    let Some(carried) = holders
+                        .as_deref_mut()
+                        .filter(|round| round.carries_content_to(&target_node_id))
+                        .and_then(|round| self.holder_round_carried_content(round))
+                    else {
+                        continue;
+                    };
+                    if metadata_authority_deadline_passed(operation_deadline) {
+                        return Ok(acknowledged_node_ids);
+                    }
+                    let group = authority_groups
+                        .iter()
+                        .find(|group| group.target_node_ids.contains(&target_node_id))
+                        .expect("every authority target belongs to one group");
+                    let mut command = metadata_authority_hedge_command(&group.command);
+                    command
+                        .authority_probe
+                        .as_mut()
+                        .expect("authority request carries probe")
+                        .holder_content = Some(carried);
+                    let request = self.send_metadata_authority_request_routed(
+                        fanout.as_mut(),
+                        &target_node_id,
+                        command,
+                        shard,
+                        None,
+                        &mut request_ids,
+                    )?;
+                    if let Some(request) = request {
+                        if request.delivery == MetadataAuthorityRoutedDelivery::Fanout {
+                            *fanout_routed_in_flight
+                                .entry(target_node_id.clone())
+                                .or_default() += 1;
+                        }
+                        routed_requests.push(request);
+                        routed_prepares.insert(target_node_id);
+                    }
+                }
                 // A target without a usable direct reply receives its prepare
                 // over the routed path as soon as that is known.
                 for target_node_id in std::mem::take(&mut needs_routed_prepare) {
@@ -1365,7 +1536,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 // Routed replies arrive as ordinary inbound messages. Direct
                 // replies do not, so a round answered only on the direct route
                 // processes no unrelated inbound work.
-                let events = if routed_requests.is_empty() {
+                let events = if routed_requests.is_empty() && holder_asks.is_empty() {
                     Vec::new()
                 } else {
                     self.process_incoming()?
@@ -1403,6 +1574,23 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                         }
                         Some(false) => {
                             let target_node_id = &request.target_node_id;
+                            if matches!(
+                                self.replication
+                                    .metadata_authority_rejections
+                                    .get(&request.request_id),
+                                Some((DfsMetadataRejectionCode::HolderContentMissing, _))
+                            ) {
+                                // The member holds the change but not its
+                                // content. A direct call still in flight may
+                                // be carrying it.
+                                if judged_content_missing.insert(request.request_id.clone())
+                                    && !direct_in_flight.contains(target_node_id)
+                                    && !acknowledged_node_ids.contains(target_node_id)
+                                {
+                                    needs_content_prepare.push(target_node_id.clone());
+                                }
+                                continue;
+                            }
                             // A refused epoch is definite even for an empty
                             // confirmation: no re-send can be acknowledged.
                             match self
@@ -1454,16 +1642,68 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                         None => {}
                     }
                 }
+                if let Some(round) = holders.as_deref_mut() {
+                    for (target_node_id, ask) in holder_asks.clone() {
+                        match self.holder_confirmation_answer(round, &target_node_id) {
+                            Some(true) => {
+                                round.confirm_outside(&target_node_id);
+                                holder_asks.remove(&target_node_id);
+                            }
+                            // It lacks the content: send it once, when this
+                            // node holds it.
+                            Some(false) if !ask.with_content => {
+                                match self.send_holder_confirmation_request(
+                                    fanout.as_mut(),
+                                    round,
+                                    &target_node_id,
+                                    true,
+                                )? {
+                                    Some(on_fanout) => {
+                                        holder_asks.insert(
+                                            target_node_id,
+                                            MetadataAuthorityHolderAsk {
+                                                with_content: true,
+                                                returned: !on_fanout,
+                                            },
+                                        );
+                                    }
+                                    None => {
+                                        holder_asks.remove(&target_node_id);
+                                    }
+                                }
+                            }
+                            Some(false) => {
+                                holder_asks.remove(&target_node_id);
+                            }
+                            // Its call ended without an answer.
+                            None if ask.returned => {
+                                holder_asks.remove(&target_node_id);
+                            }
+                            None => {}
+                        }
+                    }
+                }
                 if acknowledged_node_ids.len() == required_acknowledgements {
-                    let cursors = routed_acknowledged
-                        .iter()
-                        .map(|node| (node.clone(), prepared_prefix.journal_sequence))
-                        .collect::<Vec<_>>();
-                    self.record_metadata_authority_replication_cursors(
-                        &prepared_batch.shard_id,
-                        &cursors,
-                    );
-                    return Ok(acknowledged_node_ids);
+                    if !cursors_recorded {
+                        cursors_recorded = true;
+                        let cursors = routed_acknowledged
+                            .iter()
+                            .map(|node| (node.clone(), prepared_prefix.journal_sequence))
+                            .collect::<Vec<_>>();
+                        self.record_metadata_authority_replication_cursors(
+                            &prepared_batch.shard_id,
+                            &cursors,
+                        );
+                    }
+                    // The commit point needs W named holders, not every one:
+                    // an outside holder still unanswered is left behind.
+                    if holder_asks.is_empty()
+                        || holders
+                            .as_deref()
+                            .is_some_and(|round| round.reaches_w(&acknowledged_node_ids))
+                    {
+                        return Ok(acknowledged_node_ids);
+                    }
                 }
                 // A target reached only over the routed path has no call whose
                 // completion reports a lost reply. Re-send its empty
@@ -1517,7 +1757,13 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                         }
                     }
                 }
-                let unresolved = authority_groups
+                // A member that lacks its content is sent it at the top of
+                // the next turn.
+                if !needs_content_prepare.is_empty() {
+                    continue;
+                }
+                let unresolved = !holder_asks.is_empty()
+                    || authority_groups
                     .iter()
                     .flat_map(|group| &group.target_node_ids)
                     .any(|target_node_id| {
@@ -1632,6 +1878,9 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                                 );
                                 acknowledged_node_ids.insert(target_node_id);
                             }
+                            Ok((MetadataAuthorityDirectReply::HolderContentMissing, _)) => {
+                                needs_content_prepare.push(target_node_id);
+                            }
                             Ok((MetadataAuthorityDirectReply::Rejected, response)) => {
                                 if let Some(record) = response.refusing_member_record() {
                                     refusals.insert(target_node_id.clone(), record.clone());
@@ -1656,6 +1905,9 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                     }) => {
                         if let Some(count) = fanout_routed_in_flight.get_mut(&target_node_id) {
                             *count = count.saturating_sub(1);
+                        }
+                        if let Some(ask) = holder_asks.get_mut(&target_node_id) {
+                            ask.returned = true;
                         }
                         // A routed delivery failure leaves that request
                         // unacknowledged, exactly like an unroutable send.

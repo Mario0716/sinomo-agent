@@ -21,9 +21,19 @@ def main():
     root = args.output.resolve()
     root.mkdir(parents=True, exist_ok=False)
     subprocess.run([str(image), "--appimage-extract"], cwd=root, check=True, stdout=subprocess.DEVNULL)
+    appimage_bin = root / "squashfs-root/usr/bin"
+    for name in ("sinomo", "sinomo-app", "sinomo-ui-extension-host"):
+        if (appimage_bin / name).exists():
+            raise RuntimeError(f"AppImage contains a loose copy of {name}")
     payload = root / "desktop-payload"
-    with tarfile.open(root / "squashfs-root/usr/bin/sinomo-payload.tar") as archive:
+    with tarfile.open(appimage_bin / "sinomo-payload.tar") as archive:
         archive.extractall(payload, filter="data")
+    with tarfile.open(payload / "initial-payload.tar") as bootstrap:
+        if any(name.startswith("lib/") for name in bootstrap.getnames()):
+            raise RuntimeError("Bootstrap archive duplicates package libraries")
+        inventory = json.load(bootstrap.extractfile("initial-payload.json"))["libraries"]
+    if {item["file"] for item in inventory} != {p.name for p in (payload / "lib").iterdir()}:
+        raise RuntimeError("Package lib directory differs from the bootstrap manifest")
 
     def digest(path):
         with path.open("rb") as stream:

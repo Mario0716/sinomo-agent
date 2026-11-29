@@ -7751,8 +7751,23 @@ pub fn process_dfs_metadata_journal_batch(
     context: Option<&DfsMetadataReplicaShardContext>,
     command: DfsMetadataJournalBatchCommand,
 ) -> DfsMetadataJournalBatchResponse {
+    process_dfs_metadata_journal_batch_with_content(backend, context, command, None)
+}
+
+/// [`process_dfs_metadata_journal_batch`] on a member that owns `content`.
+///
+/// Content a prepared change carries for this member is stored before the
+/// frames are validated and persisted. A member acknowledges a prepared
+/// write that names it a holder only while `content` durably holds that
+/// content, so without a content store it acknowledges no such change.
+pub fn process_dfs_metadata_journal_batch_with_content(
+    backend: &mut dyn DfsMetadataBackend,
+    context: Option<&DfsMetadataReplicaShardContext>,
+    command: DfsMetadataJournalBatchCommand,
+    content: Option<&crate::LocalContentStore>,
+) -> DfsMetadataJournalBatchResponse {
     let mut response = crate::metadata_records::with_prepared_payload_validation(|| {
-        process_dfs_metadata_journal_batch_inner(backend, context, command)
+        process_dfs_metadata_journal_batch_inner(backend, context, command, content)
     });
     // The backend's typed refusals (a fenced epoch, a required alignment)
     // carry this member's record view like the source checks' do.
@@ -7824,12 +7839,24 @@ fn process_dfs_metadata_journal_batch_inner(
     backend: &mut dyn DfsMetadataBackend,
     context: Option<&DfsMetadataReplicaShardContext>,
     command: DfsMetadataJournalBatchCommand,
+    content: Option<&crate::LocalContentStore>,
 ) -> DfsMetadataJournalBatchResponse {
     if let Err(reason) = validate_durable_metadata_journal_frames(&command) {
         return dfs_metadata_journal_rejection_response(&command, reason);
     }
     if let Some(response) = validate_dfs_metadata_journal_batch_source(context, &command) {
         return response;
+    }
+    if let (Some(context), Some(probe)) = (context, command.authority_probe.as_ref()) {
+        // The content precedes the frames. Content that is not stored is
+        // answered by the holder check below, which then finds it missing.
+        crate::single_round::store_carried_holder_content(
+            backend,
+            &command.batch.journal_frames,
+            probe,
+            &context.local_node_id,
+            content,
+        );
     }
     let shard_id = command.batch.shard_id.clone();
     let next_after_sequence = command.batch.next_after_sequence;
@@ -7932,6 +7959,21 @@ fn process_dfs_metadata_journal_batch_inner(
                 return dfs_metadata_journal_rejection_response(&command, error.to_string());
             }
         };
+        match crate::single_round::holder_acknowledgement_refusal(
+            backend,
+            &[],
+            &probe.operation,
+            &context.local_node_id,
+            content,
+        ) {
+            Ok(None) => {}
+            Ok(Some(refusal)) => {
+                return dfs_metadata_journal_rejection_response(&command, refusal);
+            }
+            Err(error) => {
+                return dfs_metadata_journal_rejection_response(&command, error.to_string());
+            }
+        }
         let floor = crate::DfsMetadataAuthorityAckFloor {
             shard_id: shard_id.clone(),
             journal_sequence: next_after_sequence,
@@ -8047,6 +8089,26 @@ fn process_dfs_metadata_journal_batch_inner(
                         "authority acknowledgement has no exact durable prefix",
                     );
                 };
+                // The frames are durable either way; only the acknowledgement
+                // is withheld while this holder lacks its content.
+                match crate::single_round::holder_acknowledgement_refusal(
+                    backend,
+                    &command.batch.journal_frames,
+                    &probe.operation,
+                    &context.local_node_id,
+                    content,
+                ) {
+                    Ok(None) => {}
+                    Ok(Some(refusal)) => {
+                        return dfs_metadata_journal_rejection_response(&command, refusal);
+                    }
+                    Err(error) => {
+                        return dfs_metadata_journal_rejection_response(
+                            &command,
+                            error.to_string(),
+                        );
+                    }
+                }
                 if let Err(error) = apply_report.persist_authority_ack(
                     backend,
                     &crate::DfsMetadataAuthorityAckFloor {
@@ -8430,10 +8492,19 @@ pub(crate) fn process_cluster_dfs_metadata_journal_batch_with_context(
         }
         Err(error) => return Err(error.into()),
     };
-    Ok(process_dfs_metadata_journal_batch(
+    // The standalone owner of this bounded operation also owns its content
+    // root, so a holder named by a prepared change answers for itself here.
+    // Only an authority request reads it; an unavailable store acknowledges
+    // no change that names this node a holder.
+    let content = command
+        .authority_probe
+        .as_ref()
+        .and_then(|_| crate::LocalContentStore::new(data_dir.root().join("dfs/content")).ok());
+    Ok(process_dfs_metadata_journal_batch_with_content(
         &mut backend,
         context.as_ref(),
         command,
+        content.as_ref(),
     ))
 }
 

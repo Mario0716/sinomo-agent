@@ -219,6 +219,7 @@ fn native_authority_ingress(queued_materialization: bool) {
             payload_digest: prepared.payload_digest,
         },
         prepared_prefix: backend.metadata_prefix_proof(&shard_id).unwrap().unwrap(),
+        holder_content: None,
     };
     let confirmation_id =
         crate::service_replica::metadata_authority_probe_confirmation_id(&probe).unwrap();
@@ -518,6 +519,7 @@ fn native_content_stage_answers_while_an_unrelated_shard_publishes() {
         object_metadata: Some(object),
         authority_shard: Some(shard.clone()),
         receipt_generation: 0,
+        confirm_holding: false,
     };
     drop(owner);
     let routed = crate::routes::build_dfs_routed_message(

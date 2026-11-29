@@ -357,6 +357,7 @@ fn transfer_messages_carry_the_planned_generation_explicitly() {
         object_metadata: None,
         authority_shard: None,
         receipt_generation: 2,
+        confirm_holding: false,
     };
     let encoded = codec.encode(&stage).unwrap();
     assert_eq!(

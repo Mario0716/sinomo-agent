@@ -126,6 +126,10 @@ pub struct DfsPreparedOperationCommitReference {
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: time::OffsetDateTime,
     pub digest: DfsPreparedOperationDigest,
+    /// The commit's unconfirmed named holders, exactly as its journal entry
+    /// carries them; see `DfsMetadataMutation::CommitPreparedOperationV7`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unconfirmed_holders: Vec<NodeId>,
 }
 impl DfsPreparedOperationCommitReference {
     pub fn from_journal_entry(entry: &super::DfsMetadataJournalEntry) -> Result<Self> {
@@ -133,6 +137,7 @@ impl DfsPreparedOperationCommitReference {
             file_system_id,
             operation_id,
             digest,
+            unconfirmed_holders,
         } = &entry.mutation
         else {
             return Err(MetadataBackendError::Serde(
@@ -149,6 +154,7 @@ impl DfsPreparedOperationCommitReference {
             sequence: entry.sequence,
             created_at: entry.created_at,
             digest: digest.clone(),
+            unconfirmed_holders: unconfirmed_holders.clone(),
         };
         reference.validate(digest)?;
         Ok(reference)
@@ -159,6 +165,10 @@ impl DfsPreparedOperationCommitReference {
             || digest.protocol_version != DFS_PREPARED_OPERATION_PROTOCOL_VERSION
             || digest.prepare_sequence == 0
             || self.sequence <= digest.prepare_sequence
+            || !self
+                .unconfirmed_holders
+                .windows(2)
+                .all(|pair| pair[0] < pair[1])
         {
             return Err(MetadataBackendError::Serde(
                 "terminal reference changed its original commit identity".into(),
@@ -175,6 +185,7 @@ impl DfsPreparedOperationCommitReference {
                 file_system_id: self.digest.file_system_id.clone(),
                 operation_id: self.digest.operation_id.clone(),
                 digest: self.digest.clone(),
+                unconfirmed_holders: self.unconfirmed_holders.clone(),
             },
         }
     }

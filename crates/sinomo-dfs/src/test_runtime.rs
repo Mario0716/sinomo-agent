@@ -6673,18 +6673,48 @@ impl DfsTestRuntime {
         self.set_metadata_write_set_capability(node, false)
     }
 
+    /// Model a member that predates the single-round write commit through
+    /// its real advertisement and policy, on every node's published
+    /// configuration. A primary then keeps the staged transfer for every
+    /// write; nothing else about the member changes.
+    pub(crate) fn withhold_single_round_write_commit_capability(
+        &self,
+        node: &NodeId,
+    ) -> Result<(), String> {
+        self.set_member_capability(
+            node,
+            sinomo_core::node::DFS_WRITE_SINGLE_ROUND_COMMIT_V1_CAPABILITY,
+            false,
+        )?;
+        for observer in self.nodes.keys() {
+            self.wait_published_configuration_current(observer)?;
+        }
+        Ok(())
+    }
+
     fn set_metadata_write_set_capability(
         &self,
         node: &NodeId,
         enabled: bool,
     ) -> Result<(), String> {
+        self.set_member_capability(
+            node,
+            sinomo_core::node::DFS_METADATA_WRITE_SET_V1_CAPABILITY,
+            enabled,
+        )
+    }
+
+    fn set_member_capability(
+        &self,
+        node: &NodeId,
+        capability: &str,
+        enabled: bool,
+    ) -> Result<(), String> {
         let member_key = sinomo_core::node::cluster_member_key(node);
         let policy_key = sinomo_core::node::cluster_capability_policy_key(node);
         let error = |error: sinomo_core::kv::KvError| error.to_string();
-        let capability = sinomo_core::CapabilityName::new(
-            sinomo_core::node::DFS_METADATA_WRITE_SET_V1_CAPABILITY,
-        )
-        .map_err(|error| error.to_string())?;
+        let capability =
+            sinomo_core::CapabilityName::new(capability).map_err(|error| error.to_string())?;
         let mut client = self.configuration_publisher(node);
         for _ in 0..8 {
             let entries = client
@@ -7627,6 +7657,7 @@ mod write_fault_filter_tests {
                         file_system_id: digest.file_system_id.clone(),
                         operation_id: operation.into(),
                         digest,
+                        unconfirmed_holders: Vec::new(),
                     },
                 },
             )

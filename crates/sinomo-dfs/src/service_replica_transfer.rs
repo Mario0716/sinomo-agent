@@ -11,6 +11,12 @@ use crate::service_content::object_content_identity;
 use crate::transfer::PendingNetworkedWrite;
 use crate::*;
 
+/// Two writes conflict on a replica only when they name one version with
+/// different bytes. A version id carries no order: a write's version is
+/// derived from its operation identity. Which version is current is decided by
+/// the shard's metadata authority, and a command planned on a version that is
+/// no longer current is refused by the base check, so a stage left from
+/// another version never refuses a later stage or repair of the object.
 fn active_replica_stage_conflicts(
     active_intent_id: &str,
     active_version: &DfsVersion,
@@ -20,8 +26,47 @@ fn active_replica_stage_conflicts(
     incoming_content_hash: &str,
 ) -> bool {
     active_intent_id != incoming_intent_id
-        && active_version >= incoming_version
-        && (active_version != incoming_version || active_content_hash != incoming_content_hash)
+        && active_version == incoming_version
+        && active_content_hash != incoming_content_hash
+}
+
+/// Why a replica refuses content for `version` of an object whose head it
+/// knows as `current`: the command was planned on a base the object has moved
+/// past, or it names other bytes for the version that is current. Content is
+/// addressed by hash, so bytes the object currently references are never
+/// stale in a harmful way when only the version label moved.
+pub(crate) fn command_base_refusal(
+    operation: &str,
+    current: &DfsObjectMetadata,
+    expected_base_version: Option<&DfsVersion>,
+    version: &DfsVersion,
+    content_hash: &str,
+) -> Option<DfsError> {
+    let current_hash = current.content_hash.as_deref();
+    if current.version == *version && current_hash == Some(content_hash) {
+        return None;
+    }
+    if let Some(expected_base_version) = expected_base_version
+        && &current.version != expected_base_version
+        && current_hash != Some(content_hash)
+    {
+        return Some(DfsError::Distributed {
+            message: format!(
+                "stale DFS {operation} base for {}: expected {}, current {}, command {}",
+                current.object_id, expected_base_version, current.version, version
+            ),
+        });
+    }
+    if current.version == *version
+        && let Some(current_hash) = current_hash
+        && current_hash != content_hash
+    {
+        return Some(DfsError::ContentHashMismatch {
+            expected: current_hash.to_string(),
+            actual: content_hash.to_string(),
+        });
+    }
+    None
 }
 
 impl<T: DfsMessageTransport> NetworkedDfsService<T> {
@@ -61,37 +106,16 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         let Some(current) = current else {
             return Ok(());
         };
-        if current.version == *version
-            && let Some(current_hash) = current.content_hash.as_deref()
-            && current_hash == content_hash
-        {
-            return Ok(());
+        match command_base_refusal(
+            operation,
+            &current,
+            expected_base_version,
+            version,
+            content_hash,
+        ) {
+            Some(refusal) => Err(refusal),
+            None => Ok(()),
         }
-        if let Some(expected_base_version) = expected_base_version
-            && &current.version != expected_base_version
-        {
-            // Content is addressed by hash, so a repair/stage carrying the exact
-            // bytes the object currently references is never stale in a harmful
-            // way when metadata-only operations have bumped the version label.
-            if current.content_hash.as_deref() != Some(content_hash) {
-                return Err(DfsError::Distributed {
-                    message: format!(
-                        "stale DFS {operation} base for {object_id}: expected {}, current {}, command {}",
-                        expected_base_version, current.version, version
-                    ),
-                });
-            }
-        }
-        if current.version == *version
-            && let Some(current_hash) = current.content_hash.as_deref()
-            && current_hash != content_hash
-        {
-            return Err(DfsError::ContentHashMismatch {
-                expected: current_hash.to_string(),
-                actual: content_hash.to_string(),
-            });
-        }
-        Ok(())
     }
 
     pub(crate) fn patch_base_identity_for_current_object(
@@ -231,28 +255,43 @@ mod active_stage_tests {
     }
 
     #[test]
-    fn newer_replica_stage_supersedes_older_active_stage() {
-        assert!(!active_replica_stage_conflicts(
-            "intent-old",
-            &version("version-1"),
-            "hash-old",
-            "intent-new",
-            &version("version-2"),
-            "hash-new",
-        ));
-        assert!(active_replica_stage_conflicts(
-            "intent-new",
-            &version("version-2"),
-            "hash-new",
-            "intent-old",
-            &version("version-1"),
-            "hash-old",
-        ));
+    fn a_stage_of_another_version_never_refuses_a_later_command() {
+        // Neither direction is refused: version ids are not ordered.
+        for (active, incoming) in [("version-1", "version-2"), ("version-2", "version-1")] {
+            assert!(!active_replica_stage_conflicts(
+                "intent-active",
+                &version(active),
+                "hash-active",
+                "intent-incoming",
+                &version(incoming),
+                "hash-incoming",
+            ));
+        }
+    }
+
+    #[test]
+    fn one_version_with_different_bytes_conflicts() {
         assert!(active_replica_stage_conflicts(
             "intent-a",
             &version("version-2"),
             "hash-a",
             "intent-b",
+            &version("version-2"),
+            "hash-b",
+        ));
+        assert!(!active_replica_stage_conflicts(
+            "intent-a",
+            &version("version-2"),
+            "hash-a",
+            "intent-b",
+            &version("version-2"),
+            "hash-a",
+        ));
+        assert!(!active_replica_stage_conflicts(
+            "intent-a",
+            &version("version-2"),
+            "hash-a",
+            "intent-a",
             &version("version-2"),
             "hash-b",
         ));

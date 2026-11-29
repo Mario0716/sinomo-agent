@@ -98,7 +98,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             self.clear_active_replica_stage(&intent.object_id, &intent.target_version);
             return Ok(());
         }
-        if !self.coordinator.is_commit_ready(intent_id)? {
+        if !self.write_commit_can_start(intent_id)? {
             return Err(DfsError::Distributed {
                 message: format!("intent {intent_id} is not ready to commit"),
             });
@@ -247,6 +247,25 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         Ok(())
     }
 
+    /// Whether the commit of `intent_id` can start: W receipts are recorded,
+    /// or the write names its holders in its prepared change and its commit
+    /// round confirms them.
+    pub(crate) fn write_commit_can_start(&self, intent_id: &str) -> Result<bool, DfsError> {
+        if self
+            .writes
+            .pending_writes
+            .get(intent_id)
+            .is_some_and(|pending| pending.named_holders.is_some())
+            && self
+                .coordinator
+                .intent(intent_id)
+                .is_some_and(|intent| intent.state == DfsWriteIntentState::AwaitingReceipts)
+        {
+            return Ok(true);
+        }
+        Ok(self.coordinator.is_commit_ready(intent_id)?)
+    }
+
     pub(crate) fn try_apply_committed_intent_if_ready(
         &mut self,
         intent_id: &str,
@@ -258,7 +277,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         if self.recover_current_write_precondition_failure(intent_id)?.is_some() {
             return Ok(());
         }
-        if self.coordinator.is_commit_ready(intent_id)? {
+        if self.write_commit_can_start(intent_id)? {
             if let (Some(intent), Some(pending)) = (
                 self.coordinator.intent(intent_id).cloned(),
                 self.writes.pending_writes.get(intent_id),
@@ -1026,10 +1045,19 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             if let Some(prepared) = prepared {
                 match prepared.status {
                     DfsPreparedOperationStatus::Prepared => {
-                        effects.push(DfsPreparedMetadataEffect::ResolvePreparedOperation {
-                            digest: prepared.digest,
-                            status: DfsPreparedOperationStatus::Aborted,
-                        })
+                        // A durable prepared change can be finished by a
+                        // member that holds it. It is resolved by commit or
+                        // by a superseding change, never by this node alone.
+                        return Err(DfsError::MetadataCommitOutcomeUnknown {
+                            file_system_id: prepared.digest.file_system_id.clone(),
+                            shard_id: prepared.digest.shard_id.0.clone(),
+                            epoch: prepared.digest.owner_epoch,
+                            operation_id: prepared.digest.operation_id.clone(),
+                            cause: crate::DfsCommitOutcomeUnknownCause::Interrupted {
+                                detail: "a durable prepared write can no longer be aborted".into(),
+                            },
+                            current_primary_node_id: None,
+                        });
                     }
                     DfsPreparedOperationStatus::Aborted => {}
                     _ => {
@@ -1732,7 +1760,15 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         let readiness_span = tracing::trace_span!(target: "sinomo.perf", "dfs.commit.phase",
             stage = "dfs.commit.phase", phase = "readiness")
         .entered();
-        if !self.coordinator.is_commit_ready(&intent.intent_id)? {
+        // A single-round write prepares its change naming holders that have
+        // yet to answer; its commit round, not this readiness check, is what
+        // confirms them.
+        let named_holders = self
+            .writes
+            .pending_writes
+            .get(&intent.intent_id)
+            .and_then(|pending| pending.named_holders.clone());
+        if named_holders.is_none() && !self.coordinator.is_commit_ready(&intent.intent_id)? {
             return Err(DfsError::Distributed {
                 message: format!("intent {} is not ready to commit", intent.intent_id),
             });
@@ -1759,12 +1795,15 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             .entered(),
         );
         let prepare_started = Instant::now();
-        let durable_nodes: BTreeSet<NodeId> = self
-            .coordinator
-            .receipts_for_intent(&intent.intent_id)
-            .into_iter()
-            .map(|receipt| receipt.replica_node_id.clone())
-            .collect();
+        let durable_nodes: BTreeSet<NodeId> = match named_holders.as_ref() {
+            Some(named) => named.clone(),
+            None => self
+                .coordinator
+                .receipts_for_intent(&intent.intent_id)
+                .into_iter()
+                .map(|receipt| receipt.replica_node_id.clone())
+                .collect(),
+        };
         let durable_object_exists = match self.metadata_backend.as_ref() {
             Some(backend) => backend.get_object(&intent.object_id)?.is_some(),
             None => intent.base_version.is_some() && !intent.touch_parent_on_create,
@@ -1867,28 +1906,53 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             .get(&intent.intent_id)
             .map(|pending| pending.planned_receipt_generations.clone())
             .unwrap_or_default();
+        // A holder named before it answered is sealed under the identity of
+        // a planned receipt, so whoever later commits this body knows which
+        // holders it must still hear from.
+        let unconfirmed_holders = match named_holders.as_ref() {
+            Some(named) => {
+                let confirmed = self
+                    .writes
+                    .pending_writes
+                    .get(&intent.intent_id)
+                    .map(|pending| pending.confirmed_holders.clone())
+                    .unwrap_or_default();
+                named.difference(&confirmed).cloned().collect()
+            }
+            None => BTreeSet::new(),
+        };
         let receipts = durable_nodes
             .iter()
             .map(|replica_node_id| {
+                let generation = match planned_generations.get(replica_node_id) {
+                    Some(generation) => *generation,
+                    None => self.backend_receipt_slot_generation(
+                        &intent.object_id,
+                        &intent.target_version,
+                        replica_node_id,
+                    )?,
+                };
                 Ok(DfsReplicaReceiptRecord {
                     receipt: DfsWriteReceipt {
                         file_system_id: intent.file_system_id.clone(),
                         object_id: intent.object_id.clone(),
                         committed_version: intent.target_version.clone(),
                         owner_node_id: self.node_id.clone(),
-                        event_id: EventId::generate(),
+                        event_id: if unconfirmed_holders.contains(replica_node_id) {
+                            crate::single_round::planned_receipt_event_id(
+                                &intent.object_id,
+                                &intent.target_version,
+                                replica_node_id,
+                                generation,
+                            )
+                        } else {
+                            EventId::generate()
+                        },
                     },
                     replica_node_id: replica_node_id.clone(),
                     content_hash: Some(content_hash.to_string()),
                     received_at: OffsetDateTime::now_utc(),
-                    generation: match planned_generations.get(replica_node_id) {
-                        Some(generation) => *generation,
-                        None => self.backend_receipt_slot_generation(
-                            &intent.object_id,
-                            &intent.target_version,
-                            replica_node_id,
-                        )?,
-                    },
+                    generation,
                 })
             })
             .collect::<Result<Vec<_>, DfsError>>()?;
@@ -2138,6 +2202,24 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                     .cloned();
                 published
             };
+        // The commit round confirmed W named holders. The commit recorded no
+        // receipt for one it left unconfirmed, which is not a location of
+        // this version.
+        let mut confirmed_named_holders = Vec::new();
+        if named_holders.is_some() {
+            for holder in &durable_nodes {
+                if self
+                    .backend_receipt_for_replica(&intent.object_id, &intent.target_version, holder)?
+                    .is_some()
+                {
+                    confirmed_named_holders.push(holder.clone());
+                } else {
+                    committed_object
+                        .current_locations
+                        .retain(|location| location != holder);
+                }
+            }
+        }
         drop(planning_span);
         let prepare_ms = prepare_started.elapsed().as_millis();
         let backend_started = Instant::now();
@@ -2161,6 +2243,10 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         let coordinator_span = tracing::trace_span!(target: "sinomo.perf", "dfs.commit.phase",
             stage = "dfs.commit.phase", phase = "coordinator_commit")
         .entered();
+        for holder in &confirmed_named_holders {
+            self.coordinator
+                .record_durable_receipt(&intent.intent_id, holder.clone())?;
+        }
         self.coordinator
             .commit_intent(&intent.intent_id)
             .map_err(DfsError::from)?;

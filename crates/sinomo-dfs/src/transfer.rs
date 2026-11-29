@@ -24,6 +24,20 @@ pub(crate) struct PendingNetworkedWrite {
     /// against. It lasts until the write seals, after that replica's own
     /// reply, so every sealed receipt publishes at its planned generation.
     pub(crate) planned_receipt_generations: BTreeMap<NodeId, u64>,
+    /// The holders this write's prepared change names before they have
+    /// answered: the single-round commit seals their receipts as a plan and
+    /// commits once W of them confirm. `None` for a write whose holders
+    /// confirm before its change is prepared.
+    pub(crate) named_holders: Option<BTreeSet<NodeId>>,
+    /// Holders whose own answer to this process confirmed that they durably
+    /// hold the content, and the copies recorded when the write opened.
+    pub(crate) confirmed_holders: BTreeSet<NodeId>,
+    /// Holders that answered that they do not hold the content, until it is
+    /// sent to them again.
+    pub(crate) missing_holders: BTreeSet<NodeId>,
+    /// A commit round is collecting this write's holder confirmations: a
+    /// stage reply records only its holder's answer, and the round commits.
+    pub(crate) collecting_holder_confirmations: bool,
     pub(crate) stage_inflight_request_ids: BTreeMap<NodeId, String>,
     pub(crate) fetch_inflight_from: BTreeSet<NodeId>,
     pub(crate) fetch_inflight_request_ids: BTreeMap<NodeId, String>,
@@ -58,6 +72,10 @@ impl PendingNetworkedWrite {
             patch,
             stage_retries: BTreeMap::new(),
             planned_receipt_generations: BTreeMap::new(),
+            named_holders: None,
+            confirmed_holders: BTreeSet::new(),
+            missing_holders: BTreeSet::new(),
+            collecting_holder_confirmations: false,
             stage_inflight_request_ids: BTreeMap::new(),
             fetch_inflight_from: BTreeSet::new(),
             fetch_inflight_request_ids: BTreeMap::new(),

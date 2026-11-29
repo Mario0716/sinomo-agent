@@ -1251,6 +1251,9 @@ pub(crate) fn existing_transfer_response_service_lane(
 pub(crate) struct DfsPreparedWriteContinuation {
     pub digest: crate::DfsPreparedOperationDigest,
     pub configuration_pending: bool,
+    /// Named content holders of the prepared write that its round found
+    /// unconfirmed. The write runs again when one becomes reachable again.
+    pub awaited_holders: std::collections::BTreeSet<NodeId>,
 }
 
 #[derive(Debug)]
@@ -1499,12 +1502,37 @@ pub(crate) fn execute_runtime_message_command_with_verified_fetch(
                 .map(|r| r.digest),
             _ => None,
         }?;
+        let awaited_holders = match cause {
+            crate::DfsCommitOutcomeUnknownCause::AcknowledgementsMissing { missing, .. } => {
+                service_lane
+                    .service
+                    .metadata_backend
+                    .as_ref()
+                    .and_then(|backend| {
+                        backend
+                            .prepared_operation_record(&digest.operation_id)
+                            .ok()
+                            .flatten()
+                    })
+                    .and_then(|record| crate::single_round::prepared_write_holders(&record.payload))
+                    .map(|write| {
+                        write
+                            .holders
+                            .into_iter()
+                            .filter(|holder| missing.contains(holder))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            }
+            _ => Default::default(),
+        };
         Some(DfsPreparedWriteContinuation {
             digest,
             configuration_pending: matches!(
                 cause,
                 crate::DfsCommitOutcomeUnknownCause::ConfigurationPending { .. }
             ),
+            awaited_holders,
         })
     });
     if let Some((source, target, frame_id, message_id, response)) = repair_reply_observation {

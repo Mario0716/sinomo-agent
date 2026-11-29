@@ -607,11 +607,12 @@ fn namespace_subscription() -> sinomo_module::ComponentEventSubscription {
 }
 // Both foreground feature routes and this background borrower use the same
 // resident core browser. Keep the feature and component custody in the work.
+// A pass without a permit only follows the change feeds.
 async fn run_attachment_cleanup_pass(
     data: Arc<SinomoDataDir>,
     runtime: tokio::runtime::Handle,
     operation_owner: Arc<dyn Send + Sync>,
-    permit: crate::attachment_admission::AttachmentPermit,
+    permit: Option<crate::attachment_admission::AttachmentPermit>,
 ) -> Result<DfsAttachmentMaintenanceReport, ServiceError> {
     run_blocking_browser_task(
         Arc::clone(&data),
@@ -619,6 +620,7 @@ async fn run_attachment_cleanup_pass(
         "attachment cleanup",
         move || {
             let _owner = operation_owner;
+            let cleanup = permit.is_some();
             let _permit = permit;
             let backend = DfsBrowserBackend::for_component_data_dir(Arc::clone(&data), &runtime)?;
             backend.with_mutation_service(|service| {
@@ -635,13 +637,13 @@ async fn run_attachment_cleanup_pass(
                     crate::attachment_maintenance::defer_without_authority(&data);
                     return Ok(DfsAttachmentMaintenanceReport::default());
                 }
-                service
-                    .maintain_file_attachments_bounded(
-                        &crate::attachment_maintenance::checkpoint_path(&data),
-                        &shards,
-                        8,
-                    )
-                    .map_err(dfs_browser_service_error)
+                let checkpoint = crate::attachment_maintenance::checkpoint_path(&data);
+                if cleanup {
+                    service.maintain_file_attachments_bounded(&checkpoint, &shards, 8)
+                } else {
+                    service.follow_attachment_change_feeds(&checkpoint, &shards)
+                }
+                .map_err(dfs_browser_service_error)
             })
         },
     )
@@ -678,8 +680,16 @@ fn mount_attachment_maintenance(
                 let work = async {
                     authorize_dfs_core_component_access(&core_client).await?;
                     let operation_owner = host.operation_guard()?.ok_or_else(|| dfs_browser_service_error("DFS owner unavailable"))?;
-                    let limits = attachment_work_limits(Arc::clone(&data), runtime.clone(), Arc::clone(&host), "maintenance".into()).await?;
-                    let permit = feature_runtime.admission.acquire("maintenance".into(), "attachment-cleanup".into(), 0, &limits).await.map_err(dfs_browser_service_error)?;
+                    // Only cleanup work is admitted against the quota policy.
+                    // A pass that has none follows the change feeds and reads
+                    // no policy, so an ordinary namespace change costs the
+                    // cluster no authoritative read.
+                    let permit = if crate::attachment_maintenance::pass_has_cleanup_work(&data) {
+                        let limits = attachment_work_limits(Arc::clone(&data), runtime.clone(), Arc::clone(&host), "maintenance".into()).await?;
+                        Some(feature_runtime.admission.acquire("maintenance".into(), "attachment-cleanup".into(), 0, &limits).await.map_err(dfs_browser_service_error)?)
+                    } else {
+                        None
+                    };
                     run_attachment_cleanup_pass(data, runtime, operation_owner, permit).await
                 };
                 tokio::select! {
@@ -854,7 +864,7 @@ mod cleanup_admission_tests {
                     data.clone(),
                     runtime.clone(),
                     owner,
-                    permit,
+                    Some(permit),
                 ));
                 tokio::time::timeout(Duration::from_secs(5), seen)
                     .await

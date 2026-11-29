@@ -323,6 +323,7 @@ impl DfsMetadataCandidateWriter {
                 digest,
                 file_system_id,
                 operation_id,
+                ..
             } => {
                 let prepared = crate::metadata_journal::segmented_journal_entry_at_sequence(
                     &self.root,
@@ -414,6 +415,7 @@ impl DfsMetadataCandidateWriter {
                 file_system_id: record.digest.file_system_id.clone(),
                 operation_id: record.digest.operation_id.clone(),
                 digest: record.digest.clone(),
+                unconfirmed_holders: Vec::new(),
             },
         };
         let proof = self.append(&entry, previous)?;

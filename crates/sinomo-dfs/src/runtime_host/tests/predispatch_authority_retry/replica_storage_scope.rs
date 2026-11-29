@@ -218,6 +218,7 @@ fn exercise_replica_storage_scope(
                 payload_digest: prepared.payload_digest.clone(),
             },
             prepared_prefix: prefix.clone(),
+            holder_content: None,
         }),
         durable_replication: None,
         batch: frames.clone(),

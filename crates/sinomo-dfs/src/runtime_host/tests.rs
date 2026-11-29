@@ -9051,13 +9051,20 @@ fn daemon_dfs_stage_reply_on_its_own_reaches_the_lane_serving_its_write() {
         );
         std::thread::sleep(Duration::from_millis(20));
     }
-    assert!(
-        native
-            .main_lane_held(&owner, &shard.file_system_id, &shard.shard_id)
-            .unwrap()
-            && !native.main_global_writer_holds(&owner).unwrap(),
-        "the reply's commit waits on the replica under its write's lane, not the global writer"
-    );
+    // An earlier journal batch to the replica can be the first one held at
+    // the gate. The reply's commit is held there too, so its lane stays taken
+    // for as long as the gate is closed.
+    while !(native
+        .main_lane_held(&owner, &shard.file_system_id, &shard.shard_id)
+        .unwrap()
+        && !native.main_global_writer_holds(&owner).unwrap())
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the reply's commit waits on the replica under its write's lane, not the global writer"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
     native.clear_faults();
     commit_gate.add_permits(tokio::sync::Semaphore::MAX_PERMITS / 2);
     crate::test_runtime::executor()
@@ -14441,6 +14448,74 @@ fn native_peer_projection_uses_owned_members_and_catalog_without_optional_checkp
     runtime.close().unwrap();
 }
 
+#[test]
+fn native_peer_projection_follows_each_change_of_its_entries() {
+    let nodes =
+        crate::test_runtime::DfsTestRuntime::ordered_node_ids("native-peer-projection-change", 3);
+    let mut runtime =
+        crate::test_runtime::DfsTestRuntime::new("native-peer-projection-change", nodes[0].clone())
+            .unwrap();
+    for node in &nodes[1..] {
+        runtime.define_node(node.clone()).unwrap();
+    }
+    runtime.start_nodes().unwrap();
+    let paths = ClusterPaths::new(runtime.data_dir(&nodes[0]));
+    let state = sinomo_core::cluster::read_cluster_state_without_kv(&paths).unwrap();
+    let (members, services) = read_native_dfs_peer_configuration(
+        &paths,
+        &state,
+        Instant::now() + sinomo_core::network::DEFAULT_NETWORK_TIMEOUT,
+    )
+    .unwrap();
+    let derive = |services: &[sinomo_core::kv::KvEntry]| {
+        peer_snapshot_from_configuration_entries(&state, members.clone(), services.to_vec())
+            .unwrap()
+            .peer_node_ids
+    };
+    assert_eq!(derive(&services), nodes);
+    assert_eq!(derive(&services), nodes, "unchanged entries name the same peers");
+
+    // Same key and revisions, different record: only the value tells them apart.
+    let mut incompatible = services.clone();
+    let mut changed = false;
+    for entry in &mut incompatible {
+        let mut instance = entry
+            .decode::<sinomo_core::service::ServiceInstanceRecord>()
+            .unwrap();
+        if instance.node_id == nodes[2]
+            && instance
+                .provider_capabilities
+                .iter()
+                .any(|capability| capability == "dfs.object.transfer")
+        {
+            instance.interface_version = "sinomo.dfs.v1".into();
+            entry.value = sinomo_core::kv::encode_kv_value(&instance).unwrap();
+            changed = true;
+        }
+    }
+    assert!(changed, "the changed input comes from a genuine provider advertisement");
+    assert_eq!(
+        derive(&incompatible),
+        nodes[..2],
+        "a changed record derives its own peers instead of reusing the earlier set"
+    );
+
+    let withdrawn = services
+        .iter()
+        .filter(|entry| {
+            entry
+                .decode::<sinomo_core::service::ServiceInstanceRecord>()
+                .unwrap()
+                .node_id
+                != nodes[1]
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    assert_eq!(derive(&withdrawn), [nodes[0].clone(), nodes[2].clone()]);
+    assert_eq!(derive(&services), nodes, "the restored entries name every peer again");
+    runtime.close().unwrap();
+}
+
 // Captures the actual ordinary producer body after genuine local/remote byte
 // work, before hidden preparation. The body and receipts are copied unchanged.
 fn with_native_create_proposal(
@@ -15840,20 +15915,25 @@ fn daemon_dfs_stamped_lookup_is_cold_global_warm_exact_and_read_only() {
         routed
     };
     let runtime = daemon_test_runtime("daemon-dfs-stamped-lookup-lane-safety");
-    let maintenance_turns = || {
+    // Every turn the primary's maintenance loop launched, of any kind, and
+    // how many of them have returned.
+    let launched_turns = || crate::maintenance::phase_runs::launches(&data_dir.root()).len() as u64;
+    let returned_turns = || {
         crate::maintenance::phase_runs::count(
             &data_dir.root(),
-            crate::maintenance::phase_runs::FULL_TICK_LAUNCH,
-        ) + crate::maintenance::phase_runs::count(
-            &data_dir.root(),
-            crate::maintenance::phase_runs::EXECUTOR_TURN_LAUNCH,
+            crate::maintenance::phase_runs::LAUNCH_RETURN,
         )
     };
-    // The primary's own maintenance turns (its startup reconciliation runs in
-    // turns) open the resident cache this step evicts, so a turn running
-    // across the eviction hands a warm cache to the lookup. Evict under the
-    // Main admission every turn holds, and repeat the cold step if a turn
-    // launched before the lookup returned.
+    // The primary's own maintenance turns open the resident cache this step
+    // evicts, so a turn running across the eviction hands a warm cache to the
+    // lookup. The startup reconciliation runs in turns, and each primary
+    // assignment the forming cluster publishes requests a jobs turn. A turn
+    // takes the Main admission only after its preflight, so one that launched
+    // just before this step's hold takes it when the hold ends, ahead of the
+    // lookup. Evict under that admission with no launched turn still to
+    // return, and repeat the cold step if a turn launched before the lookup
+    // returned.
+    let turns_deadline = Instant::now() + Duration::from_secs(60);
     let mut cold_attempt = 0;
     let (
         refreshes_before_cold,
@@ -15865,7 +15945,24 @@ fn daemon_dfs_stamped_lookup_is_cold_global_warm_exact_and_read_only() {
         let quiet_primary = native
             .hold_main_mutation_admission(&local)
             .expect("the primary's actual Main admission");
-        let turns = maintenance_turns();
+        // The returned turns are read first: a turn that returns between
+        // the two reads counts as still running, which only repeats the step.
+        let returned = returned_turns();
+        let turns = launched_turns();
+        if returned != turns {
+            drop(quiet_primary);
+            loop {
+                assert!(
+                    Instant::now() < turns_deadline,
+                    "the primary's maintenance never left a moment without a turn in flight"
+                );
+                if returned_turns() >= turns {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            continue;
+        }
         let refreshes_before_cold = {
             let cache_slot = daemon_dfs_message_service_cache()
                 .root(&data_dir.root())
@@ -15915,7 +16012,7 @@ fn daemon_dfs_stamped_lookup_is_cold_global_warm_exact_and_read_only() {
                 entry.exact_shard_services.is_empty(),
             )
         };
-        if maintenance_turns() == turns {
+        if launched_turns() == turns {
             break observed;
         }
         cold_attempt += 1;

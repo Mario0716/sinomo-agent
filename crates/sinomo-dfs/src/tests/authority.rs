@@ -2648,6 +2648,7 @@ fn metadata_authority_probe_rejects_a_gap_before_the_hidden_prepare() {
             payload_digest: second.payload_digest.clone(),
         },
         prepared_prefix: prepared_prefix.clone(),
+        holder_content: None,
     };
     let command = DfsMetadataJournalBatchCommand {
         request_id: "native-authority-gap-request".into(),
@@ -3114,6 +3115,7 @@ fn metadata_authority_empty_probe_confirms_only_exact_snapshot_covered_prepare()
             payload_digest: digest.payload_digest.clone(),
         },
         prepared_prefix: prepared_prefix.clone(),
+        holder_content: None,
     };
     let command = DfsMetadataJournalBatchCommand {
         request_id: "native-empty-authority-query".into(),

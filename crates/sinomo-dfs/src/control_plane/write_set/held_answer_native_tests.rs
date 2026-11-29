@@ -50,7 +50,12 @@ fn options(config: &DfsMetadataShardConfig) -> crate::DfsWriteOptions {
 }
 
 /// The primary cannot stage a second copy, so it answers a write `Pending`.
+/// A member that does not advertise the single-round write commit keeps the
+/// primary on the staged transfer, which the faults below hold.
 fn hold_writes_at_the_primary(runtime: &DfsTestRuntime, config: &DfsMetadataShardConfig) {
+    runtime
+        .withhold_single_round_write_commit_capability(&config.replica_node_ids[0])
+        .unwrap();
     for target in &config.replica_node_ids {
         for route in STAGE_ROUTES {
             runtime.install_fault(FaultRule {

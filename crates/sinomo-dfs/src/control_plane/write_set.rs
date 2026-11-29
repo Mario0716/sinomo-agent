@@ -68,6 +68,8 @@ mod takeover_loss_native_tests;
 #[cfg(test)]
 mod takeover_native_tests;
 #[cfg(test)]
+mod single_round_native_tests;
+#[cfg(test)]
 mod successor_retry_native_tests;
 #[cfg(test)]
 mod successor_write_native_tests;

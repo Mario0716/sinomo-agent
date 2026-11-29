@@ -3112,12 +3112,25 @@ pub(crate) mod phase_runs {
     pub(crate) const EXECUTOR_TURN_LAUNCH: &str = "executor_turn_launch";
     pub(crate) const JOBS_TURN_LAUNCH: &str = "jobs_turn_launch";
     pub(crate) const WRITES_TURN_LAUNCH: &str = "writes_turn_launch";
+    pub(crate) const LAUNCH_RETURN: &str = "launch_return";
 
     static RUNS: Mutex<BTreeMap<(PathBuf, &'static str), u64>> = Mutex::new(BTreeMap::new());
     static LAUNCHES: Mutex<BTreeMap<PathBuf, Vec<&'static str>>> = Mutex::new(BTreeMap::new());
 
-    /// Records a maintenance loop launch in order.
-    pub(crate) fn record_launch(root: &Path, launch: &'static str) {
+    /// One recorded launch of the maintenance loop. Dropping it records
+    /// that what the loop launched has returned.
+    #[must_use]
+    pub(crate) struct Launch(PathBuf);
+
+    impl Drop for Launch {
+        fn drop(&mut self) {
+            record(&self.0, LAUNCH_RETURN);
+        }
+    }
+
+    /// Records a maintenance loop launch in order. The caller keeps the
+    /// result until what it launched returns.
+    pub(crate) fn record_launch(root: &Path, launch: &'static str) -> Launch {
         record(root, launch);
         LAUNCHES
             .lock()
@@ -3125,6 +3138,7 @@ pub(crate) mod phase_runs {
             .entry(root.to_path_buf())
             .or_default()
             .push(launch);
+        Launch(root.to_path_buf())
     }
 
     pub(crate) fn launches(root: &Path) -> Vec<&'static str> {

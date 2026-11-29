@@ -1327,6 +1327,74 @@ impl DfsDataPlaneHost for DaemonDfsDataPlaneHost {
             let rejection_next_after_sequence = command.batch.next_after_sequence;
             let admitted_context = context.clone();
             let guard_data_dir = Arc::clone(&data_dir);
+            // A member a prepared change names a holder stores the content the
+            // change carries before it validates and persists the frames, and
+            // answers for its own holding from the same content root. Carried
+            // content is stored through the node's resident content store,
+            // inside the shard's replica operation, where the fences a staged
+            // transfer passes are checked against the shard tables. An
+            // authority request without content only reads the root.
+            let mut command = command;
+            let resident_content = if command
+                .authority_probe
+                .as_ref()
+                .is_some_and(|probe| probe.holder_content.is_some())
+            {
+                let cluster_paths = ClusterPaths::new(data_dir.as_ref());
+                let resident = match read_daemon_dfs_replica_owner_snapshot_before(
+                    &cluster_paths,
+                    &runtime,
+                    None,
+                )
+                .await
+                {
+                    Ok(Some(peer_snapshot)) => {
+                        let content_data_dir = Arc::clone(&data_dir);
+                        let content_runtime = runtime.clone();
+                        tokio::task::spawn_blocking(move || {
+                            daemon_dfs_message_content_store(
+                                content_data_dir.as_ref(),
+                                &cluster_paths,
+                                &peer_snapshot,
+                                &content_runtime,
+                                #[cfg(test)]
+                                None,
+                            )
+                        })
+                        .await
+                        .map_err(|error| error.to_string())
+                        .and_then(|content| content.map_err(|error| error.to_string()))
+                    }
+                    Ok(None) => Err("this node is in no cluster".to_string()),
+                    Err(error) => Err(error.to_string()),
+                };
+                match resident {
+                    Ok(content) => Some(content),
+                    Err(error) => {
+                        // Nothing is stored through a store opened only to
+                        // read: the holder check then finds the content
+                        // missing and the member acknowledges nothing.
+                        tracing::warn!(
+                            target: "sinomo.dfs.metadata",
+                            %error,
+                            "content carried with a prepared change was not stored"
+                        );
+                        if let Some(probe) = command.authority_probe.as_mut() {
+                            probe.holder_content = None;
+                        }
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            let holder_content = command.authority_probe.is_some().then(|| {
+                resident_content.unwrap_or_else(|| {
+                    sinomo_dfs::LocalContentStore::open_for_inspection(
+                        _data_owner.physical_data_root().join("dfs/content"),
+                    )
+                })
+            });
             #[cfg(any(test, feature = "test-support"))]
             let diagnostic_apply = diagnostic.clone();
             let operation = handle_daemon_dfs_resident_replica_operation(
@@ -1344,8 +1412,12 @@ impl DfsDataPlaneHost for DaemonDfsDataPlaneHost {
                         } else {
                             command.batch.decoded()
                         };
-                        let response =
-                            sinomo_dfs::process_dfs_metadata_journal_batch(backend, Some(context), command);
+                        let response = sinomo_dfs::process_dfs_metadata_journal_batch_with_content(
+                            backend,
+                            Some(context),
+                            command,
+                            holder_content.as_ref(),
+                        );
                         #[cfg(any(test, feature = "test-support"))]
                         if let Some((root, probe, started)) = &diagnostic_apply {
                             crate::native_boundary_diagnostics::record(root, "replica-authority-applied", || serde_json::json!({
@@ -2185,6 +2257,7 @@ mod peer_delivery_tests {
                     object_metadata: None,
                     authority_shard: None,
                     receipt_generation: 0,
+                    confirm_holding: false,
                 }),
             },
             DfsOutboundAttachment::from_bytes(bytes, hash),

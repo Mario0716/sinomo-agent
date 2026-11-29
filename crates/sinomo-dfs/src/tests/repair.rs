@@ -3100,6 +3100,7 @@ fn stage_command_conflicting_receipt_does_not_store_orphan_content() {
                 object_metadata: None,
                 authority_shard: None,
                 receipt_generation: 0,
+                confirm_holding: false,
             },
         )
         .expect("stage command response event");

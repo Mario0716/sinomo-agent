@@ -640,9 +640,18 @@ impl LocalSobjMetadataBackend {
             .map(|source| source.validate_for(&record.payload, digest))
             .transpose()?
             .flatten();
+        // The commit record names the holders its round left unconfirmed;
+        // the same list is validated here and applied with the commit.
+        let unconfirmed_holders = commit_owner.unconfirmed_holders().to_vec();
         self.tables.validate_parent_count_writes(&record.payload)?;
         validate_metadata_effect_content_bindings(&self.tables, &record, source_family)?;
-        validate_prepared_operation_content(&self.tables, &record)?;
+        validate_prepared_operation_content(
+            &self.tables,
+            &record,
+            PreparedContentHolders::Confirmed {
+                unconfirmed: &unconfirmed_holders,
+            },
+        )?;
         if record.status == DfsPreparedOperationStatus::Prepared {
             let view = &record;
             validate_conditional_write_publication(&self.tables, &record)?;
@@ -670,6 +679,7 @@ impl LocalSobjMetadataBackend {
                 file_system_id: digest.file_system_id.clone(),
                 operation_id: digest.operation_id.clone(),
                 digest: digest.clone(),
+                unconfirmed_holders,
             },
         )?;
         frame.private_projection = projection.is_some();
@@ -973,6 +983,11 @@ pub(crate) fn validate_preparation_against_tables(
             rollback.rollback(tables);
             return Err(error);
         }
+        // A receipt sealed for a holder that has not answered is a plan: the
+        // commit records it, and only for a holder that confirmed.
+        if crate::single_round::receipt_is_planned(receipt) {
+            continue;
+        }
         tables.apply_with_rollback(
             DfsMetadataTableOp::PutReceipt {
                 receipt: receipt.clone(),
@@ -990,19 +1005,28 @@ pub(crate) fn validate_preparation_against_tables(
             &shape.footprint,
         )?;
         validate_namespace_transaction_preconditions(tables, &view.transaction)?;
-        validate_prepared_operation_content(tables, record)?;
+        validate_prepared_operation_content(tables, record, PreparedContentHolders::Named)?;
         validate_metadata_effects(tables, record)
     })();
     rollback.rollback(tables);
     validated
 }
 
+/// Validate the commit of `record` that leaves `unconfirmed_holders`
+/// unrecorded, as its commit record states.
 pub(crate) fn validate_prepared_operation_commit(
     tables: &DfsMetadataTables,
     record: &DfsPreparedOperationRecord,
+    unconfirmed_holders: &[NodeId],
 ) -> Result<()> {
     tables.validate_parent_count_writes(&record.payload)?;
-    validate_prepared_operation_content(tables, record)?;
+    validate_prepared_operation_content(
+        tables,
+        record,
+        PreparedContentHolders::Confirmed {
+            unconfirmed: unconfirmed_holders,
+        },
+    )?;
     let view = record;
     validate_conditional_write_publication(tables, record)?;
     namespace_prepare::validate_prepared_namespace_commit_state(tables, &view)?;
@@ -1011,9 +1035,54 @@ pub(crate) fn validate_prepared_operation_commit(
     validate_metadata_effects(tables, record)
 }
 
+/// Which named holders of a prepared content write a content check counts
+/// toward the write's W.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum PreparedContentHolders<'a> {
+    /// At prepare: every holder the change names. A holder named before it
+    /// answered has confirmed nothing yet, so W named holders is all a
+    /// prepare can establish.
+    Named,
+    /// At commit: the named holders without `unconfirmed`, which the commit
+    /// record lists and the commit leaves without a receipt or location.
+    Confirmed { unconfirmed: &'a [NodeId] },
+}
+
+/// The transaction a commit applies for a content write that leaves
+/// `unconfirmed` holders unrecorded: the sealed one without those holders as
+/// locations of the version it publishes, in the object's row and in the
+/// version's. `None` when the commit records every named holder, so the
+/// sealed transaction is applied as it is. The terminal intent is retained
+/// exactly as sealed: its object is the write's identity, not a location
+/// record, and its desired replicas keep the left-out holders as repair work.
+pub(crate) fn committed_transaction_without_unconfirmed_holders(
+    record: &DfsPreparedOperationRecord,
+    unconfirmed: &[NodeId],
+) -> Option<crate::DfsNamespaceTransaction> {
+    let terminal = record.terminal_intent.as_ref()?;
+    if unconfirmed.is_empty() {
+        return None;
+    }
+    let mut transaction = record.transaction.clone();
+    for object in &mut transaction.objects {
+        if object.object_id == terminal.object_id && object.version == terminal.target_version {
+            object
+                .current_locations
+                .retain(|node| !unconfirmed.contains(node));
+        }
+    }
+    for version in &mut transaction.versions {
+        if version.object_id == terminal.object_id && version.version == terminal.target_version {
+            version.locations.retain(|node| !unconfirmed.contains(node));
+        }
+    }
+    Some(transaction)
+}
+
 pub(crate) fn validate_prepared_operation_content(
     tables: &DfsMetadataTables,
     record: &DfsPreparedOperationRecord,
+    holders: PreparedContentHolders<'_>,
 ) -> Result<()> {
     sealed_local_eventual_batch_versions(tables, record, true)?;
     let payload = &record.payload;
@@ -1128,20 +1197,57 @@ pub(crate) fn validate_prepared_operation_content(
                 ));
             }
         }
+        // The receipt the body seals for `node` when it named that holder
+        // before the holder answered.
+        let planned_receipt = |node: &NodeId| {
+            payload.content_receipts.iter().find(|receipt| {
+                receipt.replica_node_id == *node
+                    && receipt.receipt.object_id == terminal.object_id
+                    && receipt.receipt.committed_version == terminal.target_version
+                    && crate::single_round::receipt_is_planned(receipt)
+            })
+        };
+        let unconfirmed: &[NodeId] = match holders {
+            PreparedContentHolders::Named => &[],
+            PreparedContentHolders::Confirmed { unconfirmed } => unconfirmed,
+        };
+        // A commit leaves unrecorded only holders the change named before
+        // they answered. A receipt recorded with the prepare is a fact.
+        if unconfirmed.iter().any(|node| {
+            !payload.required_replica_node_ids.contains(node) || planned_receipt(node).is_none()
+        }) {
+            return Err(MetadataBackendError::Serde(
+                "commit leaves a recorded content holder unconfirmed".into(),
+            ));
+        }
         let mut receipt_nodes = BTreeSet::new();
         for node in &payload.required_replica_node_ids {
-            let receipt = tables
-                .receipts
-                .get(&(
-                    terminal.object_id.clone(),
-                    terminal.target_version.clone(),
-                    node.clone(),
-                ))
-                .ok_or_else(|| {
-                    MetadataBackendError::Serde(
-                        "prepared operation lacks exact required durable content receipt".into(),
-                    )
-                })?;
+            if unconfirmed.contains(node) {
+                continue;
+            }
+            let receipt = match planned_receipt(node) {
+                // Recorded by the commit itself, at the slot generation the
+                // prepare planned against.
+                Some(planned) => {
+                    if matches!(holders, PreparedContentHolders::Confirmed { .. }) {
+                        tables.validate_receipt_publication(planned)?;
+                    }
+                    planned
+                }
+                None => tables
+                    .receipts
+                    .get(&(
+                        terminal.object_id.clone(),
+                        terminal.target_version.clone(),
+                        node.clone(),
+                    ))
+                    .ok_or_else(|| {
+                        MetadataBackendError::Serde(
+                            "prepared operation lacks exact required durable content receipt"
+                                .into(),
+                        )
+                    })?,
+            };
             if receipt.receipt.file_system_id != terminal.file_system_id
                 || receipt.receipt.object_id != terminal.object_id
                 || receipt.receipt.committed_version != terminal.target_version
@@ -1464,6 +1570,60 @@ pub(crate) fn apply_metadata_effect_with_rollback(
     }
     Ok(())
 }
+/// Nodes whose receipts are this data generation's durable copies: its
+/// recorded write plan and the plan of each current managed placement owner of
+/// the same content. Managed placement moves the copies to its own replica
+/// plan and withdraws the ones it replaces, while the generation's recorded
+/// plan stays as written.
+fn recorded_content_holder_nodes<'a>(
+    tables: &'a DfsMetadataTables,
+    version: &'a DfsObjectVersionRecord,
+    plan: &'a crate::DfsContentDurability,
+    source: Option<&'a crate::DfsCrossShardSourceFamily>,
+) -> BTreeSet<&'a NodeId> {
+    let owns_content = |owner: &DfsWriteIntentRecord| {
+        owner.file_system_id == version.file_system_id
+            && owner.object_id == version.object_id
+            && owner.content_hash == version.content_hash
+            && crate::placement::current_placement_repair_owner_matches_identity(owner)
+            && crate::validate_replication_plan(&owner.desired_replica_node_ids, &owner.policy)
+                .is_ok()
+            && (owner.target_version == version.version
+                || owner.target_version == plan.source_version
+                || owner.object_metadata.as_ref().is_some_and(|captured| {
+                    crate::content_durability::same_content_lineage(
+                        version,
+                        &crate::metadata_records::object_version_record(
+                            captured,
+                            captured.content_size_bytes,
+                        ),
+                    )
+                }))
+    };
+    let mut holders = plan.desired_replica_node_ids.iter().collect::<BTreeSet<_>>();
+    if let Some(source) = source {
+        for owner in &source.intents {
+            if owns_content(owner)
+                && !source.intent_receipts.iter().any(|finished| {
+                    finished.object_id == owner.object_id && finished.intent_id == owner.intent_id
+                })
+            {
+                holders.extend(&owner.desired_replica_node_ids);
+            }
+        }
+    } else {
+        for (key, owner) in tables
+            .intents
+            .range((version.object_id.clone(), String::new())..)
+            .take_while(|((object_id, _), _)| *object_id == version.object_id)
+        {
+            if owns_content(owner) && !tables.intent_receipts.contains_key(key) {
+                holders.extend(&owner.desired_replica_node_ids);
+            }
+        }
+    }
+    holders
+}
 fn require_recorded_content_w(
     tables: &DfsMetadataTables,
     version: &DfsObjectVersionRecord,
@@ -1481,9 +1641,9 @@ fn require_recorded_content_w(
             "carried content has no complete byte identity".into(),
         ));
     }
-    let acknowledged = plan
-        .desired_replica_node_ids
-        .iter()
+    let holders = recorded_content_holder_nodes(tables, version, plan, source);
+    let acknowledged = holders
+        .into_iter()
         .filter(|node| {
             let receipt = if let Some(source) = source {
                 source.receipts.iter().find(|receipt| {
@@ -2825,5 +2985,131 @@ mod committed_capture_race_tests {
         missing.committed_entry = None;
         assert!(!committed_capture_request_race_matches(&missing, &incoming));
         assert_ne!(incoming, *actual.payload);
+    }
+}
+
+#[cfg(test)]
+mod relocated_content_tests {
+    use super::*;
+
+    fn node(name: &str) -> NodeId {
+        NodeId::from_legacy_named(name).unwrap()
+    }
+
+    fn receipt(version: &DfsObjectVersionRecord, replica: &NodeId) -> DfsReplicaReceiptRecord {
+        DfsReplicaReceiptRecord {
+            receipt: sinomo_core::DfsWriteReceipt {
+                file_system_id: version.file_system_id.clone(),
+                object_id: version.object_id.clone(),
+                committed_version: version.version.clone(),
+                owner_node_id: node("relocated-primary"),
+                event_id: sinomo_core::events::EventId::generate(),
+            },
+            replica_node_id: replica.clone(),
+            content_hash: version.content_hash.clone(),
+            received_at: time::OffsetDateTime::now_utc(),
+            generation: 0,
+        }
+    }
+
+    /// A W=2/N=3 write planned on `written`, whose copies managed placement
+    /// then moved to `relocated`: only the node both plans share kept its
+    /// original receipt.
+    fn relocated() -> (DfsMetadataTables, DfsObjectVersionRecord, DfsWriteIntentRecord) {
+        let written = [node("written-a"), node("written-b"), node("shared")];
+        let relocated = [node("shared"), node("moved-a"), node("moved-b")];
+        let mut object = crate::posix_object::new_posix_metadata_object(
+            &written[0],
+            "/services/relocated",
+            crate::DfsObjectKind::File,
+        );
+        object.policy = sinomo_core::DfsObjectPolicy::ReplicatedEventual;
+        object.content_hash = Some("blake3:relocated".into());
+        object.content_size_bytes = Some(9);
+        object.last_modified_by_event_id = Some(sinomo_core::events::EventId::generate());
+        let policy = crate::DfsReplicationPolicy::new(2, 3).unwrap();
+        let mut version = crate::metadata_records::object_version_record(&object, Some(9));
+        version.content_durability = Some(Box::new(crate::DfsContentDurability {
+            source_version: object.version.clone(),
+            coordinator_node_id: written[0].clone(),
+            owner_epoch: 3,
+            desired_replica_node_ids: written.to_vec(),
+            policy: policy.clone(),
+        }));
+        let owner = crate::intent::write_intent_record(
+            &crate::DistributedWriteIntent {
+                publication: Default::default(),
+                intent_id: format!("placement:job:{}:{}", object.object_id, object.version),
+                file_system_id: object.file_system_id.clone(),
+                object_id: object.object_id.clone(),
+                base_version: Some(object.version.clone()),
+                target_version: object.version.clone(),
+                requesting_node_id: written[0].clone(),
+                operation_id: None,
+                operation_order_token: None,
+                owner_epoch: 3,
+                desired_replica_nodes: relocated.to_vec(),
+                policy,
+                touch_parent_on_create: false,
+                create_predecessor_object_id: None,
+                state: crate::DfsWriteIntentState::Committed,
+            },
+            object.content_hash.as_deref(),
+            Some(object.clone()),
+        );
+        let mut tables = DfsMetadataTables::default();
+        for replica in &relocated {
+            tables.receipts.insert(
+                (version.object_id.clone(), version.version.clone(), replica.clone()),
+                receipt(&version, replica),
+            );
+        }
+        (tables, version, owner)
+    }
+
+    fn record_owner(tables: &mut DfsMetadataTables, owner: &DfsWriteIntentRecord) {
+        tables.intents.insert(
+            (owner.object_id.clone(), owner.intent_id.clone()),
+            owner.clone(),
+        );
+    }
+
+    #[test]
+    fn relocated_copies_are_the_carried_contents_w_receipts() {
+        let (mut tables, version, owner) = relocated();
+        assert!(
+            require_recorded_content_w(&tables, &version, None).is_err(),
+            "without a placement owner only the written plan's nodes hold the content"
+        );
+        record_owner(&mut tables, &owner);
+        require_recorded_content_w(&tables, &version, None).unwrap();
+    }
+
+    #[test]
+    fn relocated_copies_below_w_do_not_carry_the_content() {
+        let (mut tables, version, owner) = relocated();
+        record_owner(&mut tables, &owner);
+        for moved in ["moved-a", "moved-b"] {
+            tables
+                .receipts
+                .remove(&(version.object_id.clone(), version.version.clone(), node(moved)));
+        }
+        assert!(require_recorded_content_w(&tables, &version, None).is_err());
+    }
+
+    #[test]
+    fn a_placement_owner_of_other_bytes_adds_no_holders() {
+        let (mut tables, version, mut owner) = relocated();
+        owner.content_hash = Some("blake3:other".into());
+        record_owner(&mut tables, &owner);
+        assert!(require_recorded_content_w(&tables, &version, None).is_err());
+
+        let (mut tables, version, mut owner) = relocated();
+        owner.status = crate::DfsWriteIntentStatus::ReceiptsPending;
+        record_owner(&mut tables, &owner);
+        assert!(
+            require_recorded_content_w(&tables, &version, None).is_err(),
+            "an owner that is not committed moved nothing"
+        );
     }
 }
