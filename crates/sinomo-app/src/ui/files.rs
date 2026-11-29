@@ -1422,6 +1422,9 @@ pub struct FilesState {
     thumbnail_revision: u64,
     live_event_abort: Option<tokio::task::AbortHandle>,
     live_refresh_pending: bool,
+    /// The list request a live refresh has out. Its answer replaces the rows in place, so
+    /// the folder stays on screen while it is fetched.
+    live_refresh_request_id: Option<u64>,
     worker_cancellations: Arc<Mutex<BTreeSet<u64>>>,
     next_request_id: u64,
     pending_request_id: Option<u64>,
@@ -2234,6 +2237,7 @@ impl FilesState {
             live_updates_connected: false,
             live_updates_error: None,
             live_refresh_pending: false,
+            live_refresh_request_id: None,
             worker_cancellations: Arc::new(Mutex::new(BTreeSet::new())),
             next_request_id: 0,
             pending_request_id: None,
@@ -2531,6 +2535,7 @@ impl FilesState {
         let request_id = self.next_request_id;
         self.next_request_id = self.next_request_id.wrapping_add(1);
         self.pending_request_id = Some(request_id);
+        self.live_refresh_request_id = None;
         self.selected = None;
         self.marked_entries.clear();
         self.clear_selected_details();
@@ -3154,6 +3159,16 @@ impl FilesState {
                 }
                 if self.source != source {
                     return false;
+                }
+                if !append && self.live_refresh_request_id == Some(request_id) {
+                    self.live_refresh_request_id = None;
+                    self.pending_request_id = None;
+                    self.completed_request_id = Some(request_id);
+                    return match result {
+                        FilesListResult::Ok(listing) => self.apply_live_listing(listing),
+                        // The rows on screen stay; the next change asks again.
+                        FilesListResult::Err(_) | FilesListResult::Slow { .. } => false,
+                    };
                 }
                 match result {
                     FilesListResult::Ok(listing) => {
@@ -4019,8 +4034,103 @@ impl FilesState {
             return false;
         }
         self.live_refresh_pending = false;
+        if self.error.is_none() && self.request_live_listing() {
+            // Nothing on screen changes until the answer differs from it.
+            return false;
+        }
         self.pending_select_path = self.selected_entry().map(|entry| entry.path.clone());
         self.reload();
+        true
+    }
+
+    /// Ask for the open folder again without clearing it. False when there is no worker to
+    /// ask.
+    fn request_live_listing(&mut self) -> bool {
+        let Some(tx) = self.worker_tx.clone() else {
+            return false;
+        };
+        let request_id = self.next_request_id;
+        self.next_request_id = self.next_request_id.wrapping_add(1);
+        let command = FilesWorkerCommand::List {
+            request_id,
+            source: self.source,
+            path: self.path.clone(),
+            sort_mode: self.sort_mode,
+            offset: 0,
+            // Every page already on screen, so the list does not shrink under the reader.
+            limit: Some(self.entries.len().max(FILES_LIST_PAGE_SIZE)),
+            append: false,
+        };
+        if tx.send(command).is_err() {
+            return false;
+        }
+        self.pending_request_id = Some(request_id);
+        self.live_refresh_request_id = Some(request_id);
+        true
+    }
+
+    /// Put a live refresh's answer on screen. The selection and the marks follow their
+    /// entries, and an answer that matches what is shown changes nothing.
+    fn apply_live_listing(&mut self, listing: FilesListing) -> bool {
+        let entry_metadata: BTreeMap<_, _> = listing
+            .entry_metadata
+            .into_iter()
+            .map(|metadata| (metadata.path.clone(), metadata))
+            .collect();
+        let health_changed = self.sifs_health != listing.health
+            || self.sifs_health_error != listing.health_error
+            || self.node_id != listing.node_id;
+        self.node_id = listing.node_id;
+        self.sifs_health = listing.health;
+        self.sifs_health_error = listing.health_error;
+        if self.entries == listing.entries
+            && self.entry_metadata == entry_metadata
+            && self.entries_total_count == listing.total_count
+        {
+            if health_changed {
+                self.list_revision = self.list_revision.wrapping_add(1);
+            }
+            return health_changed;
+        }
+
+        let index_of = |entries: &[SifsEntry], path: &str| {
+            entries.iter().position(|entry| entry.path == path)
+        };
+        let selected_path = self.selected_entry().map(|entry| entry.path.clone());
+        let selected_before = self.selected_entry().cloned().map(|entry| {
+            let metadata = self.entry_metadata.get(&entry.path).cloned();
+            (entry, metadata)
+        });
+        let marked: Vec<String> = self
+            .marked_entries
+            .iter()
+            .filter_map(|index| self.entries.get(*index))
+            .map(|entry| entry.path.clone())
+            .collect();
+        self.begin_thumbnail_listing();
+        self.entries = listing.entries;
+        self.entry_metadata = entry_metadata;
+        self.entries_total_count = listing.total_count;
+        self.marked_entries = marked
+            .iter()
+            .filter_map(|path| index_of(&self.entries, path))
+            .collect();
+        self.selected = selected_path
+            .as_deref()
+            .and_then(|path| index_of(&self.entries, path));
+        let selected_after = self.selected_entry().cloned().map(|entry| {
+            let metadata = self.entry_metadata.get(&entry.path).cloned();
+            (entry, metadata)
+        });
+        if selected_after.is_none() {
+            if selected_path.is_some() {
+                self.clear_selected_details();
+            }
+        } else if selected_after != selected_before {
+            // Only a change to the selected entry itself is worth reading it again.
+            self.request_selected_details();
+        }
+        self.list_revision = self.list_revision.wrapping_add(1);
         true
     }
 
@@ -33637,6 +33747,73 @@ mod tests {
         assert!(compact.starts_with("sinomo-agent"));
         assert!(compact.ends_with("hkn0kfr8t.json"));
         assert!(compact.contains('…'));
+    }
+
+    #[test]
+    fn a_live_refresh_replaces_the_rows_in_place() {
+        let entry = |name: &str| SifsEntry {
+            name: name.to_string(),
+            path: format!("/{name}"),
+            is_dir: true,
+            is_link: false,
+            size: None,
+        };
+        let listing = |names: &[&str]| FilesListing {
+            node_id: "node-a".to_string(),
+            health: None,
+            health_error: None,
+            total_count: names.len(),
+            entry_metadata: Vec::new(),
+            entries: names.iter().map(|name| entry(name)).collect(),
+        };
+        let backend = Backend::local_fallback();
+        let mut state = FilesState::new(&backend);
+        let (tx, rx) = std::sync::mpsc::channel();
+        state.worker_tx = Some(tx);
+        state.source = FilesSourceKind::Sifs;
+        state.loaded = true;
+        state.path = "/".to_string();
+        state.node_id = "node-a".to_string();
+        state.entries = vec![entry("services"), entry("users")];
+        state.entries_total_count = 2;
+        state.selected = Some(1);
+        state.marked_entries = BTreeSet::from([1]);
+        let mut refresh = |state: &mut FilesState, names: &[&str]| {
+            let (revision, rows) = (state.list_revision, state.entries.len());
+            state.live_refresh_pending = true;
+            assert!(!state.flush_live_refresh(), "asking changes nothing on screen");
+            assert!(!state.loading);
+            assert_eq!(state.entries.len(), rows);
+            assert_eq!(state.list_revision, revision);
+            let Ok(FilesWorkerCommand::List { request_id, .. }) = rx.try_recv() else {
+                panic!("a live refresh lists the folder");
+            };
+            state.apply_worker_result(FilesWorkerResult::List {
+                request_id,
+                source: FilesSourceKind::Sifs,
+                path: "/".to_string(),
+                append: false,
+                result: FilesListResult::Ok(listing(names)),
+            })
+        };
+
+        // A change deep under the folder leaves the listing as it was: nothing redraws.
+        let revision = state.list_revision;
+        assert!(!refresh(&mut state, &["services", "users"]));
+        assert_eq!(state.list_revision, revision);
+        assert_eq!(state.selected, Some(1));
+
+        // A new entry arrives; the selection and the mark follow their entry.
+        assert!(refresh(&mut state, &["cluster-tests", "services", "users"]));
+        assert_eq!(state.entries.len(), 3);
+        assert_eq!(state.selected, Some(2));
+        assert_eq!(state.marked_entries, BTreeSet::from([2]));
+        assert!(state.pending_request_id.is_none());
+
+        // The selected entry goes away.
+        assert!(refresh(&mut state, &["cluster-tests", "services"]));
+        assert_eq!(state.selected, None);
+        assert!(state.marked_entries.is_empty());
     }
 
     #[test]
