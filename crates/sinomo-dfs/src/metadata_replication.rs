@@ -3709,6 +3709,231 @@ mod metadata_publish_membership_tests {
         }
     }
 
+    /// A commit raises its publish edge while it still holds the shard's
+    /// journal writer fence, so the publication that edge starts is refused
+    /// by the fence. The fence's release starts that publication again: a
+    /// writer that sends nothing more to Main still finds its commit on both
+    /// replicas, and the resident lag cleared, well within one network
+    /// timeout, before any re-send timer could fire.
+    #[test]
+    fn a_commit_is_published_when_the_writer_fence_its_publication_met_is_released() {
+        use crate::runtime_host::DaemonDfsPreDispatchTestPoint as Point;
+        let name = "native-publish-after-fence-release";
+        let nodes = crate::test_runtime::DfsTestRuntime::ordered_node_ids(name, 3);
+        let mut runtime = crate::test_runtime::DfsTestRuntime::new(name, nodes[0].clone()).unwrap();
+        for node in &nodes[1..] {
+            runtime.define_node(node.clone()).unwrap();
+        }
+        runtime.start_nodes().unwrap();
+        let shard = runtime.root_shard().unwrap();
+        let primary = shard.primary_node_id.clone();
+        let data_dir = runtime.data_dir(&primary).clone();
+        let shard_id = DfsMetadataShardId::new(shard.shard_id.clone());
+        let shard_root = local_dfs_metadata_shard_path(&data_dir, &shard_id);
+        let bound = sinomo_core::network::DEFAULT_NETWORK_TIMEOUT;
+        let path = "/published-after-fence-release.bin";
+        let mut writer = runtime.client(&primary).unwrap();
+        let created = writer
+            .posix_write_file(
+                path,
+                b"original",
+                crate::DfsWriteOptions {
+                    policy: crate::DfsReplicationPolicy::new(1, 1).unwrap(),
+                    replica_candidates: vec![primary.clone()],
+                    wait_for_commit: true,
+                    foreground_replica_repair: false,
+                },
+            )
+            .unwrap();
+        let object = runtime
+            .node_metadata(&primary)
+            .unwrap()
+            .get_object(&created.object_id)
+            .unwrap()
+            .unwrap();
+        let committed_through = || {
+            runtime
+                .metadata_primary_service(path)
+                .unwrap()
+                .metadata_backend()
+                .unwrap()
+                .metadata_prefix_proof(&shard_id)
+                .unwrap()
+                .expect("the committed source prefix")
+                .journal_sequence
+        };
+        let replicated = || {
+            shard
+                .replica_node_ids
+                .iter()
+                .map(|target| {
+                    metadata_cursor::metadata_replication_cursor(&shard_root, target, &shard_id)
+                        .unwrap()
+                })
+                .collect::<Vec<_>>()
+        };
+        let wait_replicated = |through: u64, what: &str| {
+            let started = std::time::Instant::now();
+            while !replicated().iter().all(|cursor| *cursor >= through) {
+                assert!(
+                    started.elapsed() < bound,
+                    "{what} within {bound:?}: replicas through {:?} of {through}",
+                    replicated()
+                );
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        };
+        wait_replicated(committed_through(), "the create is published");
+
+        // Hold the shard's journal writer fence from the overwrite's report,
+        // after its commit and before its publish edge, as an inspector of
+        // the shard can hold it, until the publication that edge starts has
+        // tried it.
+        let fence = Arc::new(std::sync::Mutex::new(None));
+        let held_at = Arc::new(std::sync::Mutex::new(None::<u64>));
+        let (hold_fence, hold_at, hold_root) =
+            (Arc::clone(&fence), Arc::clone(&held_at), shard_root.clone());
+        let object_id = object.object_id.clone();
+        let hook = crate::runtime_host::install_daemon_dfs_pre_dispatch_test_hook(
+            &data_dir,
+            Arc::new(move |point, command, _| {
+                let overwrite = command.is_some_and(|command| {
+                    matches!(&command.routed_message.message,
+                        crate::DfsNetworkMessage::DistributedWriteRequest(write)
+                            if write.request.object_id == object_id)
+                });
+                let mut held = hold_fence.lock().unwrap();
+                if overwrite
+                    && matches!(
+                        point,
+                        Point::AfterReport {
+                            succeeded: true,
+                            ..
+                        }
+                    )
+                    && held.is_none()
+                {
+                    *held = Some(
+                        crate::metadata_lock::metadata_write_lock(
+                            hold_root.clone(),
+                            metadata_cursor::journal_write_lock_path(&hold_root),
+                        )
+                        .unwrap(),
+                    );
+                    *hold_at.lock().unwrap() =
+                        Some(crate::metadata_lock::metadata_write_activity(&hold_root).epoch);
+                }
+                Ok(())
+            }),
+        );
+        let (written_tx, written_rx) = std::sync::mpsc::channel();
+        let write_object = object.clone();
+        let write_shard = shard.clone();
+        let write_primary = primary.clone();
+        let overwriting = std::thread::spawn(move || {
+            let mut writer = writer;
+            let written = writer
+                .route_distributed_bytes(
+                    sinomo_core::DfsWriteRequest {
+                        file_system_id: write_object.file_system_id.clone(),
+                        object_id: write_object.object_id.clone(),
+                        target_version: crate::DfsVersion::generate(),
+                        requesting_node_id: write_primary.clone(),
+                    },
+                    Some(write_object.version.clone()),
+                    b"overwritten".to_vec(),
+                    vec![write_primary],
+                    crate::DfsReplicationPolicy::new(1, 1).unwrap(),
+                    write_object,
+                    write_shard,
+                    crate::service_write::DfsDistributedWriteOptions {
+                        operation_id: Some(sinomo_core::Id::generate().to_string()),
+                        repair: crate::service_write::DfsWriteRepair::Background,
+                        ..Default::default()
+                    },
+                )
+                .and_then(|pending| writer.settle_ready_write_outcome(pending, false));
+            let _ = written_tx.send(written);
+            writer
+        });
+        let written = written_rx.recv_timeout(bound);
+        let tried = (|| {
+            let held = (*held_at.lock().unwrap())?;
+            let started = std::time::Instant::now();
+            while crate::metadata_lock::metadata_write_activity(&shard_root).epoch == held {
+                if started.elapsed() >= bound {
+                    return Some(false);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Some(true)
+        })();
+        drop(fence.lock().unwrap().take());
+        drop(hook);
+        let writer = overwriting.join().unwrap();
+        assert!(
+            matches!(
+                written,
+                Ok(Ok(crate::NetworkedDfsWriteOutcome::Committed { .. }))
+            ),
+            "the overwrite commits while its shard's fence is held after its commit: {written:?}"
+        );
+        assert_eq!(
+            tried,
+            Some(true),
+            "the commit's publication tried the fence held after the commit"
+        );
+        // The writer sends nothing more: the fence's release alone publishes.
+        let through = committed_through();
+        wait_replicated(
+            through,
+            "the overwrite is published once the fence is released",
+        );
+        // The source's acceptance of those ACKs clears the resident lag.
+        let resident_lag = || {
+            let resident = {
+                let cache_slot = crate::runtime_host::daemon_dfs_message_service_cache()
+                    .root(&data_dir.root())
+                    .expect("actual root cache slot");
+                let cache = cache_slot.lock().unwrap();
+                cache
+                    .as_ref()
+                    .unwrap()
+                    .bounded_status_resident_current()
+                    .unwrap()
+            };
+            let status = resident.bounded_status_snapshot().unwrap();
+            let actual = status
+                .metadata_shards
+                .iter()
+                .find(|row| row.shard_id.0 == shard.shard_id)
+                .unwrap();
+            shard
+                .replica_node_ids
+                .iter()
+                .map(|target| {
+                    let lag = actual
+                        .replica_lag
+                        .iter()
+                        .find(|row| &row.target_node_id == target)
+                        .unwrap();
+                    (lag.lag_entries, lag.replicated_through_sequence)
+                })
+                .collect::<Vec<_>>()
+        };
+        let started = std::time::Instant::now();
+        while !resident_lag().iter().all(|lag| *lag == (0, through)) {
+            assert!(
+                started.elapsed() < bound,
+                "the published commit clears resident lag within {bound:?}: {:?}",
+                resident_lag()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        drop(writer);
+        runtime.close().unwrap();
+    }
+
     #[test]
     fn native_replica_membership_handoff_rebinds_status_and_preserves_bytes() {
         let nodes =
