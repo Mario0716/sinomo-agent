@@ -861,7 +861,7 @@ pub(super) async fn prepare_daemon_dfs_metadata_publish_with_replanning(
                     };
                 }
                 let execution_exclusions =
-                    sinomo_core::cluster::read_cluster_state_without_kv(&planning_cluster_paths)
+                    sinomo_core::cluster::read_cluster_state_without_kv_cached_shared(&planning_cluster_paths)
                         .map(|state| daemon_dfs_maintenance_execution_exclusions(&planning_cluster_paths, &state))
                         .unwrap_or_default();
                 let plan = sinomo_dfs::prepare_cluster_dfs_metadata_shard_publish_with_backend_and_authority(
