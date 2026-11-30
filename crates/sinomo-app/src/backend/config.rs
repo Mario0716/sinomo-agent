@@ -941,6 +941,7 @@ pub fn provider_display_name(id: &str) -> String {
         "kimi" => "Kimi (Moonshot)",
         "claude-code" => "Claude Code (CLI)",
         "codex" => "Codex",
+        "agy" => "Antigravity (agy CLI)",
         "codex-cli" => "Codex (CLI)",
         "github-copilot" => "GitHub Copilot",
         "github-copilot-cli" => "GitHub Copilot (CLI)",
@@ -1003,6 +1004,7 @@ pub const CONFIGURABLE_PROVIDERS: &[&str] = &[
     "anthropic",
     "openai",
     "gemini",
+    "agy",
     "deepseek",
     "nvidia",
     "grok",
@@ -1017,7 +1019,8 @@ pub fn provider_requires_api_key(provider: &str) -> bool {
     let Some(provider) = normalize_model_provider(provider) else {
         return true;
     };
-    provider != OLLAMA_PROVIDER_ID
+    provider != sinomo_lm::AGY_PROVIDER_ID
+        && provider != OLLAMA_PROVIDER_ID
         && provider != LM_STUDIO_PROVIDER_ID
         && !provider_uses_device_login(&provider)
 }
@@ -1784,7 +1787,9 @@ pub fn add_provider_account(
         provider: provider.clone(),
         account: account_name.clone(),
         default_model: optional_trimmed(model),
-        api_base_url: optional_trimmed(api_base_url),
+        api_base_url: (provider != sinomo_lm::AGY_PROVIDER_ID)
+            .then(|| optional_trimmed(api_base_url))
+            .flatten(),
         api_key: requires_api_key.then_some(api_key),
         enabled: true,
         options: LanguageModelProviderOptions::default(),

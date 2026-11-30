@@ -1,5 +1,6 @@
 //! Language model provider contracts and integrations.
 
+mod agy_cli;
 mod anthropic;
 mod api_key;
 mod catalog;
@@ -28,6 +29,9 @@ mod scripted;
 mod test_cases;
 mod vendor_api;
 mod video_grounding;
+
+use agy_cli::AgyProvider;
+pub use sinomo_runtime::api::lm::AGY_PROVIDER_ID;
 
 pub use anthropic::{ANTHROPIC_DEFAULT_MODEL, AnthropicConfig, AnthropicProvider};
 pub use claude::{
@@ -2043,6 +2047,7 @@ pub fn default_model_provider_ids() -> &'static [&'static str] {
         GitHubCopilotProvider::PROVIDER_ID,
         GitHubCopilotCliProvider::PROVIDER_ID,
         CodexCliProvider::PROVIDER_ID,
+        AGY_PROVIDER_ID,
         CODEX_PROVIDER_ID,
         ClaudeProvider::PROVIDER_ID,
         ClaudeCodeProvider::PROVIDER_ID,
@@ -2167,6 +2172,7 @@ pub fn provider_known_model_ids(provider: &str) -> Vec<String> {
 
 pub fn provider_available_model_ids(provider: &str) -> Result<Vec<String>, LanguageModelError> {
     match provider {
+        AGY_PROVIDER_ID => AgyProvider::discover(&provider_data_dir(provider)?),
         GitHubCopilotProvider::PROVIDER_ID => {
             let (provider, _) = github_copilot_provider()?;
             provider.list_models()
@@ -2334,6 +2340,7 @@ pub fn provider_available_model_ids_for_account_in_data_dir(
     account: Option<&ProviderAccountConfig>,
 ) -> Result<Vec<String>, LanguageModelError> {
     let mut models = match provider {
+        AGY_PROVIDER_ID => AgyProvider::discover(data_dir)?,
         CODEX_PROVIDER_ID => {
             let mut config = OpenAiResponsesCodexConfig {
                 credentials_path: Some(data_dir.provider_credentials_file(CODEX_PROVIDER_ID)),
@@ -2777,6 +2784,7 @@ fn configured_model_provider(
             });
             Ok(Box::new(provider))
         }
+        AGY_PROVIDER_ID => Ok(Box::new(AgyProvider::new(model))),
         CodexCliProvider::PROVIDER_ID => {
             let provider = CodexCliProvider::new(CodexCliConfig {
                 model: model_or_default(model, CODEX_CLI_DEFAULT_MODEL.to_string()),

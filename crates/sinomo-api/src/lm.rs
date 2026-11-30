@@ -10,6 +10,7 @@ use thiserror::Error;
 pub const ANTHROPIC_DEFAULT_MODEL: &str = "claude-sonnet-5-5";
 pub const ANTHROPIC_PROVIDER_ID: &str = "anthropic";
 pub const CLAUDE_CODE_PROVIDER_ID: &str = "claude-code";
+pub const AGY_PROVIDER_ID: &str = "agy";
 pub const CODEX_CLI_PROVIDER_ID: &str = "codex-cli";
 pub const DEEPSEEK_PROVIDER_ID: &str = "deepseek";
 pub const GEMINI_DEFAULT_MODEL: &str = "gemini-3.8-flash";
@@ -433,6 +434,7 @@ pub fn normalize_model_provider(provider: &str) -> Option<String> {
     match provider {
         GITHUB_COPILOT_PROVIDER_ID => Some(GITHUB_COPILOT_PROVIDER_ID.to_string()),
         GITHUB_COPILOT_CLI_PROVIDER_ID => Some(GITHUB_COPILOT_CLI_PROVIDER_ID.to_string()),
+        AGY_PROVIDER_ID | "antigravity" => Some(AGY_PROVIDER_ID.to_string()),
         CODEX_CLI_PROVIDER_ID => Some(CODEX_CLI_PROVIDER_ID.to_string()),
         CODEX_PROVIDER_ID => Some(CODEX_PROVIDER_ID.to_string()),
         CLAUDE_PROVIDER_ID | "claude-subscription" | "anthropic-oauth" => {

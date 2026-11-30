@@ -588,6 +588,7 @@ enum ProviderAddAuth {
     DeviceLogin,
     ApiKey,
     None,
+    Agy,
 }
 
 impl ProviderAddAuth {
@@ -596,6 +597,7 @@ impl ProviderAddAuth {
             ProviderAddAuth::DeviceLogin => 0,
             ProviderAddAuth::ApiKey => 1,
             ProviderAddAuth::None => 2,
+            ProviderAddAuth::Agy => 3,
         }
     }
 }
@@ -777,6 +779,8 @@ pub(crate) fn settings_structure_key(shared: &Shared) -> SettingsStructureKey {
                 ProviderAddAuth::DeviceLogin
             } else if settings.provider_add_requires_api_key() {
                 ProviderAddAuth::ApiKey
+            } else if settings.provider_add_provider() == sinomo_lm::AGY_PROVIDER_ID {
+                ProviderAddAuth::Agy
             } else {
                 ProviderAddAuth::None
             },
@@ -10024,11 +10028,17 @@ fn provider_advanced_settings(
             shared,
             reader,
             "Authentication",
-            "No credentials required; the app connects to the configured local service.",
+            if form.provider == sinomo_lm::AGY_PROVIDER_ID {
+                "Sign in using the local agy CLI."
+            } else {
+                "No credentials required; the app connects to the configured local service."
+            },
         ));
     }
 
-    body = body.with_child(provider_subsection_heading(shared, reader, "Endpoint"));
+    if form.provider != sinomo_lm::AGY_PROVIDER_ID {
+        body = body.with_child(provider_subsection_heading(shared, reader, "Endpoint"));
+    }
     if has_model_options {
         body = body.with_child(provider_model_text_row(
             shared,
@@ -10038,37 +10048,39 @@ fn provider_advanced_settings(
         ));
     }
 
-    let base_url_key = provider_field_key(&form.provider, &form.account, ProviderField::BaseUrl);
-    let base_url_value = shared
-        .settings()
-        .field_draft_or(&base_url_key, || form.api_base_url.clone());
-    body = body.with_child(text_save_inline_row(
-        shared,
-        reader,
-        &format!("provider-{index}-base-url"),
-        "API base URL",
-        base_url_key,
-        base_url_value,
-        "Provider default",
-        {
-            let s = shared.clone();
-            move |value: String| {
-                s.settings_mut()
-                    .set_provider_field_draft(index, ProviderField::BaseUrl, value);
-            }
-        },
-        {
-            let s = shared.clone();
-            move || {
-                let operation = s
-                    .settings()
-                    .provider_field_operation(index, ProviderField::BaseUrl);
-                if let Some(operation) = operation {
-                    queue_settings_operation(&s, SettingsOperationScope::Providers, operation);
+    if form.provider != sinomo_lm::AGY_PROVIDER_ID {
+        let base_url_key = provider_field_key(&form.provider, &form.account, ProviderField::BaseUrl);
+        let base_url_value = shared
+            .settings()
+            .field_draft_or(&base_url_key, || form.api_base_url.clone());
+        body = body.with_child(text_save_inline_row(
+            shared,
+            reader,
+            &format!("provider-{index}-base-url"),
+            "API base URL",
+            base_url_key,
+            base_url_value,
+            "Provider default",
+            {
+                let s = shared.clone();
+                move |value: String| {
+                    s.settings_mut()
+                        .set_provider_field_draft(index, ProviderField::BaseUrl, value);
                 }
-            }
-        },
-    ));
+            },
+            {
+                let s = shared.clone();
+                move || {
+                    let operation = s
+                        .settings()
+                        .provider_field_operation(index, ProviderField::BaseUrl);
+                    if let Some(operation) = operation {
+                        queue_settings_operation(&s, SettingsOperationScope::Providers, operation);
+                    }
+                }
+            },
+        ));
+    }
 
     if provider_supports_context_controls(&form.provider) {
         body = body.with_child(provider_subsection_heading(
@@ -10585,6 +10597,8 @@ fn provider_auth_summary(form: &ProviderForm) -> &'static str {
         } else {
             "Sign-in required"
         }
+    } else if form.provider == sinomo_lm::AGY_PROVIDER_ID {
+        "Sign in using the local agy CLI"
     } else if !provider_requires_api_key(&form.provider) {
         "No credentials required"
     } else if form.has_api_key {
@@ -11186,6 +11200,12 @@ fn provider_add_view(shared: &Shared, reader: &ThemeReader) -> impl Widget + use
             "Authentication",
             "No credentials required; make sure the local service is running.",
         ))
+        .with_child(value_row(
+            shared,
+            reader,
+            "Authentication",
+            "Sign in using the local agy CLI.",
+        ))
         .selected_from(settings_projection(
             shared,
             "settings provider add authentication",
@@ -11211,13 +11231,20 @@ fn provider_add_view(shared: &Shared, reader: &ThemeReader) -> impl Widget + use
             |settings| settings.provider_add_model.clone(),
             |settings, value| settings.set_provider_add_model(value),
         ))
-        .with_child(field(
-            "provider-add-base-url",
-            "API base URL",
-            "Provider default",
-            |settings| settings.provider_add_base_url.clone(),
-            |settings, value| settings.set_provider_add_base_url(value),
-        ))
+        .with_child(
+            SwitchView::new()
+                .with_child(field(
+                    "provider-add-base-url",
+                    "API base URL",
+                    "Provider default",
+                    |settings| settings.provider_add_base_url.clone(),
+                    |settings, value| settings.set_provider_add_base_url(value),
+                ))
+                .with_child(SizedBox::new().height(0.0))
+                .selected_from(settings_projection(shared, "settings provider add CLI endpoint", |snapshot| {
+                    usize::from(snapshot.providers.add_auth == ProviderAddAuth::Agy)
+                })),
+        )
         .with_child(feedback_slot(shared, reader, |snapshot| {
             snapshot.feedback.provider_add.clone()
         }));

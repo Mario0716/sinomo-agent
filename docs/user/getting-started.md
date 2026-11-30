@@ -241,6 +241,15 @@ directory. A provider CLI or operating-system credential store may retain
 additional state elsewhere; back up or revoke it through that owning system.
 Never commit credentials or copy them into a shared SIFS path.
 
+For Antigravity CLI, run `agy` interactively under the operating-system account
+that runs Sinomo and complete its sign-in. Set `PROVIDER=agy` for the commands
+below. Sinomo uses the CLI's active account and requires the node-local Remote
+Management permission to launch the executable for discovery and model turns.
+Select a slug from the CLI's catalog or use `provider-default` for its current
+selection. Each text turn starts in a temporary workspace with strict tool
+permissions. Google defines the permitted account uses in its
+[Antigravity terms](https://antigravity.google/terms).
+
 Inspect available models and choose the default:
 
 ```sh
