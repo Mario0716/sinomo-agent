@@ -297,10 +297,11 @@ fn deserialize_journal_sequence_precondition<'de, D: serde::Deserializer<'de>>(
     Option::<u64>::deserialize(deserializer)
 }
 
-// Ingest and replay own their decoded input until they return. Keep only one
-// successful immutable-body observation in that scope, never an authority,
-// terminal-state result or strong payload reference. Outside these scopes every
-// public validation still hashes normally and leaves Arc uniqueness unchanged.
+// Ingest, replay and one message's execution own their decoded input until
+// they return. Keep only one successful immutable-body observation in that
+// scope, never an authority, terminal-state result or strong payload reference.
+// Outside these scopes every public validation still hashes normally and leaves
+// Arc uniqueness unchanged.
 struct PreparedPayloadValidation {
     last: Option<(std::sync::Weak<DfsPreparedOperationPayload>, String)>,
 }
@@ -309,29 +310,48 @@ thread_local! {
 }
 
 pub(crate) fn with_prepared_payload_validation<R>(read: impl FnOnce() -> R) -> R {
-    // Nested projection/apply helpers borrow the same immutable body owner.
-    // Keep its one weak observation until the outer operation returns; mutable
-    // record fields and the digest's complete scope are still checked each time.
-    if PREPARED_PAYLOAD_VALIDATION
-        .try_with(|slot| slot.borrow().is_some())
-        .unwrap_or(false)
-    {
-        return read();
-    }
-    struct Restore(Option<PreparedPayloadValidation>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            let previous = self.0.take();
-            let _ = PREPARED_PAYLOAD_VALIDATION.try_with(|slot| slot.replace(previous));
+    let _scope = PreparedPayloadValidationScope::enter();
+    read()
+}
+
+/// One validation scope of the calling thread, open until the value drops.
+/// A long synchronous owner holds it in place of a closure around its body.
+pub(crate) struct PreparedPayloadValidationScope {
+    /// Whether this value opened the scope. A scope entered inside another
+    /// borrows the outer one and closes nothing.
+    opened: bool,
+    /// The scope belongs to its thread and never crosses an await.
+    _thread: std::marker::PhantomData<*const ()>,
+}
+
+impl PreparedPayloadValidationScope {
+    pub(crate) fn enter() -> Self {
+        // Nested projection/apply helpers borrow the same immutable body owner.
+        // Keep its one weak observation until the outer operation returns; mutable
+        // record fields and the digest's complete scope are still checked each time.
+        let opened = PREPARED_PAYLOAD_VALIDATION
+            .try_with(|slot| {
+                let mut slot = slot.borrow_mut();
+                if slot.is_some() {
+                    return false;
+                }
+                *slot = Some(PreparedPayloadValidation { last: None });
+                true
+            })
+            .unwrap_or(false);
+        Self {
+            opened,
+            _thread: std::marker::PhantomData,
         }
     }
-    let Ok(previous) = PREPARED_PAYLOAD_VALIDATION
-        .try_with(|slot| slot.replace(Some(PreparedPayloadValidation { last: None })))
-    else {
-        return read();
-    };
-    let _restore = Restore(previous);
-    read()
+}
+
+impl Drop for PreparedPayloadValidationScope {
+    fn drop(&mut self) {
+        if self.opened {
+            let _ = PREPARED_PAYLOAD_VALIDATION.try_with(|slot| slot.replace(None));
+        }
+    }
 }
 
 fn canonical_digest_in_validation_scope(

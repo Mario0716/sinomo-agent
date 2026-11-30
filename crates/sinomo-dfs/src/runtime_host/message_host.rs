@@ -4086,6 +4086,11 @@ fn attempt_daemon_dfs_message_command_with_remote_phase(
     readmit_owned_replies: bool,
     served: Option<&sinomo_dfs::DfsServedRequestScope>,
 ) -> Result<DaemonDfsMessageDispatchAttempt, sinomo_dfs::DfsError> {
+    // One message's execution reads the prepared body it publishes many times:
+    // admission, preparation, the authority round and the commit each validate
+    // the record. The body is immutable, so it is hashed once for all of them.
+    let _prepared_payload_validation =
+        crate::metadata_records::PreparedPayloadValidationScope::enter();
     let trace_started = Instant::now();
     match reject_daemon_dfs_incomplete_genesis_before_effects(
         data_dir, peer_snapshot, &command, metadata_authority_preflight.as_ref(), completed_phase.as_ref(),
