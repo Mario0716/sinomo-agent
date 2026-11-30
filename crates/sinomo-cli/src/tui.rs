@@ -128,7 +128,14 @@ pub(crate) fn runtime_main_agent_handler_for_tui_with_data_dir(
 fn load_tui_startup_configs(
     data_dir: &SinomoDataDir,
     daemon_connected: bool,
-) -> Result<(ModelRuntimeConfig, sinomo_lm::ModelConfig), CliError> {
+) -> Result<
+    (
+        ModelRuntimeConfig,
+        ModelConfig,
+        sinomo_lm::LanguageModelProviderHealthConfig,
+    ),
+    CliError,
+> {
     let _local = enter_cli_force_local_mode(!daemon_connected);
     if model_config_uses_cluster(data_dir) {
         return read_tui_startup_configs(|keys, timeout| {
@@ -138,6 +145,9 @@ fn load_tui_startup_configs(
     Ok((
         load_tui_model_runtime_config(data_dir, daemon_connected)?.0,
         load_model_config_for_node(data_dir)?.0,
+        model_config_store()?
+            .get_typed(data_dir, None, sinomo_lm::LM_PROVIDER_HEALTH_CONFIG_KEY)
+            .unwrap_or_default(),
     ))
 }
 
@@ -146,10 +156,18 @@ fn read_tui_startup_configs(
         &[String],
         Duration,
     ) -> Result<Vec<sinomo_runtime::kv::KvEntry>, CliError>,
-) -> Result<(ModelRuntimeConfig, ModelConfig), CliError> {
+) -> Result<
+    (
+        ModelRuntimeConfig,
+        ModelConfig,
+        sinomo_lm::LanguageModelProviderHealthConfig,
+    ),
+    CliError,
+> {
     let keys = [
         LM_PROVIDER_CONFIG_KV_KEY.into(),
         LM_RUNTIME_CONFIG_KV_KEY.into(),
+        sinomo_lm::LM_PROVIDER_HEALTH_CONFIG_KV_KEY.into(),
     ];
     let started = Instant::now();
     let timeout = MODEL_CONFIG_CLUSTER_SNAPSHOT_TIMEOUT;
@@ -171,6 +189,7 @@ fn read_tui_startup_configs(
     Ok((
         sinomo_lm::model_runtime_config_from_cluster_kv_entries(&entries)?.unwrap_or_default(),
         sinomo_lm::model_config_from_cluster_kv_entries(&entries)?.unwrap_or_default(),
+        sinomo_lm::provider_health_from_cluster_kv_entries(&entries).unwrap_or_default(),
     ))
 }
 
@@ -7388,7 +7407,11 @@ mod tui_tests {
             "memory_write",
             serde_json::json!({ "path": path, "markdown": "main authority" }),
         );
-        assert_eq!(main_write.status, sinomo_agent::AgentToolStatus::Succeeded, "actual memory tool reply: {main_write:?}");
+        assert_eq!(
+            main_write.status,
+            sinomo_agent::AgentToolStatus::Succeeded,
+            "actual memory tool reply: {main_write:?}"
+        );
 
         handler
             .switch_tui_agent(&data_dir, false, AgentDefinition::coding())
@@ -7464,7 +7487,11 @@ mod tui_tests {
                 "markdown": "main session authority",
             }),
         );
-        assert_eq!(main_write.status, sinomo_agent::AgentToolStatus::Succeeded, "actual memory tool reply: {main_write:?}");
+        assert_eq!(
+            main_write.status,
+            sinomo_agent::AgentToolStatus::Succeeded,
+            "actual memory tool reply: {main_write:?}"
+        );
 
         let info = handler
             .switch_tui_agent_for_session(
@@ -7610,7 +7637,11 @@ mod tui_tests {
                 "markdown": "main session memory",
             }),
         );
-        assert_eq!(main_recall_write.status, sinomo_agent::AgentToolStatus::Succeeded, "actual memory tool reply: {main_recall_write:?}");
+        assert_eq!(
+            main_recall_write.status,
+            sinomo_agent::AgentToolStatus::Succeeded,
+            "actual memory tool reply: {main_recall_write:?}"
+        );
         let mut runtime =
             new_tui_interaction_runtime(handler, None, &session_store).expect("runtime");
         let mut state = TuiState::new(
@@ -7730,7 +7761,11 @@ mod tui_tests {
                 "markdown": "main authority remains attached",
             }),
         );
-        assert_eq!(previous_memory.status, sinomo_agent::AgentToolStatus::Succeeded, "actual memory tool reply: {previous_memory:?}");
+        assert_eq!(
+            previous_memory.status,
+            sinomo_agent::AgentToolStatus::Succeeded,
+            "actual memory tool reply: {previous_memory:?}"
+        );
         let mut runtime =
             new_tui_interaction_runtime(handler, None, &session_store).expect("runtime");
         let previous_interaction_session = runtime.session().clone();
@@ -9180,7 +9215,8 @@ impl RuntimeMainAgentInteractionHandler<DefaultMainAgentChatModel> {
         data_dir: &SinomoDataDir,
         daemon: Option<&DaemonStatus>,
     ) -> Result<Self, CliError> {
-        let (runtime_config, config) = load_tui_startup_configs(data_dir, daemon.is_some())?;
+        let (runtime_config, config, health) =
+            load_tui_startup_configs(data_dir, daemon.is_some())?;
         let runtime_skill_catalog = runtime_skill_catalog(daemon)?;
         let modules = daemon
             .map(resident_agent_module_tool_projection)
@@ -9190,6 +9226,7 @@ impl RuntimeMainAgentInteractionHandler<DefaultMainAgentChatModel> {
             data_dir,
             runtime_config,
             config,
+            &health,
             modules,
             runtime_skill_catalog,
         )
@@ -9199,13 +9236,14 @@ impl RuntimeMainAgentInteractionHandler<DefaultMainAgentChatModel> {
         data_dir: &SinomoDataDir,
         runtime_config: ModelRuntimeConfig,
         config: sinomo_lm::ModelConfig,
+        health: &sinomo_lm::LanguageModelProviderHealthConfig,
         module_tool_projection: sinomo_agent::AgentModuleToolProjection,
         runtime_skill_catalog: RuntimeSkillCatalog,
     ) -> Result<Self, CliError> {
         let thinking = ThinkingControl::default();
         let tool_registry =
             main_agent_config_tool_registry_with_modules(data_dir, &module_tool_projection)?;
-        let resolved = resolve_default_model(Some(&config), None)?;
+        let resolved = resolve_default_model_with_health(Some(&config), None, Some(health))?;
         let (skill_catalog, skill_catalog_texts, skill_catalog_resources) = runtime_skill_catalog;
         if resolved.provider == default_main_agent_chat_model_provider()
             && resolved.model == default_main_agent_chat_model_id()
@@ -9782,7 +9820,7 @@ pub(crate) fn app_build_chat_handler(
     daemon_connected: bool,
     runtime_skill_catalog_vfs: Option<sinomo_runtime::vfs::VfsHandle>,
 ) -> Result<RuntimeMainAgentInteractionHandler<DefaultMainAgentChatModel>, CliError> {
-    let (runtime_config, config) = load_tui_startup_configs(data_dir, daemon_connected)?;
+    let (runtime_config, config, health) = load_tui_startup_configs(data_dir, daemon_connected)?;
     let runtime_skill_catalog = match (daemon_connected, runtime_skill_catalog_vfs) {
         (true, Some(vfs)) => {
             load_runtime_skill_catalog_from_vfs(vfs).map_err(skill_catalog_cli_error)?
@@ -9799,6 +9837,7 @@ pub(crate) fn app_build_chat_handler(
         data_dir,
         runtime_config,
         config,
+        &health,
         agent_module_tool_projection(data_dir),
         runtime_skill_catalog,
     )

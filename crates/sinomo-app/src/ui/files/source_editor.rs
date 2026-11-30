@@ -10,7 +10,7 @@ use syntect::{
 const NAVIGATE: CommandKey<Navigation> = CommandKey::new("sinomo.files.navigate-source");
 const COLOR_BYTES: usize = 128 * 1024;
 const COLOR_SPANS: usize = 16_384;
-const PADDING: f32 = 12.0;
+const PADDING: f32 = crate::ui::kit::space::MD;
 
 #[derive(Clone, Debug)]
 enum Navigation {

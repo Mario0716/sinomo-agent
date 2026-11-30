@@ -94,7 +94,8 @@ impl ModuleWidgetSession {
 
     pub(crate) fn start_panel(
         address: String,
-        conversation_id: String,
+        // The conversation a conversation panel describes; `None` for a workspace panel.
+        conversation_id: Option<String>,
         entry: UiExtensionCatalogEntry,
         generation: u64,
         theme: DefaultTheme,
@@ -118,16 +119,30 @@ impl ModuleWidgetSession {
                     state: serde_json::Value::Null,
                 };
                 loop {
-                    let request = SessionPanelRequest {
-                        conversation_id: conversation_id.clone(),
-                        contribution_id: entry.contribution.contribution_id.clone(),
-                        expected_generation: Some(generation),
-                        module_id: entry.module_id.clone(),
-                        render: render.clone(),
+                    let result = match &conversation_id {
+                        Some(conversation_id) => {
+                            crate::backend::ui_extensions::session_panel_at_address(
+                                &address,
+                                &SessionPanelRequest {
+                                    conversation_id: conversation_id.clone(),
+                                    contribution_id: entry.contribution.contribution_id.clone(),
+                                    expected_generation: Some(generation),
+                                    module_id: entry.module_id.clone(),
+                                    render: render.clone(),
+                                },
+                            )
+                        }
+                        None => crate::backend::ui_extensions::workspace_panel_at_address(
+                            &address,
+                            &sinomo_runtime::module_api::app::WorkspacePanelRequest {
+                                module_id: entry.module_id.clone(),
+                                contribution_id: entry.contribution.contribution_id.clone(),
+                                expected_generation: Some(generation),
+                                render: render.clone(),
+                            },
+                        ),
                     };
-                    match crate::backend::ui_extensions::session_panel_at_address(
-                        &address, &request,
-                    ) {
+                    match result {
                         Ok(response) => {
                             render.state = response.state;
                             worker.install_frame(response.frame);

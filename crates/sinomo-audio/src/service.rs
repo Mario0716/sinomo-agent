@@ -315,6 +315,14 @@ fn require_exposed_device(
     operation: &str,
 ) -> Result<(), ServiceError> {
     let store = LocalNodePermissionStore::new(ctx.data_dir.root());
+    require_store_exposure(&store, resource_id, operation)
+}
+
+fn require_store_exposure(
+    store: &LocalNodePermissionStore,
+    resource_id: &str,
+    operation: &str,
+) -> Result<(), ServiceError> {
     if store.resource_operation_exposed(resource_id, operation) {
         return Ok(());
     }
@@ -528,24 +536,73 @@ mod native {
             input_sample_format: request.input_sample_format,
         })
         .map_err(|error| ServiceError::Service(format!("open speaker: {error}")))?;
+        let resource = audio_resource_id("speaker", request.device.as_deref());
+        let store = LocalNodePermissionStore::new(ctx.data_dir.root());
+        let sample_bytes = request.input_sample_format.bytes_per_sample();
+        let block_size = crate::audio_chunk_bytes(
+            request.input_sample_rate_hz,
+            request.input_sample_format,
+            25,
+        )
+        .min(16 * 1024);
+        let mut buffer = vec![0; block_size];
+        let mut carry = 0;
         let mut body = ctx.take_request_body();
         let mut written_bytes = 0_u64;
-        while let Some(chunk) = body
-            .next_chunk()
-            .await
-            .map_err(|error| ServiceError::Service(format!("read playback body: {error}")))?
-        {
-            require_exposed_device(
-                ctx,
-                &audio_resource_id("speaker", request.device.as_deref()),
-                MEDIA_PLAYBACK_OPERATION,
-            )?;
-            written_bytes = written_bytes.saturating_add(chunk.len() as u64);
-            playback
-                .write(&chunk)
-                .map_err(|error| ServiceError::Service(format!("write speaker: {error}")))?;
+        loop {
+            let n = tokio::io::AsyncReadExt::read(&mut body, &mut buffer[carry..])
+                .await
+                .map_err(|error| ServiceError::Service(format!("read playback body: {error}")))?;
+            if n == 0 {
+                if carry != 0 {
+                    return Err(ServiceError::Service(
+                        "incomplete PCM sample at end of playback".into(),
+                    ));
+                }
+                break;
+            }
+            let total = carry + n;
+            let aligned = total - total % sample_bytes;
+            if aligned > 0 {
+                wait_for_playback(&store, &resource, &playback, Duration::from_millis(150)).await?;
+                playback
+                    .write(&buffer[..aligned])
+                    .map_err(|error| ServiceError::Service(format!("write speaker: {error}")))?;
+                written_bytes += aligned as u64;
+            }
+            buffer.copy_within(aligned..total, 0);
+            carry = total - aligned;
         }
+        // Keep the stream alive until the last submitted frame reaches the backend.
+        wait_for_playback(&store, &resource, &playback, Duration::ZERO).await?;
         Ok(written_bytes)
+    }
+    async fn wait_for_playback(
+        store: &LocalNodePermissionStore,
+        resource: &str,
+        playback: &crate::NativeSpeakerPlayback,
+        threshold: Duration,
+    ) -> Result<(), ServiceError> {
+        let pending = || {
+            playback
+                .raw
+                .pending_playback()
+                .map_err(|error| ServiceError::Service(format!("drain speaker: {error}")))
+        };
+        let deadline = tokio::time::Instant::now() + pending()? + Duration::from_secs(3);
+        loop {
+            require_store_exposure(store, resource, MEDIA_PLAYBACK_OPERATION)?;
+            let wait = pending()?.saturating_sub(threshold);
+            if wait.is_zero() {
+                return Ok(());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(ServiceError::Service(
+                    "speaker made no playback progress".into(),
+                ));
+            }
+            tokio::time::sleep(wait.min(Duration::from_millis(25))).await;
+        }
     }
 }
 

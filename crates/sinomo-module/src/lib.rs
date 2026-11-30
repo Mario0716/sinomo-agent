@@ -8,6 +8,7 @@ mod catalog;
 mod cli;
 mod cli_service;
 pub use cli_service::*;
+mod app_surface_service;
 mod component;
 mod event_bus;
 mod extension_executor;
@@ -25,6 +26,7 @@ mod service_client;
 mod ui_service;
 
 pub use active_component::*;
+pub use app_surface_service::*;
 pub use catalog::*;
 pub use cli::{
     ModuleCliCommandConfig, ModuleCliCommandHandler, ModuleNativeRustToggleTarget,

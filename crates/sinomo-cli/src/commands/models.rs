@@ -25,8 +25,20 @@ pub(crate) fn parse_usage_schema_for_test(args: &[String]) -> Result<UsageOption
 pub(crate) fn current_default_model() -> Result<CurrentDefaultModel, CliError> {
     let data_dir = SinomoDataDir::from_env_or_home()?;
     if model_config_uses_cluster(&data_dir) {
-        let (config, config_path) = load_model_config_for_node(&data_dir)?;
-        let resolved = resolve_default_model(Some(&config), None)?;
+        let paths = ClusterPaths::new(&data_dir);
+        let entries = chat_model_config_entries(
+            &paths,
+            &[
+                LM_PROVIDER_CONFIG_KV_KEY.into(),
+                sinomo_lm::LM_PROVIDER_HEALTH_CONFIG_KV_KEY.into(),
+            ],
+            MODEL_CONFIG_CLUSTER_SNAPSHOT_TIMEOUT,
+        )?;
+        let config = sinomo_lm::model_config_from_cluster_kv_entries(&entries)?.unwrap_or_default();
+        let health =
+            sinomo_lm::provider_health_from_cluster_kv_entries(&entries).unwrap_or_default();
+        let resolved = resolve_default_model_with_health(Some(&config), None, Some(&health))?;
+        let config_path = paths.kv_paths().snapshot;
         return Ok(CurrentDefaultModel {
             provider: resolved.provider,
             account: resolved.account,
@@ -545,7 +557,7 @@ pub(crate) fn model_config_cluster_snapshot(paths: &ClusterPaths) -> Result<KvSn
     model_config_cluster_snapshot_read(paths).map(ModelConfigClusterSnapshot::into_snapshot)
 }
 
-/// Both chat settings must come from the same authoritative read. Fetching a
+/// Chat settings and provider health must come from the same authoritative read. Fetching a
 /// whole cluster snapshot also transfers unrelated history and receipts.
 pub(crate) fn chat_model_config_entries(
     _paths: &ClusterPaths,

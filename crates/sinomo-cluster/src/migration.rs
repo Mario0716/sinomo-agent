@@ -283,10 +283,11 @@ pub fn quarantine_cluster_storage_for_migration(
 
 /// Moves the cluster's storage under
 /// `<cluster>/migrations/<leave-id>/leave-source` for a `cluster leave`
-/// (same reversible machinery as the migration quarantine, different root).
+/// plus any component-owned paths supplied by the host.
 pub fn quarantine_cluster_storage_for_leave(
     paths: &ClusterPaths,
     leave_id: &Id,
+    extra_moves: &[(PathBuf, PathBuf)],
 ) -> Result<ClusterMigrationQuarantine, NetworkError> {
     let root = paths
         .root
@@ -329,8 +330,11 @@ pub fn quarantine_cluster_storage_for_leave(
             quarantine.root.join("watch-events.sobjlog"),
         ),
     ];
-    for (original, destination) in moves {
-        move_cluster_path_if_exists(original, destination, &mut quarantine)?;
+    for (original, destination) in moves.into_iter().chain(extra_moves.iter().cloned()) {
+        if let Err(error) = move_cluster_path_if_exists(original, destination, &mut quarantine) {
+            rollback_cluster_storage_quarantine(&quarantine)?;
+            return Err(error);
+        }
     }
     Ok(quarantine)
 }
@@ -646,4 +650,37 @@ pub fn import_node_local_configs_from_source_kv_with_host(
     report.imported_node_local_config_keys = import_keys;
     write_cluster_migration_kv_import_report(quarantine_root, &report)?;
     Ok(report)
+}
+
+#[cfg(test)]
+mod leave_tests {
+    use super::*;
+
+    #[test]
+    fn leave_quarantine_moves_component_storage_and_rolls_back_a_failed_move() {
+        let root = sinomo_testdir::TestDir::new("leave-component-quarantine");
+        let paths = ClusterPaths::new(&sinomo_local::SinomoDataDir::new(root.path()));
+        paths.ensure().unwrap();
+        fs::write(&paths.state, "cluster").unwrap();
+
+        let source = root.path().join("metadata");
+        let destination = root.path().join("previous-metadata");
+        fs::write(&source, "component").unwrap();
+        fs::write(&destination, "occupied").unwrap();
+        let id = Id::generate();
+        let moves = [(source.clone(), destination.clone())];
+        assert!(quarantine_cluster_storage_for_leave(&paths, &id, &moves).is_err());
+        assert_eq!(fs::read_to_string(&paths.state).unwrap(), "cluster");
+        assert_eq!(fs::read_to_string(&source).unwrap(), "component");
+        assert_eq!(fs::read_to_string(&destination).unwrap(), "occupied");
+
+        fs::remove_file(&destination).unwrap();
+        let quarantine = quarantine_cluster_storage_for_leave(&paths, &id, &moves).unwrap();
+        assert!(!paths.state.exists());
+        assert!(!source.exists());
+        assert_eq!(fs::read_to_string(&destination).unwrap(), "component");
+        rollback_cluster_storage_quarantine(&quarantine).unwrap();
+        assert_eq!(fs::read_to_string(&paths.state).unwrap(), "cluster");
+        assert_eq!(fs::read_to_string(&source).unwrap(), "component");
+    }
 }

@@ -354,6 +354,87 @@ pub struct LanguageModelProviderHealthSnapshot {
     pub stale: bool,
 }
 
+/// The chat selection presented to clients and used to start a runtime.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ResolvedDefaultModel {
+    pub provider: String,
+    pub account: String,
+    pub configured_model: String,
+    pub model: String,
+}
+
+/// Read-only projection. Verification is per provider account and never starts
+/// an authentication request. Configuration order breaks ties.
+pub fn configured_chat_default(
+    config: Option<&ModelConfig>,
+    fallback: Option<&ModelConfig>,
+    health: Option<&LanguageModelProviderHealthConfig>,
+) -> Option<ResolvedDefaultModel> {
+    let configs = [config, fallback];
+    let explicit = configs.iter().flatten().find_map(|c| {
+        c.default_provider
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    });
+    let accounts = || {
+        configs
+            .into_iter()
+            .flatten()
+            .flat_map(|c| &c.accounts)
+            .filter(|a| a.enabled)
+    };
+    let (provider, account, model) = if let Some(provider) = explicit {
+        let account = normalize_provider_account_name(
+            configs
+                .iter()
+                .flatten()
+                .find_map(|c| c.default_account.as_deref()),
+        );
+        let selected_key = provider_health_account_key(provider, &account);
+        let model = configs
+            .iter()
+            .flatten()
+            .find_map(|c| c.default_model.as_deref())
+            .or_else(|| {
+                accounts()
+                    .find(|a| provider_health_account_key(&a.provider, &a.account) == selected_key)
+                    .and_then(|a| a.default_model.as_deref())
+            });
+        (provider, account, model)
+    } else {
+        let verified = health.and_then(|h| {
+            accounts().find(|a| {
+                h.accounts
+                    .get(&provider_health_account_key(&a.provider, &a.account))
+                    .is_some_and(|snapshot| {
+                        snapshot.healthy
+                            && !snapshot.stale
+                            && snapshot.last_verified_at_unix.is_some()
+                    })
+            })
+        });
+        let selected = verified.or_else(|| accounts().next())?;
+        (
+            selected.provider.as_str(),
+            normalize_provider_account_name(Some(&selected.account)),
+            selected.default_model.as_deref(),
+        )
+    };
+    let provider = normalize_model_provider(provider).unwrap_or_else(|| provider.trim().to_owned());
+    let configured_model = model
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(PROVIDER_DEFAULT_MODEL)
+        .to_owned();
+    Some(ResolvedDefaultModel {
+        model: effective_model_name(&provider, &configured_model),
+        provider,
+        account,
+        configured_model,
+    })
+}
+
 pub fn provider_health_account_key(provider: &str, account: &str) -> String {
     let provider =
         normalize_model_provider(provider).unwrap_or_else(|| provider.trim().to_string());
@@ -703,3 +784,62 @@ pub const CODEX_DEFAULT_MODEL: &str = "gpt-6.1-sol";
 pub const CODEX_PROVIDER_ID: &str = "codex";
 
 pub const CODEX_CLI_DEFAULT_MODEL: &str = "codex-default";
+
+#[cfg(test)]
+mod chat_default_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn resolved_account_uses_explicit_then_first_verified_then_first_enabled() {
+        let mut config: ModelConfig = serde_json::from_value(json!({
+            "default_provider":"  ", "default_account":"orphan", "default_model":"orphan",
+            "accounts":[
+                {"provider":"openai","account":"off","enabled":false},
+                {"provider":"deepseek","account":"first","default_model":"deepseek-flash"},
+                {"provider":"openai","account":"work","default_model":"work-model"},
+                {"provider":"openai","account":"later","default_model":"later-model"}
+            ]
+        }))
+        .unwrap();
+        let mut health: LanguageModelProviderHealthConfig = Default::default();
+        for account in ["off", "later", "work"] {
+            health.accounts.insert(
+                provider_health_account_key("openai", account),
+                serde_json::from_value(
+                    json!({"provider":"openai","account":account,"checked_at_unix":5,
+                    "last_verified_at_unix":5,"healthy":true}),
+                )
+                .unwrap(),
+            );
+        }
+        fn selected(
+            c: &ModelConfig,
+            h: &LanguageModelProviderHealthConfig,
+        ) -> (String, String, String) {
+            let v = configured_chat_default(Some(c), None, Some(h)).unwrap();
+            (v.provider, v.account, v.model)
+        }
+        assert_eq!(
+            selected(&config, &health),
+            ("openai".into(), "work".into(), "work-model".into())
+        );
+        health.accounts.get_mut("openai:work").unwrap().stale = true;
+        assert_eq!(selected(&config, &health).1, "later");
+        health.accounts.get_mut("openai:later").unwrap().healthy = false;
+        assert_eq!(
+            selected(&config, &health),
+            ("deepseek".into(), "first".into(), "deepseek-flash".into())
+        );
+        health.accounts.get_mut("openai:work").unwrap().stale = false;
+        config.default_provider = Some("deepseek".into());
+        config.default_account = Some("first".into());
+        config.default_model = None;
+        assert_eq!(selected(&config, &health).2, "deepseek-flash");
+        config.default_provider = None;
+        for a in &mut config.accounts {
+            a.enabled = false;
+        }
+        assert!(configured_chat_default(Some(&config), None, Some(&health)).is_none());
+    }
+}

@@ -106,9 +106,12 @@ use sinomo_runtime::{
 };
 use time::format_description::well_known::Rfc3339;
 
+use crate::ui::kit::{ThemeReader, clone_reader};
 use crate::backend::{
     Backend,
-    app_config::{self, FileOpenAction},
+    app_config::{
+        self, FileOpenAction, FileSortMode, FilesViewMode, FilesViewPreferences,
+    },
 };
 use crate::native_picker::{NativePickerKind, NativePickerLane, NativePickerOutcome};
 use crate::state::{Shared, Tab};
@@ -127,7 +130,9 @@ use sui::SurfacePalette;
 /// Below this content width the tab collapses to a list-only column (the inspector is hidden).
 /// The wide branch reserves enough room for Places, the inspector, and the compact file table so
 /// the Availability column never disappears behind horizontal overflow.
-const WIDE_THRESHOLD: f32 = 880.0;
+const WIDE_THRESHOLD: f32 = crate::ui::kit::breakpoint::EXPANDED;
+/// The same switch for the docked workspace, where the browser has no side panes.
+const DETACHED_WIDE_THRESHOLD: f32 = crate::ui::kit::breakpoint::COMPACT;
 const UI_EXTENSION_CATALOG_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 #[cfg(test)]
 const INSPECTOR_W: f32 = 340.0;
@@ -137,7 +142,7 @@ const FILE_ICON_GRID_DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(450);
 const COMPLETE_FILE_TABLE_MIN_W: f32 = 560.0;
 const COMPACT_FILE_NAME_MIN_W: f32 = 120.0;
 const COMPACT_FILE_PLACEMENT_W: f32 = 144.0;
-const CONTENT_PAD: f32 = 16.0;
+const CONTENT_PAD: f32 = crate::ui::kit::space::LG;
 const HEADER_H: f32 = 44.0;
 /// A small, task-oriented command row above the listing. Everyday actions live here instead of
 /// depending on a right click, while the full command inventory remains in grouped menus.
@@ -160,7 +165,7 @@ const PLACE_ROW_H: f32 = 46.0;
 const PLACES_HEADER_H: f32 = 42.0;
 const PLACE_SECTION_HEADER_H: f32 = 28.0;
 const PLACE_SECTION_GAP: f32 = 12.0;
-const PLACE_RAIL_BOTTOM_PAD: f32 = 12.0;
+const PLACE_RAIL_BOTTOM_PAD: f32 = crate::ui::kit::space::MD;
 const FILE_PREVIEW_MAX_BYTES: u64 = 32 * 1024;
 /// Custom preview components may inspect a larger, still bounded prefix through
 /// their per-instance content grant. No path or filesystem capability crosses
@@ -186,10 +191,6 @@ const HISTORY_SHEET_MAX_SCAN_PAGES: usize = 24;
 const HISTORY_SHEET_SCAN_BUDGET: Duration = Duration::from_secs(4);
 const HISTORY_PREVIEW_MAX_LINES: usize = 40;
 const HISTORY_PIN_NAME_MAX_CHARS: usize = 120;
-
-/// A shared closure that resolves the current widget theme — threaded into every control so the
-/// Appearance toggle restyles the whole tab live, with no rebuild. (Same pattern as `settings.rs`.)
-type ThemeReader = Rc<dyn Fn() -> DefaultTheme>;
 
 #[derive(
     Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize,
@@ -241,30 +242,8 @@ enum FileActionPromptKind {
     Placement,
 }
 
-#[allow(dead_code)]
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-enum FileSortMode {
-    #[default]
-    NameAsc,
-    NameDesc,
-    Kind,
-    SizeDesc,
-    SizeAsc,
-}
-
-/// Details, fixed-size icon grids, and a thumbnail-led masonry layout share entries and actions.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-enum FilesViewMode {
-    #[default]
-    Details,
-    SmallIcons,
-    MediumIcons,
-    LargeIcons,
-    Flow,
-}
-
 impl FilesViewMode {
-    const OPTIONS: [&'static str; 5] = [
+    pub(crate) const OPTIONS: [&'static str; 5] = [
         "Details",
         "Small icons",
         "Medium icons",
@@ -282,7 +261,7 @@ impl FilesViewMode {
         }
     }
 
-    const fn from_selected_index(index: usize) -> Self {
+    pub(crate) const fn from_selected_index(index: usize) -> Self {
         match index {
             1 => Self::SmallIcons,
             2 => Self::MediumIcons,
@@ -1443,6 +1422,9 @@ pub struct FilesState {
     thumbnail_revision: u64,
     live_event_abort: Option<tokio::task::AbortHandle>,
     live_refresh_pending: bool,
+    /// The list request a live refresh has out. Its answer replaces the rows in place, so
+    /// the folder stays on screen while it is fetched.
+    live_refresh_request_id: Option<u64>,
     worker_cancellations: Arc<Mutex<BTreeSet<u64>>>,
     next_request_id: u64,
     pending_request_id: Option<u64>,
@@ -2146,6 +2128,7 @@ impl FilesState {
         open_files_externally: Arc<AtomicBool>,
     ) -> Self {
         let local_path = default_local_path(backend.data_dir.root());
+        let view_preferences = app_config::load_files_view_preferences(&backend.data_dir);
         Self {
             open_files_externally,
             data_dir: backend.data_dir.clone(),
@@ -2227,8 +2210,8 @@ impl FilesState {
             action_prompt: None,
             action_prompt_revision: 0,
             marked_entries: BTreeSet::new(),
-            sort_mode: FileSortMode::default(),
-            view_mode: FilesViewMode::default(),
+            sort_mode: view_preferences.sort,
+            view_mode: view_preferences.view,
             tasks: Vec::new(),
             pending_select_path: None,
             scroll: 0.0,
@@ -2254,6 +2237,7 @@ impl FilesState {
             live_updates_connected: false,
             live_updates_error: None,
             live_refresh_pending: false,
+            live_refresh_request_id: None,
             worker_cancellations: Arc::new(Mutex::new(BTreeSet::new())),
             next_request_id: 0,
             pending_request_id: None,
@@ -2551,6 +2535,7 @@ impl FilesState {
         let request_id = self.next_request_id;
         self.next_request_id = self.next_request_id.wrapping_add(1);
         self.pending_request_id = Some(request_id);
+        self.live_refresh_request_id = None;
         self.selected = None;
         self.marked_entries.clear();
         self.clear_selected_details();
@@ -3174,6 +3159,16 @@ impl FilesState {
                 }
                 if self.source != source {
                     return false;
+                }
+                if !append && self.live_refresh_request_id == Some(request_id) {
+                    self.live_refresh_request_id = None;
+                    self.pending_request_id = None;
+                    self.completed_request_id = Some(request_id);
+                    return match result {
+                        FilesListResult::Ok(listing) => self.apply_live_listing(listing),
+                        // The rows on screen stay; the next change asks again.
+                        FilesListResult::Err(_) | FilesListResult::Slow { .. } => false,
+                    };
                 }
                 match result {
                     FilesListResult::Ok(listing) => {
@@ -4039,8 +4034,103 @@ impl FilesState {
             return false;
         }
         self.live_refresh_pending = false;
+        if self.error.is_none() && self.request_live_listing() {
+            // Nothing on screen changes until the answer differs from it.
+            return false;
+        }
         self.pending_select_path = self.selected_entry().map(|entry| entry.path.clone());
         self.reload();
+        true
+    }
+
+    /// Ask for the open folder again without clearing it. False when there is no worker to
+    /// ask.
+    fn request_live_listing(&mut self) -> bool {
+        let Some(tx) = self.worker_tx.clone() else {
+            return false;
+        };
+        let request_id = self.next_request_id;
+        self.next_request_id = self.next_request_id.wrapping_add(1);
+        let command = FilesWorkerCommand::List {
+            request_id,
+            source: self.source,
+            path: self.path.clone(),
+            sort_mode: self.sort_mode,
+            offset: 0,
+            // Every page already on screen, so the list does not shrink under the reader.
+            limit: Some(self.entries.len().max(FILES_LIST_PAGE_SIZE)),
+            append: false,
+        };
+        if tx.send(command).is_err() {
+            return false;
+        }
+        self.pending_request_id = Some(request_id);
+        self.live_refresh_request_id = Some(request_id);
+        true
+    }
+
+    /// Put a live refresh's answer on screen. The selection and the marks follow their
+    /// entries, and an answer that matches what is shown changes nothing.
+    fn apply_live_listing(&mut self, listing: FilesListing) -> bool {
+        let entry_metadata: BTreeMap<_, _> = listing
+            .entry_metadata
+            .into_iter()
+            .map(|metadata| (metadata.path.clone(), metadata))
+            .collect();
+        let health_changed = self.sifs_health != listing.health
+            || self.sifs_health_error != listing.health_error
+            || self.node_id != listing.node_id;
+        self.node_id = listing.node_id;
+        self.sifs_health = listing.health;
+        self.sifs_health_error = listing.health_error;
+        if self.entries == listing.entries
+            && self.entry_metadata == entry_metadata
+            && self.entries_total_count == listing.total_count
+        {
+            if health_changed {
+                self.list_revision = self.list_revision.wrapping_add(1);
+            }
+            return health_changed;
+        }
+
+        let index_of = |entries: &[SifsEntry], path: &str| {
+            entries.iter().position(|entry| entry.path == path)
+        };
+        let selected_path = self.selected_entry().map(|entry| entry.path.clone());
+        let selected_before = self.selected_entry().cloned().map(|entry| {
+            let metadata = self.entry_metadata.get(&entry.path).cloned();
+            (entry, metadata)
+        });
+        let marked: Vec<String> = self
+            .marked_entries
+            .iter()
+            .filter_map(|index| self.entries.get(*index))
+            .map(|entry| entry.path.clone())
+            .collect();
+        self.begin_thumbnail_listing();
+        self.entries = listing.entries;
+        self.entry_metadata = entry_metadata;
+        self.entries_total_count = listing.total_count;
+        self.marked_entries = marked
+            .iter()
+            .filter_map(|path| index_of(&self.entries, path))
+            .collect();
+        self.selected = selected_path
+            .as_deref()
+            .and_then(|path| index_of(&self.entries, path));
+        let selected_after = self.selected_entry().cloned().map(|entry| {
+            let metadata = self.entry_metadata.get(&entry.path).cloned();
+            (entry, metadata)
+        });
+        if selected_after.is_none() {
+            if selected_path.is_some() {
+                self.clear_selected_details();
+            }
+        } else if selected_after != selected_before {
+            // Only a change to the selected entry itself is worth reading it again.
+            self.request_selected_details();
+        }
+        self.list_revision = self.list_revision.wrapping_add(1);
         true
     }
 
@@ -6347,6 +6437,7 @@ impl FilesState {
             return;
         }
         self.sort_mode = mode;
+        self.save_view_preferences();
         self.reload();
     }
 
@@ -6355,11 +6446,24 @@ impl FilesState {
         self.set_sort_mode(mode);
     }
 
-    fn set_view_mode(&mut self, mode: FilesViewMode) {
-        if self.view_mode != mode {
-            self.cancel_thumbnail_requests();
+    pub(crate) fn set_view_mode(&mut self, mode: FilesViewMode) {
+        if self.view_mode == mode {
+            return;
         }
+        self.cancel_thumbnail_requests();
         self.view_mode = mode;
+        self.save_view_preferences();
+    }
+
+    /// Remember the view and sort order for file browsers opened later.
+    fn save_view_preferences(&self) {
+        let preferences = FilesViewPreferences {
+            view: self.view_mode,
+            sort: self.sort_mode,
+        };
+        if let Err(error) = app_config::save_files_view_preferences(&self.data_dir, preferences) {
+            tracing::warn!(%error, "failed to persist file browser view preferences");
+        }
     }
 
     fn submit_action_prompt(&mut self, waker: Option<sui::UiHandle>) {
@@ -11923,12 +12027,6 @@ fn operation_progress_label(
 // Theme reader + small helpers (mirrors the Settings tab).
 // ---------------------------------------------------------------------------
 
-/// Clone the shared theme reader into a fresh `Fn() -> DefaultTheme` for one control.
-fn clone_reader(reader: &ThemeReader) -> impl Fn() -> DefaultTheme + 'static {
-    let reader = Rc::clone(reader);
-    move || reader()
-}
-
 /// Keep scroll chrome neutral without muting the app's accent palette for ordinary controls.
 fn gray_scrollbar_theme(mut theme: DefaultTheme) -> DefaultTheme {
     let neutral = if theme.surfaces.dark {
@@ -16592,31 +16690,6 @@ fn compact_local_place_path(path: &str) -> String {
     middle_short(&display, 30)
 }
 
-fn local_root_path(path: &str) -> Option<String> {
-    let mut root = PathBuf::new();
-    let mut saw_prefix = false;
-    for component in Path::new(path).components() {
-        match component {
-            std::path::Component::Prefix(prefix) => {
-                root.push(prefix.as_os_str());
-                saw_prefix = true;
-            }
-            std::path::Component::RootDir => {
-                root.push(std::path::MAIN_SEPARATOR.to_string());
-                let label = root.to_string_lossy().into_owned();
-                return (!label.is_empty()).then_some(display_local_path(label));
-            }
-            _ => break,
-        }
-    }
-    if saw_prefix {
-        let label = root.to_string_lossy().into_owned();
-        (!label.is_empty()).then_some(display_local_path(label))
-    } else {
-        None
-    }
-}
-
 fn display_local_path(path: String) -> String {
     #[cfg(windows)]
     {
@@ -16645,20 +16718,20 @@ fn local_root_label(path: &str) -> String {
         .unwrap_or_else(|| trimmed.to_string())
 }
 
-fn system_drive_path() -> Option<String> {
+/// The roots of this device's storage: every drive on Windows, the filesystem root elsewhere.
+fn local_storage_roots() -> Vec<String> {
     #[cfg(windows)]
     {
-        std::env::var_os("SystemDrive").map(|drive| {
-            let mut path = drive.to_string_lossy().into_owned();
-            if !path.ends_with('\\') && !path.ends_with('/') {
-                path.push('\\');
-            }
-            path
-        })
+        // SAFETY: the call takes no arguments and returns a bitmask of drive letters.
+        let drives = unsafe { windows_sys::Win32::Storage::FileSystem::GetLogicalDrives() };
+        (0..26u8)
+            .filter(|bit| drives & (1 << bit) != 0)
+            .map(|bit| format!("{}:\\", char::from(b'A' + bit)))
+            .collect()
     }
     #[cfg(not(windows))]
     {
-        None
+        vec!["/".to_string()]
     }
 }
 
@@ -16707,18 +16780,9 @@ fn files_places(files: &FilesState) -> Vec<FilePlace> {
         IconGlyph::Search,
         FilePlaceAction::OpenPathPrompt,
     );
-    push_unique_place(
-        &mut places,
-        if files.source == FilesSourceKind::Local {
-            "Current folder"
-        } else {
-            "Last local folder"
-        },
-        compact_local_place_path(&files.local_path),
-        FilesSourceKind::Local,
-        files.local_path.clone(),
-        IconGlyph::Folder,
-    );
+    // The device's own places are the same whatever is open: only the storage under them
+    // changes the list. The folder last opened is the one entry that follows the browser.
+    let last_local = places.len();
     if let Some(home) = local_home_path() {
         push_unique_place(
             &mut places,
@@ -16738,7 +16802,7 @@ fn files_places(files: &FilesState) -> Vec<FilePlace> {
         data_dir,
         IconGlyph::Folder,
     );
-    if let Some(root) = local_root_path(&files.local_path) {
+    for root in local_storage_roots() {
         push_unique_place(
             &mut places,
             local_root_label(&root),
@@ -16748,16 +16812,17 @@ fn files_places(files: &FilesState) -> Vec<FilePlace> {
             IconGlyph::Storage,
         );
     }
-    if let Some(system_drive) = system_drive_path() {
-        push_unique_place(
-            &mut places,
-            local_root_label(&system_drive),
-            system_drive.clone(),
-            FilesSourceKind::Local,
-            system_drive,
-            IconGlyph::Storage,
-        );
-    }
+    places.insert(
+        last_local,
+        FilePlace {
+            label: "Last local folder".to_string(),
+            detail: compact_local_place_path(&files.local_path),
+            source: FilesSourceKind::Local,
+            path: files.local_path.clone(),
+            glyph: IconGlyph::Folder,
+            action: FilePlaceAction::OpenPath,
+        },
+    );
     push_unique_place_with_action(
         &mut places,
         "Browse…",
@@ -16993,6 +17058,12 @@ fn files_places_rail_rebuild(shared: &Shared, reader: &ThemeReader) -> WidgetPod
         )
         .fill_child_height(true),
     );
+    // As a docked panel the pane's tab already names it.
+    let docked = shared.borrow().dock.is_some();
+    let heading = SwitchView::new()
+        .selected_when(move || usize::from(docked))
+        .with_child(heading)
+        .with_child(SizedBox::new());
     let sifs_heading = files_place_section_heading("SIFS", reader);
     let local_heading = files_place_section_heading("This device", reader);
 
@@ -19948,6 +20019,12 @@ fn inspector(
         ),
     )
     .fill_child_height(true);
+    // As a docked panel the pane's tab already names it.
+    let docked = shared.borrow().dock.is_some();
+    let header = SwitchView::new()
+        .selected_when(move || usize::from(docked))
+        .with_child(header)
+        .with_child(SizedBox::new());
     let body = WidgetPadding::new(
         sui::Insets {
             left: 0.0,
@@ -20121,6 +20198,40 @@ fn wide_pod(
     Dock::new(body)
         .top(HEADER_H + 1.0, header)
         .bottom(FILES_STATUS_H, files_status_bar(shared, reader))
+}
+
+/// The wide layout of the docked workspace: header, file list, and status bar. Locations and
+/// Selection info are panels of their own there, so the browser keeps its whole width.
+fn detached_pod(
+    shared: &Shared,
+    reader: &ThemeReader,
+    scroll_state: &ScrollState,
+) -> impl Widget + use<> {
+    let header = Stack::vertical()
+        .alignment(Alignment::Stretch)
+        .with_child(
+            SizedBox::new()
+                .height(HEADER_H)
+                .child(desktop_header(shared, reader)),
+        )
+        .with_child(Separator::horizontal().theme_when(clone_reader(reader)));
+    Dock::new(list_column(shared, reader, scroll_state, false))
+        .top(HEADER_H + 1.0, header)
+        .bottom(FILES_STATUS_H, files_status_bar(shared, reader))
+}
+
+/// The Locations pane of one file browser, as a panel of the docked workspace.
+pub(crate) fn places_panel(shared: Shared) -> impl Widget {
+    let reader = crate::ui::kit::shared_reader(&shared);
+    let scroll = ScrollView::vertical(files_places_rail(&shared, &reader))
+        .theme_when(clone_gray_scrollbar_reader(&reader));
+    Background::new(Color::TRANSPARENT, scroll).brush_when(move || palette(&shared).sidebar)
+}
+
+/// The Selection info pane of one file browser, as a panel of the docked workspace.
+pub(crate) fn inspector_panel(shared: Shared) -> impl Widget {
+    let reader = crate::ui::kit::shared_reader(&shared);
+    inspector(&shared, &reader, &ScrollState::new())
 }
 
 /// Narrow: compact header + list body. Commands and the inspector remain
@@ -25661,18 +25772,32 @@ impl FilesView {
         let places_scroll_state = ScrollState::new();
         let inspector_scroll_state = ScrollState::new();
         let narrow = narrow_pod(&shared, &theme_reader, &scroll_state);
-        let wide = wide_pod(
-            &shared,
-            &theme_reader,
-            &scroll_state,
-            &places_scroll_state,
-            &inspector_scroll_state,
-        );
+        // Inside the docked workspace the side panes are panels of their own. Anywhere else
+        // the browser carries them itself.
+        let docked = shared.borrow().dock.is_some();
+        let wide = if docked {
+            widgets::Boxed::new(detached_pod(&shared, &theme_reader, &scroll_state))
+        } else {
+            widgets::Boxed::new(wide_pod(
+                &shared,
+                &theme_reader,
+                &scroll_state,
+                &places_scroll_state,
+                &inspector_scroll_state,
+            ))
+        };
         Self {
             shared,
             child: WidgetPod::new(
-                ConstraintView::new(narrow)
-                    .when(ConstraintQuery::new().min_width(WIDE_THRESHOLD), wide),
+                ConstraintView::new(narrow).when(
+                    // Without its side panes the browser fits its desktop header much sooner.
+                    ConstraintQuery::new().min_width(if docked {
+                        DETACHED_WIDE_THRESHOLD
+                    } else {
+                        WIDE_THRESHOLD
+                    }),
+                    wide,
+                ),
             ),
         }
     }
@@ -25790,6 +25915,8 @@ mod tests {
     #[test]
     fn workspace_tabs_document_activation_preserves_edits_and_confirms_close() -> sui::Result<()> {
         let shared = Shared::new(AppState::ready(Backend::local_fallback()));
+        // This test is about the tabbed workspace's title-bar strip.
+        shared.set_workspace_mode(crate::backend::app_config::WorkspaceMode::Tabs);
         {
             let mut files = shared.files_mut();
             files.loaded = true;
@@ -25829,7 +25956,7 @@ mod tests {
             ),
             Some(id)
         );
-        assert_eq!(shared.workspace_scopes().len(), 1);
+        assert_eq!(shared.layout_tabs().len(), 1);
         assert_eq!(
             viewer.files().document.as_ref().unwrap().text,
             "Unsaved edits"
@@ -25911,7 +26038,7 @@ mod tests {
             .get_by_role(sui::SemanticsRole::Button)
             .with_name("Discard changes")
             .click()?;
-        assert!(shared.workspace_scopes().is_empty());
+        assert!(shared.layout_tabs().is_empty());
         assert_eq!(shared.active_tab(), Tab::Files);
         Ok(())
     }
@@ -31072,6 +31199,49 @@ mod tests {
     }
 
     #[test]
+    fn the_device_places_stay_the_same_whatever_is_open() {
+        let backend = Backend::local_fallback();
+        let mut state = FilesState::new(&backend);
+        let root = files_test_temp_dir("places-fixed");
+        state.local_path = root.to_string_lossy().into_owned();
+        let fixed = |state: &FilesState| {
+            files_places(state)
+                .into_iter()
+                .filter(|place| place.label != "Last local folder")
+                // A prompt starts from the folder on screen; it is still the same row.
+                .map(|place| match place.action {
+                    FilePlaceAction::OpenPath => (place.label, place.path),
+                    FilePlaceAction::OpenPathPrompt => (place.label, String::new()),
+                })
+                .collect::<Vec<_>>()
+        };
+        let before = fixed(&state);
+        assert!(!local_storage_roots().is_empty());
+
+        // Opening a place that is itself on the list takes nothing off it.
+        let mut opened = vec![state.data_dir.root().to_string_lossy().into_owned()];
+        opened.extend(local_home_path());
+        opened.extend(local_storage_roots());
+        for path in opened {
+            state.source = FilesSourceKind::Local;
+            state.local_path = path.clone();
+            state.path = path.clone();
+            assert_eq!(fixed(&state), before, "after opening {path}");
+            let places = files_places(&state);
+            assert!(places.iter().any(|place| {
+                place.label == "Last local folder" && place.path == path
+            }));
+            let active = file_place_active_index(&state, &places).expect("an active place");
+            assert_ne!(
+                places[active].label, "Last local folder",
+                "the fixed place is the one marked for {path}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn files_places_include_sifs_and_local_targets() {
         let root = files_test_temp_dir("places-model");
         let backend = Backend::local_fallback();
@@ -31108,14 +31278,15 @@ mod tests {
                 && place.source == FilesSourceKind::Local
                 && place.path == root.to_string_lossy()
         }));
-        let current_root = local_root_path(&state.local_path).expect("temp dir has root");
-        assert!(places.iter().any(|place| {
-            place.label == local_root_label(&current_root)
-                && place.detail == current_root
-                && place.source == FilesSourceKind::Local
-                && place.path == current_root
-                && place.action == FilePlaceAction::OpenPath
-        }));
+        for root in local_storage_roots() {
+            assert!(places.iter().any(|place| {
+                place.label == local_root_label(&root)
+                    && place.detail == root
+                    && place.source == FilesSourceKind::Local
+                    && place.path == root
+                    && place.action == FilePlaceAction::OpenPath
+            }));
+        }
         assert!(places.iter().any(|place| {
             place.label == "Browse…"
                 && place.source == FilesSourceKind::Local
@@ -33577,6 +33748,73 @@ mod tests {
         assert!(compact.starts_with("sinomo-agent"));
         assert!(compact.ends_with("hkn0kfr8t.json"));
         assert!(compact.contains('…'));
+    }
+
+    #[test]
+    fn a_live_refresh_replaces_the_rows_in_place() {
+        let entry = |name: &str| SifsEntry {
+            name: name.to_string(),
+            path: format!("/{name}"),
+            is_dir: true,
+            is_link: false,
+            size: None,
+        };
+        let listing = |names: &[&str]| FilesListing {
+            node_id: "node-a".to_string(),
+            health: None,
+            health_error: None,
+            total_count: names.len(),
+            entry_metadata: Vec::new(),
+            entries: names.iter().map(|name| entry(name)).collect(),
+        };
+        let backend = Backend::local_fallback();
+        let mut state = FilesState::new(&backend);
+        let (tx, rx) = std::sync::mpsc::channel();
+        state.worker_tx = Some(tx);
+        state.source = FilesSourceKind::Sifs;
+        state.loaded = true;
+        state.path = "/".to_string();
+        state.node_id = "node-a".to_string();
+        state.entries = vec![entry("services"), entry("users")];
+        state.entries_total_count = 2;
+        state.selected = Some(1);
+        state.marked_entries = BTreeSet::from([1]);
+        let mut refresh = |state: &mut FilesState, names: &[&str]| {
+            let (revision, rows) = (state.list_revision, state.entries.len());
+            state.live_refresh_pending = true;
+            assert!(!state.flush_live_refresh(), "asking changes nothing on screen");
+            assert!(!state.loading);
+            assert_eq!(state.entries.len(), rows);
+            assert_eq!(state.list_revision, revision);
+            let Ok(FilesWorkerCommand::List { request_id, .. }) = rx.try_recv() else {
+                panic!("a live refresh lists the folder");
+            };
+            state.apply_worker_result(FilesWorkerResult::List {
+                request_id,
+                source: FilesSourceKind::Sifs,
+                path: "/".to_string(),
+                append: false,
+                result: FilesListResult::Ok(listing(names)),
+            })
+        };
+
+        // A change deep under the folder leaves the listing as it was: nothing redraws.
+        let revision = state.list_revision;
+        assert!(!refresh(&mut state, &["services", "users"]));
+        assert_eq!(state.list_revision, revision);
+        assert_eq!(state.selected, Some(1));
+
+        // A new entry arrives; the selection and the mark follow their entry.
+        assert!(refresh(&mut state, &["cluster-tests", "services", "users"]));
+        assert_eq!(state.entries.len(), 3);
+        assert_eq!(state.selected, Some(2));
+        assert_eq!(state.marked_entries, BTreeSet::from([2]));
+        assert!(state.pending_request_id.is_none());
+
+        // The selected entry goes away.
+        assert!(refresh(&mut state, &["cluster-tests", "services"]));
+        assert_eq!(state.selected, None);
+        assert!(state.marked_entries.is_empty());
     }
 
     #[test]

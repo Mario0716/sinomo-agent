@@ -347,11 +347,6 @@ fn register_device_login_provider_account(
         },
     )
     .map_err(CliError::LanguageModel)?;
-    if config.default_provider.is_none() {
-        config.default_provider = Some(provider.to_string());
-        config.default_account = Some(account);
-        config.default_model = None;
-    }
     write_model_config_for_node(&data_dir, &config)
 }
 

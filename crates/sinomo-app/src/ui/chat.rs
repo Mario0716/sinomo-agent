@@ -72,7 +72,7 @@ use sui::{
     paint_rounded_rect, paint_section_label_detail, paint_text_block, paint_text_cell,
     wrap_text_lines,
 };
-use sui_lucide::LucideIcon;
+use sui_tabler::TablerIcon;
 
 #[cfg(test)]
 use sinomo_agent::{
@@ -111,6 +111,7 @@ use sinomo_runtime::{
     network::{DaemonRpcTimeouts, ObjectRpcRequest},
 };
 
+use crate::ui::kit::{ThemeReader, clone_reader, shared_reader};
 use crate::backend::Backend;
 #[cfg(not(test))]
 use crate::backend::chat_engine::ChatRealtimeHandoff;
@@ -170,7 +171,7 @@ fn chat_event_wake(waker: Option<&sui::UiHandle>) -> Option<ChatEventWake> {
 }
 
 /// Below this content width the sidebar collapses away (transcript + composer only).
-const WIDE_THRESHOLD: f32 = 620.0;
+const WIDE_THRESHOLD: f32 = crate::ui::kit::breakpoint::COMPACT;
 const SIDEBAR_INITIAL_RATIO: f32 = 0.20;
 const SIDEBAR_MIN_W: f32 = 220.0;
 const CHAT_PANE_MIN_W: f32 = 320.0;
@@ -181,7 +182,7 @@ const MEDIA_CALL_H: f32 = 304.0 + MEDIA_CALL_HEADER_H;
 const CHAT_MEDIA_DEVICE_OPEN_TIMEOUT: Duration = Duration::from_secs(65);
 #[cfg(not(test))]
 static CHAT_MEDIA_CAMERA_OPEN_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
-const PAD: f32 = 16.0;
+const PAD: f32 = crate::ui::kit::space::LG;
 // Agent and conversation rows carry two short lines, so they sit one step above a one-line Small
 // data row while remaining denser than a standard content row.
 const SIDEBAR_ROW_H: f32 = 36.0;
@@ -227,10 +228,6 @@ const AGENT_CHANNELS_SIFS_ROOT: &str = "/services/sinomo-agent/channels";
 const TRANSCRIPT_MAX_LOADED_MESSAGES: usize = TRANSCRIPT_PAGE_SIZE * 3;
 const TRANSCRIPT_OLDER_LOAD_THRESHOLD_PX: f32 = 72.0;
 const TRANSCRIPT_PREPEND_ESTIMATED_MESSAGE_H: f32 = 76.0;
-
-/// A shared closure that resolves the current widget theme — threaded into every control so the
-/// Appearance toggle restyles the whole tab live, with no rebuild. (Same pattern as the other tabs.)
-type ThemeReader = Rc<dyn Fn() -> DefaultTheme>;
 
 // ---------------------------------------------------------------------------
 // State (data layer) — the worker, send/stream, provider/model fetch, and the
@@ -2507,7 +2504,8 @@ impl ChatState {
         restored: Result<Option<crate::restoration::WorkspaceSnapshot>, String>,
     ) -> Self {
         let restoration_error = restored.as_ref().err().cloned();
-        let mut state = Self::new_tab(backend, waker, restored.ok().flatten().map(|s| s.chat));
+        let mut state =
+            Self::new_tab(backend, waker, restored.ok().flatten().and_then(|s| s.chat));
         if let Some(error) = restoration_error {
             state.notice = Some(format!("Workspace restoration failed: {error}"));
             state.restoration_error = Some(error);
@@ -9284,22 +9282,10 @@ fn merge_model_lists(existing: &[String], fetched: &[String]) -> Vec<String> {
 // Theme reader + small helpers (mirrors the Settings / Files tabs).
 // ---------------------------------------------------------------------------
 
-/// Clone the shared theme reader into a fresh `Fn() -> DefaultTheme` for one control.
-fn clone_reader(reader: &ThemeReader) -> impl Fn() -> DefaultTheme + 'static {
-    let reader = Rc::clone(reader);
-    move || reader()
-}
-
 /// The theme at the compact control size chat chrome uses (sidebar, composer bar, popups).
 fn small_control_reader(reader: &ThemeReader) -> impl Fn() -> DefaultTheme + 'static {
     let reader = Rc::clone(reader);
     move || reader().with_size(ControlSize::Small)
-}
-
-/// A [`ThemeReader`] over the shared app theme.
-fn shared_reader(shared: &Shared) -> ThemeReader {
-    let shared = shared.clone();
-    Rc::new(move || shared.theme())
 }
 
 /// A projection of the chat structure signal bound to retained widgets.
@@ -11829,7 +11815,22 @@ impl RetainedSessionRow {
         }
     }
 
-    fn activate(&self) {
+    /// Show the row's conversation. One that is already open in a chat tab is gone to
+    /// rather than opened twice. Otherwise it replaces the conversation of the chat this
+    /// list belongs to, or with `new_tab` opens in a chat tab of its own.
+    fn activate(&self, new_tab: bool) {
+        if let Some(open) = self.shared.chat_tab_showing(&self.session_id) {
+            if Some(open) != self.shared.borrow().current_chat_id()
+                || self.shared.workspace_id().is_some_and(|own| own != open)
+            {
+                self.shared.select_workspace_tab(open);
+            }
+            return;
+        }
+        if new_tab {
+            self.shared.open_conversation_in_new_tab(&self.session_id);
+            return;
+        }
         let index = self
             .shared
             .chat()
@@ -11884,8 +11885,20 @@ impl Widget for RetainedSessionRow {
                 self.pressed = false;
                 ctx.release_pointer_capture(pointer.pointer_id);
                 if activate {
-                    self.activate();
+                    // Control or Command asks for a tab of its own.
+                    self.activate(pointer.modifiers.control || pointer.modifiers.meta);
                 }
+                ctx.request_paint();
+                ctx.request_semantics();
+                ctx.set_handled();
+            }
+            // A middle click opens the conversation in a tab of its own.
+            Event::Pointer(pointer)
+                if pointer.kind == PointerEventKind::Up
+                    && pointer.button == Some(PointerButton::Middle)
+                    && ctx.bounds().contains(pointer.position) =>
+            {
+                self.activate(true);
                 ctx.request_paint();
                 ctx.request_semantics();
                 ctx.set_handled();
@@ -11912,7 +11925,7 @@ impl Widget for RetainedSessionRow {
                     && key.state == KeyState::Pressed
                     && matches!(key.key.as_str(), "Enter" | " ") =>
             {
-                self.activate();
+                self.activate(key.modifiers.control || key.modifiers.meta);
                 ctx.set_handled();
             }
             _ => {}
@@ -13501,6 +13514,9 @@ struct ChatDialogHost {
     body: WidgetPod,
     dialog: Option<WidgetPod>,
     dialog_key: ChatOverlayKey,
+    /// Leaves the conversation's dialogs to another host while this returns `true`.
+    defer: Option<Rc<dyn Fn() -> bool>>,
+    deferred: bool,
 }
 
 impl ChatDialogHost {
@@ -13517,16 +13533,35 @@ impl ChatDialogHost {
             body: WidgetPod::new(body),
             dialog,
             dialog_key,
+            defer: None,
+            deferred: false,
         }
+    }
+
+    /// Show no dialogs while `defer` holds, because another host of the same conversation is
+    /// on screen and shows them.
+    fn defer_when(mut self, defer: impl Fn() -> bool + 'static) -> Self {
+        self.deferred = defer();
+        if self.deferred {
+            self.dialog = None;
+        }
+        self.defer = Some(Rc::new(defer));
+        self
     }
 
     fn sync_dialog(&mut self, structure: ChatStructureKey) {
         let key = ChatOverlayKey::from_structure(&structure);
-        if key == self.dialog_key {
+        let deferred = self.defer.as_ref().is_some_and(|defer| defer());
+        if key == self.dialog_key && deferred == self.deferred {
             return;
         }
         self.dialog_key = key;
-        self.dialog = chat_overlay(&self.shared, &self.reader);
+        self.deferred = deferred;
+        self.dialog = if deferred {
+            None
+        } else {
+            chat_overlay(&self.shared, &self.reader)
+        };
     }
 }
 
@@ -13763,7 +13798,7 @@ fn media_call_user_video_column(shared: &Shared, reader: &ThemeReader) -> impl W
     let placeholder = Align::center(
         MediaAvatarWidget::new(
             shared.clone(),
-            LucideIcon::User.handle(),
+            TablerIcon::User.handle(),
             "User avatar placeholder",
             Size::new(58.0, 58.0),
             IconGlyph::Chat,
@@ -20211,6 +20246,47 @@ fn wide_pod(
     )
 }
 
+/// The wide layout of the docked workspace: the conversation alone. Agents and the
+/// conversation list are a panel of their own there.
+fn detached_pod(shared: &Shared, reader: &ThemeReader, selection: &SelectionScope) -> WidgetPod {
+    let work_area = chat_work_area(shared, reader, selection);
+    let dialog_host = ChatDialogHost::new(work_area, shared.clone(), Rc::clone(reader));
+    WidgetPod::new(
+        Surface::window(dialog_host)
+            .fill()
+            .theme_when(clone_reader(reader)),
+    )
+}
+
+/// The agents and conversation list of one chat, as a panel of the docked workspace. It shows
+/// the chat's dialogs itself only while the conversation is not on screen to show them.
+pub(crate) fn sidebar_panel(shared: Shared) -> impl Widget {
+    use crate::state::WorkspaceSelection;
+    let reader = shared_reader(&shared);
+    // A list that follows the current chat rather than one tab stands for that chat.
+    let surface = shared
+        .workspace_id()
+        .or_else(|| shared.borrow().current_chat_id())
+        .map(WorkspaceSelection::Open)
+        .unwrap_or(WorkspaceSelection::Pinned(Tab::Sinomo));
+    let conversation = shared.clone();
+    let host = ChatDialogHost::new(
+        sidebar(&shared, &reader, &ScrollState::new()),
+        shared.clone(),
+        Rc::clone(&reader),
+    )
+    .defer_when(move || conversation.surface_visible(surface));
+    let offline =
+        DaemonOfflinePanel::new(&shared, &reader, "Chat offline", CHAT_OFFLINE_SUMMARY).build();
+    daemon_gate(
+        &shared,
+        Surface::window(host)
+            .fill()
+            .theme_when(clone_reader(&reader)),
+        offline,
+    )
+}
+
 /// Keep the editor and its actions usable when a landscape keyboard leaves
 /// only a short strip of the window. Conversation navigation returns as soon
 /// as there is room for its header again.
@@ -20323,7 +20399,14 @@ impl ChatView {
         // transcript replace each other's selection through it, and the
         // context menus read it for enabled state.
         let selection = SelectionScope::new();
-        let wide = wide_pod(&shared, &theme_reader, &sessions_scroll_state, &selection);
+        // Inside the docked workspace the agents and conversation list are a panel of their
+        // own. Anywhere else the chat carries them itself.
+        let docked = shared.borrow().dock.is_some();
+        let wide = if docked {
+            detached_pod(&shared, &theme_reader, &selection)
+        } else {
+            wide_pod(&shared, &theme_reader, &sessions_scroll_state, &selection)
+        };
         let narrow = narrow_pod(&shared, &theme_reader, &selection);
         Self {
             shared,

@@ -1,5 +1,7 @@
-//! Generic conversation panel slot. Discovery and module rendering run off the
-//! UI thread. The host owns navigation and discards providers on withdrawal.
+//! Conversation panels inside the chat, for a window that has no docked workspace. In a
+//! docked workspace the same contributions are dock panels and this host shows nothing.
+//! Discovery and module rendering run off the UI thread. The host owns navigation and
+//! discards providers on withdrawal.
 use super::module_widget::{ModuleWidget, ModuleWidgetSession};
 use crate::state::Shared;
 use sinomo_runtime::{
@@ -50,6 +52,16 @@ impl ConversationPanels {
         }
     }
     fn sync(&mut self) -> bool {
+        if self.shared.borrow().dock.is_some() {
+            // The docked workspace shows these panels.
+            let shown = !self.entries.is_empty();
+            self.entries.clear();
+            self.rx = None;
+            self.panel_session = None;
+            self.selected.set(None);
+            self.built = None;
+            return shown;
+        }
         let (id, address, waker) = super::chat::module_panel_context(&self.shared);
         let mut changed = false;
         if self.context != (id.clone(), address.clone()) {
@@ -178,7 +190,7 @@ impl ConversationPanels {
             } else {
                 ModuleWidgetSession::start_panel(
                     address,
-                    self.context.0.clone(),
+                    Some(self.context.0.clone()),
                     entry.clone(),
                     self.generation,
                     (self.theme)(),

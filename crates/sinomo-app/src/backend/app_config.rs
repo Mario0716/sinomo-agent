@@ -20,16 +20,80 @@ pub enum FileOpenAction {
     External,
 }
 
+/// How a file listing is ordered.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FileSortMode {
+    #[default]
+    NameAsc,
+    NameDesc,
+    Kind,
+    SizeDesc,
+    SizeAsc,
+}
+
+/// Details, fixed-size icon grids, and a thumbnail-led masonry layout share entries and actions.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FilesViewMode {
+    #[default]
+    Details,
+    SmallIcons,
+    MediumIcons,
+    LargeIcons,
+    Flow,
+}
+
+/// How the file browser presents a folder. The last choice applies to every browser opened
+/// afterwards, on this device.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FilesViewPreferences {
+    #[serde(default)]
+    pub view: FilesViewMode,
+    #[serde(default)]
+    pub sort: FileSortMode,
+}
+
+/// How the window arranges its surfaces.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WorkspaceMode {
+    /// One surface at a time, chosen from the title bar.
+    Tabs,
+    /// Every surface is a panel that can be split, grouped, floated, and closed.
+    #[default]
+    Docked,
+}
+
+impl WorkspaceMode {
+    pub const ALL: [Self; 2] = [Self::Docked, Self::Tabs];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Tabs => "Tabs",
+            Self::Docked => "Docked panels",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppUiConfig {
     #[serde(default)]
+    pub workspace: WorkspaceMode,
+    #[serde(default)]
     pub file_open_action: FileOpenAction,
+    #[serde(default)]
+    pub files: FilesViewPreferences,
     #[serde(default)]
     pub theme: AppThemeMode,
     #[serde(default = "default_render_mode")]
     pub render_mode: AppRenderMode,
     #[serde(default)]
     pub text_scale: AppTextScale,
+    #[serde(default)]
+    pub accent: crate::theme::AppAccent,
+    #[serde(default)]
+    pub density: crate::theme::AppDensity,
     /// Device selectors are local to the app host because that node owns the
     /// physical microphone, speaker, and camera.
     #[serde(default)]
@@ -39,10 +103,14 @@ pub struct AppUiConfig {
 impl Default for AppUiConfig {
     fn default() -> Self {
         Self {
+            workspace: WorkspaceMode::default(),
             file_open_action: FileOpenAction::default(),
+            files: FilesViewPreferences::default(),
             theme: AppThemeMode::System,
             render_mode: default_render_mode(),
             text_scale: AppTextScale::default(),
+            accent: crate::theme::AppAccent::default(),
+            density: crate::theme::AppDensity::default(),
             media: AppMediaPreferences::default(),
         }
     }
@@ -119,6 +187,32 @@ pub fn save_file_open_action(
     save_ui_config(data_dir, &config)
 }
 
+pub fn load_workspace_mode(data_dir: &SinomoDataDir) -> WorkspaceMode {
+    load_ui_config(data_dir).workspace
+}
+
+pub fn save_workspace_mode(data_dir: &SinomoDataDir, mode: WorkspaceMode) -> Result<(), String> {
+    let mut config = load_ui_config(data_dir);
+    config.workspace = mode;
+    save_ui_config(data_dir, &config)
+}
+
+pub fn load_files_view_preferences(data_dir: &SinomoDataDir) -> FilesViewPreferences {
+    load_ui_config(data_dir).files
+}
+
+pub fn save_files_view_preferences(
+    data_dir: &SinomoDataDir,
+    files: FilesViewPreferences,
+) -> Result<(), String> {
+    let mut config = load_ui_config(data_dir);
+    if config.files == files {
+        return Ok(());
+    }
+    config.files = files;
+    save_ui_config(data_dir, &config)
+}
+
 pub fn save_theme(data_dir: &SinomoDataDir, theme: AppThemeMode) -> Result<(), String> {
     let mut config = load_ui_config(data_dir);
     config.theme = theme;
@@ -137,6 +231,34 @@ pub fn save_render_mode(
 pub fn save_text_scale(data_dir: &SinomoDataDir, text_scale: AppTextScale) -> Result<(), String> {
     let mut config = load_ui_config(data_dir);
     config.text_scale = text_scale;
+    save_ui_config(data_dir, &config)
+}
+
+/// The text scale, accent, and density chosen in Settings.
+pub fn load_theme_preferences(data_dir: &SinomoDataDir) -> crate::theme::ThemePreferences {
+    let config = load_ui_config(data_dir);
+    crate::theme::ThemePreferences {
+        text_scale: config.text_scale,
+        accent: config.accent,
+        density: config.density,
+    }
+}
+
+pub fn save_accent(
+    data_dir: &SinomoDataDir,
+    accent: crate::theme::AppAccent,
+) -> Result<(), String> {
+    let mut config = load_ui_config(data_dir);
+    config.accent = accent;
+    save_ui_config(data_dir, &config)
+}
+
+pub fn save_density(
+    data_dir: &SinomoDataDir,
+    density: crate::theme::AppDensity,
+) -> Result<(), String> {
+    let mut config = load_ui_config(data_dir);
+    config.density = density;
     save_ui_config(data_dir, &config)
 }
 
@@ -196,6 +318,44 @@ mod tests {
         let saved = load_ui_config(&data);
         assert_eq!(saved.file_open_action, FileOpenAction::External);
         assert_eq!(saved.theme, AppThemeMode::Dark);
+        fs::remove_dir_all(data.root()).unwrap();
+    }
+
+    #[test]
+    fn files_view_preferences_round_trip_and_default_for_older_config() {
+        let data = temp_data_dir("files-view");
+        let path = ui_config_file(&data);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, r#"{"theme":"light"}"#).unwrap();
+        assert_eq!(
+            load_files_view_preferences(&data),
+            FilesViewPreferences::default()
+        );
+
+        let chosen = FilesViewPreferences {
+            view: FilesViewMode::LargeIcons,
+            sort: FileSortMode::SizeDesc,
+        };
+        save_files_view_preferences(&data, chosen).unwrap();
+
+        assert_eq!(load_files_view_preferences(&data), chosen);
+        assert_eq!(load_theme(&data), AppThemeMode::Light);
+        let saved = fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("\"view\": \"large-icons\""));
+        assert!(saved.contains("\"sort\": \"size-desc\""));
+        fs::remove_dir_all(data.root()).unwrap();
+    }
+
+    #[test]
+    fn workspace_mode_defaults_to_docked_and_round_trips() {
+        let data = temp_data_dir("workspace-mode");
+        assert_eq!(load_workspace_mode(&data), WorkspaceMode::Docked);
+
+        save_workspace_mode(&data, WorkspaceMode::Tabs).unwrap();
+
+        assert_eq!(load_workspace_mode(&data), WorkspaceMode::Tabs);
+        let saved = fs::read_to_string(ui_config_file(&data)).unwrap();
+        assert!(saved.contains("\"workspace\": \"tabs\""));
         fs::remove_dir_all(data.root()).unwrap();
     }
 

@@ -27,11 +27,12 @@ use sui::{
     StatusBadge, Surface, SurfaceAppearance, SwitchView, TimerToken, Widget, WidgetPod,
     WidgetPodMutVisitor, WidgetPodVisitor, WindowEvent, WindowRenderOptions,
 };
-use sui_lucide::LucideIcon;
+use sui_tabler::TablerIcon;
 
 #[cfg(test)]
 use crate::state::ShellStatus;
 use crate::state::{ConnectionPhase, HealthIssue, HealthStructureKey, HealthSurface, Shared, Tab};
+use crate::ui::commands::{self, CommandCenter, PALETTE_COMMAND};
 use crate::ui::{chat, cluster, evolution, files, settings, widgets};
 
 pub const TOPBAR_HEIGHT: f32 = if cfg!(target_os = "android") {
@@ -78,7 +79,7 @@ impl BackgroundWorkController {
                 chat.start_agent_list_load(waker.clone());
                 chat.start_session_list_load(waker.clone());
             }
-            if self.shared.active_tab() == Tab::Cluster {
+            if self.shared.tab_visible(Tab::Cluster) {
                 cluster::request_refresh(&self.shared);
                 cluster::request_observation(&self.shared);
             }
@@ -158,7 +159,9 @@ impl BackgroundWorkController {
         }
 
         let update_changed = crate::updates::pump(&self.shared);
+        let appearance_changed = !chat_only && self.shared.pump_system_appearance();
         let layout_changed = update_changed
+            || appearance_changed
             || became_ready
             || device_changed
             || files_changed
@@ -231,7 +234,7 @@ const TAB_SEG_HEIGHT: f32 = TAB_HEIGHT + (TAB_VIEWPORT_PADDING * 2.0);
 const STATUS_GAP: f32 = 12.0;
 const STATUS_PILL_H: f32 = 24.0;
 const STATUS_PILL_W: f32 = 150.0;
-const COMPACT_CHROME_WIDTH: f32 = 620.0;
+const COMPACT_CHROME_WIDTH: f32 = crate::ui::kit::breakpoint::COMPACT;
 /// Stock compact `IconButton` footprint. Keep title-bar allocation in lockstep with the control.
 const COMPACT_STATUS_PILL_W: f32 = if cfg!(target_os = "android") {
     44.0
@@ -263,7 +266,8 @@ pub struct Shell {
     shared: Shared,
     /// Stock title-bar surface owns the background, border, and theme response.
     titlebar: WidgetPod,
-    logo: SingleChild,
+    /// The brand icon, which opens the panel drawer.
+    logo: WidgetPod,
     /// Stock text widget for the product wordmark. Hidden at the compact breakpoint.
     wordmark: WidgetPod,
     /// Fixed application icons, retained closable workspace tabs, and the new-tab menu.
@@ -294,22 +298,71 @@ pub struct Shell {
     evolution_refresh_timer: Cell<Option<TimerToken>>,
     window_occluded: Cell<bool>,
     body_rect: Rect,
+    /// The command registry, the keymap, and the palette's state.
+    commands: Rc<CommandCenter>,
+    /// The command palette overlay, above every other child.
+    palette: WidgetPod,
+    /// Focuses the palette's search field once the opened palette has been laid out.
+    palette_focus_timer: Cell<Option<TimerToken>>,
+    /// Whether the keymap was read from the connected data directory.
+    keymap_loaded: Cell<bool>,
+    /// The saved shortcuts the keymap was last read at.
+    keymap_revision: Cell<u64>,
+    /// Watches the daemon for module contributions and brings module command results back.
+    modules: RefCell<super::module_panels::ModuleWatch>,
+    /// The module contributions the command registry was last built from.
+    modules_revision: Cell<u64>,
+}
+
+/// The app menu, opened from the app icon.
+fn app_menu<W: Widget + 'static>(shared: &Shared, icon: W) -> impl Widget + use<W> {
+    let theme = shared.clone();
+    let action = shared.clone();
+    sui::ContextMenu::new(
+        "App menu",
+        sui::SemanticRegion::new("Sinomo menu", icon)
+            .description("Open the app menu")
+            .role(sui::SemanticsRole::Button),
+    )
+    .items([sui::MenuItem::new("About Sinomo")])
+    .activation_button(sui::PointerButton::Primary)
+    .anchor_to_pointer(false)
+    .theme_when(move || theme.theme())
+    .on_activate_path_with_ctx(move |ctx, path, _| {
+        // The version, platform and connection are on the System page.
+        if path.as_slice() == [0] && action.is_ready() {
+            action
+                .settings_mut()
+                .open(super::settings::SettingsSection::System);
+            action.set_active_tab(Tab::Settings);
+        }
+        ctx.request_measure();
+        ctx.request_arrange();
+        ctx.request_paint();
+        ctx.request_semantics();
+    })
 }
 
 impl Shell {
     pub fn new(shared: Shared) -> Self {
         let titlebar = WidgetPod::new(build_titlebar_surface(&shared));
-        let logo = SingleChild::new(
+        let logo = WidgetPod::new(app_menu(
+            &shared,
             Image::new(logo_image_handle())
                 .fit(ImageFit::Contain)
                 .size(Size::new(LOGO_SIZE, LOGO_SIZE))
                 .show_border(false)
                 .corner_radius(0.0),
-        );
+        ));
         let wordmark = WidgetPod::new(build_wordmark(&shared));
 
+        let commands = CommandCenter::new(&shared);
         let compact_tabs = Rc::new(Cell::new(false));
-        let tabs = WidgetPod::new(build_tab_bar(&shared, Rc::clone(&compact_tabs)));
+        let tabs = WidgetPod::new(build_tab_bar(
+            &shared,
+            Rc::clone(&compact_tabs),
+            Rc::clone(&commands),
+        ));
         let health_center =
             WidgetPod::new(HealthCenter::new(shared.clone(), Rc::clone(&compact_tabs)));
         let body = {
@@ -320,12 +373,15 @@ impl Shell {
             }))
         };
 
+        let palette = WidgetPod::new(commands::palette(&shared, &commands));
+
         let applied_theme = Cell::new(shared.signals().theme.get());
         let cluster_schedule =
             std::sync::Arc::new(shared.signals().cluster_structure.select_named(
                 "shell cluster observation schedule",
                 cluster::ClusterStructureKey::observation_schedule,
             ));
+        let shared_ready = shared.is_ready();
         let shell = Self {
             shared,
             titlebar,
@@ -345,12 +401,64 @@ impl Shell {
             evolution_refresh_timer: Cell::new(None),
             window_occluded: Cell::new(false),
             body_rect: Rect::ZERO,
+            keymap_loaded: Cell::new(shared_ready),
+            keymap_revision: Cell::new(0),
+            modules: RefCell::new(super::module_panels::ModuleWatch::new()),
+            modules_revision: Cell::new(0),
+            commands,
+            palette,
+            palette_focus_timer: Cell::new(None),
         };
         if shell.shared.is_ready() {
             let waker = { shell.shared.borrow().waker.clone() };
             shell.shared.chat_mut().start_session_list_load(waker);
         }
         shell
+    }
+
+    /// Adopt what the module watch brought back, and rebuild the commands when the modules'
+    /// contributions changed.
+    fn sync_modules(&self) {
+        let registry = self.commands.registry();
+        let shared = self.shared.clone();
+        self.modules
+            .borrow_mut()
+            .sync(&self.shared, &|id| registry.run(&shared, id));
+        let revision = self.shared.signals().modules.get();
+        if self.modules_revision.replace(revision) != revision {
+            self.commands.reload_keymap(&self.shared);
+        }
+    }
+
+    /// Run the command bound to a key press. While the palette is open only its own shortcut
+    /// applies, so a chord typed into the search field does not act on the app behind it.
+    fn handle_shortcut(&self, ctx: &mut EventCtx, key: &sui::KeyboardEvent) -> bool {
+        let (revision, capturing) = self.shared.signals().shortcut_editor.get();
+        if self.shared.is_ready()
+            && (!self.keymap_loaded.get() || self.keymap_revision.get() != revision)
+        {
+            self.keymap_loaded.set(true);
+            self.keymap_revision.set(revision);
+            self.commands.reload_keymap(&self.shared);
+        }
+        // A key typed into the shortcut editor is the shortcut being set, not a command.
+        if capturing.is_some() {
+            return false;
+        }
+        let Some(id) = self.commands.command_for(key) else {
+            return false;
+        };
+        if id == PALETTE_COMMAND {
+            let open = !self.commands.is_open();
+            self.commands.set_open(open);
+            if open {
+                // The search field mounts on the next layout; focus it right after.
+                self.palette_focus_timer
+                    .set(Some(ctx.schedule_timer_after(0.0)));
+            }
+            return true;
+        }
+        !self.commands.is_open() && self.commands.registry().run(&self.shared, &id)
     }
 
     fn schedule_connect_status_timer(&self, ctx: &mut EventCtx) {
@@ -400,7 +508,7 @@ impl Shell {
     fn schedule_evolution_refresh_timer(&self, ctx: &mut EventCtx) {
         if !crate::mobile_runtime::interactive()
             || self.window_occluded.get()
-            || self.shared.active_tab() != Tab::Evolution
+            || !self.shared.tab_visible(Tab::Evolution)
             || self.evolution_refresh_timer.get().is_some()
             || self.shared.borrow().waker.is_none()
         {
@@ -665,21 +773,25 @@ fn build_wordmark(shared: &Shared) -> Label {
 }
 
 /// Build fixed application destinations and the independently scrolling workspace tab bar.
-fn build_tab_bar(shared: &Shared, compact: Rc<Cell<bool>>) -> impl Widget + use<> {
-    super::workspace::TabStrip::new(shared.clone(), compact)
+fn build_tab_bar(
+    shared: &Shared,
+    compact: Rc<Cell<bool>>,
+    commands: Rc<CommandCenter>,
+) -> impl Widget + use<> {
+    super::workspace::TabStrip::new(shared.clone(), compact, commands)
 }
 
-pub(crate) fn tab_icons() -> [LucideIcon; 5] {
+pub(crate) fn tab_icons() -> [TablerIcon; 5] {
     Tab::ALL.map(tab_icon)
 }
 
-fn tab_icon(tab: Tab) -> LucideIcon {
+fn tab_icon(tab: Tab) -> TablerIcon {
     match tab {
-        Tab::Sinomo => LucideIcon::MessagesSquare,
-        Tab::Cluster => LucideIcon::Cloudy,
-        Tab::Evolution => LucideIcon::GitBranch,
-        Tab::Files => LucideIcon::Folders,
-        Tab::Settings => LucideIcon::Settings,
+        Tab::Sinomo => TablerIcon::Messages,
+        Tab::Cluster => TablerIcon::Cloud,
+        Tab::Evolution => TablerIcon::GitBranch,
+        Tab::Files => TablerIcon::Folders,
+        Tab::Settings => TablerIcon::Settings,
     }
 }
 
@@ -692,7 +804,7 @@ fn build_shell_body(shared: Shared, ready: bool) -> WidgetPod {
         .signals()
         .app_update
         .select_named("app update restart surface", |v| usize::from(v.busy));
-    let tabs = super::workspace::TabContents::new(shared.clone());
+    let tabs = super::dock::workspace_body(&shared);
     WidgetPod::new(
         Flex::vertical()
             .with_child(crate::updates::banner(shared))
@@ -786,6 +898,15 @@ impl Widget for Shell {
     fn command(&mut self, ctx: &mut EventCtx, command: &Command<'_>) {
         if command.is(sui::REACTIVE_CHANGED) {
             self.refresh_for_theme(ctx);
+            if self.commands.take_open_request() && !self.commands.is_open() {
+                self.commands.set_open(true);
+                self.palette_focus_timer
+                    .set(Some(ctx.schedule_timer_after(0.0)));
+                ctx.request_measure();
+                ctx.request_arrange();
+                ctx.request_semantics();
+                ctx.request_paint();
+            }
             if cluster::observation_visible(&self.shared) {
                 self.schedule_cluster_observe_timer(ctx);
             } else if let Some(token) = self.cluster_observe_timer.take() {
@@ -795,16 +916,21 @@ impl Widget for Shell {
     }
 
     fn measure(&mut self, ctx: &mut MeasureCtx, constraints: Constraints) -> Size {
+        ctx.observe(&self.shared.signals().modules);
+        self.sync_modules();
         // Starting/resuming observation must not depend on a platform redraw event.
         ctx.observe(&self.shared.signals().active_tab);
+        ctx.observe(&self.shared.signals().workspace_visibility);
+        ctx.observe(self.commands.open_requests());
         ctx.observe(self.cluster_schedule.as_ref());
         ctx.observe(&self.shared.signals().theme);
         let size = constraints.max;
         #[cfg(all(target_os = "android", feature = "mobile"))]
-        crate::sync_android_system_bars(self.shared.borrow().theme_mode);
+        crate::sync_android_system_bars(self.shared.borrow().effective_theme_mode());
         let safe_size = crate::platform_safe_area_insets().inset(size);
         let compact = compact_chrome(safe_size.width);
         self.compact_tabs.set(compact);
+        self.shared.set_compact_window(compact);
 
         self.titlebar.measure(
             ctx,
@@ -855,6 +981,7 @@ impl Widget for Shell {
         let body_h = (safe_size.height - TOPBAR_HEIGHT).max(0.0);
         self.body
             .measure(ctx, Constraints::tight(Size::new(safe_size.width, body_h)));
+        self.palette.measure(ctx, Constraints::tight(safe_size));
 
         size
     }
@@ -927,6 +1054,15 @@ impl Widget for Shell {
         let body_h = (bounds.height() - TOPBAR_HEIGHT).max(0.0);
         self.body_rect = Rect::new(bounds.x(), body_y, bounds.width(), body_h);
         self.body.arrange(ctx, self.body_rect);
+        // A closed palette takes no area, so it is never hit instead of the chrome under it.
+        self.palette.arrange(
+            ctx,
+            if self.commands.is_open() {
+                bounds
+            } else {
+                Rect::ZERO
+            },
+        );
     }
 
     fn paint(&self, ctx: &mut PaintCtx) {
@@ -947,6 +1083,7 @@ impl Widget for Shell {
         self.tabs.paint(ctx);
 
         self.health_center.paint(ctx);
+        self.palette.paint(ctx);
         if self.shared.is_ready() {
             let app = self.shared.borrow();
             if !app
@@ -963,6 +1100,7 @@ impl Widget for Shell {
     }
 
     fn event(&mut self, ctx: &mut EventCtx, event: &Event) {
+        self.sync_modules();
         #[cfg(all(target_os = "android", feature = "mobile"))]
         if ctx.phase() == EventPhase::Target
             && let Event::Window(WindowEvent::Focused(interactive)) = event
@@ -981,6 +1119,28 @@ impl Widget for Shell {
                     scope.chat_mut().sync_media_setup_visibility(false);
                 }
             }
+        }
+        if let Event::Keyboard(key) = event
+            && matches!(ctx.phase(), EventPhase::Target | EventPhase::Bubble)
+            && !key.repeat
+            && self.handle_shortcut(ctx, key)
+        {
+            ctx.request_measure();
+            ctx.request_arrange();
+            ctx.request_semantics();
+            ctx.request_paint();
+            ctx.set_handled();
+            return;
+        }
+        if let Event::Wake(sui::WakeEvent::Timer { token, .. }) = event
+            && ctx.phase() == EventPhase::Target
+            && self.palette_focus_timer.get() == Some(*token)
+        {
+            self.palette_focus_timer.set(None);
+            if let Some(input) = self.commands.set_open(true) {
+                ctx.request_focus_for(input);
+            }
+            return;
         }
         if let Event::Keyboard(key) = event
             && matches!(ctx.phase(), EventPhase::Target | EventPhase::Bubble)
@@ -1078,7 +1238,7 @@ impl Widget for Shell {
             self.evolution_refresh_timer.set(None);
             if crate::mobile_runtime::interactive()
                 && !self.window_occluded.get()
-                && self.shared.active_tab() == Tab::Evolution
+                && self.shared.tab_visible(Tab::Evolution)
             {
                 evolution::request_refresh(&self.shared);
             }
@@ -1109,25 +1269,28 @@ impl Widget for Shell {
         self.tabs.semantics(ctx);
         self.health_center.semantics(ctx);
         self.body.semantics(ctx);
+        self.palette.semantics(ctx);
     }
 
     fn visit_children(&self, visitor: &mut dyn WidgetPodVisitor) {
         visitor.visit(&self.titlebar);
         if !self.compact_tabs.get() {
-            self.logo.visit_children(visitor);
+            visitor.visit(&self.logo);
         }
         visitor.visit(&self.wordmark);
         visitor.visit(&self.tabs);
         visitor.visit(&self.body);
-        // Health is painted last and must also be hit-tested last so its open popover receives
-        // actions instead of the tab content visually underneath it.
+        // Health is painted after the content and must also be hit-tested after it so its open
+        // popover receives actions instead of the tab content visually underneath it.
         visitor.visit(&self.health_center);
+        // The command palette covers everything while it is open.
+        visitor.visit(&self.palette);
     }
 
     fn visit_children_mut(&mut self, visitor: &mut dyn WidgetPodMutVisitor) {
         visitor.visit(&mut self.titlebar);
         if !self.compact_tabs.get() {
-            self.logo.visit_children_mut(visitor);
+            visitor.visit(&mut self.logo);
         }
         visitor.visit(&mut self.wordmark);
         // Forward to the tab strip so pointer / keyboard / focus reach the tabs.
@@ -1135,6 +1298,7 @@ impl Widget for Shell {
         // CRITICAL: forward to the body pod so events/focus reach the active surface.
         visitor.visit(&mut self.body);
         visitor.visit(&mut self.health_center);
+        visitor.visit(&mut self.palette);
     }
 }
 
@@ -2380,8 +2544,8 @@ mod tests {
             Tab::ALL.map(Tab::title),
             ["Chat", "Cluster", "Evolution", "Files", "Settings"]
         );
-        assert_eq!(tab_icon(Tab::Sinomo).name(), "messages-square");
-        assert_eq!(tab_icon(Tab::Cluster).name(), "cloudy");
+        assert_eq!(tab_icon(Tab::Sinomo).name(), "messages");
+        assert_eq!(tab_icon(Tab::Cluster).name(), "cloud");
         assert_eq!(tab_icon(Tab::Evolution).name(), "git-branch");
         assert_eq!(tab_icon(Tab::Files).name(), "folders");
         assert_eq!(tab_icon(Tab::Settings).name(), "settings");
@@ -2580,6 +2744,8 @@ mod tests {
         let mut state = AppState::ready(backend);
         state.active_tab = Tab::Sinomo;
         let shared = Shared::new(state);
+        // This test is about the tabbed workspace's title-bar strip.
+        shared.set_workspace_mode(crate::backend::app_config::WorkspaceMode::Tabs);
         let first = shared
             .new_workspace_tab(crate::state::WorkspaceTabKind::Chat)
             .unwrap();
@@ -3085,6 +3251,8 @@ mod tests {
         use crate::theme::{AppTextScale, AppThemeMode};
 
         let shared = Shared::new(AppState::ready(Backend::local_fallback()));
+        // This test is about the tabbed workspace's title-bar strip.
+        shared.set_workspace_mode(crate::backend::app_config::WorkspaceMode::Tabs);
         shared.set_theme_mode(AppThemeMode::Dark);
         // Chat's daemonless session load never settles headlessly; a quiet surface keeps the
         // harness idle-able.
