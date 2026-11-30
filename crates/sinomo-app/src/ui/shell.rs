@@ -79,7 +79,7 @@ impl BackgroundWorkController {
                 chat.start_agent_list_load(waker.clone());
                 chat.start_session_list_load(waker.clone());
             }
-            if self.shared.tab_visible(Tab::Cluster) {
+            if cluster::visible(&self.shared) {
                 cluster::request_refresh(&self.shared);
                 cluster::request_observation(&self.shared);
             }
@@ -661,7 +661,7 @@ impl Shell {
             return true;
         }
         let navigated = match self.shared.active_tab() {
-            Tab::Cluster => self.shared.cluster_mut().navigate_back(),
+            Tab::Cluster => cluster::navigate_back(&self.shared),
             Tab::Evolution => false,
             Tab::Settings => self.shared.settings_mut().navigate_back(),
             Tab::Files => {

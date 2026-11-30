@@ -20228,6 +20228,14 @@ pub(crate) fn places_panel(shared: Shared) -> impl Widget {
     Background::new(Color::TRANSPARENT, scroll).brush_when(move || palette(&shared).sidebar)
 }
 
+/// The task queue of one file browser, as a panel of the docked workspace.
+pub(crate) fn tasks_panel(shared: Shared) -> impl Widget {
+    let reader = crate::ui::kit::shared_reader(&shared);
+    let scroll = ScrollView::vertical(FilesTaskQueue::new(shared.clone(), &reader))
+        .theme_when(clone_gray_scrollbar_reader(&reader));
+    Background::new(Color::TRANSPARENT, scroll).brush_when(move || palette(&shared).sidebar)
+}
+
 /// The Selection info pane of one file browser, as a panel of the docked workspace.
 pub(crate) fn inspector_panel(shared: Shared) -> impl Widget {
     let reader = crate::ui::kit::shared_reader(&shared);

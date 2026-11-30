@@ -12495,10 +12495,28 @@ fn session_row_content(
 /// The sidebar column: AGENTS heading + list, then conversations. The column is built once; the
 /// agent list is the only part replaced when the agent catalog changes, and conversation rows
 /// are keyed, so filtering and streaming keep the search field's focus and the list's scroll.
+/// Which of a chat's side lists a sidebar holds. The docked workspace shows each as a panel
+/// of its own; everywhere else they share one column.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SidebarPart {
+    Both,
+    Agents,
+    Conversations,
+}
+
 fn sidebar(
     shared: &Shared,
     reader: &ThemeReader,
     scroll_state: &ScrollState,
+) -> impl Widget + use<> {
+    sidebar_part(shared, reader, scroll_state, SidebarPart::Both)
+}
+
+fn sidebar_part(
+    shared: &Shared,
+    reader: &ThemeReader,
+    scroll_state: &ScrollState,
+    part: SidebarPart,
 ) -> impl Widget + use<> {
     let agents = {
         let source = chat_projection(shared, "chat sidebar agents", |snapshot| {
@@ -12510,18 +12528,34 @@ fn sidebar(
     };
     let column = Flex::vertical()
         .main_gap(4.0)
-        .align_items(Alignment::Stretch)
-        .with_child(SizedBox::new().height(18.0))
-        .with_child(
-            WidgetPadding::horizontal(
-                18.0,
-                SectionLabel::new("AGENTS").theme_when(clone_reader(reader)),
+        .align_items(Alignment::Stretch);
+    if part == SidebarPart::Agents {
+        // The panel's tab names the list, and the list takes the panel.
+        let column = column.with_child(SizedBox::new().height(8.0)).with_item(
+            WidgetPadding::horizontal(8.0, agents).fill_child_height(true),
+            FlexItem::flex(1.0).min_height(0.0),
+        );
+        return Surface::sidebar(column)
+            .fill()
+            .theme_when(clone_reader(reader));
+    }
+    let column = if part == SidebarPart::Both {
+        column
+            .with_child(SizedBox::new().height(18.0))
+            .with_child(
+                WidgetPadding::horizontal(
+                    18.0,
+                    SectionLabel::new("AGENTS").theme_when(clone_reader(reader)),
+                )
+                .fill_child_height(true),
             )
-            .fill_child_height(true),
-        )
-        .with_child(SizedBox::new().height(2.0))
-        .with_child(WidgetPadding::horizontal(8.0, agents).fill_child_height(true))
-        .with_child(SizedBox::new().height(16.0))
+            .with_child(SizedBox::new().height(2.0))
+            .with_child(WidgetPadding::horizontal(8.0, agents).fill_child_height(true))
+            .with_child(SizedBox::new().height(16.0))
+    } else {
+        column.with_child(SizedBox::new().height(18.0))
+    };
+    let column = column
         .with_child(
             WidgetPadding::horizontal(18.0, chats_heading(shared, reader)).fill_child_height(true),
         )
@@ -20258,8 +20292,20 @@ fn detached_pod(shared: &Shared, reader: &ThemeReader, selection: &SelectionScop
     )
 }
 
-/// The agents and conversation list of one chat, as a panel of the docked workspace. It shows
-/// the chat's dialogs itself only while the conversation is not on screen to show them.
+/// The agents of one chat, as a panel of the docked workspace.
+pub(crate) fn agents_panel(shared: Shared) -> impl Widget {
+    let reader = shared_reader(&shared);
+    let offline =
+        DaemonOfflinePanel::new(&shared, &reader, "Chat offline", CHAT_OFFLINE_SUMMARY).build();
+    daemon_gate(
+        &shared,
+        sidebar_part(&shared, &reader, &ScrollState::new(), SidebarPart::Agents),
+        offline,
+    )
+}
+
+/// The conversation list of one chat, as a panel of the docked workspace. It shows the chat's
+/// dialogs itself only while the conversation is not on screen to show them.
 pub(crate) fn sidebar_panel(shared: Shared) -> impl Widget {
     use crate::state::WorkspaceSelection;
     let reader = shared_reader(&shared);
@@ -20271,7 +20317,12 @@ pub(crate) fn sidebar_panel(shared: Shared) -> impl Widget {
         .unwrap_or(WorkspaceSelection::Pinned(Tab::Sinomo));
     let conversation = shared.clone();
     let host = ChatDialogHost::new(
-        sidebar(&shared, &reader, &ScrollState::new()),
+        sidebar_part(
+            &shared,
+            &reader,
+            &ScrollState::new(),
+            SidebarPart::Conversations,
+        ),
         shared.clone(),
         Rc::clone(&reader),
     )

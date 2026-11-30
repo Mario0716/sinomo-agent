@@ -36,10 +36,15 @@ The graphical app shows its surfaces as panels, and a layout is an arrangement
 of panels. One layout is on screen at a time.
 
 - **Destinations.** The Chat, Cluster, Evolution, Files and Settings buttons in
-  the title bar each open that destination's own layout. Chat has its
-  **Conversations** panel (agents and the conversation list) at the left of a
-  chat; Files has **Locations** at the left and **Selection info** at the
-  right; the others are a single panel.
+  the title bar each open that destination's own layout. Chat has **Agents**
+  above **Conversations** at the left of a chat; Files has **Locations** at
+  the left and **Selection info** at the right; Evolution and Settings are a
+  single panel.
+- **Cluster.** Each Cluster section is a panel: Overview, Explore, Topology,
+  Activity, Logs and Usage. The Cluster layout starts with them grouped as
+  tabs. Drag one out to see two sections at once, or add one to another
+  layout. A section loads and refreshes while it is on screen. Cluster's
+  layout keeps its last section.
 - **Chats.** Every chat is a tab, named after its conversation, and the Chat
   layout always holds at least one. Picking a conversation in **Conversations**
   shows it in the chat you are in, or takes you to the tab that already has it
@@ -54,7 +59,8 @@ of panels. One layout is on screen at a time.
   with unsaved changes. **Empty layout** opens a layout with no panels, to fill
   from the add menu or by dragging panels into it.
 - **Panels.** Under **Add panel**, the add menu lists the other destinations'
-  surfaces, the side panels, and the panels that active modules add. Click one
+  surfaces, the side panels, Cluster's sections, and the panels that active
+  modules add. **File tasks** shows a file browser's task queue. Click one
   to add it to the layout on screen, or drag it out of the menu and drop it
   where you want it: for example **Cluster logs**, which then stays in view
   along the bottom beside a conversation and keeps collecting while it is on
@@ -94,9 +100,10 @@ destination's layout to its starting arrangement, right-click its title-bar
 button (touch and hold on a touch screen) and choose **Reset layout**, or run
 **Workspace: Reset this layout** for the layout on screen.
 
-Conversations, Locations and Selection info describe the chat or file browser
-you selected last, so the same panels serve every layout. Live views, such as
-Cluster metrics and logs, keep updating while their panel is on screen.
+Agents, Conversations, Locations, Selection info and File tasks describe the
+chat or file browser you selected last, so the same panels serve every layout.
+Live views, such as Cluster metrics and logs, keep updating while their panel
+is on screen.
 
 A module can add panels of its own. Some describe the chat you selected last,
 like Conversations; others belong to the whole workspace. A panel whose module
@@ -107,7 +114,7 @@ A window narrower than 620 pixels shows one surface at a time, because panels
 need room side by side; widening it brings the panels back. To always work that
 way, set **Settings → Appearance → Workspace** to **Tabs**, or run **Workspace:
 Tabs** from the command search. Chat and Files then keep their side panes
-inside the surface.
+inside the surface, and Cluster shows one section at a time.
 
 ### Appearance of the graphical app
 
