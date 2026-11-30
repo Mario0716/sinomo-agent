@@ -325,6 +325,13 @@ impl LegacyProjection {
                 Err(invalid("snapshot journal reference inventory is not ready"))
             });
         }
+        if table.replace('-', "_") == "prepared_operation_evictions"
+            && let Some(current) = self.current.as_mut()
+        {
+            // A snapshot stream lists its operation outcomes after its table
+            // rows, which already opened this projection.
+            return current.retain_operation_outcome(wire::normalize_prepared_eviction(row)?);
+        }
         if self.current.is_some() {
             return Err(invalid("snapshot rows arrived after suffix replay began"));
         }

@@ -616,6 +616,31 @@ impl DfsMetadataCandidateState {
     pub fn apply_row(&mut self, row: crate::DfsMetadataCandidateRow) -> Result<()> {
         self.tables.apply_checked(row)
     }
+    /// Keep the outcome a source records for an operation whose body it no
+    /// longer holds. A snapshot stream lists its outcomes after its table
+    /// rows, so one can arrive once this projection has rows.
+    pub fn retain_operation_outcome(
+        &mut self,
+        outcome: crate::DfsPreparedOperationEviction,
+    ) -> Result<()> {
+        outcome.validate()?;
+        let operation_id = outcome.digest.operation_id.clone();
+        if self
+            .tables
+            .prepared_operations_v7
+            .contains_key(&operation_id)
+            || self
+                .tables
+                .prepared_operation_evictions
+                .insert(operation_id, outcome)
+                .is_some()
+        {
+            return Err(MetadataBackendError::Serde(
+                "candidate repeats an operation outcome or overlaps its body".into(),
+            ));
+        }
+        Ok(())
+    }
     pub fn file_system(&self, id: &crate::DfsFileSystemId) -> Option<crate::DfsFileSystem> {
         self.tables.file_systems.get(id).cloned()
     }
