@@ -66,6 +66,10 @@ of panels. One layout is on screen at a time.
   along the bottom beside a conversation and keeps collecting while it is on
   screen. **Workspace: Open the add menu** opens it from the keyboard: the
   arrow keys choose a row, Enter or Space takes it, and Escape closes the menu.
+- **Status items.** Left of the connection status, the top bar shows file
+  tasks while any is running or has failed; press the item to go to that file
+  browser and its **File tasks** panel. A module can report a status there
+  too. Nothing is shown while there is nothing to report.
 - **The app menu.** The Sinomo icon opens it. **About Sinomo** shows the
   version, platform and connection on the System page of Settings.
 

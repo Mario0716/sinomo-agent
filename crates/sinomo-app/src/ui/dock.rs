@@ -1110,6 +1110,19 @@ pub(crate) fn show_tool_in(shared: &Shared, layout: LayoutId, tool: ToolPanel) {
     shared.borrow_mut().pending_panel_drop = Some(tool.panel());
 }
 
+/// Show a tool panel in the active layout after a navigation that began in `before`. A
+/// layout the navigation just opened places the panel once the workspace shows it.
+pub(crate) fn show_tool_after(shared: &Shared, before: LayoutId, tool: ToolPanel) {
+    if shared.borrow().dock.is_none() {
+        return;
+    }
+    if shared.active_layout() == before {
+        show_panel(shared, DrawerPanel::Tool(tool));
+    } else {
+        shared.borrow_mut().pending_panel_drop = Some(tool.panel());
+    }
+}
+
 /// Show a tool panel, or hide it when it is already on screen.
 pub(crate) fn toggle_tool(shared: &Shared, tool: ToolPanel) {
     let Some(state) = shared.borrow().dock.clone() else {
@@ -2291,6 +2304,27 @@ mod tests {
     }
 
     #[test]
+    fn the_file_tasks_status_item_goes_to_the_browser_and_shows_its_queue() -> sui::Result<()> {
+        let shared = docked_shared();
+        let app = shell_app(&shared)?;
+        let window = app.main_window()?;
+        crate::ui::files::seed_tasks_for_test(&shared.root_scope(), 1, 0);
+        // The shell publishes the items when it is next woken.
+        crate::ui::status_strip::publish(&shared);
+        app.run_until_idle()?;
+
+        window
+            .get_by_role(SemanticsRole::Button)
+            .with_name("1 file task")
+            .click()?;
+        app.run_until_idle()?;
+        assert_eq!(shared.active_layout(), LayoutId::Builtin(Tab::Files));
+        assert!(docked(&shared).contains(&tool(ToolPanel::Tasks)));
+        assert!(shared.tool_visible(ToolPanel::Tasks));
+        Ok(())
+    }
+
+    #[test]
     fn a_saved_arrangement_gets_the_panels_added_since() {
         let cluster = pinned(Tab::Cluster);
         let conversations = tool(ToolPanel::Conversations);
@@ -3226,6 +3260,28 @@ mod tests {
         shared.set_theme_mode(crate::theme::AppThemeMode::Dark);
         shared.set_active_tab(Tab::Cluster);
         capture(&shared, "cluster")?;
+
+        // The top bar's status items: a module's report and the file tasks.
+        let shared = docked_shared();
+        shared.set_theme_mode(crate::theme::AppThemeMode::Dark);
+        shared.adopt_module_catalog(crate::state::modules_fixtures::catalog(
+            1,
+            vec![crate::state::modules_fixtures::status_item(
+                "module.a",
+                "queue",
+                "Build queue",
+            )],
+        ));
+        shared.adopt_module_statuses(vec![(
+            "module.a/queue".into(),
+            Ok(sinomo_runtime::module_api::app::StatusItemResponse {
+                text: "Builds ok".into(),
+                tone: sinomo_runtime::module_api::app::StatusTone::Success,
+                ..Default::default()
+            }),
+        )]);
+        crate::ui::files::seed_tasks_for_test(&shared.root_scope(), 2, 1);
+        capture(&shared, "status-items")?;
 
         let shared = docked_shared();
         shared.set_theme_mode(crate::theme::AppThemeMode::Light);

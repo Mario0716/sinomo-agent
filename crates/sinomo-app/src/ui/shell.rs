@@ -187,6 +187,11 @@ impl BackgroundWorkController {
             }
         }
 
+        if !chat_only {
+            // The top bar follows it by observing the published items.
+            super::status_strip::publish(&self.shared);
+        }
+
         if let Some(window_id) = ctx.window_id() {
             sui::set_window_render_options(window_id, self.shared.render_options());
         }
@@ -234,6 +239,8 @@ const TAB_SEG_HEIGHT: f32 = TAB_HEIGHT + (TAB_VIEWPORT_PADDING * 2.0);
 const STATUS_GAP: f32 = 12.0;
 const STATUS_PILL_H: f32 = 24.0;
 const STATUS_PILL_W: f32 = 150.0;
+/// The most of the top bar's width the status items may take from the tabs.
+const STATUS_STRIP_MAX_SHARE: f32 = 0.3;
 const COMPACT_CHROME_WIDTH: f32 = crate::ui::kit::breakpoint::COMPACT;
 /// Stock compact `IconButton` footprint. Keep title-bar allocation in lockstep with the control.
 const COMPACT_STATUS_PILL_W: f32 = if cfg!(target_os = "android") {
@@ -276,6 +283,10 @@ pub struct Shell {
     /// widget (rather than hand-painted shell chrome), so keyboard focus and UI Automation can
     /// reach the trigger, issue rows, and recovery actions.
     health_center: WidgetPod,
+    /// Status items left of the health trigger: file tasks and what modules report. It takes
+    /// no room while there is nothing to report, and is hidden at the compact breakpoint.
+    status_strip: WidgetPod,
+    status_strip_width: f32,
     /// Reactive loading boundary and retained tab bodies keyed by stable workspace identities.
     body: WidgetPod,
     /// Compact title-bar breakpoint, read by the retained tab strip and health trigger.
@@ -365,6 +376,7 @@ impl Shell {
         ));
         let health_center =
             WidgetPod::new(HealthCenter::new(shared.clone(), Rc::clone(&compact_tabs)));
+        let status_strip = WidgetPod::new(super::status_strip::strip(&shared));
         let body = {
             let ready = shared.signals().ready.clone();
             let body_shared = shared.clone();
@@ -389,6 +401,8 @@ impl Shell {
             wordmark,
             tabs,
             health_center,
+            status_strip,
+            status_strip_width: 0.0,
             body,
             compact_tabs,
             applied_theme,
@@ -424,6 +438,7 @@ impl Shell {
         self.modules
             .borrow_mut()
             .sync(&self.shared, &|id| registry.run(&shared, id));
+        super::status_strip::publish(&self.shared);
         let revision = self.shared.signals().modules.get();
         if self.modules_revision.replace(revision) != revision {
             self.commands.reload_keymap(&self.shared);
@@ -924,6 +939,7 @@ impl Widget for Shell {
         ctx.observe(self.commands.open_requests());
         ctx.observe(self.cluster_schedule.as_ref());
         ctx.observe(&self.shared.signals().theme);
+        ctx.observe(&self.shared.signals().status_items);
         let size = constraints.max;
         #[cfg(all(target_os = "android", feature = "mobile"))]
         crate::sync_android_system_bars(self.shared.borrow().effective_theme_mode());
@@ -954,11 +970,25 @@ impl Widget for Shell {
             }),
         );
 
+        // The status items take what they need, up to a share of the bar, before the tabs.
+        let strip = self.status_strip.measure(
+            ctx,
+            Constraints::new(
+                Size::ZERO,
+                if compact {
+                    Size::ZERO
+                } else {
+                    Size::new(safe_size.width * STATUS_STRIP_MAX_SHARE, TOPBAR_HEIGHT)
+                },
+            ),
+        );
+        self.status_strip_width = strip.width;
         let available_tabs = (status_pill_arrange_rect(
             Rect::new(0.0, 0.0, safe_size.width, safe_size.height),
             compact,
         )
         .x() - STATUS_GAP
+            - status_strip_reserve(strip.width)
             - tab_strip_x(0.0, compact))
         .max(0.0);
         let tab_strip = self.tabs.measure(
@@ -1026,8 +1056,23 @@ impl Widget for Shell {
         let seg_y = bounds.y() + (TOPBAR_HEIGHT - TAB_SEG_HEIGHT) / 2.0;
         let status_rect = status_pill_arrange_rect(bounds, compact);
         let status_x = status_rect.x();
-        let tab_right = status_x - STATUS_GAP;
+        let strip_right = status_x - STATUS_GAP;
+        let tab_right = strip_right - status_strip_reserve(self.status_strip_width);
         let seg_w = (tab_right - seg_x).max(0.0);
+        let strip_size = self.status_strip.measured_size();
+        self.status_strip.arrange(
+            ctx,
+            if self.status_strip_width > 0.0 {
+                Rect::new(
+                    strip_right - self.status_strip_width,
+                    bounds.y() + ((TOPBAR_HEIGHT - strip_size.height) / 2.0).max(0.0),
+                    self.status_strip_width,
+                    strip_size.height,
+                )
+            } else {
+                Rect::ZERO
+            },
+        );
         self.tab_strip_rect = Rect::new(seg_x, seg_y, seg_w, TAB_SEG_HEIGHT);
         self.tabs.arrange(ctx, self.tab_strip_rect);
 
@@ -1082,6 +1127,7 @@ impl Widget for Shell {
         // content is `None`, but the strip is still shown so the chrome is stable.
         self.tabs.paint(ctx);
 
+        self.status_strip.paint(ctx);
         self.health_center.paint(ctx);
         self.palette.paint(ctx);
         if self.shared.is_ready() {
@@ -1267,6 +1313,7 @@ impl Widget for Shell {
             self.wordmark.semantics(ctx);
         }
         self.tabs.semantics(ctx);
+        self.status_strip.semantics(ctx);
         self.health_center.semantics(ctx);
         self.body.semantics(ctx);
         self.palette.semantics(ctx);
@@ -1279,6 +1326,7 @@ impl Widget for Shell {
         }
         visitor.visit(&self.wordmark);
         visitor.visit(&self.tabs);
+        visitor.visit(&self.status_strip);
         visitor.visit(&self.body);
         // Health is painted after the content and must also be hit-tested after it so its open
         // popover receives actions instead of the tab content visually underneath it.
@@ -1295,6 +1343,7 @@ impl Widget for Shell {
         visitor.visit(&mut self.wordmark);
         // Forward to the tab strip so pointer / keyboard / focus reach the tabs.
         visitor.visit(&mut self.tabs);
+        visitor.visit(&mut self.status_strip);
         // CRITICAL: forward to the body pod so events/focus reach the active surface.
         visitor.visit(&mut self.body);
         visitor.visit(&mut self.health_center);
@@ -2509,6 +2558,11 @@ fn status_pill_arrange_rect(bounds: Rect, compact: bool) -> Rect {
             STATUS_PILL_H,
         )
     }
+}
+
+/// The room the status items take from the tabs: their width and the gap before them.
+fn status_strip_reserve(width: f32) -> f32 {
+    if width > 0.0 { width + STATUS_GAP } else { 0.0 }
 }
 
 /// Width reserved for the "Sinomo" wordmark. This includes enough room for the supported 130%

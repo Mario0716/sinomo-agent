@@ -1,9 +1,10 @@
-//! What the active modules contribute to the app shell: panels for the workspace and
-//! commands for the palette, as the daemon's catalog lists them.
+//! What the active modules contribute to the app shell: panels for the workspace, commands
+//! for the palette and status items for the top bar, as the daemon's catalog lists them.
 
 use sinomo_runtime::module::{UiExtensionCatalogEntry, UiExtensionCatalogResponse};
 use sinomo_runtime::module_api::app::{
     APP_COMMAND_SCHEMA, APP_COMMANDS, AppCommandDefinition, AppCommandResponse, AppEffect,
+    STATUS_ITEM_SCHEMA, STATUS_ITEMS, StatusItemDefinition, StatusItemResponse,
     WORKSPACE_PANEL_SCHEMA, WORKSPACE_PANELS, WorkspacePanelDefinition,
 };
 use sinomo_runtime::module_api::panels::{
@@ -47,6 +48,21 @@ pub(crate) struct ModuleCommand {
     pub entry: UiExtensionCatalogEntry,
 }
 
+/// A status item a module contributes.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ModuleStatusItem {
+    /// The module and contribution.
+    pub key: String,
+    /// What the item reports.
+    pub label: String,
+    pub entry: UiExtensionCatalogEntry,
+    /// What the module last reported. `None` before the first read and after one that failed.
+    pub status: Option<StatusItemResponse>,
+}
+
+/// What reading one status item returned, with the item's key.
+pub(crate) type ModuleStatusResult = (String, Result<StatusItemResponse, String>);
+
 /// A module command's result, with the module it came from.
 pub(crate) type ModuleCommandResult = (String, Result<AppCommandResponse, String>);
 
@@ -57,6 +73,7 @@ pub(crate) struct ModuleCatalog {
     pub generation: u64,
     pub panels: Vec<ModulePanel>,
     pub commands: Vec<ModuleCommand>,
+    pub status_items: Vec<ModuleStatusItem>,
     /// A message from a module command, until it is dismissed.
     pub notice: Option<String>,
 }
@@ -95,6 +112,7 @@ impl ModuleCatalog {
             })
             .collect();
         let mut commands = Vec::new();
+        let mut status_items = Vec::new();
         for entry in catalog.entries {
             let panel =
                 declarative::<SessionPanelDefinition>(&entry, CONVERSATION_PANELS, PANEL_SCHEMA)
@@ -144,15 +162,52 @@ impl ModuleCatalog {
                     suggested_shortcut: definition.suggested_shortcut,
                     entry,
                 });
+                continue;
+            }
+            if let Some(definition) =
+                declarative::<StatusItemDefinition>(&entry, STATUS_ITEMS, STATUS_ITEM_SCHEMA)
+                    .filter(|definition| definition.validate().is_ok())
+            {
+                let key = key(&entry);
+                // An item keeps what it last reported until it is read again.
+                let status = self
+                    .status_items
+                    .iter()
+                    .find(|item| item.key == key && item.entry == entry)
+                    .and_then(|item| item.status.clone());
+                status_items.push(ModuleStatusItem {
+                    key,
+                    label: definition.label,
+                    entry,
+                    status,
+                });
             }
         }
         let changed = self.generation != catalog.registry_generation
             || self.panels != panels
-            || self.commands != commands;
+            || self.commands != commands
+            || self.status_items != status_items;
         self.generation = catalog.registry_generation;
         self.panels = panels;
         self.commands = commands;
+        self.status_items = status_items;
         changed
+    }
+
+    /// Take what the status items were just read as.
+    pub(crate) fn adopt_statuses(&mut self, results: Vec<ModuleStatusResult>) {
+        for (key, result) in results {
+            let Some(item) = self.status_items.iter_mut().find(|item| item.key == key) else {
+                continue;
+            };
+            item.status = match result {
+                Ok(status) => Some(status),
+                Err(error) => {
+                    tracing::debug!(key, %error, "module status unavailable");
+                    None
+                }
+            };
+        }
     }
 
     pub(crate) fn panel(&self, panel: u64) -> Option<&ModulePanel> {
@@ -169,6 +224,11 @@ impl Shared {
         if changed {
             self.bump_modules();
         }
+    }
+
+    /// Take what the modules' status items were just read as.
+    pub(crate) fn adopt_module_statuses(&self, results: Vec<ModuleStatusResult>) {
+        self.state.borrow_mut().modules.adopt_statuses(results);
     }
 
     fn bump_modules(&self) {
@@ -318,6 +378,23 @@ pub(crate) mod fixtures {
             WORKSPACE_PANELS,
             WORKSPACE_PANEL_SCHEMA,
             &WorkspacePanelDefinition {
+                label: label.into(),
+                service_id: "service.example".into(),
+            },
+        )
+    }
+
+    pub(crate) fn status_item(
+        module: &str,
+        contribution: &str,
+        label: &str,
+    ) -> UiExtensionCatalogEntry {
+        entry(
+            module,
+            contribution,
+            STATUS_ITEMS,
+            STATUS_ITEM_SCHEMA,
+            &StatusItemDefinition {
                 label: label.into(),
                 service_id: "service.example".into(),
             },

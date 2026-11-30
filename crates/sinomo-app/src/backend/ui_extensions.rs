@@ -93,6 +93,19 @@ pub(crate) fn app_command_at_address(
     Ok(response)
 }
 
+pub(crate) fn status_item_at_address(
+    address: &str,
+    request: &sinomo_runtime::module_api::app::StatusItemRequest,
+) -> Result<sinomo_runtime::module_api::app::StatusItemResponse, String> {
+    let response: sinomo_runtime::module_api::app::StatusItemResponse = module_surface_call(
+        address,
+        sinomo_runtime::module_api::app::STATUS_ITEM_ROUTE,
+        request,
+    )?;
+    response.validate()?;
+    Ok(response)
+}
+
 fn module_surface_call<Request: serde::Serialize, Response: serde::de::DeserializeOwned>(
     address: &str,
     route: &str,

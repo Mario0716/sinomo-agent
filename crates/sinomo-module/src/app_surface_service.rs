@@ -1,5 +1,5 @@
 //! Invocation owner for the application shell's module slots: workspace
-//! panels and app commands. The provider is resolved from the compiled UI
+//! panels, app commands and status items. The provider is resolved from the compiled UI
 //! catalog and invoked with the module's own authority; it receives no host
 //! callbacks.
 use std::path::{Path, PathBuf};
@@ -41,6 +41,13 @@ const COMMAND_SLOT: Slot = Slot {
     schema: APP_COMMAND_SCHEMA,
     interface: APP_COMMAND_INTERFACE,
     operation: APP_COMMAND_RUN,
+};
+
+const STATUS_SLOT: Slot = Slot {
+    point: STATUS_ITEMS,
+    schema: STATUS_ITEM_SCHEMA,
+    interface: STATUS_ITEM_INTERFACE,
+    operation: STATUS_ITEM_READ,
 };
 
 /// Find the active contribution in the compiled catalog and bind its
@@ -180,6 +187,36 @@ pub fn run_app_command(
     Ok(response)
 }
 
+pub fn read_status_item(
+    data_dir_root: &Path,
+    request: StatusItemRequest,
+) -> Result<StatusItemResponse, String> {
+    let provider = resolve(
+        data_dir_root,
+        &STATUS_SLOT,
+        &request.module_id,
+        &request.contribution_id,
+        request.expected_generation,
+        |definition: &StatusItemDefinition| {
+            definition.validate()?;
+            Ok(&definition.service_id)
+        },
+    )?;
+    let response: StatusItemResponse = value(
+        provider
+            .invoke_sobj(
+                STATUS_ITEM_READ,
+                &StatusItemInvocation {
+                    contribution_id: request.contribution_id,
+                },
+                None,
+            )
+            .map_err(|e| e.to_string())?,
+    )?;
+    response.validate()?;
+    Ok(response)
+}
+
 pub struct HostedAppSurfaceService {
     data_dir_root: PathBuf,
 }
@@ -204,6 +241,12 @@ pub fn app_surface_routes() -> Vec<ServiceRoute> {
             "sinomo_module_api::app::AppCommandRequest",
             "sinomo_module_api::app::AppCommandResponse",
         ),
+        (
+            STATUS_ITEM_ROUTE,
+            "read a module status item",
+            "sinomo_module_api::app::StatusItemRequest",
+            "sinomo_module_api::app::StatusItemResponse",
+        ),
     ]
     .into_iter()
     .map(|(route, purpose, request, response)| {
@@ -221,7 +264,7 @@ impl Service for HostedAppSurfaceService {
     }
 
     fn routes(&self) -> &'static [&'static str] {
-        &[WORKSPACE_PANEL_ROUTE, APP_COMMAND_ROUTE]
+        &[WORKSPACE_PANEL_ROUTE, APP_COMMAND_ROUTE, STATUS_ITEM_ROUTE]
     }
 
     fn route_categories(&self) -> Vec<ServiceRoute> {
@@ -250,6 +293,15 @@ impl Service for HostedAppSurfaceService {
                             .map_err(ServiceError::Service)?;
                     ctx.respond_value(APP_COMMAND_ROUTE, result)?;
                 }
+                STATUS_ITEM_ROUTE => {
+                    let payload = ctx.decode_request_body(&request).await?;
+                    let result =
+                        tokio::task::spawn_blocking(move || read_status_item(&root, payload))
+                            .await
+                            .map_err(|e| ServiceError::Service(e.to_string()))?
+                            .map_err(ServiceError::Service)?;
+                    ctx.respond_value(STATUS_ITEM_ROUTE, result)?;
+                }
                 _ => return Err(ServiceError::UnknownRoute(request.route)),
             }
             Ok(ServiceDisposition::Continue)
@@ -271,7 +323,7 @@ mod tests {
     #[test]
     fn app_surface_routes_are_local_and_bounded() {
         let routes = app_surface_routes();
-        assert_eq!(routes.len(), 2);
+        assert_eq!(routes.len(), 3);
         for route in routes {
             assert_eq!(route.auth_scope.as_deref(), Some("local-command"));
             assert_eq!(route.concurrency_limit, Some(4));

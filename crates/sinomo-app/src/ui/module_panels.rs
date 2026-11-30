@@ -1,14 +1,15 @@
 //! Module contributions in the shell: the catalog watch, the body of a module's dock panel,
-//! and the running of module commands. Discovery, rendering and commands all run off the UI
-//! thread; the shell adopts their results when it is woken.
+//! the running of module commands, and the reading of module status items. Discovery,
+//! rendering, commands and status reads all run off the UI thread; the shell adopts their
+//! results when it is woken.
 
 use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use sinomo_runtime::module::UiExtensionCatalogResponse;
 use sinomo_runtime::module_api::UiWidgetSizing;
-use sinomo_runtime::module_api::app::{AppCommandContext, AppCommandRequest};
+use sinomo_runtime::module_api::app::{AppCommandContext, AppCommandRequest, StatusItemRequest};
 use sui::{
     ArrangeCtx, Constraints, Event, EventCtx, Label, MeasureCtx, PaintCtx, Rect, SemanticsCtx,
     Size, Widget, WidgetPod, WidgetPodMutVisitor, WidgetPodVisitor,
@@ -19,8 +20,11 @@ use super::module_widget::{ModuleWidget, ModuleWidgetSession};
 use crate::state::Shared;
 
 const DISCOVERY_INTERVAL: Duration = Duration::from_secs(2);
+/// How long a status item's last report stands before it is read again.
+const STATUS_INTERVAL: Duration = Duration::from_secs(5);
 
 use crate::state::ModuleCommandResult as CommandResult;
+use crate::state::ModuleStatusResult as StatusResult;
 
 /// Keeps the app's module catalog in step with the daemon, and brings the results of module
 /// commands back to the UI thread.
@@ -28,6 +32,10 @@ pub(crate) struct ModuleWatch {
     address: Option<String>,
     catalog: Option<Receiver<Result<UiExtensionCatalogResponse, String>>>,
     commands: (Sender<CommandResult>, Receiver<CommandResult>),
+    /// The status read that is under way.
+    statuses: Option<Receiver<Vec<StatusResult>>>,
+    /// The catalog generation the status items were last read at, and when.
+    statuses_read: Option<(u64, Instant)>,
 }
 
 impl ModuleWatch {
@@ -36,6 +44,8 @@ impl ModuleWatch {
             address: None,
             catalog: None,
             commands: mpsc::channel(),
+            statuses: None,
+            statuses_read: None,
         }
     }
 
@@ -52,6 +62,8 @@ impl ModuleWatch {
         if self.address != address {
             self.address = address.clone();
             self.catalog = None;
+            self.statuses = None;
+            self.statuses_read = None;
             if address.is_none() {
                 // Without a daemon no module is active; panels keep their places.
                 shared.adopt_module_catalog(UiExtensionCatalogResponse {
@@ -70,6 +82,7 @@ impl ModuleWatch {
         while let Ok((module_id, result)) = self.commands.1.try_recv() {
             shared.apply_module_effects(&module_id, result, run_command);
         }
+        self.sync_statuses(shared, address.as_deref(), waker.as_ref());
         if self.catalog.is_none()
             && let Some(address) = address
         {
@@ -97,6 +110,82 @@ impl ModuleWatch {
                 Ok(_) => self.catalog = Some(rx),
                 Err(error) => tracing::warn!(%error, "failed to watch the module catalog"),
             }
+        }
+    }
+}
+
+impl ModuleWatch {
+    /// Adopt a finished status read, and start the next one when the last is old or the
+    /// catalog changed since. The catalog watch wakes the shell often enough to pace this.
+    fn sync_statuses(
+        &mut self,
+        shared: &Shared,
+        address: Option<&str>,
+        waker: Option<&sui::UiHandle>,
+    ) {
+        if let Some(rx) = &self.statuses {
+            match rx.try_recv() {
+                Ok(results) => {
+                    shared.adopt_module_statuses(results);
+                    self.statuses = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => return,
+                Err(mpsc::TryRecvError::Disconnected) => self.statuses = None,
+            }
+        }
+        let (generation, requests) = {
+            let app = shared.borrow();
+            let generation = app.modules.generation;
+            let requests: Vec<(String, StatusItemRequest)> = app
+                .modules
+                .status_items
+                .iter()
+                .map(|item| {
+                    (
+                        item.key.clone(),
+                        StatusItemRequest {
+                            module_id: item.entry.module_id.clone(),
+                            contribution_id: item.entry.contribution.contribution_id.clone(),
+                            expected_generation: Some(generation),
+                        },
+                    )
+                })
+                .collect();
+            (generation, requests)
+        };
+        let fresh = self
+            .statuses_read
+            .is_some_and(|(read_at, at)| read_at == generation && at.elapsed() < STATUS_INTERVAL);
+        let Some(address) = address.filter(|_| !requests.is_empty() && !fresh) else {
+            return;
+        };
+        let address = address.to_string();
+        let waker = waker.cloned();
+        let (tx, rx) = mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("module-status".into())
+            .spawn(move || {
+                let results = requests
+                    .into_iter()
+                    .map(|(key, request)| {
+                        let result = crate::backend::ui_extensions::status_item_at_address(
+                            &address, &request,
+                        );
+                        (key, result)
+                    })
+                    .collect();
+                if tx.send(results).is_ok()
+                    && let Some(waker) = waker
+                {
+                    waker.wake();
+                }
+            });
+        match spawned {
+            Ok(_) => {
+                self.statuses = Some(rx);
+                self.statuses_read = Some((generation, Instant::now()));
+            }
+            Err(error) => tracing::warn!(%error, "failed to read module status items"),
         }
     }
 }
