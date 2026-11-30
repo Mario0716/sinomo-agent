@@ -348,7 +348,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "parking_lot",
  "percent-encoding",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
  "x11rb 0.13.2",
 ]
 
@@ -1241,7 +1241,7 @@ dependencies = [
  "cap-primitives",
  "cap-std",
  "io-lifetimes 3.0.1",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -1258,7 +1258,7 @@ dependencies = [
  "maybe-owned",
  "rustix 1.1.4",
  "rustix-linux-procfs",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
  "winx",
 ]
 
@@ -2855,7 +2855,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -3211,7 +3211,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -6934,7 +6934,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -8835,7 +8835,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -8848,7 +8848,7 @@ dependencies = [
  "libc",
  "log",
  "socket2",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -9907,7 +9907,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -9976,7 +9976,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -10211,7 +10211,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5b55fb86dfd3a2f5f76ea78310a88f96c4ea21a3031f8d212443d56123fd0521"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -11810,7 +11810,9 @@ version = "0.1.0"
 
 [[package]]
 name = "sinomo-ui"
-version = "0.7.0"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5c6dbce5b5243ef7c8325bce8254c4645db4d5c6c577c0c4b31d4d39ad88b032"
 dependencies = [
  "sinomo-ui-core",
  "sinomo-ui-layout",
@@ -11825,14 +11827,18 @@ dependencies = [
 
 [[package]]
 name = "sinomo-ui-animation"
-version = "0.7.0"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6626f1fd4babae3f565a6698d1009cea2469dee33d59f42b09a692a447c6c91e"
 dependencies = [
  "sinomo-ui-core",
 ]
 
 [[package]]
 name = "sinomo-ui-avif"
-version = "0.7.0"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8d826eb8a625615a34da7ad2b634d344d0f6481c51ed551389f102400ab4c293"
 dependencies = [
  "avif-serialize",
  "rav1e",
@@ -11840,7 +11846,9 @@ dependencies = [
 
 [[package]]
 name = "sinomo-ui-core"
-version = "0.7.0"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5f55c0db9cd9c65134ee594007a757531506de2fabd92dbf09b832c90a84f6a7"
 
 [[package]]
 name = "sinomo-ui-extension-host"
@@ -11855,7 +11863,9 @@ dependencies = [
 
 [[package]]
 name = "sinomo-ui-layout"
-version = "0.7.0"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0453a0899c3b2ae17722a443d90ba853cf281e1ff375010eac6c71cbfeef1edb"
 dependencies = [
  "sinomo-ui-core",
  "sinomo-ui-scene",
@@ -11864,7 +11874,9 @@ dependencies = [
 
 [[package]]
 name = "sinomo-ui-platform"
-version = "0.7.0"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a156b3416d74a84ed58f01d720bb8b9e818d43f8d6f1e4894538f58a0e1d8336"
 dependencies = [
  "accesskit",
  "accesskit_winit",
@@ -11892,11 +11904,15 @@ dependencies = [
 
 [[package]]
 name = "sinomo-ui-reactive"
-version = "0.7.0"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "13de294f776bb9fb8664b5694078c42a558f07aff3bd084a48ad7ad04433c950"
 
 [[package]]
 name = "sinomo-ui-render-wgpu"
-version = "0.7.0"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e114b03e0c46e0a74c8eaa6a6de3a348d867a9769c263bce8953f6183cd66470"
 dependencies = [
  "bytemuck",
  "half",
@@ -11921,7 +11937,9 @@ dependencies = [
 
 [[package]]
 name = "sinomo-ui-runtime"
-version = "0.7.0"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d786fa6477cbe1ca9409564e4f7a4581427edef2d9d29d52039246ec1288a2cc"
 dependencies = [
  "lru 0.19.0",
  "rustc-hash 2.1.3",
@@ -11936,7 +11954,9 @@ dependencies = [
 
 [[package]]
 name = "sinomo-ui-scene"
-version = "0.7.0"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f2c604fafa209e8cbff2efc9f24226506ac99c34ec0543ecb9ddaf6881e2329c"
 dependencies = [
  "resvg",
  "sinomo-ui-core",
@@ -11945,7 +11965,9 @@ dependencies = [
 
 [[package]]
 name = "sinomo-ui-tabler"
-version = "0.7.0"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "38cade5870ebc89b07dfcc8cd2339d7cdaf464e7bbd16f0100eec2d0ce710257"
 dependencies = [
  "roxmltree 0.21.2",
  "sinomo-ui-core",
@@ -11956,7 +11978,9 @@ dependencies = [
 
 [[package]]
 name = "sinomo-ui-testing"
-version = "0.7.0"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "87af446449cff3b32f13dd8b0d6f4d3219d23df89166c48a9f6f74210c4e6ec7"
 dependencies = [
  "exr",
  "png",
@@ -11973,7 +11997,9 @@ dependencies = [
 
 [[package]]
 name = "sinomo-ui-text"
-version = "0.7.0"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e5b03767d7390b817c69b8b329d470e4df4132ef07df70871e07fdf2673db9ab"
 dependencies = [
  "cosmic-text",
  "lru 0.19.0",
@@ -11986,7 +12012,9 @@ dependencies = [
 
 [[package]]
 name = "sinomo-ui-webview"
-version = "0.7.0"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c6a629edf0c8f124bd9e4c940d3a8d2befc6fcd4d941edf8f0d1c8e32e49d2c0"
 dependencies = [
  "gtk",
  "sinomo-ui",
@@ -11995,7 +12023,9 @@ dependencies = [
 
 [[package]]
 name = "sinomo-ui-widgets"
-version = "0.7.0"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3557b687f3edc6d2f63a8794301e88a04163960d780c28730a8d9781b8669feb"
 dependencies = [
  "palette",
  "pulldown-cmark 0.13.6",
@@ -12185,7 +12215,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c3d1e2c7f27f8d4cb10542a02c49005dbd6e93095799d6f3be745fae9f8fedd4"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -12624,7 +12654,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix 1.1.4",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -12655,7 +12685,7 @@ dependencies = [
  "parking_lot",
  "rustix 1.1.4",
  "signal-hook",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -12665,7 +12695,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "230a1b821ccbd75b185820a1f1ff7b14d21da1e442e22c0863ea5f08771a8874"
 dependencies = [
  "rustix 1.1.4",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -13379,7 +13409,7 @@ checksum = "f2f6fb2847f6742cd76af783a2a2c49e9375d0a111c7bef6f71cd9e738c72d6e"
 dependencies = [
  "memoffset",
  "tempfile",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -15203,7 +15233,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]

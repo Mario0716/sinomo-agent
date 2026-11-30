@@ -192,24 +192,6 @@ virtual-fs = { path = "modules/sandbox/wasix/vendor/virtual-fs" }
 wasmer-compiler = { path = "modules/sandbox/wasix/vendor/wasmer-compiler" }
 wasmer-vm = { path = "modules/sandbox/wasix/vendor/wasmer-vm" }
 wasmer-wasix = { path = "modules/sandbox/wasix/vendor/wasmer-wasix" }
-# Temporary: build against the sui checkout beside this repository while the app depends on
-# sui changes that are not released yet. Remove this block once sui is released and the
-# versions below are raised.
-sinomo-ui = { path = "../sui/crates/sui" }
-sinomo-ui-animation = { path = "../sui/crates/sui-animation" }
-sinomo-ui-avif = { path = "../sui/crates/sui-avif" }
-sinomo-ui-core = { path = "../sui/crates/sui-core" }
-sinomo-ui-layout = { path = "../sui/crates/sui-layout" }
-sinomo-ui-platform = { path = "../sui/crates/sui-platform" }
-sinomo-ui-reactive = { path = "../sui/crates/sui-reactive" }
-sinomo-ui-render-wgpu = { path = "../sui/crates/sui-render-wgpu" }
-sinomo-ui-runtime = { path = "../sui/crates/sui-runtime" }
-sinomo-ui-scene = { path = "../sui/crates/sui-scene" }
-sinomo-ui-tabler = { path = "../sui/crates/sui-tabler" }
-sinomo-ui-testing = { path = "../sui/crates/sui-testing" }
-sinomo-ui-text = { path = "../sui/crates/sui-text" }
-sinomo-ui-webview = { path = "../sui/crates/sui-webview" }
-sinomo-ui-widgets = { path = "../sui/crates/sui-widgets" }
 
 [workspace.dependencies]
 fuser = { version = "0.17.0", default-features = false, features = ["abi-7-31"] }
@@ -278,12 +260,12 @@ similar = "2.7.0"
 rfd = "0.17.2"
 serde_json = "1.0.150"
 signal-hook = { version = "0.3.18", default-features = false }
-sui = { package = "sinomo-ui", version = "0.7.0", default-features = false }
-sui-tabler = { package = "sinomo-ui-tabler", version = "0.7.0" }
+sui = { package = "sinomo-ui", version = "0.7.1", default-features = false }
+sui-tabler = { package = "sinomo-ui-tabler", version = "0.7.1" }
 mime_guess = "2.0.5"
 tiny_http = "0.12"
-sui-webview = { package = "sinomo-ui-webview", version = "0.7.0" }
-sui-testing = { package = "sinomo-ui-testing", version = "0.7.0" }
+sui-webview = { package = "sinomo-ui-webview", version = "0.7.1" }
+sui-testing = { package = "sinomo-ui-testing", version = "0.7.1" }
 two-face = { version = "0.5.2", default-features = false, features = ["syntect-fancy"] }
 syntect = { version = "5.3.0", default-features = false, features = ["default-fancy"] }
 sysinfo = { version = "0.39.6", default-features = false, features = ["disk", "network", "system"] }
