@@ -1761,6 +1761,14 @@ pub struct DfsNamespaceJobRecord {
     pub completed_at: Option<OffsetDateTime>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_reason: Option<String>,
+    /// What the job answers its caller with: the entry its destination
+    /// adopted at the target path, the tombstone its completion left at the
+    /// source path and, for a moved hardlink, the inode as the move's
+    /// planning read it, before the change. A later run of the job, or a
+    /// replay of its operation id, answers from these exactly as its first
+    /// run did. Nothing else is kept here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub answer_entries: Vec<crate::DfsNamespaceAnswerEntry>,
 }
 mod parent_counts;
 pub use parent_counts::*;
@@ -1795,6 +1803,10 @@ pub struct DfsNamespaceJobReceipt {
     pub terminal_at: OffsetDateTime,
     #[serde(with = "time::serde::rfc3339")]
     pub retained_at: OffsetDateTime,
+    /// What the job answers its caller with (see
+    /// [`DfsNamespaceJobRecord::answer_entries`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub answer_entries: Vec<crate::DfsNamespaceAnswerEntry>,
 }
 
 impl DfsNamespaceJobReceipt {
@@ -1829,6 +1841,7 @@ impl DfsNamespaceJobReceipt {
             created_at: job.created_at,
             terminal_at: job.completed_at.unwrap_or(job.updated_at),
             retained_at,
+            answer_entries: job.answer_entries.clone(),
         })
     }
 

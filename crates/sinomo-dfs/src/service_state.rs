@@ -1319,6 +1319,8 @@ pub struct DfsRoutedNamespaceOperationOutcome {
     pub(crate) synced_path_object: Option<DfsObjectMetadata>,
     pub(crate) synced_path_objects: Vec<DfsObjectMetadata>,
     pub(crate) metadata_journal_has_more: bool,
+    /// What the mutation left at the paths its requester answers at.
+    pub(crate) answer_entries: Vec<crate::DfsNamespaceAnswerEntry>,
 }
 
 #[derive(Clone, Debug)]

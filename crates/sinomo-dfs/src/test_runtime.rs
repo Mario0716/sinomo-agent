@@ -7791,6 +7791,7 @@ mod write_fault_filter_tests {
                 }
                 CapturedWriteReplyKind::Distributed => {
                     DfsNetworkMessage::DistributedWriteResponse(DfsDistributedWriteResponse {
+                        committed_object: None,
                         request_id: expected.request_id.clone(),
                         object_id: object_id.clone(),
                         result: DfsDistributedWriteResult::Rejected {

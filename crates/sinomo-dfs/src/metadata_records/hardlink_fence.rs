@@ -84,6 +84,7 @@ impl DfsHardlinkTargetFence {
             updated_at: self.updated_at,
             completed_at: self.completed_at,
             failure_reason: self.failure_reason,
+            answer_entries: Vec::new(),
         })
     }
 }
@@ -127,6 +128,7 @@ mod tests {
             updated_at: OffsetDateTime::UNIX_EPOCH,
             completed_at: Some(OffsetDateTime::UNIX_EPOCH),
             failure_reason: Some("retained-exact-context".into()),
+            answer_entries: Vec::new(),
         };
         let fence = DfsHardlinkTargetFence::from_job(job.clone()).unwrap();
         let wire = serde_json::to_vec(&fence).unwrap();

@@ -121,7 +121,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                     gid,
                 },
             )?;
-            return self.posix_stat_distributed(&resolved);
+            return self.stat_routed_namespace_result(&resolved, true);
         }
         self.posix_set_owner_local(&resolved, uid, gid)
     }
@@ -140,7 +140,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                     gid,
                 },
             )?;
-            return self.posix_lstat_distributed(&normalized);
+            return self.stat_routed_namespace_result(&normalized, false);
         }
         self.posix_set_symlink_owner_local(path, uid, gid)
     }

@@ -186,6 +186,7 @@ fn one_failing_job_does_not_stop_the_pass() {
             updated_at: now,
             completed_at: None,
             failure_reason: None,
+            answer_entries: Vec::new(),
         }
     };
     let failing = malformed("namespace_job_0_failing", "/users/failing");

@@ -161,6 +161,7 @@ mod tests {
             updated_at: time::OffsetDateTime::UNIX_EPOCH,
             completed_at: None,
             failure_reason: None,
+            answer_entries: Vec::new(),
         }
     }
 

@@ -12,6 +12,10 @@ pub(crate) struct DfsWriteState {
     /// of ending the call. It names the request, so no other dispatch made
     /// on the way takes it; the request's own dispatch consumes it.
     pub(crate) followed_write: Option<(DfsObjectId, DfsVersion)>,
+    /// The written object each committed answer carried, by intent, until
+    /// the write's caller answers from it. Each write starts without them:
+    /// a row its caller did not take goes with the next write.
+    pub(crate) committed_objects: BTreeMap<String, DfsObjectMetadata>,
     /// A test pins what one attempt returns: this requester reads its
     /// projection once instead of waiting for a record change.
     #[cfg(any(test, feature = "test-support"))]
@@ -38,6 +42,19 @@ impl DfsWriteState {
         follow: bool,
     ) {
         self.followed_write = follow.then(|| (object_id.clone(), target_version.clone()));
+        self.committed_objects.clear();
+    }
+
+    /// Keep the written object the committed answer of `intent_id` carried.
+    /// Rows no caller takes are bounded: one goes to make room.
+    pub(crate) fn keep_committed_object(&mut self, intent_id: String, object: DfsObjectMetadata) {
+        const KEPT_COMMITTED_OBJECTS: usize = 16;
+        if !self.committed_objects.contains_key(&intent_id)
+            && self.committed_objects.len() >= KEPT_COMMITTED_OBJECTS
+        {
+            self.committed_objects.pop_first();
+        }
+        self.committed_objects.insert(intent_id, object);
     }
 
     /// Whether the caller of the routed write tracked under `request_id`

@@ -232,7 +232,6 @@ An unknown outcome is neither success nor failure. The caller retries the same o
 | Routed namespace request whose caller's budget ends after dispatch | `NetworkDelivery { PossiblyApplied }`; the request was sent again under its one id until the budget |
 | FUSE / NFS | `EIO` / `NFS3ERR_IO`, returned only once the syscall has followed the shard record for as long as the mount's operation budget allows, or without limit when the mount has none. The mount keeps serving |
 | Browser conditional replace | `DaemonDfsBrowserReplaceFileIfVersionOutcome::Unknown { detail }`, also used for a pending write and a possibly applied dispatch |
-| POSIX write that committed but whose post-commit stat fails | `NetworkDelivery { PossiblyApplied }`, never `DefinitelyNotSent`: the change applied, so the caller retries the same operation id rather than writing under a new one |
 | Same-shard namespace jobs and prepared-change recovery | the job stays `Running`; a recovery pass attempts every other body and reports itself incomplete so it runs again; an unknown caused by cancellation stops the pass, and `DfsError::is_cancellation` treats it as the cancellation it is |
 
 #### Shard write sets

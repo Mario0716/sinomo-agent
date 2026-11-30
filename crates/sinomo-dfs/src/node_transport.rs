@@ -6457,6 +6457,7 @@ mod tests {
             frame_id: 3,
             message_id: 3,
             message: DfsNetworkMessage::NamespaceResponse(crate::DfsNamespaceResponse {
+                answer_entries: Vec::new(),
                 request_id: "namespace_request_1".into(),
                 committed_work: Default::default(),
                 result: crate::DfsNamespaceResult::Rejected {
@@ -6781,6 +6782,7 @@ mod tests {
             message_id: frame_id,
             message: DfsNetworkMessage::DistributedWriteResponse(
                 crate::DfsDistributedWriteResponse {
+                    committed_object: None,
                     request_id: format!("write_request_{frame_id}"),
                     object_id,
                     result: crate::DfsDistributedWriteResult::Rejected {

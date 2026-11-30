@@ -40,6 +40,7 @@ fn a_completed_target_fence_commits_again_as_a_no_op() {
         updated_at: now,
         completed_at: Some(now),
         failure_reason: None,
+        answer_entries: Vec::new(),
     };
     {
         let mut owner = cluster

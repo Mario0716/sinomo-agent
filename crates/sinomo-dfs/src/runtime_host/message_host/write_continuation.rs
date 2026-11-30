@@ -68,7 +68,10 @@ fn candidate_from_snapshot(
 
 /// Subscription precedes the first check so an already published shrink is
 /// observed as well. Every wake rechecks coherent authority; unrelated deltas
-/// cannot redispatch the write. Shutdown/cancellation drops this request only.
+/// cannot redispatch the write. The keeper aligning members of the shard
+/// also sends the write again: a commit that ended for want of their
+/// acknowledgements can take them now, and alignment leaves the write set as
+/// it was. Shutdown/cancellation drops this request only.
 ///
 /// A prepared write that stayed short of W confirmed holders also runs again
 /// when this node's path to one of `awaited_holders` comes back: that holder
@@ -80,9 +83,16 @@ pub(super) async fn wait(
     configuration_pending: bool,
     awaited_holders: &BTreeSet<NodeId>,
     data_dir: &SinomoDataDir,
+    mut aligned: Option<tokio::sync::watch::Receiver<u64>>,
     host: &DfsRuntimeHost,
 ) -> bool {
     let mut published = authority.subscribe_configuration_snapshot();
+    let members_aligned = async {
+        match aligned.as_mut() {
+            Some(aligned) => aligned.changed().await.is_ok(),
+            None => std::future::pending().await,
+        }
+    };
     let wait = async {
         loop {
             published.borrow_and_update();
@@ -113,6 +123,43 @@ pub(super) async fn wait(
     tokio::select! {
         changed = wait => changed,
         () = super::super::peer_verdicts::peer_path_back(data_dir, awaited_holders) => true,
+        true = members_aligned => true,
         () = host.wait_for_shutdown() => false,
     }
+}
+
+/// Changes each time the keeper aligns members of the shard `command`'s
+/// write names, from now on.
+pub(super) fn members_aligned_watch(
+    command: &DfsMessageCommand,
+) -> Option<tokio::sync::watch::Receiver<u64>> {
+    let (file_system_id, shard_id) = continuation_shard(command)?;
+    Some(crate::write_set_keeping_signals::members_aligned_watch(
+        &command.routed_message.target_node_id,
+        &file_system_id,
+        &shard_id,
+    ))
+}
+
+/// The shard a continued write's command names.
+fn continuation_shard(
+    command: &DfsMessageCommand,
+) -> Option<(crate::DfsFileSystemId, crate::DfsMetadataShardId)> {
+    let shard = match &command.routed_message.message {
+        crate::DfsNetworkMessage::DistributedWriteRequest(w)
+        | crate::DfsNetworkMessage::ExclusiveCreateRequest(w) => w.authority_shard.as_ref()?,
+        crate::DfsNetworkMessage::NamespaceRequest(ns)
+            if matches!(ns.operation, crate::DfsNamespaceOperation::WriteFile { .. }) =>
+        {
+            match ns.authority_shards.as_slice() {
+                [shard] => shard,
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    Some((
+        shard.file_system_id.clone(),
+        crate::DfsMetadataShardId::new(&shard.shard_id),
+    ))
 }

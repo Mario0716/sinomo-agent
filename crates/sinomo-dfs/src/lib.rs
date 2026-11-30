@@ -836,6 +836,7 @@ pub use posix_model::{
     DfsPosixFileSyncEvidence, DfsPosixFileSyncTarget, DfsPosixRemoteFileRangeReadStream,
     DfsPosixRemoteFileReadStream, DfsPosixSyncKind, DfsStat, DfsWriteOptions,
 };
+pub use protocol::DfsNamespaceAnswerEntry;
 pub use protocol::{
     DfsBlobTransferResult, DfsBulkReadItem, DfsBulkReadItemResponse, DfsBulkReadRequest,
     DfsBulkReadResponse, DfsCanonicalAuthorization, DfsCommitVersionCommand,

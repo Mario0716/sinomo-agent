@@ -117,6 +117,7 @@ where
                     DfsNetworkMessage::DistributedWriteResponse(DfsDistributedWriteResponse {
                         request_id: intent.intent_id.clone(),
                         object_id: object_id.clone(),
+                        committed_object: self.committed_answer_object(&result, &object_id),
                         result,
                         metadata_journal_batches,
                     }),

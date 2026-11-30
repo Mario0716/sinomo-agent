@@ -2877,8 +2877,13 @@ fn sifs_cluster_posix_hardlink_across_shard_primaries_links_and_promotes() {
             Ok(())
         }),
     );
+    let rename_operation = sinomo_core::Id::generate().to_string();
     let renamed_alias = replica
-        .posix_rename("/services/alias-for-rename", "/services/renamed-alias")
+        .posix_rename_with_operation_id(
+            "/services/alias-for-rename",
+            "/services/renamed-alias",
+            &rename_operation,
+        )
         .expect("rename alias through alias primary");
     drop(rename_hook);
     let rename_entries = rename_entry.lock().unwrap();
@@ -2897,6 +2902,17 @@ fn sifs_cluster_posix_hardlink_across_shard_primaries_links_and_promotes() {
         );
     }
     drop(rename_entries);
+    // A replay of the operation id answers what its first run answered.
+    assert_eq!(
+        replica
+            .posix_rename_with_operation_id(
+                "/services/alias-for-rename",
+                "/services/renamed-alias",
+                &rename_operation,
+            )
+            .expect("replay the alias rename"),
+        renamed_alias
+    );
     assert_eq!(renamed_alias.object_id, recreated_alias.object_id);
     assert_eq!(renamed_alias.link_count, 2);
     let canonical_after_alias_rename = replica

@@ -827,6 +827,9 @@ enum DurableNamespaceRequestAdmission {
     Replay {
         result: DfsNamespaceResult,
         posix_coordination_result: Option<DfsPosixCoordinationResult>,
+        /// The request's identity, which names a cross-shard job it ran.
+        origin: crate::DfsNamespaceJobOrigin,
+        created_at: time::OffsetDateTime,
     },
     Reject {
         reason: String,
@@ -1984,6 +1987,12 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 });
             }
             return Ok(DurableNamespaceRequestAdmission::Replay {
+                origin: crate::DfsNamespaceJobOrigin {
+                    requester_node_id: receipt.requester_node_id,
+                    request_id: receipt.request_id,
+                    operation_id: receipt.operation_id,
+                },
+                created_at: receipt.created_at,
                 result: receipt.result,
                 posix_coordination_result: receipt.posix_coordination_result,
             });
@@ -2075,6 +2084,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         if let Some(existing) = existing {
             return match existing.status {
                 DfsNamespaceRequestStatus::Completed => {
+                    let origin = crate::DfsNamespaceJobOrigin::from_request(&existing);
                     let Some(result) = existing.result else {
                         return Err(DfsError::Metadata {
                             message: format!(
@@ -2084,6 +2094,8 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                         });
                     };
                     Ok(DurableNamespaceRequestAdmission::Replay {
+                        origin,
+                        created_at: existing.created_at,
                         result,
                         posix_coordination_result: existing.posix_coordination_result,
                     })
@@ -2464,6 +2476,24 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             objects.push(target);
         }
         Ok(objects)
+    }
+
+    /// The entry this node's authority holds at `path`, read under one
+    /// consistent snapshot of the shards that answer `path`.
+    pub(crate) fn pinned_namespace_object_for_path(
+        &mut self,
+        file_system_id: &DfsFileSystemId,
+        path: &str,
+    ) -> Result<Option<DfsObjectMetadata>, DfsError> {
+        let pinned = self.metadata_backend.is_some();
+        if let Some(backend) = self.metadata_backend.as_mut() {
+            backend.begin_consistent_read_snapshot_for_path(file_system_id, path)?;
+        }
+        let object = self.synced_namespace_object_for_path(file_system_id, path);
+        if pinned && let Some(backend) = self.metadata_backend.as_mut() {
+            backend.end_consistent_read_snapshot_for_path(file_system_id, path);
+        }
+        object
     }
 
     fn synced_namespace_object_for_path(
@@ -2931,9 +2961,20 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                             Some(DurableNamespaceRequestAdmission::Replay {
                                 result,
                                 posix_coordination_result: replayed_coordination_result,
+                                origin,
+                                created_at,
                             }) => {
                                 durable_replay = true;
                                 posix_coordination_result = replayed_coordination_result;
+                                if matches!(result, DfsNamespaceResult::Applied) {
+                                    self.record_replayed_request_job_answers(
+                                        &command.file_system_id,
+                                        &command.operation,
+                                        &origin,
+                                        created_at,
+                                    )
+                                    .map_err(dfs_error_from_posix_namespace_sync)?;
+                                }
                                 result
                             }
                             Some(DurableNamespaceRequestAdmission::Reject {
@@ -3530,6 +3571,11 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         }
         let trace_sync_ms = sync_started.elapsed().as_millis();
         let trace_synced_path_objects = synced_path_objects.len();
+        let answer_entries = if matches!(result, DfsNamespaceResult::Applied) {
+            self.namespace_answer_entries(&command.operation)
+        } else {
+            Vec::new()
+        };
         let send_started = Instant::now();
         let response = DfsNamespaceResponse {
             request_id: request_id.clone(),
@@ -3540,6 +3586,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             metadata_journal_batches,
             metadata_journal_has_more,
             posix_coordination_result,
+            answer_entries,
         };
         let local_result = if !recovering && send_response {
             self.send_dfs_message_if_routable(
@@ -3767,6 +3814,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 .get_mut(&response.request_id)
             {
                 pending.result = Some(PendingRoutedNamespaceResult {
+                    answer_entries: Vec::new(),
                     result: DfsNamespaceResult::Rejected {
                         reason: reason.clone(),
                         posix_error: None,
@@ -3797,6 +3845,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 .get_mut(&response.request_id)
             {
                 pending.result = Some(PendingRoutedNamespaceResult {
+                    answer_entries: Vec::new(),
                     result: DfsNamespaceResult::Rejected {
                         reason: reason.clone(),
                         posix_error: None,
@@ -3871,6 +3920,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                         .get_mut(&response.request_id)
                     {
                         pending.result = Some(PendingRoutedNamespaceResult {
+                            answer_entries: Vec::new(),
                             result: DfsNamespaceResult::Rejected {
                                 reason: reason.clone(),
                                 posix_error: None,
@@ -3902,6 +3952,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 .get_mut(&response.request_id)
             {
                 pending.result = Some(PendingRoutedNamespaceResult {
+                    answer_entries: Vec::new(),
                     result: DfsNamespaceResult::Rejected {
                         reason: reason.clone(),
                         posix_error: None,
@@ -3931,6 +3982,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                         .get_mut(&response.request_id)
                     {
                         pending.result = Some(PendingRoutedNamespaceResult {
+                            answer_entries: Vec::new(),
                             result: DfsNamespaceResult::Rejected {
                                 reason: reason.clone(),
                                 posix_error: None,
@@ -3959,15 +4011,17 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             synced_path_object,
             synced_path_objects,
             metadata_journal_has_more,
+            answer_entries,
         ) = if response_applied {
             (
                 response.posix_coordination_result.clone(),
                 response.synced_path_object.clone(),
                 response.synced_path_objects.clone(),
                 response.metadata_journal_has_more,
+                response.answer_entries.clone(),
             )
         } else {
-            (None, None, Vec::new(), false)
+            (None, None, Vec::new(), false, Vec::new())
         };
         pending.result = Some(PendingRoutedNamespaceResult {
             result: response.result.clone(),
@@ -3975,6 +4029,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             synced_path_object,
             synced_path_objects,
             metadata_journal_has_more,
+            answer_entries,
         });
         Ok(NetworkedDfsServiceEvent::RemoteNamespaceCompleted {
             request_id: response.request_id,

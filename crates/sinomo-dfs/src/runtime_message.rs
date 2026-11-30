@@ -2078,6 +2078,7 @@ mod tests {
                     frame_id: 2,
                     message_id: 2,
                     message: DfsNetworkMessage::NamespaceResponse(DfsNamespaceResponse {
+                        answer_entries: Vec::new(),
                         request_id: "reactive-event-namespace".to_string(),
                         committed_work: Default::default(),
                         result,

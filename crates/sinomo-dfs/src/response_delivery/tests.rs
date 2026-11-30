@@ -21,6 +21,7 @@ fn message(request_id: &str, committed: bool) -> DfsRoutedMessage {
         frame_id: 1,
         message_id: 1,
         message: DfsNetworkMessage::DistributedWriteResponse(DfsDistributedWriteResponse {
+            committed_object: None,
             request_id: request_id.into(),
             object_id: object_id(),
             result: DfsDistributedWriteResult::Outcome {

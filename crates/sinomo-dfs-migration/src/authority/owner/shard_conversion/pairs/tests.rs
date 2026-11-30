@@ -110,6 +110,7 @@ fn job(
         updated_at: OffsetDateTime::UNIX_EPOCH,
         completed_at: None,
         failure_reason: None,
+        answer_entries: Vec::new(),
     }
 }
 

@@ -507,6 +507,7 @@ fn current_adoption_job_with_routing(
         updated_at,
         completed_at: None,
         failure_reason: None,
+        answer_entries: Vec::new(),
     })
 }
 

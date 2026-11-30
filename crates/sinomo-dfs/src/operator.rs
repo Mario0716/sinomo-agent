@@ -2129,6 +2129,7 @@ mod tests {
             updated_at: now,
             completed_at: None,
             failure_reason: None,
+            answer_entries: Vec::new(),
         };
         let failed = DfsNamespaceJobRecord {
             job_id: "operator-native-failed-job".into(),

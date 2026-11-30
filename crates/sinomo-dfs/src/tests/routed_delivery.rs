@@ -850,8 +850,8 @@ fn unsent_namespace_retry_preserves_an_earlier_possible_commit() {
 }
 
 #[test]
-fn unsent_stat_after_acknowledged_mkdir_reports_the_mutation_may_have_applied() {
-    check_failed_call_after_mkdir("namespace-postcommit-stat", true);
+fn acknowledged_mkdir_answers_from_its_response_while_the_primary_is_unreachable() {
+    check_failed_call_after_mkdir("namespace-acknowledged-answer", true);
 }
 
 fn check_failed_call_after_mkdir(name: &str, acknowledge_mkdir: bool) {
@@ -897,16 +897,25 @@ fn check_failed_call_after_mkdir(name: &str, acknowledge_mkdir: bool) {
         reply.add_permits(1);
         call.join().unwrap()
     });
-    assert!(
-        matches!(
-            outcome,
-            Err(DfsPosixError::Dfs(DfsError::NetworkDelivery {
-                delivery_state: NetworkDeliveryState::PossiblyApplied,
-                ..
-            }))
-        ),
-        "{outcome:?}"
-    );
+    if acknowledge_mkdir {
+        // The acknowledged change answers from its response; nothing else
+        // is asked of the unreachable primary.
+        assert!(
+            matches!(&outcome, Ok(stat) if stat.kind == DfsObjectKind::Directory && stat.path == path),
+            "{outcome:?}"
+        );
+    } else {
+        assert!(
+            matches!(
+                outcome,
+                Err(DfsPosixError::Dfs(DfsError::NetworkDelivery {
+                    delivery_state: NetworkDeliveryState::PossiblyApplied,
+                    ..
+                }))
+            ),
+            "{outcome:?}"
+        );
+    }
     runtime.clear_faults();
     assert_eq!(
         authority.posix_stat_distributed(path).unwrap().kind,

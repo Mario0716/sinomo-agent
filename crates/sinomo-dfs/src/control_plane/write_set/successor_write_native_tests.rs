@@ -365,6 +365,123 @@ fn native_conditional_replace_completes_once_past_a_lost_primary() {
     runtime.close().unwrap();
 }
 
+/// A committed change's answer is final, so it waits on no read after the
+/// change. The lost primary is still primary of the shards that did not
+/// switch, and is cut off without the requester knowing: its calls go
+/// unanswered. A write the member that took over commits, and the namespace
+/// changes that follow it, answer the requester's calls, which have no
+/// budget, from what their primary answered; the file is readable once the
+/// cut-off node is reachable again.
+#[test]
+fn native_committed_changes_answer_while_another_shards_primary_is_cut_off() {
+    let (runtime, config) = owned_shard("native-commit-answers");
+    let p = config.primary_node_id.clone();
+    let b = config.replica_node_ids[0].clone();
+    let c = config.replica_node_ids[1].clone();
+    let held_by_p = runtime
+        .metadata_shards()
+        .unwrap()
+        .into_iter()
+        .filter(|shard| shard.shard_id != config.shard_id && shard.primary_node_id == p)
+        .count();
+    assert!(held_by_p > 0, "the primary holds another shard");
+    keep_with_paths(&runtime, &config, &[&b]);
+    takes_over(&runtime, &config, &b);
+    // P stays cut off, but C has not learned it: C still has a path to P,
+    // and C's metadata queries to P go unanswered. Every other DFS call to
+    // or from P fails as the cut does.
+    let unanswered = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    let rule = |source: Option<&NodeId>, target: Option<&NodeId>, route: Option<&str>, action| {
+        runtime.install_fault(FaultRule {
+            source: source.cloned(),
+            target: target.cloned(),
+            route: route.map(Into::into),
+            call_id: None,
+            origin: None,
+            remaining_hits: 32,
+            action,
+        });
+    };
+    rule(
+        Some(&c),
+        Some(&p),
+        Some(crate::DFS_DATA_NAMESPACE_ROUTE),
+        FaultAction::PauseBeforeDispatch(std::sync::Arc::clone(&unanswered)),
+    );
+    rule(None, Some(&p), None, FaultAction::BudgetExhausted);
+    rule(Some(&p), None, None, FaultAction::BudgetExhausted);
+    runtime.partition_node(
+        &p,
+        Partition {
+            kv: true,
+            dfs: false,
+        },
+    );
+    runtime.set_peer_verdict(&c, &p, PeerPathVerdict::Path, false);
+    let path = "/services/owned/answered.txt";
+    let renamed = "/services/owned/answered-renamed.txt";
+    let directory = "/services/owned/answered-directory";
+    let bytes = b"answered from its commit";
+    let write_options = crate::DfsWriteOptions {
+        foreground_replica_repair: false,
+        ..options(&config)
+    };
+    let data_dir = runtime.data_dir(&c).clone();
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut client =
+            crate::runtime_host::open_dfs_runtime_service(&data_dir, Some(executor().handle()))
+                .expect("the requester opens its client");
+        let _ = sender.send(client.posix_write_file(path, bytes, write_options));
+        let _ = sender.send(client.posix_mkdir(directory));
+        let _ = sender.send(client.posix_set_mode(path, 0o640));
+        let _ = sender.send(client.posix_rename(path, renamed));
+        let _ = sender.send(client.posix_rmdir(directory));
+    });
+    let answer = |what: &str| {
+        receiver
+            .recv_timeout(EVENT_BOUND)
+            .unwrap_or_else(|_| panic!("the {what} answers its caller"))
+            .unwrap_or_else(|error| panic!("the {what} commits: {error:?}"))
+    };
+    let written = answer("write");
+    assert_eq!(written.path, path);
+    assert_eq!(written.size_bytes, Some(bytes.len() as u64));
+    assert_eq!(
+        written.content_hash.as_deref(),
+        Some(crate::content_hash(bytes).as_str())
+    );
+    let made = answer("mkdir");
+    assert_eq!(
+        (made.path.as_str(), made.kind),
+        (directory, crate::DfsObjectKind::Directory)
+    );
+    let moded = answer("mode change");
+    assert_eq!(
+        (moded.object_id.clone(), moded.mode & 0o7777),
+        (written.object_id.clone(), 0o640)
+    );
+    let moved = answer("rename");
+    assert_eq!(
+        (moved.path.as_str(), &moved.object_id),
+        (renamed, &written.object_id)
+    );
+    assert_eq!(moved.mode & 0o7777, 0o640);
+    let removed = answer("rmdir");
+    assert_eq!(
+        (removed.object_id, removed.kind),
+        (made.object_id, crate::DfsObjectKind::Tombstone)
+    );
+    unanswered.close();
+    runtime.clear_faults();
+    heal(&runtime, &config);
+    let (stat, read) = read(&runtime, &c, renamed);
+    assert_eq!(read, bytes);
+    assert_eq!(stat.object_id, written.object_id);
+    assert_eq!(stat.mode & 0o7777, 0o640);
+    runtime.close().unwrap();
+}
+
 /// `node`'s durable row of the write `intent_id` to `object_id`.
 fn intent_at(
     runtime: &DfsTestRuntime,

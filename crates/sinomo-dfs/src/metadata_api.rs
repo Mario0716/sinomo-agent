@@ -2597,11 +2597,12 @@ pub trait DfsMetadataBackend: std::fmt::Debug + Send {
     ///
     /// Match the actual durable origin identity; diagnostic path/time values
     /// do not replace routed request provenance.
+    /// No `target_path` matches a receipt of any target.
     fn completed_namespace_job_receipt_for_paths_since(
         &self,
         file_system_id: &DfsFileSystemId,
         root_path: &str,
-        target_path: &str,
+        target_path: Option<&str>,
         kinds: &[DfsNamespaceJobKind],
         created_at: time::OffsetDateTime,
         origin: &DfsNamespaceJobOrigin,

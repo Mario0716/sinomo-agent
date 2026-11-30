@@ -24,6 +24,11 @@ struct NamespacePlanningState {
     /// and one an earlier run kept while its job runs on. The operation's
     /// end releases them (see `maintenance/job_claims.rs`).
     held_job_claims: Vec<crate::maintenance::job_claims::DfsJobStepClaim>,
+    /// What this operation's applied mutations left at the paths its caller
+    /// is answered at, by normalized path. A separately planned phase starts
+    /// without them; what it records answers the operation it runs in, and
+    /// goes with it when it runs outside one.
+    answers: BTreeMap<String, crate::DfsNamespaceAnswerEntry>,
 }
 
 impl NamespaceReadSet {
@@ -112,13 +117,17 @@ impl Drop for NamespacePlanningGuard {
         // state is no longer locked; the claims a separately planned phase
         // still holds go back to the operation it ran in.
         let released = if let Some(suspended) = self.suspended.take() {
-            let held = std::mem::replace(&mut *state, suspended).held_job_claims;
-            state.held_job_claims.extend(held);
+            let phase = std::mem::replace(&mut *state, suspended);
+            state.held_job_claims.extend(phase.held_job_claims);
+            if state.depth > 0 {
+                state.answers.extend(phase.answers);
+            }
             Vec::new()
         } else {
             state.depth = state.depth.saturating_sub(1);
             if state.depth == 0 {
                 state.reads = NamespaceReadSet::default();
+                state.answers.clear();
                 std::mem::take(&mut state.held_job_claims)
             } else {
                 Vec::new()
@@ -152,6 +161,7 @@ impl DfsNamespaceExecution {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if state.depth == 0 {
             state.reads = NamespaceReadSet::default();
+            state.answers.clear();
         }
         state.depth += 1;
         NamespacePlanningGuard {
@@ -177,12 +187,56 @@ impl DfsNamespaceExecution {
                 depth: 1,
                 reads: NamespaceReadSet::default(),
                 held_job_claims,
+                answers: BTreeMap::new(),
             },
         );
         NamespacePlanningGuard {
             state: Arc::clone(&self.planning),
             suspended: Some(suspended),
         }
+    }
+
+    /// Keep what an applied mutation of this operation left at the paths
+    /// its caller is answered at.
+    pub(crate) fn record_answers(
+        &self,
+        entries: impl IntoIterator<Item = crate::DfsNamespaceAnswerEntry>,
+    ) {
+        let mut state = self
+            .planning
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for entry in entries {
+            state.answers.insert(entry.path.clone(), entry);
+        }
+    }
+
+    /// What this operation's mutations left at the normalized `path`.
+    pub(crate) fn answer(&self, path: &str) -> Option<crate::DfsNamespaceAnswerEntry> {
+        self.planning
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .answers
+            .get(path)
+            .cloned()
+    }
+
+    /// The live entry this operation's mutations left for `object_id`,
+    /// wherever it lies.
+    pub(crate) fn answer_for_object(
+        &self,
+        object_id: &DfsObjectId,
+    ) -> Option<crate::DfsNamespaceAnswerEntry> {
+        self.planning
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .answers
+            .values()
+            .find(|answer| {
+                &answer.entry.object_id == object_id
+                    && answer.entry.kind != crate::DfsObjectKind::Tombstone
+            })
+            .cloned()
     }
 
     /// Hold `claim` until this operation ends or a run of its job takes it.

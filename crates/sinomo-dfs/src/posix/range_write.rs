@@ -66,7 +66,9 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         if object.version
             == stable_write_target_version(&self.node_id, &object.object_id, operation_id)
         {
-            return self.committed_write_stat(&object.path);
+            // A repeat of a write that committed: the object read above is
+            // its commit.
+            return self.stat_object(&object);
         }
         let base = self.stat_object(&object)?;
         let dirty = BTreeMap::from([(offset, bytes.to_vec())]);
@@ -177,6 +179,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         object.content_hash = base.content_hash.clone();
         object.content_size_bytes = Some(base_size);
         object.version = base.version.clone();
+        let planned = object.clone();
         self.writes
             .follow_write(&request.object_id, &request.target_version, true);
         let outcome = self.publish_packed_range_write(
@@ -186,26 +189,27 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             layout,
             packed_len,
             &mut parts,
-            plan.desired_replica_nodes,
+            plan.desired_replica_nodes.clone(),
             options,
         )?;
         match self.settle_ready_write_outcome(outcome, false)? {
             NetworkedDfsWriteOutcome::Committed {
+                intent_id,
                 version,
                 content_hash,
+                repair_jobs,
                 ..
             } => {
-                let stat = self.committed_write_stat(&path)?;
-                if stat.object_id != base.object_id
-                    || stat.version != version
-                    || stat.content_hash.as_ref() != Some(&content_hash)
-                {
-                    return Err(DfsPosixError::Conflict {
-                        path,
-                        reason: "the published range revision is no longer current".into(),
-                    });
-                }
-                Ok(stat)
+                let answered = self.take_committed_object(&intent_id);
+                let committed = super::metadata::committed_write_object(
+                    &planned,
+                    version,
+                    content_hash,
+                    Some(end),
+                    plan.desired_replica_nodes,
+                    &repair_jobs,
+                );
+                self.committed_write_answer(&committed, answered, &path)
             }
             NetworkedDfsWriteOutcome::Pending {
                 intent_id,

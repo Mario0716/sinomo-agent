@@ -5412,6 +5412,7 @@ impl ClosedShardStorageRefusal {
         let message = match self.request {
             ClosedShardStorageRequest::Namespace { request_id } => {
                 crate::DfsNetworkMessage::NamespaceResponse(crate::DfsNamespaceResponse {
+                    answer_entries: Vec::new(),
                     request_id,
                     committed_work: Default::default(),
                     result: crate::DfsNamespaceResult::Rejected {
@@ -5434,6 +5435,7 @@ impl ClosedShardStorageRefusal {
                 object_id,
             } => crate::DfsNetworkMessage::DistributedWriteResponse(
                 crate::DfsDistributedWriteResponse {
+                    committed_object: None,
                     request_id,
                     object_id,
                     result: crate::DfsDistributedWriteResult::ShardStorageClosed { cause, detail },
@@ -5711,6 +5713,9 @@ async fn handle_served_daemon_dfs_message(
     // A reply owned by a shard lane's write service runs again on that lane.
     let mut reply_lane: Option<DaemonDfsMutationLaneKey> = None;
     loop {
+        // Watched from before this attempt: an alignment the attempt's own
+        // demand brings about is not missed by its continuation.
+        let members_aligned = write_continuation::members_aligned_watch(&command);
         let verified_fetch = if matches!(
             &command.routed_message.message,
             sinomo_dfs::DfsNetworkMessage::FetchBlob(_)
@@ -6285,6 +6290,7 @@ async fn handle_served_daemon_dfs_message(
                             prepared.configuration_pending,
                             &prepared.awaited_holders,
                             &data_dir,
+                            members_aligned,
                             &host,
                         ),
                     )

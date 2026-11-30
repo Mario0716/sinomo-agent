@@ -406,7 +406,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             && self.completed_cross_shard_namespace_job_for_paths_since(
                 file_system_id,
                 from,
-                to,
+                Some(to),
                 &[
                     DfsNamespaceJobKind::RenameObjectAcrossShardPrimaries,
                     DfsNamespaceJobKind::RenameDirectoryAcrossShardPrimaries,

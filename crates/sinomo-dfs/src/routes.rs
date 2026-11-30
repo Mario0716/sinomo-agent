@@ -818,6 +818,7 @@ mod tests {
     #[test]
     fn symlink_content_pending_survives_namespace_wire_round_trip() {
         let command = message_command(DfsNetworkMessage::NamespaceResponse(DfsNamespaceResponse {
+            answer_entries: Vec::new(),
             request_id: "symlink-pending-response".to_string(),
             committed_work: Default::default(),
             result: DfsNamespaceResult::Rejected {

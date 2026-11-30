@@ -259,6 +259,7 @@ impl DfsParentCountParticipant {
             completed_at: (state != DfsParentCountState::Reserved)
                 .then_some(self.binding.created_at),
             failure_reason: None,
+            answer_entries: Vec::new(),
         }
     }
 }

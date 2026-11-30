@@ -51,6 +51,7 @@ fn response(request: &str) -> DfsRoutedMessage {
         frame_id: 1,
         message_id: 1,
         message: DfsNetworkMessage::DistributedWriteResponse(DfsDistributedWriteResponse {
+            committed_object: None,
             request_id: request.into(),
             object_id: object_id(),
             result: DfsDistributedWriteResult::Outcome {

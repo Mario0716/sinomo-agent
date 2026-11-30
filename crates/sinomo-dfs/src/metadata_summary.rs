@@ -983,6 +983,7 @@ mod tests {
             updated_at: OffsetDateTime::UNIX_EPOCH,
             completed_at: None,
             failure_reason: None,
+            answer_entries: Vec::new(),
         };
         let base_ops = vec![
             DfsMetadataTableOp::PutFileSystem { file_system },
@@ -1134,6 +1135,7 @@ mod tests {
             updated_at: OffsetDateTime::UNIX_EPOCH,
             completed_at: None,
             failure_reason: None,
+            answer_entries: Vec::new(),
         };
         let mut second_job = running_job.clone();
         second_job.job_id = "job-shared-lock-b".to_string();

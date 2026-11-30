@@ -427,6 +427,7 @@ fn served_message_transport_sends_nested_return_node_requests_synchronously() {
                 command.routed_message.frame_id + 100,
                 command.routed_message.message_id + 100,
                 DfsNetworkMessage::NamespaceResponse(DfsNamespaceResponse {
+                    answer_entries: Vec::new(),
                     request_id: nested.request_id.clone(),
                     committed_work: Default::default(),
                     result: DfsNamespaceResult::Applied,
@@ -526,6 +527,7 @@ fn served_message_transport_returns_response_frames_to_caller() {
                 4,
                 4,
                 DfsNetworkMessage::NamespaceResponse(DfsNamespaceResponse {
+                    answer_entries: Vec::new(),
                     request_id: "dfs_net_req_returned_response".to_string(),
                     committed_work: Default::default(),
                     result: DfsNamespaceResult::Applied,
