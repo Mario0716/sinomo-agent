@@ -3767,6 +3767,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
     ) -> Result<PosixWriteCommit> {
         let write_requester = requester.unwrap_or(&self.node_id).clone();
         let _namespace_plan = self.namespace_execution.begin_planning();
+        let mut write_phase = crate::service_trace::DfsPhaseTimer::new("posix-write");
         let (path, requires_directory) = normalize_posix_path_with_trailing_directory(path)?;
         let path = if resolve_links {
             self.resolve_posix_path_distributed(
@@ -3811,6 +3812,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 self.ensure_parent_directory(&path)?;
             }
         }
+        write_phase.mark("parent");
         let trace_started = Instant::now();
         let trace_path = path.clone();
         let content_size_bytes = staged
@@ -3952,6 +3954,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             exclusive_create,
             transient_create && !options.foreground_replica_repair,
         );
+        write_phase.mark("object");
         let candidates = match self.posix_replica_candidates_for_write_creation(
             &object,
             &options,
@@ -3967,6 +3970,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 return Err(error.into());
             }
         };
+        write_phase.mark("candidates");
         let committed_locations = candidates.clone();
         #[cfg(any(test, feature = "test-support"))]
         let mut observed_content_shard = None;
@@ -3991,6 +3995,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             && !options.foreground_replica_repair
             && !remote_metadata_primary;
         let streamed_remote_primary_write = remote_metadata_primary;
+        write_phase.mark("primary");
         let content_started = Instant::now();
         let manifest = if let Some(blob) = staged {
             if streamed_remote_primary_write {
@@ -4058,6 +4063,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 },
             );
         }
+        write_phase.mark("content");
         let content_elapsed = content_started.elapsed();
         let distributed_started = Instant::now();
         let request = DfsWriteRequest {
@@ -4152,6 +4158,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         } else {
             outcome
         };
+        write_phase.mark("distributed");
         let distributed_elapsed = distributed_started.elapsed();
         crate::dfs_perf_trace(format_args!(
             "posix-byte-write node={} path={} object={} version={} bytes={} materialized_routed={} content_ms={} distributed_ms={} total_ms={}",
