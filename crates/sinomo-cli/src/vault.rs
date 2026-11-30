@@ -278,6 +278,26 @@ fn parse(m: &CliCommandMatches) -> Result<Command, CliParseError> {
                 None => Command::Cutover(bindings),
             }
         }
+        "bind-provider-file" => {
+            let [provider, account, source, reference] = args else {
+                return Err(invalid());
+            };
+            if sinomo_runtime::api::vault::ApiKeyProvider::from_id(provider).is_none()
+                && !matches!(sinomo_runtime::api::vault::RenewalProtocol::from_provider(provider),Some(p) if p!=sinomo_runtime::api::vault::RenewalProtocol::GoogleCloud)
+            {
+                return Err(invalid());
+            }
+            Command::RetireFile {
+                provider: provider.clone(),
+                account: sinomo_runtime::api::lm::normalize_provider_account_name(Some(account)),
+                legacy: match source.as_str() {
+                    "file" => false,
+                    "legacy-file" => true,
+                    _ => return Err(invalid()),
+                },
+                reference: ItemRef::parse(reference).ok_or_else(invalid)?,
+            }
+        }
         "prepare-provider" => Command::PrepareProvider {
             provider: if sinomo_runtime::api::vault::ApiKeyProvider::from_id(&args[0]).is_some()
                 || sinomo_runtime::api::vault::RenewalProtocol::from_provider(&args[0]).is_some()
@@ -796,4 +816,32 @@ fn show_private(value: SecretValue) -> Result<(), CliCommandError> {
         .write_all(b"\x1b[2J\x1b[?1049l")
         .and_then(|_| out.flush());
     result.map(drop)
+}
+
+#[cfg(test)]
+mod migration_cli_tests {
+    use super::*;
+    #[test]
+    fn retained_file_binding_parses_both_key_and_subscription_accounts() {
+        let reference = ItemRef {
+            item: Id::generate(),
+            owner_key: [4; 32],
+        };
+        for (provider, source, expected) in
+            [("openai", "file", false), ("claude", "legacy-file", true)]
+        {
+            let args = vec![
+                "bind-provider-file".into(),
+                provider.into(),
+                "work".into(),
+                source.into(),
+                reference.encode(),
+            ];
+            let command =
+                sinomo_runtime::cli_registry::parse_command_args(spec(), &args, parse).unwrap();
+            assert!(
+                matches!(command,Command::RetireFile{reference:r,legacy,..} if r==reference && legacy==expected)
+            );
+        }
+    }
 }
