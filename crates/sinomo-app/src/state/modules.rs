@@ -48,7 +48,7 @@ pub(crate) struct ModuleCommand {
 }
 
 /// A module command's result, with the module it came from.
-pub(crate) type ModuleCommandResult = (String, Result<AppCommandResponse, String>);
+pub(crate) type ModuleCommandResult = (String, u64, String, Result<AppCommandResponse, String>);
 
 #[derive(Default)]
 pub(crate) struct ModuleCatalog {
@@ -299,6 +299,7 @@ impl Shared {
                     html,
                     connect_origins,
                     request_site_draft,
+                    control_contribution_id,
                 } => {
                     #[cfg(all(feature = "desktop", not(target_os = "android")))]
                     {
@@ -321,16 +322,47 @@ impl Shared {
                                 .transpose()?;
                             let root = files.data_dir.module_runtime_dir();
                             drop(files);
+                            let app = self.borrow();
+                            let ready = app.ready.as_ref().ok_or("Desktop disconnected")?;
+                            let control = if let Some(id) = control_contribution_id {
+                                let active = app
+                                    .modules
+                                    .panels
+                                    .iter()
+                                    .filter_map(|p| p.entry.as_ref())
+                                    .any(|entry| {
+                                        entry.module_id == module_id
+                                            && entry.contribution.contribution_id == id
+                                    });
+                                if !active {
+                                    return Err("Document control panel unavailable".into());
+                                }
+                                Some(crate::ui::browser_document::DocumentControl {
+                                    data_dir: (*ready.backend.data_dir).clone(),
+                                    address: ready
+                                        .backend
+                                        .connection
+                                        .daemon_address()
+                                        .ok_or("Desktop disconnected")?
+                                        .into(),
+                                    request:
+                                        sinomo_runtime::module_api::app::WorkspaceDocumentRequest {
+                                            module_id: module_id.into(),
+                                            contribution_id: id,
+                                            expected_generation: app.modules.generation,
+                                        },
+                                })
+                            } else {
+                                None
+                            };
                             crate::ui::browser_document::BrowserDocument::open(
                                 module_id,
                                 html,
                                 &connect_origins,
                                 &root,
                                 selected,
-                                self.borrow()
-                                    .ready
-                                    .as_ref()
-                                    .and_then(|r| r.backend.module_resource_owner()),
+                                ready.backend.module_resource_owner(),
+                                control,
                             )
                         })();
                         let mut state = self.state.borrow_mut();
@@ -341,7 +373,12 @@ impl Shared {
                     }
                     #[cfg(not(all(feature = "desktop", not(target_os = "android"))))]
                     {
-                        let _ = (html, connect_origins, request_site_draft);
+                        let _ = (
+                            html,
+                            connect_origins,
+                            request_site_draft,
+                            control_contribution_id,
+                        );
                         self.state.borrow_mut().modules.notice =
                             Some("Open this module command in the desktop app.".into());
                     }

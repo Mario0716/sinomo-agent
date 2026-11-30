@@ -21,6 +21,9 @@ pub const WORKSPACE_DOCUMENT_INTERFACE: &str = "sinomo.ui.workspace-document";
 pub const WORKSPACE_DOCUMENT_GET: &str = "ui.workspace-document.get";
 pub const WORKSPACE_DOCUMENT_CONTROL: &str = "ui.workspace-document.control";
 pub const WORKSPACE_DOCUMENT_CONTROL_ROUTE: &str = "/module/ui/workspace-document/control";
+pub const WORKSPACE_DOCUMENT_UPLOAD_ROUTE: &str = "/module/ui/workspace-document/upload";
+/// Maximum binary attachment carried independently of a document control's metadata.
+pub const MAX_DOCUMENT_UPLOAD_BYTES: usize = 34 * 1024 * 1024;
 pub const MAX_DOCUMENT_CONTROL_BYTES: usize = 16 * 1024;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -181,6 +184,9 @@ pub enum AppEffect {
         connect_origins: Vec<String>,
         #[serde(default)]
         request_site_draft: bool,
+        /// Optional control service of a workspace document contributed by this module.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        control_contribution_id: Option<String>,
     },
     /// Show a short message.
     Notice { text: String },
@@ -322,6 +328,7 @@ mod tests {
                     html: "<title>Review</title>".into(),
                     connect_origins: vec![origin.into()],
                     request_site_draft: false,
+                    control_contribution_id: None,
                 }],
             };
             assert_eq!(response.validate().is_ok(), valid);

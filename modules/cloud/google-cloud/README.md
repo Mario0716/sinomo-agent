@@ -59,16 +59,17 @@ another cluster stay outside this inventory. Users with sufficient Google IAM
 permissions can change labels externally; coordinate simultaneous administrators.
 
 The panel runs in the desktop's isolated webview. Install the configured desktop
-OAuth client on the viewing device. The manual connection keeps its access
-token in panel memory. Closing or reloading the panel ends that connection. On Linux the embedded desktop webview requires an X11 session
+OAuth client on the viewing device. The manual connection keeps its access token in panel memory and sends it to the
+module for each requested operation. The Rust module calls Firebase and discards
+the manual credential after each call. Closing or reloading the panel ends the
+connection. On Linux the embedded desktop webview requires an X11 session
 (or running the desktop client through XWayland). Publishing and draft review
 also remain available through the existing system-browser commands.
 
 ## Give agents unattended access
 
 1. Keep the Sinomo daemon with the active Google Cloud module running on the
-   node that will manage the site. Install Node.js 22.13 or later with built-in SQLite in a system
-   program directory on that node, and install the same desktop OAuth client
+   node that will manage the site. Install the same desktop OAuth client
    JSON there at the module path above. The module uses this client for Google
    authorization and refresh.
 2. In **Cloud Resources**, connect Google and find the site. Choose **Agent
@@ -119,8 +120,10 @@ the enrolled node. Agents receive site details and operation results.
    **Take down site**. Its Firebase site identity remains available to republish.
 
 Google authorization uses a loopback redirect, PKCE and a random state value.
-The user access token stays in the browser window's memory. Reconnect after
-expiration or after closing the window. Only sites claimed by this cluster are offered for updates and take-down.
+The browser retains the manual access token for this window and submits reviewed
+publication requests to the module. An approved release can finish after the
+window closes. Reconnect after expiration or after closing the window. Only
+sites claimed by this cluster are offered for updates and take-down.
 Adopt older Sinomo sites in **Cloud Resources** first. Collaborators with appropriate Google
 project access can see their current releases from another desktop.
 
@@ -135,10 +138,10 @@ and [Hosting quotas](https://firebase.google.com/docs/hosting/usage-quotas-prici
 
 ## Verification
 
-`cargo test -p sinomo-google-cloud` checks the module contract.
-`node --test modules/cloud/google-cloud/tests/*.test.mjs` exercises snapshot
-validation, releases, authorization, refresh and revocation with fixture responses.
-The optional Chromium workflow uses Playwright and intercepts Google requests:
+`cargo test -p sinomo-google-cloud` checks the native grant, OAuth, Firebase and publication contracts.
+`node --test modules/cloud/google-cloud/tests/*.test.mjs` checks the browser’s reviewed snapshot and attachment encoding.
+The optional Chromium workflows use Node.js and Playwright to exercise the
+webview with a Rust test driver and a local Google fixture.
 
 ```sh
 node modules/cloud/google-cloud/tests/browser.mjs

@@ -1,6 +1,7 @@
 // Opt-in browser acceptance. All Google traffic is intercepted; no cloud account is used.
 import assert from "node:assert/strict";
 import http from "node:http";
+import { nativeFixture } from "./native-fixture.mjs";
 import { readFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { gunzipSync } from "node:zlib";
@@ -32,7 +33,13 @@ const draft = (heading) => ({
     },
   ],
 });
+let native;
 const server = http.createServer((req, res) => {
+  if (
+    req.method === "POST" &&
+    ["/doc/control", "/doc/upload"].includes(req.url)
+  )
+    return native.relay(req, res);
   const path = req.url.split("?")[0];
   const body = {
     "/doc/": pageHtml,
@@ -42,7 +49,7 @@ const server = http.createServer((req, res) => {
     }),
     "/doc/selected": JSON.stringify(draft("First revision")),
     "/doc/alive": "ok",
-    "/doc/context":JSON.stringify({owner:"cluster-test"}),
+    "/doc/context": JSON.stringify({ owner: "cluster-test" }),
     "/": callback,
   }[path];
   res.writeHead(body === undefined ? 404 : 200, {
@@ -51,7 +58,7 @@ const server = http.createServer((req, res) => {
       : "application/json",
     "Cache-Control": "no-store",
     "Content-Security-Policy":
-      "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self' https://oauth2.googleapis.com https://firebase.googleapis.com https://firebasehosting.googleapis.com https://upload-firebasehosting.googleapis.com; frame-src 'self'; img-src data: blob:; font-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+      "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-src 'self'; img-src data: blob:; font-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
   });
   res.end(body);
 });
@@ -86,75 +93,78 @@ try {
         },
       });
     }
-    if (url.hostname === "oauth2.googleapis.com") {
-      const form = new URLSearchParams(req.postData());
-      assert.equal(form.get("client_secret"), "desktop-fixture");
-      assert.equal(
-        createHash("sha256")
-          .update(form.get("code_verifier"))
-          .digest("base64url"),
-        challenge,
-      );
-      return reply({ access_token: "fixture-access" });
-    }
-    assert.equal(req.headers().authorization, "Bearer fixture-access");
-    if (url.hostname === "firebase.googleapis.com")
-      return reply({
-        results: [
-          {
-            projectNumber: "123",
-            projectId: "test-project",
-            displayName: "Test project",
-          },
-        ],
-      });
-    if (url.pathname === "/v1beta1/projects/123/sites") {
-      if (req.method() === "GET") return reply({ sites: [...sites.values()] });
-      const name = url.searchParams.get("siteId");
-      sites.set(name, {
-        name: "projects/123/sites/" + name,
-        labels: req.postDataJSON().labels,
-      });
-      return reply(sites.get(name));
-    }
-    if (url.pathname.startsWith("/v1beta1/projects/123/sites/"))
-      return reply(sites.get(url.pathname.split("/").pop()));
-    if (url.pathname.endsWith("/channels/live"))
-      return reply({ release: live });
-    const name = "sites/report-example/versions/v" + (releases + 1);
-    if (url.pathname.endsWith("/versions")) return reply({ name });
-    if (url.pathname.endsWith(":populateFiles")) {
-      const files = req.postDataJSON().files;
-      versions.set(name, files);
-      return reply({
-        uploadUrl:
-          "https://upload-firebasehosting.googleapis.com/upload/" +
-          name +
-          "/files",
-        uploadRequiredHashes: Object.values(files).filter(
-          (h) => !blocks.has(h),
-        ),
-      });
-    }
-    if (url.hostname === "upload-firebasehosting.googleapis.com") {
-      const bytes = req.postDataBuffer(),
-        hash = url.pathname.split("/").pop();
-      assert.equal(createHash("sha256").update(bytes).digest("hex"), hash);
-      blocks.set(hash, gunzipSync(bytes));
-      return reply({});
-    }
-    if (req.method() === "PATCH") return reply({ name, status: "FINALIZED" });
-    if (url.pathname.endsWith("/releases")) {
-      releases++;
-      live = {
-        ...req.postDataJSON(),
-        name: "sites/report-example/releases/" + releases,
-        version: { name: url.searchParams.get("versionName") },
-      };
-      return reply(live);
-    }
-    throw new Error("Unexpected cloud request " + req.method() + " " + url);
+    throw new Error("Unexpected browser network request " + url);
   });
+  native = await nativeFixture(
+    "cluster-test",
+    async (url, method, headers, body, reply) => {
+      if (url.pathname === "/token") {
+        const form = new URLSearchParams(body.toString());
+        assert.equal(form.get("client_secret"), "desktop-fixture");
+        assert.equal(
+          createHash("sha256")
+            .update(form.get("code_verifier"))
+            .digest("base64url"),
+          challenge,
+        );
+        return reply({ access_token: "fixture-access" });
+      }
+      assert.equal(headers.authorization, "Bearer fixture-access");
+      if (url.pathname === "/projects")
+        return reply({
+          results: [
+            {
+              projectNumber: "123",
+              projectId: "test-project",
+              displayName: "Test project",
+            },
+          ],
+        });
+      if (url.pathname === "/v1beta1/projects/123/sites") {
+        if (method === "GET") return reply({ sites: [...sites.values()] });
+        const name = url.searchParams.get("siteId");
+        sites.set(name, {
+          name: "projects/123/sites/" + name,
+          labels: JSON.parse(body).labels,
+        });
+        return reply(sites.get(name));
+      }
+      if (url.pathname.startsWith("/v1beta1/projects/123/sites/"))
+        return reply(sites.get(url.pathname.split("/").pop()));
+      if (url.pathname.endsWith("/channels/live"))
+        return reply({ release: live });
+      const name = "sites/report-example/versions/v" + (releases + 1);
+      if (url.pathname.endsWith("/versions")) return reply({ name });
+      if (url.pathname.endsWith(":populateFiles")) {
+        const files = JSON.parse(body).files;
+        versions.set(name, files);
+        return reply({
+          uploadUrl: url.origin + "/upload/" + name + "/files",
+          uploadRequiredHashes: Object.values(files).filter(
+            (h) => !blocks.has(h),
+          ),
+        });
+      }
+      if (url.pathname.startsWith("/upload/")) {
+        const bytes = body,
+          hash = url.pathname.split("/").pop();
+        assert.equal(createHash("sha256").update(bytes).digest("hex"), hash);
+        blocks.set(hash, gunzipSync(bytes));
+        return reply(Buffer.from("OK"));
+      }
+      if (method === "PATCH") return reply({ name, status: "FINALIZED" });
+      if (url.pathname.endsWith("/releases")) {
+        releases++;
+        live = {
+          ...JSON.parse(body),
+          name: "sites/report-example/releases/" + releases,
+          version: { name: url.searchParams.get("versionName") },
+        };
+        return reply(live);
+      }
+      throw new Error("Unexpected cloud request " + method + " " + url);
+    },
+  );
   const publicCtx = await browser.newContext();
   await publicCtx.route("https://report-example.web.app/**", (route) => {
     assert.equal(route.request().headers().authorization, undefined);
@@ -225,4 +235,5 @@ try {
 } finally {
   await browser?.close();
   server.close();
+  await native?.close();
 }

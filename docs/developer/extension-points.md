@@ -372,7 +372,10 @@ generation. The desktop renders the document in a restricted child webview.
 This surface has no workspace file grant. Google desktop OAuth uses a
 user-confirmed system-browser handoff and a state-bound, single-use loopback
 callback. A document that declares `controls` can POST bounded JSON to its
-private same-origin control endpoint. The desktop binds each request to the
+private same-origin control endpoint. Binary uploads carry separate bounded
+metadata and an invocation-scoped attachment. A browser-document command can
+name a control contribution from its own module to use the same interface.
+The desktop binds each request to the
 mounted contribution, module and catalog generation. The local-command
 service dispatches `ui.workspace-document.control` to the owning provider.
 A module can use this channel to redeem an explicitly authorized offline

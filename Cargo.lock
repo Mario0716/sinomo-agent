@@ -11245,12 +11245,22 @@ dependencies = [
 name = "sinomo-google-cloud"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
+ "flate2",
  "getrandom 0.4.3",
+ "reqwest",
+ "rusqlite",
  "serde",
  "serde_json",
+ "sha2 0.11.0",
  "sinomo-module-api",
  "sinomo-runtime",
+ "subtle",
  "tempfile",
+ "time",
+ "tiny_http",
+ "tokio",
+ "url",
 ]
 
 [[package]]

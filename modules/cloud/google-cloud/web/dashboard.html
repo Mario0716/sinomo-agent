@@ -407,7 +407,7 @@
                   !!identity,
               };
               try {
-                row.release = await api.latest(id);
+                row.release = await api.latest(project, id);
                 row.online =
                   !!row.release && row.release.type !== "SITE_DISABLE";
               } catch (e) {
@@ -448,25 +448,10 @@
     let delegation = null,
       grantAttempt = null,
       grantSigning = false;
-    async function control(input) {
-      const r = await fetch("./control", {
-        method: "POST",
-        credentials: "omit",
-        cache: "no-store",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(input),
-      });
-      const result = await r.json().catch(() => ({
-        error: "Agent controls are unavailable on this node.",
-      }));
-      if (!r.ok || result.error)
-        throw new Error(result.error || "Agent grant request failed.");
-      return result;
-    }
     async function loadGrants() {
       const output = $("grantStatus");
       try {
-        const { grants, nodeId } = await control({ action: "status" });
+        const { grants, nodeId } = await documentControl({ action: "status" });
         $("grants").replaceChildren();
         output.textContent = grants.length
           ? "Module node " + nodeId
@@ -568,7 +553,7 @@
       for (const cb of $("delegate").querySelectorAll("input"))
         cb.disabled = true;
       try {
-        const attempt = await control({
+        const attempt = await documentControl({
           action: "begin",
           project: d.project,
           site: d.row.id,
@@ -618,7 +603,7 @@
         if (!result || grantAttempt !== attempt) return;
         $("grantCancel").disabled = true;
         $("grantAuthorize").textContent = "Saving access…";
-        await control({
+        await documentControl({
           action: "complete",
           state: attempt.state,
           code: result.code,
@@ -661,7 +646,9 @@
       task(async () => {
         pending = { action, row, project: activeProject };
         if (action === "restore")
-          pending.version = (await api.previousVersion(row.id)).version.name;
+          pending.version = (
+            await api.previousVersion(activeProject, row.id, row.identity)
+          ).version.name;
         $("title").textContent = labels[action] + "?";
         $("detail").textContent = {
           adopt:
@@ -706,7 +693,7 @@
         if (!(await fetch("./alive", { cache: "no-store" })).ok)
           throw new Error("Reopen the dashboard to reconnect.");
         if (p.action === "revoke") {
-          await control({
+          await documentControl({
             action: "revoke",
             project: p.grant.project,
             site: p.grant.site,
@@ -720,7 +707,13 @@
           expected = row.release?.name || null;
         if (action === "adopt") await api.adopt(project, row.id, expected);
         if (action === "delete")
-          await api.remove(project, row.id, row.identity, expected);
+          await api.remove(
+            project,
+            row.id,
+            row.identity,
+            expected,
+            $("typed").value,
+          );
         if (action === "offline")
           await api.takeDown(project, row.id, expected, row.identity);
         if (action === "restore")
@@ -794,26 +787,15 @@
           () => challenge === attempt,
         );
         if (!result) return;
-        const form = new URLSearchParams({
-          client_id: client.client_id,
-          redirect_uri: redirect,
-          code: result.code,
-          code_verifier: attempt.verifier,
-          grant_type: "authorization_code",
-        });
-        if (client.client_secret)
-          form.set("client_secret", client.client_secret);
-        const token = await fetch("https://oauth2.googleapis.com/token", {
-          method: "POST",
-          credentials: "omit",
-          redirect: "error",
-          body: form,
-        });
-        const data = await token.json();
-        if (!token.ok || !data.access_token)
-          throw new Error(data.error_description || "Google sign-in failed.");
+        const connection = await Hosting.signIn(
+          client,
+          result.code,
+          attempt.verifier,
+          redirect,
+          owner,
+        );
         if (attempt !== challenge) return;
-        api = new Hosting(data.access_token, undefined, owner);
+        api = connection;
         sites = [];
         lastChecked = null;
         activeProject = null;

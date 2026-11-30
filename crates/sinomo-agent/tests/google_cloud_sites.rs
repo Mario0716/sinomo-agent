@@ -153,6 +153,61 @@ fn active_google_cloud_serves_dashboard_controls_and_scoped_agent_tools() {
     // A standalone daemon has a signing key and no cluster member record.
     assert!(!route.exact_member_identity);
     let runtime = tokio::runtime::Runtime::new().unwrap();
+    // Send a real binary attachment through the materialized, operator-only
+    // document route. The native provider must reject it before contacting Google.
+    {
+        use sinomo_runtime::{
+            network::{ObjectRpcIncomingBody, ObjectRpcRequest},
+            service::{ServiceBodyMode, ServiceContext, ServiceSigner},
+        };
+        let route = services.route(WORKSPACE_DOCUMENT_UPLOAD_ROUTE).unwrap();
+        assert_eq!(route.request_body_mode, ServiceBodyMode::Required);
+        assert_eq!(route.auth_scope.as_deref(), Some("local-command"));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = ServiceContext::new(
+            std::sync::Arc::new(sinomo_runtime::local::SinomoDataDir::new(root)),
+            None,
+            ServiceSigner::Local,
+            ObjectRpcIncomingBody::bytes(vec![0, 0, 0, 2, b'{', b'}']),
+            Box::new(AgentReply(tx)),
+        );
+        let public_key = sinomo_runtime::network::cached_daemon_signing_public_key(
+            &sinomo_runtime::local::SinomoDataDir::new(root),
+        )
+        .unwrap();
+        let owner = format!(
+            "node-{}",
+            sinomo_runtime::network::local_object_rpc_node_id(&public_key)
+        );
+        let request = WorkspaceDocumentControlRequest {
+            document: WorkspaceDocumentRequest {
+                module_id: descriptor.module_id.clone(),
+                contribution_id: "module.google-cloud.resources".into(),
+                expected_generation: ui.registry_generation,
+            },
+            input: serde_json::json!({"action":"hosting","operation":"publish","token":"test","owner":owner,"project":"123","site":"example","identity":"id","expectedRelease":null,"revision":"wrong"}),
+        };
+        runtime
+            .block_on(
+                services.dispatch(
+                    ctx,
+                    ObjectRpcRequest::encode_body(
+                        WORKSPACE_DOCUMENT_UPLOAD_ROUTE,
+                        "module.app-surface",
+                        &request,
+                    )
+                    .unwrap(),
+                ),
+            )
+            .unwrap();
+        let reply = rx.recv().unwrap();
+        reply.response.error_detail().unwrap();
+        let bytes = runtime
+            .block_on(reply.body.collect_to_vec(64 * 1024))
+            .unwrap();
+        let result: serde_json::Value = sinomo_runtime::module_api::decode_sobj(&bytes).unwrap();
+        assert_eq!(result["error"], "Reviewed draft revision mismatch.");
+    }
     let invoke = |route: &str, input: serde_json::Value| {
         use sinomo_runtime::{
             network::ObjectRpcRequest,

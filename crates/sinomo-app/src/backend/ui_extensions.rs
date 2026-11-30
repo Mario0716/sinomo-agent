@@ -100,23 +100,40 @@ pub(crate) fn workspace_document_at_address(
     any(target_os = "linux", target_os = "macos", target_os = "windows")
 ))]
 pub(crate) fn workspace_document_control(
+    data: &sinomo_runtime::local::SinomoDataDir,
     address: &str,
     document: sinomo_runtime::module_api::app::WorkspaceDocumentRequest,
     input: serde_json::Value,
+    attachment: Option<Vec<u8>>,
 ) -> Result<serde_json::Value, String> {
-    use sinomo_runtime::module_api::app::*;
+    use sinomo_runtime::{
+        module_api::app::*,
+        network::{ObjectRpcBodySource, ObjectRpcCall},
+    };
+    let (route, timeout) = if attachment.is_some() {
+        (WORKSPACE_DOCUMENT_UPLOAD_ROUTE, 310)
+    } else {
+        (WORKSPACE_DOCUMENT_CONTROL_ROUTE, 45)
+    };
     let request = ObjectRpcRequest::encode_body(
-        WORKSPACE_DOCUMENT_CONTROL_ROUTE,
+        route,
         "module.app-surface",
         &WorkspaceDocumentControlRequest { document, input },
     )
     .map_err(|e| e.to_string())?;
-    let reply = DaemonApiClient::at_address(address)
-        .with_timeout(Duration::from_secs(45))
-        .call_request(&request)
-        .map_err(|e| e.to_string())?;
-    reply.error_detail().map_err(|e| e.to_string())?;
-    reply.decode_body().map_err(|e| e.to_string())
+    let call = match attachment {
+        Some(bytes) => ObjectRpcCall::new(request, ObjectRpcBodySource::bytes(bytes)),
+        None => ObjectRpcCall::value(request),
+    };
+    sinomo_runtime::api::transport::send_daemon_call_value_on_runtime(
+        data.clone(),
+        address,
+        None,
+        call,
+        Duration::from_secs(timeout),
+        None,
+    )
+    .map_err(|e| e.to_string())
 }
 
 pub(crate) fn app_command_at_address(

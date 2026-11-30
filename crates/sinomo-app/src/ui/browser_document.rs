@@ -1,6 +1,6 @@
-//! Each user-opened module document gets a read-only loopback origin. The
-//! server has no route for publishing, reading a caller-supplied path or
-//! executing commands. Its optional input is one approved immutable SIFS file.
+//! Each user-opened document has a private loopback origin. Optional controls
+//! are bound to its active module contribution. The optional SIFS input is a
+//! locally approved immutable file.
 use sinomo_client::{
     SifsBrowser,
     api::{DFS_BROWSER_RANGE_LIMIT, DaemonDfsBrowserReadObjectRangeRequest},
@@ -102,9 +102,44 @@ impl PanelLogin {
 }
 
 #[derive(Clone)]
-pub(super) struct DocumentControl {
+pub(crate) struct DocumentControl {
+    pub data_dir: sinomo_runtime::local::SinomoDataDir,
     pub address: String,
     pub request: sinomo_runtime::module_api::app::WorkspaceDocumentRequest,
+}
+
+/// Uploads frame bounded JSON metadata separately from the binary attachment:
+/// a four-byte big-endian metadata length, the JSON bytes, then the attachment.
+fn read_document_upload(
+    mut reader: impl Read,
+    length: usize,
+) -> Result<(serde_json::Value, Vec<u8>), String> {
+    use sinomo_runtime::module_api::app::{MAX_DOCUMENT_CONTROL_BYTES, MAX_DOCUMENT_UPLOAD_BYTES};
+    let mut size = [0; 4];
+    reader
+        .read_exact(&mut size)
+        .map_err(|_| "Invalid attachment header")?;
+    let header_size = u32::from_be_bytes(size) as usize;
+    let payload_size = length
+        .checked_sub(4)
+        .and_then(|len| len.checked_sub(header_size))
+        .ok_or("Invalid attachment length")?;
+    if header_size > MAX_DOCUMENT_CONTROL_BYTES
+        || payload_size == 0
+        || payload_size > MAX_DOCUMENT_UPLOAD_BYTES
+    {
+        return Err("Invalid document attachment size".into());
+    }
+    let mut header = vec![0; header_size];
+    reader
+        .read_exact(&mut header)
+        .map_err(|_| "Invalid attachment metadata")?;
+    let input = serde_json::from_slice(&header).map_err(|_| "Invalid control request")?;
+    let mut payload = vec![0; payload_size];
+    reader
+        .read_exact(&mut payload)
+        .map_err(|_| "Incomplete document attachment")?;
+    Ok((input, payload))
 }
 
 pub(crate) struct BrowserDocument {
@@ -216,6 +251,7 @@ impl BrowserDocument {
         config_root: &Path,
         selected: Option<SelectedDraft>,
         owner: Option<String>,
+        control: Option<DocumentControl>,
     ) -> Result<Self, String> {
         let (document, url) = Self::start(
             module,
@@ -225,7 +261,7 @@ impl BrowserDocument {
             selected,
             owner,
             false,
-            None,
+            control,
         )?;
         super::settings::open_external_url(&url)?;
         Ok(document)
@@ -317,18 +353,32 @@ impl BrowserDocument {
                     && authorities.next().is_none();
                 if valid_host
                     && req.method() == &Method::Post
-                    && path.strip_prefix(&prefix) == Some("control")
+                    && matches!(path.strip_prefix(&prefix), Some("control" | "upload"))
                 {
-                    use sinomo_runtime::module_api::app::MAX_DOCUMENT_CONTROL_BYTES;
+                    use sinomo_runtime::module_api::app::{
+                        MAX_DOCUMENT_CONTROL_BYTES, MAX_DOCUMENT_UPLOAD_BYTES,
+                    };
+                    let upload = path.strip_prefix(&prefix) == Some("upload");
                     let expected_origin = format!("http://{host}");
+                    let mime = if upload {
+                        "application/octet-stream"
+                    } else {
+                        "application/json"
+                    };
+                    let limit = if upload {
+                        4 + MAX_DOCUMENT_CONTROL_BYTES + MAX_DOCUMENT_UPLOAD_BYTES
+                    } else {
+                        MAX_DOCUMENT_CONTROL_BYTES
+                    };
+                    let length = req.body_length();
                     let authorized =
                         req.headers().iter().any(|h| {
                             h.field.equiv("Origin") && h.value.as_str() == expected_origin
-                        }) && req.headers().iter().any(|h| {
-                            h.field.equiv("Content-Type") && h.value.as_str() == "application/json"
                         }) && req
-                            .body_length()
-                            .is_some_and(|n| n <= MAX_DOCUMENT_CONTROL_BYTES);
+                            .headers()
+                            .iter()
+                            .any(|h| h.field.equiv("Content-Type") && h.value.as_str() == mime)
+                            && length.is_some_and(|n| n <= limit);
                     let (code, body) = match (&control, authorized) {
                         (_, false) => (403, serde_json::json!({"error":"Forbidden"})),
                         (None, true) => (
@@ -336,15 +386,23 @@ impl BrowserDocument {
                             serde_json::json!({"error":"Panel control unavailable"}),
                         ),
                         (Some(bound), true) => {
-                            let result = serde_json::from_reader(
-                                req.as_reader().take(MAX_DOCUMENT_CONTROL_BYTES as u64),
-                            )
-                            .map_err(|_| "Invalid control request".to_owned())
-                            .and_then(|input| {
+                            let input = if upload {
+                                read_document_upload(req.as_reader(), length.unwrap_or(0))
+                                    .map(|(v, b)| (v, Some(b)))
+                            } else {
+                                serde_json::from_reader(
+                                    req.as_reader().take(MAX_DOCUMENT_CONTROL_BYTES as u64),
+                                )
+                                .map(|v| (v, None))
+                                .map_err(|_| "Invalid control request".to_string())
+                            };
+                            let result = input.and_then(|(input, attachment)| {
                                 crate::backend::ui_extensions::workspace_document_control(
+                                    &bound.data_dir,
                                     &bound.address,
                                     bound.request.clone(),
                                     input,
+                                    attachment,
                                 )
                             });
                             match result {
@@ -433,6 +491,17 @@ mod tests {
     use super::*;
     use std::io::{Read, Write};
     use std::net::TcpStream;
+
+    #[test]
+    fn document_upload_bounds_metadata_and_requires_the_complete_attachment() {
+        let bytes = b"\0\0\0\x02{}\x00\xff";
+        let (input, body) = read_document_upload(&bytes[..], bytes.len()).unwrap();
+        assert_eq!(input, serde_json::json!({}));
+        assert_eq!(body, [0, 255]);
+        assert!(read_document_upload(&bytes[..], bytes.len() + 1).is_err());
+        assert!(read_document_upload(&bytes[..], 5).is_err());
+        assert!(read_document_upload(&[255u8; 4][..], 8).is_err());
+    }
 
     #[test]
     fn panel_callback_is_bound_to_a_single_pending_sign_in() {

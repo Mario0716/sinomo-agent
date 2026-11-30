@@ -310,7 +310,7 @@
       current = null;
       $("live").replaceChildren();
       if (!id) return;
-      current = await api.latest(id);
+      current = await api.latest($("project").value, id);
       if (!current || current.type === "SITE_DISABLE") {
         $("live").textContent = "Offline";
         return;
@@ -410,27 +410,7 @@
           popup.location.href =
             "https://accounts.google.com/o/oauth2/v2/auth?" + args;
         });
-        const tokenArgs = {
-          client_id: client.client_id,
-          redirect_uri,
-          code,
-          code_verifier: verifier,
-          grant_type: "authorization_code",
-        };
-        if (client.client_secret)
-          tokenArgs.client_secret = client.client_secret;
-        const r = await fetch("https://oauth2.googleapis.com/token", {
-          method: "POST",
-          body: new URLSearchParams(tokenArgs),
-          credentials: "omit",
-          redirect: "error",
-        });
-        const data = await r.json();
-        if (!r.ok || !data.access_token)
-          throw new Error(
-            data.error_description || "Could not connect Google.",
-          );
-        api = new Hosting(data.access_token, undefined, owner);
+        api = await Hosting.signIn(client, code, verifier, redirect_uri, owner);
         $("identity").textContent = "Google connected";
         status("");
         await projects();

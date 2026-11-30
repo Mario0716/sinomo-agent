@@ -69,7 +69,12 @@ impl ModuleWatch {
                 Err(error) => tracing::debug!(%error, "module catalog unavailable"),
             }
         }
-        while let Ok((module_id, result)) = self.commands.1.try_recv() {
+        while let Ok((module_id, generation, daemon, result)) = self.commands.1.try_recv() {
+            if address.as_deref() != Some(&daemon)
+                || shared.borrow().modules.generation != generation
+            {
+                continue;
+            }
             shared.apply_module_effects(&module_id, result, run_command);
         }
         if self.catalog.is_none()
@@ -131,7 +136,9 @@ pub(crate) fn run_module_command(shared: &Shared, id: &str) {
         .name("module-command".into())
         .spawn(move || {
             let result = crate::backend::ui_extensions::app_command_at_address(&address, &request);
-            if results.send((request.module_id, result)).is_ok()
+            if results
+                .send((request.module_id, generation, address, result))
+                .is_ok()
                 && let Some(waker) = waker
             {
                 waker.wake();
@@ -225,6 +232,7 @@ impl ModulePanelBody {
                     let entry = entry.as_ref().ok_or("Module unavailable")?;
                     let control = if doc.controls {
                         Some(super::browser_document::DocumentControl {
+                            data_dir: (*ready.backend.data_dir).clone(),
                             address: address.clone().ok_or("Desktop disconnected")?,
                             request: sinomo_runtime::module_api::app::WorkspaceDocumentRequest {
                                 module_id: entry.module_id.clone(),

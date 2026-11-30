@@ -1,11 +1,8 @@
 // Desktop panel workflow with intercepted Firebase and desktop OAuth endpoints.
 import assert from "node:assert/strict";
 import http from "node:http";
-import { readFile, mkdtemp, writeFile, rm } from "node:fs/promises";
-import { join } from "node:path";
-import { tmpdir } from "node:os";
-import { withGrants } from "../agent/grants.mjs";
-import { Hosting } from "../web/hosting.mjs";
+import { readFile } from "node:fs/promises";
+import { nativeFixture } from "./native-fixture.mjs";
 import { createHash } from "node:crypto";
 const { chromium } = await import(
   process.env.PLAYWRIGHT_MODULE || "playwright"
@@ -17,70 +14,14 @@ const html = (await get("../web/dashboard.html")).replace(
 );
 let approved = null,
   challenge;
-const dir = await mkdtemp(join(tmpdir(), "sinomo-dashboard-"));
-const clientId = "fixture.apps.googleusercontent.com";
-await writeFile(
-  join(dir, "desktop-oauth-client.json"),
-  JSON.stringify({ installed: { client_id: clientId } }),
-);
 const rows = new Map(),
   live = new Map();
 let offlinePrompt = false;
-function nodeModule() {
-  const run = (fn) =>
-    withGrants(dir, "cluster-fixture", Hosting, fn, async (url, opts) => {
-      const path = new URL(url).pathname;
-      if (url === "https://oauth2.googleapis.com/token") {
-        if (opts.body.get("grant_type") === "refresh_token") {
-          assert.equal(opts.body.get("refresh_token"), "node-private-refresh");
-          return Response.json({
-            access_token: "node-access",
-            expires_in: 3600,
-          });
-        }
-        assert.equal(opts.body.get("code"), "test-code");
-        assert.equal(
-          createHash("sha256")
-            .update(opts.body.get("code_verifier"))
-            .digest("base64url"),
-          challenge,
-        );
-        return Response.json({
-          access_token: "node-access",
-          refresh_token: "node-private-refresh",
-        });
-      }
-      assert.equal(opts.headers.Authorization, "Bearer node-access");
-      const site = path.match(/\/sites\/([^/]+)/)[1];
-      if (path.endsWith("/channels/live"))
-        return Response.json({ release: live.get(site) });
-      return Response.json(rows.get(site));
-    });
-  return {
-    control: (input) => run((g) => g.control(input)),
-    agent: (op, input) => run((g) => g.agent(op, input)),
-  };
-}
+let native;
 const server = http.createServer(async (req, res) => {
   const path = req.url;
-  if (path === "/p/control" && req.method === "POST") {
-    let data = "";
-    for await (const chunk of req) data += chunk;
-    try {
-      const result = await nodeModule().control(JSON.parse(data));
-      if (JSON.parse(data).action === "status") result.nodeId = "test-node";
-      assert.doesNotMatch(
-        JSON.stringify(result),
-        /node-private-refresh|node-access/,
-      );
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify(result));
-    } catch (e) {
-      res.writeHead(400);
-      res.end(JSON.stringify({ error: e.message }));
-    }
-    return;
-  }
+  if (req.method === "POST" && path === "/p/control")
+    return native.relay(req, res);
   let body = {
     "/p/": html,
     "/p/client": JSON.stringify({
@@ -151,56 +92,78 @@ try {
       approved = url.searchParams.get("state");
       return reply({});
     }
-    if (url.hostname === "oauth2.googleapis.com") {
-      const form = new URLSearchParams(req.postData());
-      assert.equal(
-        createHash("sha256")
-          .update(form.get("code_verifier"))
-          .digest("base64url"),
-        challenge,
-      );
-      return reply({ access_token: "fixture" });
-    }
-    assert.equal(req.headers().authorization, "Bearer fixture");
-    if (method !== "GET") writes.push(method + " " + path);
-    if (url.hostname === "firebase.googleapis.com")
-      return reply({
-        results: [
-          { projectNumber: "123", projectId: "demo", displayName: "Demo" },
-        ],
-      });
-    if (path === "/v1beta1/projects/123/sites")
-      return failList
-        ? reply({ error: { message: "Test connection expired" } }, 401)
-        : reply({ sites: [...rows.values()] });
-    const name = path.match(/\/sites\/([^/]+)/)[1];
-    if (path.startsWith("/v1beta1/projects/123/sites/")) {
-      if (method === "PATCH") {
-        rows.get(name).labels = req.postDataJSON().labels;
-        return reply(rows.get(name));
-      }
-      if (method === "DELETE") {
-        rows.delete(name);
-        return reply({});
-      }
-      return rows.has(name) ? reply(rows.get(name)) : reply({}, 404);
-    }
-    if (path.endsWith("/channels/live/releases"))
-      return reply({
-        releases: [{ version: { name: "sites/" + name + "/versions/v1" } }],
-      });
-    if (path.endsWith("/channels/live"))
-      return reply({ release: live.get(name) });
-    if (method === "POST" && path.endsWith("/releases")) {
-      live.set(name, {
-        ...req.postDataJSON(),
-        name: "sites/" + name + "/releases/" + writes.length,
-        version: { name: url.searchParams.get("versionName") },
-      });
-      return reply(live.get(name));
-    }
-    throw new Error("Unexpected " + path);
+    throw new Error("Unexpected browser network request " + url);
   });
+  native = await nativeFixture(
+    "cluster-fixture",
+    async (url, method, headers, body, reply) => {
+      const path = url.pathname;
+      if (path === "/token") {
+        const form = new URLSearchParams(body.toString());
+        if (form.get("grant_type") === "refresh_token") {
+          assert.equal(form.get("refresh_token"), "node-private-refresh");
+          return reply({ access_token: "node-access", expires_in: 3600 });
+        }
+        assert.equal(
+          createHash("sha256")
+            .update(form.get("code_verifier"))
+            .digest("base64url"),
+          challenge,
+        );
+        return reply(
+          offlinePrompt
+            ? {
+                access_token: "node-access",
+                refresh_token: "node-private-refresh",
+              }
+            : { access_token: "fixture" },
+        );
+      }
+      assert.ok(
+        ["Bearer fixture", "Bearer node-access"].includes(
+          headers.authorization,
+        ),
+      );
+      if (method !== "GET") writes.push(method + " " + path);
+      if (path === "/projects")
+        return reply({
+          results: [
+            { projectNumber: "123", projectId: "demo", displayName: "Demo" },
+          ],
+        });
+      if (path === "/v1beta1/projects/123/sites")
+        return failList
+          ? reply({ error: { message: "Test connection expired" } }, 401)
+          : reply({ sites: [...rows.values()] });
+      const name = path.match(/\/sites\/([^/]+)/)[1];
+      if (path.startsWith("/v1beta1/projects/123/sites/")) {
+        if (method === "PATCH") {
+          rows.get(name).labels = JSON.parse(body).labels;
+          return reply(rows.get(name));
+        }
+        if (method === "DELETE") {
+          rows.delete(name);
+          return reply({});
+        }
+        return rows.has(name) ? reply(rows.get(name)) : reply({}, 404);
+      }
+      if (path.endsWith("/channels/live/releases"))
+        return reply({
+          releases: [{ version: { name: "sites/" + name + "/versions/v1" } }],
+        });
+      if (path.endsWith("/channels/live"))
+        return reply({ release: live.get(name) });
+      if (method === "POST" && path.endsWith("/releases")) {
+        live.set(name, {
+          ...JSON.parse(body),
+          name: "sites/" + name + "/releases/" + writes.length,
+          version: { name: url.searchParams.get("versionName") },
+        });
+        return reply(live.get(name));
+      }
+      throw new Error("Unexpected " + path);
+    },
+  );
   await page.goto(root + "/p/");
   await page.getByRole("button", { name: "Connect Google" }).click();
   const row = (name) =>
@@ -236,13 +199,13 @@ try {
   await page.locator("#grantAuthorize").click();
   await page.locator("#grants").getByText("Revoke access").waitFor();
   assert.equal(offlinePrompt, true);
-  assert.deepEqual((await nodeModule().agent("list", {})).grants[0].actions, [
+  assert.deepEqual((await native.agent("list", {})).grants[0].actions, [
     "inspect",
     "offline",
   ]);
   failList = true;
   await page.locator("#refresh").click();
-  await page.getByText(/Test connection expired/).waitFor();
+  await page.getByText(/HTTP 401/).waitFor();
   assert.equal(
     await row("report-example").getByText("Take offline").isDisabled(),
     true,
@@ -254,21 +217,18 @@ try {
     project: "123",
     identity: "id-report-example",
   };
-  assert.equal((await nodeModule().agent("inspect", target)).live, true);
+  assert.equal((await native.agent("inspect", target)).live, true);
   const fresh = await ctx.newPage();
   await fresh.goto(root + "/p/");
   await fresh.locator("#grants").getByText("Revoke access").click();
   await fresh.locator("#apply").click();
   await fresh.getByText("No unattended site grants on this node.").waitFor();
-  await assert.rejects(
-    nodeModule().agent("inspect", target),
-    /No active grant/,
-  );
+  await assert.rejects(native.agent("inspect", target), /No active grant/);
   console.log(
     "Passed: manual inventory, ownership filtering, take-down, restore, adoption, confirmed deletion, stale inventory, unattended access after panel closure, and revocation from a signed-out panel.",
   );
 } finally {
   await browser?.close();
   server.close();
-  await rm(dir, { recursive: true, force: true });
+  await native?.close();
 }

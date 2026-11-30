@@ -1,6 +1,10 @@
 //! Desktop site publishing and resource management with optional node-local
 //! renewable grants for scoped, unattended Firebase Hosting operations.
 mod agents;
+mod google;
+mod grants;
+mod hosting;
+mod publish;
 use serde::Serialize;
 use sinomo_module_api::{app::*, host::InvocationHost, *};
 
@@ -11,13 +15,6 @@ const REVIEW: &str = "module.google-cloud.review-site";
 const DASHBOARD: &str = "module.google-cloud.resources";
 const SHOW_DASHBOARD: &str = "module.google-cloud.show-resources";
 const DASHBOARD_SERVICE: &str = "google-cloud-resources";
-const ORIGINS: [&str; 4] = [
-    "https://oauth2.googleapis.com",
-    "https://firebase.googleapis.com",
-    "https://firebasehosting.googleapis.com",
-    "https://upload-firebasehosting.googleapis.com",
-];
-
 fn document(template: &str) -> String {
     template.replace("/* HOSTING_MODULE */", include_str!("../web/hosting.mjs"))
 }
@@ -40,8 +37,9 @@ fn run_command(invocation: AppCommandInvocation) -> Result<AppCommandResponse, S
     let response = AppCommandResponse {
         effects: vec![AppEffect::OpenBrowserDocument {
             html,
-            connect_origins: ORIGINS.map(String::from).to_vec(),
+            connect_origins: vec![],
             request_site_draft,
+            control_contribution_id: Some(DASHBOARD.into()),
         }],
     };
     response.validate()?;
@@ -230,7 +228,7 @@ fn invoke(
                         let response = WorkspaceDocument {
                             controls: true,
                             html: document(include_str!("../web/dashboard.html")),
-                            connect_origins: ORIGINS.map(String::from).to_vec(),
+                            connect_origins: vec![],
                         };
                         response.validate()?;
                         encode_sobj(&response)
@@ -262,6 +260,7 @@ fn invoke(
                             request.host_data_dir_root.as_deref(),
                             op,
                             input,
+                            request.request_body.as_ref(),
                             host,
                         )?;
                         encode_sobj(&result)
@@ -331,3 +330,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod native_tests;

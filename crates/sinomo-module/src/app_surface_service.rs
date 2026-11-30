@@ -184,6 +184,14 @@ pub fn control_workspace_document(
     root: &Path,
     request: WorkspaceDocumentControlRequest,
 ) -> Result<serde_json::Value, String> {
+    document_control(root, request, None)
+}
+
+fn document_control(
+    root: &Path,
+    request: WorkspaceDocumentControlRequest,
+    body: Option<sinomo_module_api::NativeModuleStagedBody>,
+) -> Result<serde_json::Value, String> {
     if serde_json::to_vec(&request.input)
         .map_err(|e| e.to_string())?
         .len()
@@ -209,7 +217,7 @@ pub fn control_workspace_document(
     )?;
     let result: serde_json::Value = value(
         provider
-            .invoke_with_root(WORKSPACE_DOCUMENT_CONTROL, &request, None, Some(root))
+            .invoke_with_root(WORKSPACE_DOCUMENT_CONTROL, &request, None, Some(root), body)
             .map_err(|e| e.to_string())?,
     )?;
     if serde_json::to_vec(&result)
@@ -286,6 +294,12 @@ pub fn app_surface_routes() -> Vec<ServiceRoute> {
             "serde_json::Value",
         ),
         (
+            WORKSPACE_DOCUMENT_UPLOAD_ROUTE,
+            "send a bounded document control attachment",
+            "sinomo_module_api::app::WorkspaceDocumentControlRequest",
+            "serde_json::Value",
+        ),
+        (
             APP_COMMAND_ROUTE,
             "run a module app command",
             "sinomo_module_api::app::AppCommandRequest",
@@ -294,16 +308,24 @@ pub fn app_surface_routes() -> Vec<ServiceRoute> {
     ]
     .into_iter()
     .map(|(route, purpose, request, response)| {
-        ServiceRoute::describe(route, "module.app-surface", purpose, request, response)
-            .with_auth_scope("local-command")
-            .with_concurrency_limit(4)
-            .with_timeout(Duration::from_secs(
-                if route == WORKSPACE_DOCUMENT_CONTROL_ROUTE {
-                    45
-                } else {
-                    5
-                },
-            ))
+        let descriptor =
+            ServiceRoute::describe(route, "module.app-surface", purpose, request, response)
+                .with_auth_scope("local-command")
+                .with_concurrency_limit(4)
+                .with_timeout(Duration::from_secs(
+                    if route == WORKSPACE_DOCUMENT_CONTROL_ROUTE {
+                        45
+                    } else {
+                        5
+                    },
+                ));
+        if route == WORKSPACE_DOCUMENT_UPLOAD_ROUTE {
+            descriptor
+                .with_request_body_mode(sinomo_core::service::ServiceBodyMode::Required)
+                .with_timeout(Duration::from_secs(310))
+        } else {
+            descriptor
+        }
     })
     .collect()
 }
@@ -318,6 +340,7 @@ impl Service for HostedAppSurfaceService {
             WORKSPACE_PANEL_ROUTE,
             WORKSPACE_DOCUMENT_ROUTE,
             WORKSPACE_DOCUMENT_CONTROL_ROUTE,
+            WORKSPACE_DOCUMENT_UPLOAD_ROUTE,
             APP_COMMAND_ROUTE,
         ]
     }
@@ -358,6 +381,39 @@ impl Service for HostedAppSurfaceService {
                     .map_err(ServiceError::Service)?;
                     ctx.respond_value(WORKSPACE_DOCUMENT_CONTROL_ROUTE, result)?;
                 }
+                WORKSPACE_DOCUMENT_UPLOAD_ROUTE => {
+                    use sinomo_core::service::ServiceBodyMode;
+                    let payload = ctx
+                        .decode_request_body_bounded(&request, MAX_DOCUMENT_CONTROL_BYTES + 4096)
+                        .await?;
+                    let body = ctx.take_request_body();
+                    if body
+                        .total_bytes()
+                        .is_some_and(|n| n > MAX_DOCUMENT_UPLOAD_BYTES as u64)
+                    {
+                        return Err(ServiceError::Service("Document upload is too large".into()));
+                    }
+                    let staging = crate::NativeModuleSessionStaging::create(
+                        &root,
+                        ServiceBodyMode::Required,
+                        ServiceBodyMode::None,
+                    )?;
+                    let body = crate::native_staging::stage_native_module_request_body_bounded(
+                        body,
+                        staging.request_body_path().expect("required attachment"),
+                        &crate::NativeModuleOperationCancellationToken::new(),
+                        MAX_DOCUMENT_UPLOAD_BYTES as u64,
+                    )
+                    .await?;
+                    let result = tokio::task::spawn_blocking(move || {
+                        let _staging = staging;
+                        document_control(&root, payload, Some(body))
+                    })
+                    .await
+                    .map_err(|e| ServiceError::Service(e.to_string()))?
+                    .map_err(ServiceError::Service)?;
+                    ctx.respond_value(WORKSPACE_DOCUMENT_UPLOAD_ROUTE, result)?;
+                }
                 APP_COMMAND_ROUTE => {
                     let payload = ctx.decode_request_body(&request).await?;
                     let result =
@@ -388,13 +444,15 @@ mod tests {
     #[test]
     fn app_surface_routes_are_local_and_bounded() {
         let routes = app_surface_routes();
-        assert_eq!(routes.len(), 4);
+        assert_eq!(routes.len(), 5);
         for route in routes {
             assert_eq!(route.auth_scope.as_deref(), Some("local-command"));
             assert_eq!(route.concurrency_limit, Some(4));
             assert_eq!(
                 route.timeout_ms,
-                Some(if route.route == WORKSPACE_DOCUMENT_CONTROL_ROUTE {
+                Some(if route.route == WORKSPACE_DOCUMENT_UPLOAD_ROUTE {
+                    310000
+                } else if route.route == WORKSPACE_DOCUMENT_CONTROL_ROUTE {
                     45000
                 } else {
                     5000
