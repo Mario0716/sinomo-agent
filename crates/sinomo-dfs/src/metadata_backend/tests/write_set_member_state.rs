@@ -519,6 +519,7 @@ fn shards_on_the_all_member_rule_keep_their_floor_and_reply_encoding() {
         result: crate::DfsMetadataJournalBatchResult::Applied,
         member_view: None,
         member_record: None,
+        holder_content_missing: false,
     };
     let encoded =
         String::from_utf8_lossy(&sinomo_core::kv::encode_kv_value(&reply).unwrap()).to_string();

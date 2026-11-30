@@ -155,20 +155,11 @@ impl GitHubCopilotProvider {
             return Ok(stored.github_token);
         }
 
-        for env_var in ["COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"] {
-            if let Ok(token) = std::env::var(env_var) {
-                let token = token.trim();
-                if !token.is_empty() {
-                    validate_github_copilot_token(token)?;
-                    return Ok(token.to_string());
-                }
-            }
-        }
-
         Err(LanguageModelError::AuthenticationRequired {
             provider: Self::PROVIDER_ID.to_string(),
-            detail: "no GitHub token found; set COPILOT_GITHUB_TOKEN or run the device login flow"
-                .to_string(),
+            detail:
+                "no Sinomo GitHub Copilot sign-in found; run sinomo providers auth github-copilot"
+                    .to_string(),
         })
     }
 

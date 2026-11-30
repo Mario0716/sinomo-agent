@@ -796,6 +796,11 @@ acknowledged nothing past the start at that epoch or later.
   made with a write set at or above it;
 - the record is well formed, and one activated primary serves each epoch.
 
+An entry of this model is a change its write set acknowledges. A receipt that
+a primary records alone is not one: no member acknowledges it, alignment may
+drop it with an old primary's tail, and the `dfs-single-round-write-commit`
+model covers its loss.
+
 The model fixes two rules the design depends on. Catch-up evidence for an add
 is an acknowledgement under the current record generation: an older one can
 describe a copy the member has since deleted on retirement. A submitted add
@@ -982,71 +987,104 @@ _JAVA_OPTIONS='-Xmx2g -XX:ActiveProcessorCount=2' \
 
 The `dfs_single_round_write_commit_safety.safety` invariant is a target
 refinement for the [single-round write commit](../plans/dfs-single-round-write-commit.md).
-It models one `W=2` write on a write set of the primary and one member. The
-primary stores the content, prepares a change that names its holders before
-the others have answered, and sends content and frames in one exchange. The
-change names the primary and, besides it, the member, a node outside the write
-set, or both, so it may name more holders than W. The model includes success
-before the commit record is durable, a primary crash between any two steps,
-restart, and takeover by the member.
+It models one write whose content W is 1 or 2 on a write set of the primary
+and one member. The primary stores the content, prepares a change that names
+its holders before the others have answered, and sends content and frames in
+one exchange. The change names the primary and, besides it, the member, a node
+outside the write set, or both, so it may name more holders than W. The model
+includes a receipt recorded after the commit, success before the journal is
+durable, a primary crash between any two steps, restart, and takeover by the
+member.
 
 The commit point is every write-set member's acknowledgement and W confirmed
-named holders; it does not wait for the remaining ones. Whoever commits counts
-itself only while its own store holds the content. The serving primary counts
-the member by its acknowledgement and the outside holder by its confirmation.
-A successor takes the prepared change as the evidence of the old primary's
-holding, because that primary stored the content before it prepared, and asks
-only the outside holder. The prepared change records the primary's receipt. A
-commit records a receipt for each holder it confirmed and none for the others,
-which its commit record carries as unconfirmed; storing the content afterwards
-gives such a holder no receipt.
+named holders; it does not wait for the remaining ones. The member acknowledges
+the prepared change it durably holds whether or not it holds the content, and
+its acknowledgement says which: it counts for the write set either way and as
+a holder only when it says so. Whoever commits counts itself only while its
+own store holds the content, and the serving primary counts the outside holder
+by its confirmation. A successor takes the prepared change as the evidence of
+the old primary's holding, because that primary stored the content before it
+prepared, and asks only the outside holder. The prepared change records the
+primary's receipt. A commit records a receipt for each holder it confirmed and
+none for the others, which its commit record carries as unconfirmed. With W of
+one the primary's own copy is enough, so the commit needs no content on the
+member or the outside holder.
 
-A restarted primary re-sends the prepared change without the content, so the
-frames can reach a named member alone. The member persists them and refuses
-its acknowledgement until the content arrives: with the exchange, which the
-primary then makes again, or with a caller's retry once the member itself
-serves. A member that takes over holding the frames alone commits on W other
-confirmed holders, recording no receipt for itself, or leaves the change
-prepared until the content reaches it.
+A holder that the commit left out and that confirms afterwards gets its
+receipt from the serving primary alone, without an acknowledgement from the
+member. The primary applies that receipt at once. It becomes durable with the
+journal and reaches the member by ordinary replication, behind the commit
+record. A crash before it is durable loses it, and a successor holds it only
+if replication carried it; the receipts the commit recorded stay either way,
+and whoever serves records the holder again once it confirms. A successor
+records a late receipt for itself once its own store holds the content.
+
+The frames can reach a named member without the content: a restarted primary
+re-sends the prepared change alone, and a member may persist the frames of the
+exchange without storing its content. The member acknowledges them and says
+that it lacks the content, and answers again once the content has arrived:
+with the exchange, which a recovering primary makes for a member that said it
+lacks the content, or with a caller's retry once the member itself serves. A
+member that takes over holding the frames alone commits on W other confirmed
+holders, recording no receipt for itself, or leaves the change prepared until
+the content reaches it. A member takes nothing from the primary it has
+replaced.
 
 Its invariants, stated for the sound mode, require W named holders' content and
-the member's frames at every commit, a member acknowledgement that implies the
-content it is named for, an acknowledged change that every later primary can
-still commit from durable state, and a local abort only before anything was
-sent. Every recorded receipt belongs to a named holder that durably holds the
-content, the primary's receipt stays recorded from the prepared change on, and
-a recorded commit keeps at least W receipts.
+the member's frames at every commit, a member that acknowledges only a change
+it holds and states its content only while it holds it, an acknowledged change
+that every later primary can still commit from durable state, and a local
+abort only before anything was sent. Every recorded receipt belongs to a named
+holder that durably holds the content, whether it is in the serving node's
+tables, in a commit record or among the late receipts of the primary's journal
+and of the member. The primary's receipt stays recorded from the prepared
+change on. A recorded commit keeps at least W receipts and no later step
+removes one of them, so losing a late receipt takes nothing else. A receipt
+beyond the prepared change's exists only behind a recorded commit, a durable
+late receipt only behind a durable commit record, and the member holds no more
+of the primary's journal than is durable there.
 
-The witnesses cover a commit in one exchange for each two-holder change; a
-three-holder commit that records all three receipts, and one that leaves the
-unconfirmed outside holder without a receipt, which that holder still lacks
-after it stores the content; a crash after success and before the commit record
-is durable, after which the restarted primary and the successor each commit the
-same change; a successor that commits a change whose caller never saw success,
-one that first confirms the outside holder, and one that leaves the change
-prepared while that holder lacks the content; a member that refuses with the
-frames alone and acknowledges once the content arrives; a successor with the
-frames alone that leaves the change prepared, that commits after a caller's
-retry supplies the content, and that commits on the other two holders and stays
-without a receipt after it stores the content; a lost member message that
-leaves the successor nothing to recover; and an abort before sending.
+The witnesses cover, for W of two, a commit in one exchange for each two-holder
+change; a three-holder commit that records all three receipts, one that leaves
+the unconfirmed outside holder without a receipt, which it still lacks after
+it stores the content, and one that leaves out a member that acknowledged
+without the content while the primary and the outside holder confirm. For W of
+one they cover a commit in which the member confirms in the exchange and a
+commit on the primary's copy alone. A member acknowledges without the content
+and states it once the content arrives. For a receipt recorded after the
+commit they cover the outside holder and a member that had acknowledged
+without the content, each recorded later under W of one; a late receipt lost
+with its primary before it was durable; a successor that lacks a late receipt
+the primary had recorded, one that holds a replicated one, and one that
+records a late receipt itself. For recovery they cover a crash after success
+and before the commit record is durable, after which the restarted primary
+and the successor each commit the same change; a successor that commits a
+change whose caller never saw success, one that first confirms the outside
+holder, and one that leaves the change prepared while that holder lacks the
+content; a successor with the frames alone that leaves the change prepared,
+that commits after a caller's retry supplies the content, and that commits on
+the other two holders and stays without a receipt once it stores the content;
+a lost member message that leaves the successor nothing to recover; and an
+abort before sending.
 
-Five broken modes are negative controls, and each reaches the state its rule
-excludes. Committing without W confirmed holders and acknowledging the frames
-without the content each commit with a copy missing. Aborting after sending
-lets the successor commit the aborted change. Recording a receipt for every
-named holder regardless of confirmation leaves a receipt for a holder without
-the content. A successor that counts itself without the content commits with
-fewer than W copies: for a change that names the primary and the member, the
-only copy is on the lost primary.
+Six broken modes are negative controls, and each reaches the state its rule
+excludes. Committing without W confirmed holders and counting an
+acknowledgement that stated no content as a confirmation each commit with a
+copy missing. Aborting after sending lets the successor commit the aborted
+change. Recording a receipt for every named holder at the commit, and recording
+a late receipt for a holder that has not confirmed, each leave a receipt for a
+holder without the content. A successor that counts itself without the content
+commits with fewer than W copies: for a change that names the primary and the
+member under W of two, the only copy is on the lost primary.
 
-Storage damage, repair of a holder that a commit left without a receipt, holder
-substitution, content larger than one message and larger write sets are outside
-the model.
+Storage damage, how repair schedules the transfer that brings the content to a
+holder a commit left out, the return of a replaced primary, holder
+substitution, content larger than one message, W above two and larger write
+sets are outside the model.
 
 The registered case is `dfs-single-round-write-commit`, with default
 verification depth 13 and unrestricted `step`. That depth covers the shortest
-trace of every witness; the longest takes 12 steps. Every witness is reached
+trace of every witness; the longest takes 13 steps. Every witness is reached
 under `coverageStep`, which schedules unchanged `step` actions and does not
 constrain verification.
 

@@ -88,7 +88,7 @@ use sinomo_lm::{
     model_runtime_config_cluster_kv_txn, model_runtime_config_definition,
     model_runtime_config_from_cluster_kv_snapshot, normalize_model_id_for_provider,
     normalize_model_provider, normalize_provider_account_name, provider_account_config,
-    provider_api_key_from_env, provider_options_for_model, resolve_default_model,
+    provider_api_key_from_env, provider_options_for_model, resolve_default_model_with_health,
     save_provider_api_key_in_model_config, stored_provider_api_key,
     stored_provider_api_key_in_data_dir, subscription_usage_provider_ids,
     test_provider_account_credentials, test_provider_credentials, upsert_provider_account_config,
@@ -1868,27 +1868,26 @@ fn remote_management_cli_rpc(
                     );
                 }
             };
+        let local_node_id = match &status.cluster {
+            Some(cluster) => Some(cluster.node_id.clone()),
+            None if call.request.route.starts_with("/module/") => {
+                let key = network::cached_daemon_signing_public_key(&data_dir)
+                    .map_err(|source| source.to_string())?;
+                Some(network::local_object_rpc_node_id(&key))
+            }
+            None => None,
+        };
         let target_node_id = match target_node_id {
-            Some(target_node_id) => NodeId::new(target_node_id.clone()).map_err(|source| {
-                format!("invalid remote-management target node id `{target_node_id}`: {source}")
+            Some(target) => NodeId::new(target.clone())
+                .map_err(|source| format!("invalid target node id `{target}`: {source}"))?,
+            None => local_node_id.clone().ok_or_else(|| {
+                "remote management requires the local daemon to have cluster identity".to_string()
             })?,
-            None => status
-                .cluster
-                .as_ref()
-                .map(|cluster| cluster.node_id.clone())
-                .ok_or_else(|| {
-                    "remote management requires the local daemon to have cluster identity"
-                        .to_string()
-                })?,
         };
         let timeouts = network::DaemonRpcTimeouts::connect_only(REMOTE_MANAGEMENT_CONNECT_TIMEOUT)
             .with_idle_timeout(Some(REMOTE_MANAGEMENT_IDLE_TIMEOUT));
         let options = network::ClusterObjectRpcOptions::new(timeouts);
-        if status
-            .cluster
-            .as_ref()
-            .is_some_and(|cluster| cluster.node_id == target_node_id)
-        {
+        if local_node_id.as_ref() == Some(&target_node_id) {
             daemon_send_daemon_rpc_call_async(&status.address, call, options, &runtime)
                 .await
                 .map_err(|source| source.to_string())
@@ -4049,8 +4048,12 @@ pub(crate) fn run_agent_once(options: AgentRunOptions) -> Result<(), CliError> {
         (current_root, None)
     };
     let account = if let Some(account_name) = options.account.as_deref() {
-        let config = load_model_config(&ModelPaths::new(&data_dir))?;
-        provider_account_config(&config, &provider, Some(account_name)).cloned()
+        let config = if provider == sinomo_lm::AGY_PROVIDER_ID {
+            load_model_config_for_node(&data_dir)?.0
+        } else {
+            load_model_config(&ModelPaths::new(&data_dir))?
+        };
+        providers::selected_model_account(&config, &provider, account_name)?.cloned()
     } else {
         None
     };

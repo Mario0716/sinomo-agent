@@ -1,0 +1,39 @@
+[package]
+name = "sinomo-google-cloud"
+description = "Google Cloud publications for Sinomo"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[package.metadata.sinomo]
+ring = "r2"
+
+[package.metadata.sinomo.native-dylib]
+module-id = "module.google-cloud"
+interface-version = "sinomo.google-cloud.sites.v1"
+cache-key = "module/cloud/google-cloud"
+source = "rollout:modules/cloud/google-cloud"
+
+[dependencies]
+sinomo-module-api.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+getrandom.workspace = true
+flate2.workspace = true
+base64.workspace = true
+reqwest = { workspace = true, features = ["rustls", "form", "json"] }
+rusqlite.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+time.workspace = true
+tokio.workspace = true
+url.workspace = true
+sinomo-runtime = { workspace = true, default-features = false, features = ["client"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+tiny_http.workspace = true

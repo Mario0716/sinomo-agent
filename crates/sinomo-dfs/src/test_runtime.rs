@@ -6681,11 +6681,24 @@ impl DfsTestRuntime {
         &self,
         node: &NodeId,
     ) -> Result<(), String> {
-        self.set_member_capability(
+        self.withhold_member_capability(
             node,
             sinomo_core::node::DFS_WRITE_SINGLE_ROUND_COMMIT_V1_CAPABILITY,
-            false,
-        )?;
+        )
+    }
+
+    /// Model a member that takes part in the single-round write commit but
+    /// predates the holder statement, on every node's published
+    /// configuration.
+    pub(crate) fn withhold_holder_statement_capability(&self, node: &NodeId) -> Result<(), String> {
+        self.withhold_member_capability(
+            node,
+            sinomo_core::node::DFS_WRITE_SINGLE_ROUND_COMMIT_V2_CAPABILITY,
+        )
+    }
+
+    fn withhold_member_capability(&self, node: &NodeId, capability: &str) -> Result<(), String> {
+        self.set_member_capability(node, capability, false)?;
         for observer in self.nodes.keys() {
             self.wait_published_configuration_current(observer)?;
         }

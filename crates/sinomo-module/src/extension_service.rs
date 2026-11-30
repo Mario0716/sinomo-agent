@@ -115,6 +115,16 @@ pub fn default_host_extension_point_definitions() -> Vec<HostExtensionPointDefin
             sinomo_module_api::file_preview_extension_point_definition(),
         ),
         HostExtensionPointDefinition::new(
+            "sinomo-app",
+            env!("CARGO_PKG_VERSION"),
+            sinomo_module_api::app::workspace_panels_extension_point(),
+        ),
+        HostExtensionPointDefinition::new(
+            "sinomo-app",
+            env!("CARGO_PKG_VERSION"),
+            sinomo_module_api::app::app_commands_extension_point(),
+        ),
+        HostExtensionPointDefinition::new(
             "sinomo-module",
             env!("CARGO_PKG_VERSION"),
             module_diagnostics_extension_point_definition(),

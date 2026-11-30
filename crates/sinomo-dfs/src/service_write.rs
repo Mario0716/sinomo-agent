@@ -2265,31 +2265,42 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         }
         let record_receipt_elapsed = record_receipt_started.elapsed();
         let receipt_node_ids = initial_receipt_node_ids;
+        let stable_operation = updated_intent.operation_id.as_ref().is_some_and(|id| {
+            updated_intent.target_version
+                == crate::intent::stable_write_target_version(
+                    &request.requesting_node_id,
+                    &request.object_id,
+                    id,
+                )
+        }) && !foreground_replica_repair;
         let synchronous_pair = options.dispatch == DfsWriteDispatch::AwaitCommit
-            && updated_intent.operation_id.as_ref().is_some_and(|id| {
-                updated_intent.target_version
-                    == crate::intent::stable_write_target_version(
-                        &request.requesting_node_id,
-                        &request.object_id,
-                        id,
-                    )
-            })
+            && stable_operation
             && publication.is_current()
-            && !foreground_replica_repair
             && updated_intent.policy.min_commit_replicas == 2
+            && self.can_commit_ready_intent_batched(&updated_intent)?;
+        // A write that needs no second holder commits in its request
+        // whatever its caller waits for. Its other desired replicas are sent
+        // the content in that same exchange instead of by repair afterwards.
+        let single_copy_commit = stable_operation
+            && publication.is_default_current()
+            && updated_intent.policy.min_commit_replicas == 1
+            && self
+                .coordinator
+                .is_commit_ready(&updated_intent.intent_id)?
             && self.can_commit_ready_intent_batched(&updated_intent)?;
 
         // A write whose content fits one message names its holders in its
         // prepared change and reaches every participant in one exchange.
         // Larger content, or a participant that does not advertise the
-        // exchange, keeps the staged transfer below.
+        // exchange, keeps the transfer below.
         let single_round_holders = match owner_shard.as_ref() {
-            Some(shard) if synchronous_pair => self.single_round_named_holders(
-                &updated_intent,
-                shard,
-                &content_hash,
-                content_size_bytes,
-            )?,
+            Some(shard) if synchronous_pair || single_copy_commit => self
+                .single_round_named_holders(
+                    &updated_intent,
+                    shard,
+                    &content_hash,
+                    content_size_bytes,
+                )?,
             _ => None,
         };
         let stage_started = Instant::now();
@@ -2426,7 +2437,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             .get(&updated_intent.intent_id)
             .cloned()
         {
-            if !is_committed && !synchronous_pair {
+            if !is_committed && !synchronous_pair && single_round_holders.is_none() {
                 if self.open_pending_write_blob_stream(&pending).is_ok() {
                     self.stage_missing_desired_replicas_for_intent(
                         &updated_intent.intent_id,

@@ -335,19 +335,89 @@ real network-vtable instance twice.
 
 ## Application UI
 
-The `sinomo.app.conversation.panels` slot accepts module-owned declarative panels
-in both chats and channels. A contribution supplies a label and logical
-`sinomo.ui.session-panel` service. The owning session service resolves the current
-provider, grants access only to that conversation's sessions, and invokes it on a
-worker. The provider owns layout, selection and view state; the app renders its
-validated drawing document and accessibility nodes using the existing frame
-renderer. No native module code is loaded into the graphical process.
+The app shell has three module slots. Their contributions are declarative
+`ui_contributions` whose payload names a logical service of the contributing
+module; `sinomo-module-api` defines the definitions, requests and responses in
+its `panels` and `app` modules.
+
+| Slot | Definition | Provider operation | Authority the provider gets |
+|---|---|---|---|
+| `sinomo.app.conversation.panels` | `SessionPanelDefinition` (`sinomo.ui.session-panel/v1`) | `ui.session-panel.render` on `sinomo.ui.session-panel` | That conversation's sessions |
+| `sinomo.app.workspace.panels` | `WorkspacePanelDefinition` (`sinomo.ui.workspace-panel/v1`) | `ui.workspace-panel.render` on `sinomo.ui.workspace-panel` | The module's own |
+| `sinomo.app.commands` | `AppCommandDefinition` (`sinomo.ui.command/v1`) | `ui.command.run` on `sinomo.ui.command` | The module's own |
+
+Both panel slots share one render contract: the provider receives a viewport,
+theme, input event and its own saved state, and returns a validated drawing
+document with accessibility nodes. The provider owns layout, selection and view
+state; the app renders the document using the existing frame renderer. No
+native module code is loaded into the graphical process.
+
+A conversation panel describes the chat on screen. The owning session service
+resolves the current provider, grants access only to that conversation's
+sessions, and invokes it on a worker. A workspace panel is not tied to a
+conversation and receives no grant from the app.
+
+In the docked workspace a contributed panel is a panel like the app's own. The
+add menu lists it while its module is active, the user docks it in any
+layout, and saved layouts keep its place. A panel whose module is not active
+stays where the user put it and says that it is unavailable. A contribution
+cannot choose its own placement. A window without a docked workspace shows
+conversation panels inside the chat instead.
+
+Desktop modules can also contribute a document to the workspace panel slot
+using `sinomo.ui.workspace-document/v1`. The definition carries the label and
+service ID. On mount the desktop fetches the bounded HTML and declared HTTPS
+origins through `ui.workspace-document.get`, checked against the live catalog
+generation. The desktop renders the document in a restricted child webview.
+This surface has no workspace file grant. Google desktop OAuth uses a
+user-confirmed system-browser handoff and a state-bound, single-use loopback
+callback. A document that declares `controls` can POST bounded JSON to its
+private same-origin control endpoint. Binary uploads carry separate bounded
+metadata and an invocation-scoped attachment. A browser-document command can
+name a control contribution from its own module to use the same interface.
+The desktop binds each request to the
+mounted contribution, module and catalog generation. The local-command
+service dispatches `ui.workspace-document.control` to the owning provider.
+A module can use this channel to redeem an explicitly authorized offline
+sign-in on its node. The desktop confirms renewable access before opening
+the Google consent screen. Other HTTPS site-root links open in the system
+browser with local confirmation.
+
+A command appears in the command palette under **Modules** and in
+**Settings → Shortcuts**. Running it invokes the provider with the conversation
+on screen, if there is one, and the provider answers with up to 16 app effects,
+which the app applies in order:
+
+| Effect | What the app does |
+|---|---|
+| `run-command` | Runs an app command by identifier, as the palette would. A module command cannot run a module command. |
+| `show-panel` | Shows one of the same module's panels in the layout on screen. |
+| `open-file` | Opens a path in a file browser tab. |
+| `open-conversation` | Opens a conversation in a tab. |
+| `open-browser-document` | Opens a standalone module document in the system browser on desktop. An optional, locally confirmed site draft is read through SIFS at the selected immutable version. |
+| `notice` | Shows a short message until the user dismisses it. |
+
+A browser document is a single-effect response limited to 56 KiB. Its
+client-owned loopback origin serves the document, a small OAuth callback,
+module-scoped desktop OAuth client metadata and the approved draft. The
+browser receives no host command or arbitrary filesystem interface. Replacing
+the document or unloading its provider retires its local origin.
+
+Effects are applied only in answer to the user running the command, and one
+the app cannot carry out is skipped. A failed command shows its error as a
+notice.
+
+`suggested_shortcut` proposes keys such as `Mod+Shift+L`. The app binds them
+only while no built-in command and no shortcut the user chose uses the same
+keys, and it binds neither command when two modules suggest the same keys. The
+user can rebind or clear a module command like any other, and that choice is
+kept while the module is not active.
 
 These read-only drawing documents are bounded to 2 MiB and cannot contain host
 effect requests. They are data contributions, distinct from executable isolated
-Wasm widgets. Discovery, refresh and render requests stay off the UI thread;
-provider withdrawal clears the panel. Catalog generation changes retire the
-selected view, and invocation checks reject stale or missing providers.
+Wasm widgets. Discovery, refresh, render and command requests stay off the UI
+thread. Catalog generation changes retire the rendered view, and invocation
+checks reject stale or missing providers.
 
 
 Use declarative contributions for ordinary actions, panels, settings, status

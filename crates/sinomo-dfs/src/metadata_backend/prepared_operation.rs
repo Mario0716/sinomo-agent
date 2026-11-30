@@ -652,6 +652,29 @@ impl LocalSobjMetadataBackend {
                 unconfirmed: &unconfirmed_holders,
             },
         )?;
+        if commit_owner.records_receipt_alone() {
+            // No member acknowledged this change: it may publish one receipt
+            // against the rows held now and nothing else.
+            let receipt =
+                crate::metadata_records::sole_receipt_effect(&record.payload.metadata_effects);
+            let version = receipt.and_then(|receipt| {
+                self.tables.versions.get(&(
+                    receipt.receipt.object_id.clone(),
+                    receipt.receipt.committed_version.clone(),
+                ))
+            });
+            let object =
+                receipt.and_then(|receipt| self.tables.objects.get(&receipt.receipt.object_id));
+            if let Some(refusal) = crate::metadata_records::receipt_recorded_alone_refusal(
+                &record.payload,
+                version,
+                object,
+            ) {
+                return Err(MetadataBackendError::Serde(format!(
+                    "a receipt recorded without its write set is refused: {refusal}"
+                )));
+            }
+        }
         if record.status == DfsPreparedOperationStatus::Prepared {
             let view = &record;
             validate_conditional_write_publication(&self.tables, &record)?;

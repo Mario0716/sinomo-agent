@@ -1017,13 +1017,23 @@ enum DfsPublicationAuthority {
         floor: usize,
         acknowledged: BTreeSet<sinomo_core::node::NodeId>,
     },
+    /// A receipt the primary of a write-set shard records alone: a fact its
+    /// holder already made durable, which no member acknowledges first and
+    /// which ordinary replication carries. The kernel accepts it only for a
+    /// change that publishes that receipt and nothing else.
+    RecordedReceipt {
+        expected: crate::DfsMetadataShardConfig,
+        node_id: sinomo_core::node::NodeId,
+    },
 }
 
 impl DfsPublicationAuthority {
     fn expected_shard(&self) -> Option<&crate::DfsMetadataShardConfig> {
         match self {
             Self::Local { .. } => None,
-            Self::FullShard { expected, .. } | Self::WriteSet { expected, .. } => Some(expected),
+            Self::FullShard { expected, .. }
+            | Self::WriteSet { expected, .. }
+            | Self::RecordedReceipt { expected, .. } => Some(expected),
         }
     }
 }
@@ -1054,6 +1064,14 @@ impl DfsPublicationCommitGuard {
     /// The named holders the commit this guard authorizes leaves unrecorded.
     pub(crate) fn unconfirmed_holders(&self) -> &[sinomo_core::node::NodeId] {
         &self._guard.unconfirmed_holders
+    }
+    /// Whether this guard authorizes only a receipt its primary records
+    /// without the acknowledgement of its write set.
+    pub(crate) fn records_receipt_alone(&self) -> bool {
+        matches!(
+            self._guard.authority,
+            DfsPublicationAuthority::RecordedReceipt { .. }
+        )
     }
     pub(crate) fn record_source_terminal(
         &self,
@@ -1848,6 +1866,49 @@ impl<T: crate::DfsMessageTransport> crate::NetworkedDfsService<T> {
             })
     }
 
+    /// The shard record under which this node records `payload` alone: it is
+    /// the primary of a write-set shard at the prepared change's epoch, and
+    /// the change is one receipt it may publish without the acknowledgement
+    /// of its write set, against the rows its backend holds now. The kernel
+    /// checks the change again under its writer lock when it commits.
+    fn shard_recording_receipt_alone(
+        &mut self,
+        digest: &DfsPreparedOperationDigest,
+        payload: &crate::DfsPreparedOperationPayload,
+    ) -> std::result::Result<Option<crate::DfsMetadataShardConfig>, crate::DfsError> {
+        let Some(receipt) = crate::metadata_records::sole_receipt_effect(&payload.metadata_effects)
+        else {
+            return Ok(None);
+        };
+        if self.control_plane.is_none() || self.source_adoption.witness().is_some() {
+            return Ok(None);
+        }
+        let Some(context) =
+            self.retained_metadata_replica_context(&digest.file_system_id, &digest.shard_id)?
+        else {
+            return Ok(None);
+        };
+        if context.write_set.is_none()
+            || context.shard.primary_node_id != self.node_id
+            || context.shard.epoch != digest.owner_epoch
+        {
+            return Ok(None);
+        }
+        let backend = self.metadata_backend.as_ref().expect("prepared backend");
+        let version = backend.get_version(
+            &receipt.receipt.object_id,
+            &receipt.receipt.committed_version,
+        )?;
+        let object = backend.get_object_on_shard(&payload.shard_id, &receipt.receipt.object_id)?;
+        Ok(crate::metadata_records::receipt_recorded_alone_refusal(
+            payload,
+            version.as_ref(),
+            object.as_ref(),
+        )
+        .is_none()
+        .then_some(context.shard))
+    }
+
     // Both callers obtained this immutable body from the durable backend.
     // Reusing the observation avoids a second snapshot; the writer session
     // below still validates the current canonical record under its own gate.
@@ -1901,7 +1962,13 @@ impl<T: crate::DfsMessageTransport> crate::NetworkedDfsService<T> {
             prepare_sequence: digest.prepare_sequence,
             payload_digest: digest.payload_digest.clone(),
         };
-        let (authorization, unrecorded_holders) = if self.control_plane.is_some() {
+        // A receipt that states what its holder already made durable is
+        // recorded by the primary of a write-set shard alone: no member
+        // acknowledges it first, and ordinary replication carries it.
+        let mut recorded_receipt = self.shard_recording_receipt_alone(digest, &payload)?;
+        let (authorization, unrecorded_holders) = if recorded_receipt.is_some() {
+            (None, Vec::new())
+        } else if self.control_plane.is_some() {
             let context = self
                 .retained_metadata_replica_context(&digest.file_system_id, &digest.shard_id)?
                 .ok_or_else(|| crate::DfsError::Metadata {
@@ -1980,6 +2047,7 @@ impl<T: crate::DfsMessageTransport> crate::NetworkedDfsService<T> {
                     expected_shard
                 }
             });
+        let clustered = clustered.or(recorded_receipt.as_ref());
         let writer = self
             .metadata_backend
             .as_mut()
@@ -2126,6 +2194,36 @@ impl<T: crate::DfsMessageTransport> crate::NetworkedDfsService<T> {
                     acknowledged,
                 }
             }
+            None if recorded_receipt.is_some() => {
+                let expected = recorded_receipt.take().expect("checked above");
+                // The fence: under the writer lock this session holds, this
+                // node is still the primary the retained record names.
+                let current = {
+                    #[cfg(any(test, feature = "test-support"))]
+                    let _native_configuration_scope = native_trace
+                        .as_ref()
+                        .map(|trace| trace.enter_retained_configuration());
+                    self.retained_metadata_replica_context(
+                        &digest.file_system_id,
+                        &digest.shard_id,
+                    )?
+                }
+                .ok_or_else(|| crate::DfsError::Metadata {
+                    message: "publication lost the host's coherent shard configuration".into(),
+                })?;
+                if current.shard != expected || current.write_set.is_none() {
+                    return Err(crate::DfsError::StaleOwnerEpoch {
+                        file_system_id: digest.file_system_id.clone(),
+                        local_node_id: self.node_id.clone(),
+                        primary_node_id: current.shard.primary_node_id,
+                        epoch: current.shard.epoch,
+                    });
+                }
+                DfsPublicationAuthority::RecordedReceipt {
+                    expected,
+                    node_id: self.node_id.clone(),
+                }
+            }
             None => {
                 // Local mode is positively established from the fresh native
                 // writer view. No control-plane absence or cached owner grants it.
@@ -2212,6 +2310,12 @@ impl<T: crate::DfsMessageTransport> crate::NetworkedDfsService<T> {
                     floor: *floor,
                     authenticated_acknowledged_node_ids: acknowledged.iter().cloned().collect(),
                 },
+                DfsPublicationAuthority::RecordedReceipt { expected, node_id } => {
+                    NativeGuardAuthorityV1::RecordedReceipt {
+                        expected: expected.clone(),
+                        node_id: node_id.clone(),
+                    }
+                }
             };
             let execution = guard.execution.as_ref().map(|owners| {
                 let scheduler = owners
@@ -2324,6 +2428,12 @@ impl DfsPublicationGuard {
                         .all(|node| required.contains(node))
                     && required.is_subset(acknowledged)
                     && acknowledged.contains(&expected.primary_node_id)
+            }
+            DfsPublicationAuthority::RecordedReceipt { expected, node_id } => {
+                expected.file_system_id == digest.file_system_id
+                    && expected.shard_id == digest.shard_id.0
+                    && expected.epoch == digest.owner_epoch
+                    && expected.primary_node_id == *node_id
             }
         };
         if !valid_authority {

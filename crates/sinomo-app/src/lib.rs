@@ -13,12 +13,13 @@ mod native_picker;
 pub mod rendering;
 mod restoration;
 pub mod state;
+pub mod system_appearance;
 pub mod theme;
 pub mod ui;
 mod updates;
 
 use sui::{App, Window};
-use sui_lucide::LucideIcon;
+use sui_tabler::TablerIcon;
 
 use crate::backend::Backend;
 use crate::state::{AppState, Shared, Tab};
@@ -132,9 +133,11 @@ pub(crate) fn sync_android_system_bars(mode: theme::AppThemeMode) {
 /// tooling (visual tests) can build and render the same widget tree the app uses.
 pub fn build_application(shared: Shared) -> sui::Result<App> {
     App::new()
+        // The toolkit ships no icon art; every icon the app shows is Tabler's.
+        .icon_set(sui_tabler::TablerIconSet)
         .render_options(shared.render_options())
         .with_resources(|resources| {
-            for icon in tab_icons().into_iter().chain([LucideIcon::User]) {
+            for icon in tab_icons().into_iter().chain([TablerIcon::User]) {
                 resources.image(icon.handle(), icon.registered_mask_image()?)?;
             }
             resources.svg_image_at_size_with_handle(logo_image_handle(), 96, 96, LOGO_SVG)
@@ -201,6 +204,17 @@ pub fn run() -> sui::Result<()> {
     let result = app.run_with_platform_and_handle(platform, move |ui| {
         // Stash a waker so background work (e.g. provider device-login) can refresh the UI.
         shared.borrow_mut().waker = Some(ui.clone());
+        let (appearance_tx, appearance_rx) = std::sync::mpsc::channel();
+        let appearance = {
+            let mut state = shared.borrow_mut();
+            state.system_appearance_rx = Some(appearance_rx);
+            state.system_appearance
+        };
+        let appearance_ui = ui.clone();
+        system_appearance::watch(appearance, move |appearance| {
+            let _ = appearance_tx.send(appearance);
+            appearance_ui.wake();
+        });
         let (tx, rx) = std::sync::mpsc::channel();
         shared.borrow_mut().connect_rx = Some(rx);
         std::thread::Builder::new()

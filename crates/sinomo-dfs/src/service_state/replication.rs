@@ -29,6 +29,9 @@ pub(crate) struct DfsReplicationState {
             Option<crate::DfsMetadataMemberRecordView>,
         ),
     >,
+    /// Authority probes, by request id, whose member acknowledged and said
+    /// it lacks the content the prepared change names it a holder of.
+    pub(crate) metadata_authority_holders_lacking: BTreeSet<String>,
     /// Members a running durability barrier sends nothing to this round:
     /// their last attempt did not take, and their re-send interval has not
     /// passed.
@@ -53,5 +56,6 @@ impl DfsReplicationState {
             && self.pending_metadata_authority_probes.is_empty()
             && self.metadata_authority_probe_results.is_empty()
             && self.metadata_authority_rejections.is_empty()
+            && self.metadata_authority_holders_lacking.is_empty()
     }
 }

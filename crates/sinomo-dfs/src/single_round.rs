@@ -313,15 +313,56 @@ pub(crate) fn probed_write_holders(
     Ok(prepared_write_holders(&record.payload))
 }
 
-/// Why this member withholds its acknowledgement of the probed operation, if
+/// How a member answers an authority probe for the content the probed
+/// operation names it a holder of.
+#[derive(Debug)]
+pub(crate) enum DfsHolderAnswer {
+    /// The member acknowledges. `content_missing` states that the change
+    /// names it a holder of content it does not durably hold, which only a
+    /// probe that asks for the holder statement is told.
+    Acknowledge { content_missing: bool },
+    /// The probe does not take the statement, so its sender would read an
+    /// acknowledgement as a content confirmation: the member withholds it.
+    Refuse(crate::DfsMetadataRejection),
+}
+
+/// A member's answer for the content of the operation `probe` names. It
+/// answers for itself on every acknowledgement, the first and each repeated
+/// one, and always acknowledges the prepared change it durably holds when the
+/// probe takes its statement.
+pub(crate) fn holder_answer(
+    backend: &mut dyn DfsMetadataBackend,
+    frames: &[crate::DfsMetadataJournalFrameRecord],
+    probe: &crate::DfsMetadataAuthorityProbe,
+    local_node_id: &NodeId,
+    content: Option<&LocalContentStore>,
+) -> Result<DfsHolderAnswer, MetadataBackendError> {
+    Ok(
+        match holder_acknowledgement_refusal(
+            backend,
+            frames,
+            &probe.operation,
+            local_node_id,
+            content,
+        )? {
+            None => DfsHolderAnswer::Acknowledge {
+                content_missing: false,
+            },
+            Some(_) if probe.holder_statement => DfsHolderAnswer::Acknowledge {
+                content_missing: true,
+            },
+            Some(refusal) => DfsHolderAnswer::Refuse(refusal),
+        },
+    )
+}
+
+/// Why this member cannot confirm the content of the probed operation, if
 /// that operation names holders before they answered and names this member a
 /// holder of content it does not durably hold.
 ///
-/// A member answers for itself on every acknowledgement of such a change, the
-/// first and each repeated one: its acknowledgement is also its content
-/// confirmation. That holds for a holder the change named after it confirmed
-/// as well, so content it lost since is found before the change commits.
-pub(crate) fn holder_acknowledgement_refusal(
+/// That holds for a holder the change named after it confirmed as well, so
+/// content it lost since is found before the change commits.
+fn holder_acknowledgement_refusal(
     backend: &mut dyn DfsMetadataBackend,
     frames: &[crate::DfsMetadataJournalFrameRecord],
     operation: &DfsMetadataAuthorityOperation,
@@ -357,21 +398,38 @@ pub(crate) fn holder_acknowledgement_refusal(
     )))
 }
 
-/// The capability a member record advertises the exchange with.
-pub(crate) fn member_supports_single_round(record: &sinomo_core::ClusterMemberRecord) -> bool {
+fn member_advertises(record: &sinomo_core::ClusterMemberRecord, capability: &str) -> bool {
     record.state.is_authorized()
-        && record.capabilities.iter().any(|capability| {
-            capability.as_str() == sinomo_core::node::DFS_WRITE_SINGLE_ROUND_COMMIT_V1_CAPABILITY
-        })
+        && record
+            .capabilities
+            .iter()
+            .any(|advertised| advertised.as_str() == capability)
 }
 
-/// Whether every DFS metadata member the configuration names advertises the
-/// single-round write commit. A primary names unconfirmed holders only then:
-/// a member without it acknowledges from the frames alone and, as a successor,
-/// commits without confirming holders. A metadata member outside one write
-/// can still be recruited and take over, so it gates the exchange too.
-pub(crate) fn members_support_single_round<'a>(
+/// The capability a member record advertises the exchange with.
+pub(crate) fn member_supports_single_round(record: &sinomo_core::ClusterMemberRecord) -> bool {
+    member_advertises(
+        record,
+        sinomo_core::node::DFS_WRITE_SINGLE_ROUND_COMMIT_V1_CAPABILITY,
+    )
+}
+
+/// The capability a member record advertises the holder statement with: a
+/// primary asks only such a member to acknowledge a prepared change whose
+/// content it lacks.
+pub(crate) fn member_states_holding(record: &sinomo_core::ClusterMemberRecord) -> bool {
+    member_advertises(
+        record,
+        sinomo_core::node::DFS_WRITE_SINGLE_ROUND_COMMIT_V2_CAPABILITY,
+    )
+}
+
+/// Whether every DFS metadata member the configuration names passes
+/// `advertises`. A metadata member outside one write can still be recruited
+/// and take over, so it gates a rule of the exchange too.
+fn every_metadata_member<'a>(
     members: impl IntoIterator<Item = &'a sinomo_core::ClusterMemberRecord>,
+    advertises: impl Fn(&sinomo_core::ClusterMemberRecord) -> bool,
 ) -> bool {
     members.into_iter().all(|record| {
         !record.state.is_authorized()
@@ -379,8 +437,29 @@ pub(crate) fn members_support_single_round<'a>(
                 capability.as_str()
                     == sinomo_core::node::DFS_METADATA_PREPARED_OPERATION_V7_CAPABILITY
             })
-            || member_supports_single_round(record)
+            || advertises(record)
     })
+}
+
+/// Whether every DFS metadata member the configuration names advertises the
+/// single-round write commit. A primary names unconfirmed holders only then:
+/// a member without it acknowledges from the frames alone and, as a successor,
+/// commits without confirming holders.
+pub(crate) fn members_support_single_round<'a>(
+    members: impl IntoIterator<Item = &'a sinomo_core::ClusterMemberRecord>,
+) -> bool {
+    every_metadata_member(members, member_supports_single_round)
+}
+
+/// Whether every DFS metadata member the configuration names advertises the
+/// holder statement. Only then does a write whose commit needs no second
+/// holder name one: a member without it withholds its acknowledgement while
+/// it lacks the content, and that write would wait for a copy its W does not
+/// ask for.
+pub(crate) fn members_state_holding<'a>(
+    members: impl IntoIterator<Item = &'a sinomo_core::ClusterMemberRecord>,
+) -> bool {
+    every_metadata_member(members, member_states_holding)
 }
 
 #[cfg(test)]
@@ -438,5 +517,22 @@ mod tests {
         assert!(member_supports_single_round(&a));
         assert!(!member_supports_single_round(&old));
         assert!(!member_supports_single_round(&bystander));
+    }
+
+    #[test]
+    fn every_metadata_member_must_advertise_the_holder_statement() {
+        let v7 = sinomo_core::node::DFS_METADATA_PREPARED_OPERATION_V7_CAPABILITY;
+        let single = sinomo_core::node::DFS_WRITE_SINGLE_ROUND_COMMIT_V1_CAPABILITY;
+        let statement = sinomo_core::node::DFS_WRITE_SINGLE_ROUND_COMMIT_V2_CAPABILITY;
+        let a = member("holder-statement-a", &[v7, single, statement]);
+        let b = member("holder-statement-b", &[v7, single, statement]);
+        let first = member("holder-statement-first", &[v7, single]);
+        let bystander = member("holder-statement-bystander", &[]);
+        assert!(members_state_holding([&a, &b, &bystander]));
+        assert!(!members_state_holding([&a, &b, &first]));
+        assert!(members_support_single_round([&a, &b, &first]));
+        assert!(member_states_holding(&a));
+        assert!(!member_states_holding(&first));
+        assert!(!member_states_holding(&bystander));
     }
 }

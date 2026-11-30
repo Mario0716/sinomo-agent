@@ -387,6 +387,7 @@ fn probe_command(
             content_hash: write.content_hash.clone(),
             bytes: bytes::Bytes::copy_from_slice(bytes),
         }),
+        holder_statement: false,
     };
     let command = crate::DfsMetadataJournalBatchCommand {
         request_id: label.into(),
@@ -2522,5 +2523,476 @@ fn native_service_member_refuses_without_content_and_acknowledges_with_it() {
     assert!(holds_content(&runtime, &b, &stored_record));
     assert!(!holds_content(&runtime, &b, &refused_record));
     drop(service);
+    runtime.close().unwrap();
+}
+
+/// A three-member shard on the write-set protocol whose `/services` rule is
+/// W of 1 with two desired replicas, with `/services/single` on every member.
+fn single_copy_shard(name: &str) -> (DfsTestRuntime, DfsMetadataShardConfig) {
+    let (runtime, config) = switched_with_kv_voters(name, Some((1, 2)));
+    {
+        let mut service = primary(&runtime);
+        directory(&mut service, "/services/single");
+    }
+    for member in &config.replica_node_ids {
+        catch_up(&runtime, &config, member);
+    }
+    (runtime, config)
+}
+
+/// The `/services` rule of [`single_copy_shard`] over every member: the write
+/// commits with one copy and names one more desired replica.
+fn single_copy(config: &DfsMetadataShardConfig) -> crate::DfsWriteOptions {
+    crate::DfsWriteOptions {
+        policy: crate::DfsReplicationPolicy::new(1, 2).unwrap(),
+        replica_candidates: members(config),
+        wait_for_commit: true,
+        foreground_replica_repair: false,
+    }
+}
+
+/// The one holder `record` names besides the primary.
+fn second_holder(record: &DfsPreparedOperationRecord, p: &NodeId) -> NodeId {
+    let (holders, _) = named(record);
+    let mut others = holders.into_iter().filter(|holder| holder != p);
+    let other = others.next().expect("a second named holder");
+    assert_eq!(others.next(), None, "the change names two holders");
+    other
+}
+
+/// Keep repair from restoring `holder`'s copy while a test looks at what a
+/// commit recorded.
+fn withhold_repair(runtime: &DfsTestRuntime, p: &NodeId, holder: &NodeId) {
+    for route in STAGE_ROUTES
+        .into_iter()
+        .chain([crate::DFS_DATA_REPAIR_REPLICA_ROUTE])
+    {
+        runtime.install_fault(FaultRule {
+            source: Some(p.clone()),
+            target: Some(holder.clone()),
+            route: Some(route.into()),
+            call_id: None,
+            origin: None,
+            remaining_hits: 32,
+            action: FaultAction::BudgetExhausted,
+        });
+    }
+}
+
+/// A member asked for its holder statement acknowledges the prepared change
+/// it durably holds whether or not it holds the content, and says which. The
+/// same member withholds its acknowledgement from a probe that does not take
+/// the statement, whose sender would read it as a content confirmation.
+#[test]
+fn native_member_asked_for_its_statement_acknowledges_without_the_content() {
+    let (runtime, config) = shard("native-single-round-statement");
+    let p = config.primary_node_id.clone();
+    let b = config.replica_node_ids[0].clone();
+    let c = config.replica_node_ids[1].clone();
+    // The change and its content never reach B: the write stays prepared.
+    fail_journal_calls(&runtime, &config, &b);
+    let path = "/services/single/statement.bin";
+    let operation = "single-round-statement";
+    let bytes = b"content the named member is asked about";
+    let outcome = write_at_authority(
+        &runtime,
+        &config,
+        path,
+        bytes,
+        options(&[&p, &b]),
+        operation,
+    );
+    assert!(
+        unknown_missing(&outcome).is_some_and(|(_, _, missing)| missing == vec![b.clone()]),
+        "{outcome:?}"
+    );
+    runtime.clear_faults();
+    let record = change(&runtime, &p, &config, operation);
+    assert_eq!(record.status, DfsPreparedOperationStatus::Prepared);
+    let ask = |member: &NodeId, label: &str, frames: bool, carried: bool, statement: bool| {
+        let (mut command, confirmation) = probe_command(
+            &runtime,
+            &config,
+            member,
+            &record,
+            label,
+            frames,
+            carried.then_some(bytes.as_slice()),
+        );
+        command
+            .authority_probe
+            .as_mut()
+            .expect("an authority probe")
+            .holder_statement = statement;
+        (ask_member(&runtime, &p, member, &command), confirmation)
+    };
+    let (lacking, confirmation) = ask(&b, "statement-frames", true, false, true);
+    assert_eq!(
+        lacking.result,
+        crate::DfsMetadataJournalBatchResult::Applied,
+        "the member acknowledges the change it holds: {lacking:?}"
+    );
+    assert!(confirmation.is_some());
+    assert_eq!(lacking.verified_authority_probe_id, confirmation);
+    assert!(
+        lacking.holder_content_missing,
+        "and says it lacks the content"
+    );
+    assert!(!holds_content(&runtime, &b, &record));
+    let (repeated, confirmation) = ask(&b, "statement-repeat", false, false, true);
+    assert_eq!(
+        repeated.result,
+        crate::DfsMetadataJournalBatchResult::Applied
+    );
+    assert_eq!(repeated.verified_authority_probe_id, confirmation);
+    assert!(
+        repeated.holder_content_missing,
+        "a repeated acknowledgement states its holding again"
+    );
+    let (refused, _) = ask(&b, "statement-not-taken", false, false, false);
+    assert_eq!(
+        refused.result.rejection_code(),
+        Some(crate::DfsMetadataRejectionCode::HolderContentMissing),
+        "a sender that takes no statement gets no acknowledgement: {refused:?}"
+    );
+    assert_eq!(refused.verified_authority_probe_id, None);
+    let (holding, confirmation) = ask(&b, "statement-content", false, true, true);
+    assert_eq!(
+        holding.result,
+        crate::DfsMetadataJournalBatchResult::Applied
+    );
+    assert_eq!(holding.verified_authority_probe_id, confirmation);
+    assert!(!holding.holder_content_missing);
+    assert!(holds_content(&runtime, &b, &record));
+    let (unnamed, confirmation) = ask(&c, "statement-unnamed", false, false, true);
+    assert_eq!(
+        unnamed.result,
+        crate::DfsMetadataJournalBatchResult::Applied
+    );
+    assert_eq!(unnamed.verified_authority_probe_id, confirmation);
+    assert!(
+        !unnamed.holder_content_missing,
+        "a member the change does not name has nothing to state"
+    );
+    write(&runtime, &p, path, bytes, options(&[&p, &b]), operation)
+        .expect("the retry commits the prepared change");
+    runtime.close().unwrap();
+}
+
+/// W named holders confirmed and every member acknowledged: a member that
+/// acknowledged without the content it is named for does not hold the write
+/// back. The commit leaves it out, so it has no receipt and no location, and
+/// the primary sends it no content to wait for.
+#[test]
+fn native_commit_leaves_out_a_member_that_acknowledged_without_the_content() {
+    let (mut runtime, config) = shard("native-single-round-left-out");
+    let p = config.primary_node_id.clone();
+    let b = config.replica_node_ids[0].clone();
+    let c = config.replica_node_ids[1].clone();
+    // The change and its content reach C and never reach B.
+    fail_journal_calls(&runtime, &config, &b);
+    let path = "/services/single/left-out.bin";
+    let operation = "single-round-left-out";
+    let bytes = b"content one named member never stored";
+    let outcome = write_at_authority(
+        &runtime,
+        &config,
+        path,
+        bytes,
+        every_node(&[&p, &b, &c]),
+        operation,
+    );
+    assert!(
+        unknown_missing(&outcome).is_some_and(|(_, _, missing)| missing == vec![b.clone()]),
+        "{outcome:?}"
+    );
+    runtime.clear_faults();
+    let record = change(&runtime, &p, &config, operation);
+    assert!(holds_content(&runtime, &c, &record));
+    assert!(!holds_content(&runtime, &b, &record));
+    // A restarted primary sends the change again without the content.
+    runtime.stop_node(&p).unwrap();
+    runtime.reopen_node(p.clone()).unwrap();
+    withhold_repair(&runtime, &p, &b);
+    let stat = write(
+        &runtime,
+        &p,
+        path,
+        bytes,
+        every_node(&[&p, &b, &c]),
+        operation,
+    )
+    .expect("W named holders confirmed: the write commits without the member's copy");
+    let committed = change(&runtime, &p, &config, operation);
+    assert_eq!(committed.digest, record.digest);
+    assert_eq!(committed.status, DfsPreparedOperationStatus::Committed);
+    assert_eq!(
+        committed
+            .committed_entry
+            .as_ref()
+            .unwrap()
+            .unconfirmed_holders,
+        vec![b.clone()],
+        "the commit record lists the member that said it lacks the content"
+    );
+    assert!(
+        !holds_content(&runtime, &b, &committed),
+        "a commit that has W holders waits for no further copy"
+    );
+    let confirmed = [p.clone(), c.clone()].into_iter().collect::<BTreeSet<_>>();
+    let (receipts, object_locations, version_locations) =
+        recorded_holders(&runtime, &p, &config, &stat.object_id, &stat.version);
+    assert_eq!(receipts, confirmed);
+    assert_eq!(object_locations, confirmed);
+    assert_eq!(version_locations, confirmed);
+    let (read_stat, read_bytes) = read(&runtime, &b, path);
+    assert_eq!(read_stat.version, stat.version);
+    assert_eq!(read_bytes, bytes);
+    runtime.close().unwrap();
+}
+
+/// A write that commits with one copy names its other desired replica in the
+/// same prepared change: a write-set member among them receives the content
+/// with the frames and is recorded by the commit, so no transfer and no
+/// receipt follow the write.
+#[test]
+fn native_single_copy_write_reaches_its_second_holder_in_the_same_exchange() {
+    let (runtime, config) = single_copy_shard("native-single-round-single-copy");
+    let p = config.primary_node_id.clone();
+    runtime.checkpoint_rpc_observation_window().unwrap();
+    let path = "/services/single/single-copy.bin";
+    let operation = "single-round-single-copy";
+    let bytes = b"one exchange for a write that needs one copy";
+    let stat = write(&runtime, &p, path, bytes, single_copy(&config), operation)
+        .expect("the write commits in one exchange");
+    let record = change(&runtime, &p, &config, operation);
+    assert_eq!(record.status, DfsPreparedOperationStatus::Committed);
+    let second = second_holder(&record, &p);
+    assert!(config.replica_node_ids.contains(&second));
+    let (_, planned) = named(&record);
+    assert_eq!(planned, [second.clone()].into_iter().collect());
+    assert!(
+        record
+            .committed_entry
+            .as_ref()
+            .unwrap()
+            .unconfirmed_holders
+            .is_empty(),
+        "the member confirmed with its acknowledgement"
+    );
+    assert!(holds_content(&runtime, &second, &record));
+    for route in STAGE_ROUTES
+        .into_iter()
+        .chain([crate::DFS_DATA_REPAIR_REPLICA_ROUTE])
+    {
+        assert_eq!(
+            calls(&runtime, &p, &second, &[route]),
+            0,
+            "the content travels with the prepared change, not on {route}"
+        );
+    }
+    let both = [p.clone(), second.clone()]
+        .into_iter()
+        .collect::<BTreeSet<_>>();
+    let (receipts, object_locations, version_locations) =
+        recorded_holders(&runtime, &p, &config, &stat.object_id, &stat.version);
+    assert_eq!(receipts, both);
+    assert_eq!(object_locations, both);
+    assert_eq!(version_locations, both);
+    let reader = config
+        .replica_node_ids
+        .iter()
+        .find(|member| **member != second)
+        .expect("a member that holds no copy");
+    let (read_stat, read_bytes) = read(&runtime, reader, path);
+    assert_eq!(read_stat.version, stat.version);
+    assert_eq!(read_bytes, bytes);
+    runtime.close().unwrap();
+}
+
+/// A write that commits with one copy does not wait for the copy of a member
+/// it names: the member acknowledges the change without the content, and the
+/// commit leaves it out.
+#[test]
+fn native_single_copy_write_commits_without_a_member_that_lacks_the_content() {
+    let (mut runtime, config) = single_copy_shard("native-single-round-single-copy-lacking");
+    let p = config.primary_node_id.clone();
+    // Every member must hold the change; at first it reaches none.
+    for member in &config.replica_node_ids {
+        fail_journal_calls(&runtime, &config, member);
+    }
+    let path = "/services/single/single-copy-lacking.bin";
+    let operation = "single-round-single-copy-lacking";
+    let bytes = b"content a write with one copy does not wait for";
+    let outcome = write_at_authority(
+        &runtime,
+        &config,
+        path,
+        bytes,
+        single_copy(&config),
+        operation,
+    );
+    assert!(
+        unknown_missing(&outcome).is_some(),
+        "a change its members have not acknowledged stays prepared: {outcome:?}"
+    );
+    runtime.clear_faults();
+    let record = change(&runtime, &p, &config, operation);
+    assert_eq!(record.status, DfsPreparedOperationStatus::Prepared);
+    let second = second_holder(&record, &p);
+    assert!(!holds_content(&runtime, &second, &record));
+    // A restarted primary sends the change again without the content.
+    runtime.stop_node(&p).unwrap();
+    runtime.reopen_node(p.clone()).unwrap();
+    withhold_repair(&runtime, &p, &second);
+    let stat = write(&runtime, &p, path, bytes, single_copy(&config), operation)
+        .expect("one confirmed holder is enough");
+    let committed = change(&runtime, &p, &config, operation);
+    assert_eq!(committed.digest, record.digest);
+    assert_eq!(committed.status, DfsPreparedOperationStatus::Committed);
+    assert_eq!(
+        committed
+            .committed_entry
+            .as_ref()
+            .unwrap()
+            .unconfirmed_holders,
+        vec![second.clone()]
+    );
+    assert!(!holds_content(&runtime, &second, &committed));
+    let only = [p.clone()].into_iter().collect::<BTreeSet<_>>();
+    let (receipts, object_locations, _) =
+        recorded_holders(&runtime, &p, &config, &stat.object_id, &stat.version);
+    assert_eq!(receipts, only);
+    assert_eq!(object_locations, only);
+    let (read_stat, read_bytes) = read(&runtime, &second, path);
+    assert_eq!(read_stat.version, stat.version);
+    assert_eq!(read_bytes, bytes);
+    runtime.close().unwrap();
+}
+
+/// Mixed versions: while one metadata member does not advertise the holder
+/// statement, a write that commits with one copy names no holder that has
+/// not confirmed. A member that would withhold its acknowledgement for
+/// content it lacks cannot hold such a write back.
+#[test]
+fn native_single_copy_write_names_no_holder_without_the_holder_statement() {
+    let (runtime, config) = single_copy_shard("native-single-round-single-copy-mixed");
+    let p = config.primary_node_id.clone();
+    let c = config.replica_node_ids[1].clone();
+    runtime.withhold_holder_statement_capability(&c).unwrap();
+    let path = "/services/single/single-copy-mixed.bin";
+    let operation = "single-round-single-copy-mixed";
+    let bytes = b"content repaired onto its second holder afterwards";
+    let stat = write(&runtime, &p, path, bytes, single_copy(&config), operation)
+        .expect("the write commits with its primary's copy");
+    let record = change(&runtime, &p, &config, operation);
+    assert_eq!(record.status, DfsPreparedOperationStatus::Committed);
+    let (holders, planned) = named(&record);
+    assert_eq!(holders, [p.clone()].into_iter().collect());
+    assert!(
+        planned.is_empty(),
+        "the change names only the holder that had confirmed"
+    );
+    let (read_stat, read_bytes) = read(&runtime, &c, path);
+    assert_eq!(read_stat.version, stat.version);
+    assert_eq!(read_bytes, bytes);
+    runtime.close().unwrap();
+}
+
+/// Mixed versions: a write whose commit needs a second holder keeps the
+/// exchange while a metadata member lacks the holder statement. That member
+/// is not asked for it and answers for its content with its acknowledgement.
+#[test]
+fn native_two_copy_write_keeps_the_exchange_without_the_holder_statement() {
+    let (runtime, config) = shard("native-single-round-pair-mixed");
+    let p = config.primary_node_id.clone();
+    let b = config.replica_node_ids[0].clone();
+    let c = config.replica_node_ids[1].clone();
+    runtime.withhold_holder_statement_capability(&b).unwrap();
+    runtime.checkpoint_rpc_observation_window().unwrap();
+    let path = "/services/single/pair-mixed.bin";
+    let operation = "single-round-pair-mixed";
+    let bytes = b"one exchange with a member that states nothing";
+    let stat = write(&runtime, &p, path, bytes, options(&[&p, &b]), operation)
+        .expect("the write commits in one exchange");
+    assert_eq!(calls(&runtime, &p, &b, &STAGE_ROUTES), 0);
+    let record = change(&runtime, &p, &config, operation);
+    assert_eq!(record.status, DfsPreparedOperationStatus::Committed);
+    let (_, planned) = named(&record);
+    assert_eq!(planned, [b.clone()].into_iter().collect());
+    assert!(holds_content(&runtime, &b, &record));
+    let (read_stat, read_bytes) = read(&runtime, &c, path);
+    assert_eq!(read_stat.version, stat.version);
+    assert_eq!(read_bytes, bytes);
+    runtime.close().unwrap();
+}
+
+/// A replica that repair restores is recorded by the primary alone: its
+/// receipt and location are published while no write-set member can be
+/// reached for a journal call, and the members learn of them from ordinary
+/// replication once they can.
+#[test]
+fn native_primary_records_a_restored_replica_without_its_write_set() {
+    let (runtime, config) = single_copy_shard("native-single-round-recorded-alone");
+    let p = config.primary_node_id.clone();
+    let b = config.replica_node_ids[0].clone();
+    let c = config.replica_node_ids[1].clone();
+    // The write names no second holder, and repair restores none yet.
+    runtime.withhold_holder_statement_capability(&c).unwrap();
+    for member in [&b, &c] {
+        withhold_repair(&runtime, &p, member);
+    }
+    let path = "/services/single/recorded-alone.bin";
+    let operation = "single-round-recorded-alone";
+    let bytes = b"content whose second copy repair restores";
+    let stat = write(&runtime, &p, path, bytes, single_copy(&config), operation)
+        .expect("the write commits with its primary's copy");
+    let only = [p.clone()].into_iter().collect::<BTreeSet<_>>();
+    let (receipts, _, _) = recorded_holders(&runtime, &p, &config, &stat.object_id, &stat.version);
+    assert_eq!(receipts, only);
+    // Repair may run now, and no member acknowledges anything.
+    runtime.clear_faults();
+    for member in [&b, &c] {
+        fail_journal_calls(&runtime, &config, member);
+    }
+    wait_until(
+        "the primary records the restored replica",
+        &runtime,
+        &[&p],
+        || {
+            recorded_holders(&runtime, &p, &config, &stat.object_id, &stat.version)
+                .0
+                .len()
+                == 2
+        },
+    );
+    let (receipts, object_locations, _) =
+        recorded_holders(&runtime, &p, &config, &stat.object_id, &stat.version);
+    let second = receipts
+        .iter()
+        .find(|holder| **holder != p)
+        .cloned()
+        .expect("a second recorded holder");
+    assert!(config.replica_node_ids.contains(&second));
+    assert_eq!(
+        object_locations, receipts,
+        "reads are routed to the restored copy"
+    );
+    // The members hold neither record until replication reaches them.
+    runtime.clear_faults();
+    wait_until(
+        "ordinary replication carries the receipt to the members",
+        &runtime,
+        &[&b, &c],
+        || {
+            [&b, &c].into_iter().all(|member| {
+                recorded_holders(&runtime, member, &config, &stat.object_id, &stat.version).0
+                    == receipts
+            })
+        },
+    );
+    let (read_stat, read_bytes) = read(&runtime, &second, path);
+    assert_eq!(read_stat.version, stat.version);
+    assert_eq!(read_bytes, bytes);
     runtime.close().unwrap();
 }

@@ -50,7 +50,7 @@ use sinomo_agent::{
     sync_participant_session, write_agent_skill_package,
 };
 use sinomo_lm::{
-    AnthropicConfig, CLAUDE_DEFAULT_MODEL, ClaudeCodeConfig, CodexCliConfig, GitHubCopilotConfig,
+    AnthropicConfig, CLAUDE_DEFAULT_MODEL, GitHubCopilotConfig,
     OpenAiConfig, PROVIDER_DEFAULT_MODEL, ProviderReasoningEffort,
 };
 use sinomo_runtime::cluster::ClusterHealthRow;
@@ -7938,18 +7938,18 @@ pub fn provider_summaries() -> Vec<ProviderSummary> {
             capabilities: app_provider_capabilities("gemini"),
         },
         ProviderSummary {
-            id: "claude-code".to_string(),
-            account: sinomo_lm::DEFAULT_PROVIDER_ACCOUNT.to_string(),
-            name: "Claude Code (CLI)".to_string(),
-            models: dedup(vec![ClaudeCodeConfig::default().model]),
-            capabilities: app_provider_capabilities("claude-code"),
+            id: sinomo_lm::AGY_PROVIDER_ID.into(),
+            account: sinomo_lm::DEFAULT_PROVIDER_ACCOUNT.into(),
+            name: "Antigravity (isolated CLI)".into(),
+            models: vec![sinomo_lm::PROVIDER_DEFAULT_MODEL.into()],
+            capabilities: app_provider_capabilities(sinomo_lm::AGY_PROVIDER_ID),
         },
         ProviderSummary {
-            id: "codex-cli".to_string(),
-            account: sinomo_lm::DEFAULT_PROVIDER_ACCOUNT.to_string(),
-            name: "Codex (CLI)".to_string(),
-            models: dedup(vec![CodexCliConfig::default().model]),
-            capabilities: app_provider_capabilities("codex-cli"),
+            id: sinomo_lm::CODEX_PROVIDER_ID.into(),
+            account: sinomo_lm::DEFAULT_PROVIDER_ACCOUNT.into(),
+            name: "Codex".into(),
+            models: sinomo_lm::provider_known_model_ids(sinomo_lm::CODEX_PROVIDER_ID),
+            capabilities: app_provider_capabilities(sinomo_lm::CODEX_PROVIDER_ID),
         },
         ProviderSummary {
             id: "github-copilot".to_string(),

@@ -6438,10 +6438,20 @@ pub(crate) fn handle_daemon_cluster_control_leave_on_runtime(
     // maintenance tick cannot commit into files being moved aside (this
     // handler runs on a blocking service thread, never on the async workers).
     let _storage_guard = Arc::clone(&*DAEMON_CLUSTER_STORAGE_MUTATION_LOCK).blocking_lock_owned();
+    let component_quarantine = previous_cluster_id
+        .as_ref()
+        .map(|cluster_id| {
+            crate::service_adapter::component_migration_contributions(daemon_paths, cluster_id)
+        })
+        .transpose()
+        .map_err(|detail| DaemonError::Parse { detail })?
+        .unwrap_or_default();
     let quarantine =
         if existing.is_some() || sinomo_core::cluster::cluster_storage_has_live_artifacts(&paths) {
             Some(sinomo_core::cluster::quarantine_cluster_storage_for_leave(
-                &paths, &leave_id,
+                &paths,
+                &leave_id,
+                &component_quarantine.moves,
             )?)
         } else {
             None

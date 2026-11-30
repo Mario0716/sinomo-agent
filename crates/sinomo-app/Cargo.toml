@@ -13,7 +13,7 @@ ring = "application"
 
 [features]
 default = ["desktop", "native-devices"]
-gui = ["dep:sui", "dep:sui-lucide"]
+gui = ["dep:sui", "dep:sui-tabler"]
 desktop = [
     "gui",
     "dep:rfd",
@@ -34,6 +34,7 @@ path = "src/main.rs"
 required-features = ["desktop"]
 
 [dependencies]
+url.workspace = true
 bytes.workspace = true
 csv.workspace = true
 half.workspace = true
@@ -61,8 +62,8 @@ pulldown-cmark = { workspace = true, features = ["html"] }
 percent-encoding.workspace = true
 
 # Published SUI dependencies shared by desktop and Android.
-sui = { workspace = true, optional = true, features = ["wgpu"] }
-sui-lucide = { workspace = true, optional = true }
+sui = { workspace = true, optional = true, features = ["wgpu", "serde"] }
+sui-tabler = { workspace = true, optional = true }
 
 # Application/R2 service crates used directly (allowed by trust-ring rules).
 sinomo-client = { path = "../sinomo-client" }

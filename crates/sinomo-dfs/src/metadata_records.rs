@@ -1020,6 +1020,7 @@ pub struct DfsNamespacePathOccupantExpectation {
 /// Sole current prepared publication lifecycle.
 mod prepared_effects;
 pub use prepared_effects::DfsPreparedMetadataEffect;
+pub(crate) use prepared_effects::{receipt_recorded_alone_refusal, sole_receipt_effect};
 mod prepared_operation;
 pub use prepared_operation::{
     DFS_PREPARED_OPERATION_PROTOCOL_VERSION, DfsPreparedOperationCommitReference,

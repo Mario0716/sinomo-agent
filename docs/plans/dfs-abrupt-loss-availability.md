@@ -153,7 +153,11 @@ stored the complete prepared body, and only while that write set meets the
 commit's floor: the shard's W floor, raised to the content W of what the change
 makes visible. Below the floor the change stays prepared, and so does a change
 whose content W is above the shard's N until that N is raised. The commit
-record may follow afterwards. A shard that has not switched treats every
+record may follow afterwards. The one change a primary records without this
+acknowledgement is a receipt for content its holder already durably stores, as
+the [single-round write commit](dfs-single-round-write-commit.md) requires: it
+alters no visible version and removes no copy, a takeover may drop it, and
+repair then records it again. A shard that has not switched treats every
 configured member as its write set. File and directory sync certify the same
 set: every write-set member and every submitted add holds the synced prefix,
 and below the W floor sync certifies nothing.

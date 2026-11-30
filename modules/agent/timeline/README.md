@@ -6,7 +6,10 @@ subagents module. Native channel participants and their recorded tool calls and
 messages appear in separate lanes. Related sessions appear automatically when
 present, including sessions created by the subagents module.
 
-After normal verified module activation, open a conversation and select
+After normal verified module activation, open the add menu and add
+**Agent timeline**, or run the **Show agent timeline** command, which also
+shows **Timeline legend**: a workspace panel that explains the colors and keys.
+In a window without a docked workspace, open a conversation and select
 **Agent timeline**. Select a bar for its status and argument preview. Use the
 wheel to zoom, horizontal scrolling or Left/Right to pan, Up/Down to scroll lanes,
 A to show or hide archived sessions, and R to reset the view. Overlapping calls
@@ -24,7 +27,9 @@ Long record payloads are bounded previews and report truncation.
 The module owns projection, layout, input handling and view state. The app owns
 the panel slot and native frame renderer. Data access uses the generic scoped
 session host service; it grants no new tool or filesystem authority. The panel
-cannot issue session mutations or UI host-effect requests.
+cannot issue session mutations or UI host-effect requests. The legend and the
+command receive no session access; the command only asks the app to show the
+module's two panels.
 
 Build and verify:
 

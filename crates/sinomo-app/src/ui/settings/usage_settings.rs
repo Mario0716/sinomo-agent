@@ -36,7 +36,7 @@ pub(super) fn section(shared: &Shared, reader: &ThemeReader) -> impl Widget + us
     let s = shared.clone();
     let r = reader.clone();
     let prices = RebuildOnChange::key_from(catalog, move |overrides| {
-        let mut card=SettingsCard::new("Price catalog").description("Token rates are per million tokens. Image, search and named-unit rates are per unit. Overrides take precedence and re-price retained history.");
+        let mut card=SectionCard::new("Price catalog").description("Token rates are per million tokens. Image, search and named-unit rates are per unit. Overrides take precedence and re-price retained history.");
         for (origin, price) in overrides
             .iter()
             .map(|p| ("Override", p))
@@ -70,7 +70,7 @@ pub(super) fn section(shared: &Shared, reader: &ThemeReader) -> impl Widget + us
                 .cluster_structure
                 .select_named("usage storage sizes", |key| key.usage_storage_summary()),
         )
-        .text_style_when(move || settings_text_style(&size_shared, TextSize::Sm));
+        .text_style_when(move || body_text_style(&size_shared, TextSize::Sm));
     let action = shared.clone();
     let refresh = sui::Button::new("Refresh ledger sizes")
         .theme_when(clone_reader(reader))
@@ -78,5 +78,5 @@ pub(super) fn section(shared: &Shared, reader: &ThemeReader) -> impl Widget + us
     Column::new(reader,|theme|theme.metrics.form_section_description_gap)
         .with_child(muted_label(shared,"Budgets only display spending progress. They never block requests or change model selection. Blank retention values keep history forever; deleting history cannot be undone."))
         .with_child(editor).with_child(prices)
-        .with_child(SettingsCard::new("Storage by node").row(sizes).row(refresh).build(shared,reader))
+        .with_child(SectionCard::new("Storage by node").row(sizes).row(refresh).build(shared,reader))
 }

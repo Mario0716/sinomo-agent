@@ -463,6 +463,27 @@ fn cli_agent_component_factory(
         .map_err(|detail| CliError::Parse { detail })
 }
 
+fn read_module_sensors(
+    root: &std::path::Path,
+) -> Result<Vec<sinomo_runtime::device::sensors::SensorReading>, String> {
+    use sinomo_runtime::device::sensors::{SENSOR_PROVIDER_INTERFACE, SENSOR_PROVIDER_READ};
+    use sinomo_runtime::module::{ActiveNativeComponent, ActiveNativeComponentResponse};
+    use sinomo_runtime::module_api::ServiceRequirement;
+
+    let requirement = ServiceRequirement::new(SENSOR_PROVIDER_INTERFACE, "1.0.0")
+        .with_operation(SENSOR_PROVIDER_READ);
+    // The native loader only resolves locally activated content-addressed artifacts.
+    let provider = unsafe { ActiveNativeComponent::resolve(root, &requirement) }
+        .map_err(|error| error.to_string())?;
+    match provider
+        .invoke_sobj(SENSOR_PROVIDER_READ, &(), None)
+        .map_err(|error| error.to_string())?
+    {
+        ActiveNativeComponentResponse::Value(readings) => Ok(readings),
+        ActiveNativeComponentResponse::Error(error) => Err(error.detail),
+    }
+}
+
 pub fn audio_component_factory() -> Result<sinomo_runtime::daemon::DaemonComponentFactory, CliError>
 {
     let factory = sinomo_runtime::module::StaticComponentFactory::new(
@@ -477,7 +498,11 @@ pub fn audio_component_factory() -> Result<sinomo_runtime::daemon::DaemonCompone
                         sinomo_actions::desktop::provider::DesktopScreenVideoProvider,
                     ),
                 ))
-                .register(sinomo_runtime::device::sensors::SensorService)
+                .register(
+                    sinomo_runtime::device::sensors::SensorService::with_provider(
+                        read_module_sensors,
+                    ),
+                )
                 .build(),
             );
             Ok(())
@@ -1553,7 +1578,7 @@ mod tests {
             ))
             .route_categories(),
         );
-        routes.extend(sinomo_runtime::device::sensors::SensorService.route_categories());
+        routes.extend(sinomo_runtime::device::sensors::SensorService::default().route_categories());
         for route in routes {
             let scope = route.auth_scope.as_deref().expect("media scope");
             assert!(

@@ -16755,12 +16755,16 @@ fn parse_models_args(args: &[&str]) -> Result<ModelsCliCommand, CliParseError> {
 fn model_list_parser_accepts_optional_provider() {
     assert_eq!(
         parse_models_args(&["list"]).expect("empty args"),
-        ModelsCliCommand::List(super::ModelListOptions { provider: None })
+        ModelsCliCommand::List(super::ModelListOptions {
+            provider: None,
+            account: None,
+        })
     );
     assert_eq!(
         parse_models_args(&["list", "--provider", "github-copilot"]).expect("provider"),
         ModelsCliCommand::List(super::ModelListOptions {
-            provider: Some("github-copilot".to_string())
+            provider: Some("github-copilot".to_string()),
+            account: None,
         })
     );
     assert!(matches!(
@@ -18077,7 +18081,7 @@ fn model_provider_aliases_normalize_to_supported_provider_ids() {
     );
     assert_eq!(
         normalize_model_provider("anthropic-claude-code").as_deref(),
-        Some("claude-code")
+        Some("claude")
     );
     assert_eq!(
         normalize_model_provider("github-copilot").as_deref(),

@@ -137,13 +137,24 @@ pub fn native_module_staged_body_path(path: &Path) -> Result<String, NetworkErro
 }
 
 pub async fn stage_native_module_request_body<C>(
-    mut body: ObjectRpcIncomingBody,
+    body: ObjectRpcIncomingBody,
     path: &Path,
     cancellation: &C,
 ) -> Result<NativeModuleStagedBody, NetworkError>
 where
     C: NativeModuleOperationCancellation + ?Sized,
 {
+    stage_native_module_request_body_bounded(body, path, cancellation, u64::MAX).await
+}
+
+pub(crate) async fn stage_native_module_request_body_bounded<
+    C: NativeModuleOperationCancellation + ?Sized,
+>(
+    mut body: ObjectRpcIncomingBody,
+    path: &Path,
+    cancellation: &C,
+    limit: u64,
+) -> Result<NativeModuleStagedBody, NetworkError> {
     let mut file = tokio::fs::OpenOptions::new()
         .write(true)
         .truncate(true)
@@ -173,6 +184,11 @@ where
             })?;
         if read == 0 {
             break;
+        }
+        if length.saturating_add(read as u64) > limit {
+            return Err(NetworkError::Serialization {
+                detail: "native module attachment exceeds its limit".into(),
+            });
         }
         file.write_all(&buffer[..read])
             .await

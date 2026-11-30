@@ -1430,7 +1430,7 @@ fn page(shared: &Shared, reader: &ThemeReader) -> Flex {
 
 /// The overview page is built once; samples, toggles, and theme changes update it in place.
 pub(super) fn view(shared: Shared) -> impl Widget {
-    let reader = cluster_theme_reader(&shared);
+    let reader = shared_reader(&shared);
     Surface::window(
         ScrollView::vertical(page(&shared, &reader))
             .state(ScrollState::new())

@@ -30,17 +30,18 @@ use crate::metrics::{
     MetricStore, MetricTransform, metric_process_identity_matches, strict_metrics_interval_delta,
 };
 use crate::state::{Shared, Tab};
+use crate::ui::kit::{ThemeReader, clone_reader, shared_reader};
 use crate::ui::offline::{DaemonOfflinePanel, daemon_gate};
 use crate::ui::settings::SettingsSection;
 use crate::ui::widgets;
 use sui::SurfacePalette;
 
 const HEADER_H: f32 = 78.0;
-const PAD: f32 = 22.0;
+const PAD: f32 = crate::ui::kit::space::PAGE;
 const NODE_R: f32 = 22.0;
 const LAN_R: f32 = 18.0;
 const PANEL_W: f32 = 360.0;
-const PANEL_PAD: f32 = 16.0;
+const PANEL_PAD: f32 = crate::ui::kit::space::LG;
 const DETAIL_PANEL_H: f32 = 620.0;
 const LEGEND_H: f32 = 32.0;
 const VERTEX_TEXT_TOP_GAP: f32 = 6.0;
@@ -55,7 +56,7 @@ const EXPLORER_CHART_H: f32 = 280.0;
 const EXPLORER_CATALOG_RESULT_LIMIT: usize = 100;
 const EXPLORER_CHART_SERIES_LIMIT: usize = 6;
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum ClusterSubview {
     #[default]
     Overview,
@@ -67,7 +68,7 @@ pub enum ClusterSubview {
 }
 
 impl ClusterSubview {
-    const ALL: [Self; 6] = [
+    pub(crate) const ALL: [Self; 6] = [
         Self::Overview,
         Self::Explore,
         Self::Topology,
@@ -87,7 +88,7 @@ impl ClusterSubview {
         }
     }
 
-    fn title(self) -> &'static str {
+    pub(crate) fn title(self) -> &'static str {
         match self {
             Self::Overview => "Overview",
             Self::Explore => "Explore",
@@ -773,11 +774,18 @@ pub fn pump_refresh(shared: &Shared) -> bool {
 }
 
 pub fn request_observation(shared: &Shared) -> bool {
+    // The logs panel of the docked workspace is on screen beside whichever section Cluster
+    // shows, or without Cluster at all.
+    let panel_logs =
+        shared.is_ready() && logs::panel_visible(shared) && logs::request(shared, false);
     if usage::visible(shared) {
-        return usage::request(shared, false);
+        return usage::request(shared, false) || panel_logs;
     }
     if shared.is_ready() && shared.cluster().subview == ClusterSubview::Logs {
-        return logs::request(shared, false);
+        return logs::request(shared, false) || panel_logs;
+    }
+    if shared.is_ready() && logs::panel_visible(shared) && !shared.tab_visible(Tab::Cluster) {
+        return panel_logs;
     }
     let (backend, waker) = {
         let app = shared.borrow();
@@ -815,7 +823,7 @@ pub fn observation_visible(shared: &Shared) -> bool {
         return true;
     }
     shared.is_ready()
-        && shared.active_tab() == Tab::Cluster
+        && shared.tab_visible(Tab::Cluster)
         && shared.cluster().observation.paused_at.is_none()
         && matches!(
             shared.cluster().subview,
@@ -1169,7 +1177,7 @@ struct LayoutVertex {
 }
 
 pub fn view(shared: Shared) -> impl Widget {
-    let reader = cluster_theme_reader(&shared);
+    let reader = shared_reader(&shared);
     let section_source = shared
         .signals()
         .cluster_structure
@@ -1193,6 +1201,18 @@ pub fn view(shared: Shared) -> impl Widget {
         DaemonOfflinePanel::new(&shared, &reader, "Cluster offline", CLUSTER_OFFLINE_SUMMARY)
             .build();
     daemon_gate(&shared, cluster, offline)
+}
+
+/// Cluster logs as a panel of the docked workspace, beside any other surface.
+pub(crate) fn logs_panel(shared: Shared) -> impl Widget {
+    let reader = shared_reader(&shared);
+    let offline =
+        DaemonOfflinePanel::new(&shared, &reader, "Cluster offline", CLUSTER_OFFLINE_SUMMARY)
+            .build();
+    let logs = Surface::window(logs::view(&shared, &reader))
+        .fill()
+        .theme_when(clone_reader(&reader));
+    daemon_gate(&shared, logs, offline)
 }
 
 /// What the cluster tab needs the daemon for, shown on the offline panel.
@@ -1233,9 +1253,13 @@ fn build_cluster_section_bar(
 }
 
 fn select_cluster_subview(change_shared: &Shared, index: usize) {
-    let Some(subview) = ClusterSubview::ALL.get(index).copied() else {
-        return;
-    };
+    if let Some(subview) = ClusterSubview::ALL.get(index).copied() {
+        show_subview(change_shared, subview);
+    }
+}
+
+/// Show one Cluster section and start the loading it needs.
+pub(crate) fn show_subview(change_shared: &Shared, subview: ClusterSubview) {
     if change_shared.cluster().subview == subview {
         return;
     }
@@ -2489,7 +2513,7 @@ struct ClusterView {
 
 impl ClusterView {
     fn new(shared: Shared) -> Self {
-        let reader = cluster_theme_reader(&shared);
+        let reader = shared_reader(&shared);
         Self {
             topology: cluster_select(&shared, "cluster topology graph", |key| {
                 (key.snapshot.clone(), key.selected.clone())
@@ -2793,18 +2817,6 @@ impl Widget for ClusterView {
         ctx.request_paint();
         ctx.request_semantics();
     }
-}
-
-type ThemeReader = Rc<dyn Fn() -> DefaultTheme>;
-
-fn cluster_theme_reader(shared: &Shared) -> ThemeReader {
-    let shared = shared.clone();
-    Rc::new(move || shared.theme())
-}
-
-fn clone_reader(reader: &ThemeReader) -> impl Fn() -> DefaultTheme + 'static {
-    let reader = Rc::clone(reader);
-    move || reader()
 }
 
 /// A text style read from the live theme at a type-ramp step, weight, and ink.

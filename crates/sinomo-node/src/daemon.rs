@@ -47,6 +47,13 @@ pub const DFS_METADATA_WRITE_SET_V1_CAPABILITY: &str = "dfs.metadata.write-set.v
 /// that exchange only while every DFS metadata member of the cluster
 /// advertises this in its own member record.
 pub const DFS_WRITE_SINGLE_ROUND_COMMIT_V1_CAPABILITY: &str = "dfs.write.single-round-commit.v1";
+/// Supports the holder statement of the single-round write commit: asked for
+/// it by the primary's request, a write-set member acknowledges a prepared
+/// change that names it a content holder whether or not it holds the content,
+/// and its acknowledgement says which. A primary asks only a member that
+/// advertises this, and uses the exchange for a write whose content W is 1
+/// only while every DFS metadata member of the cluster advertises it.
+pub const DFS_WRITE_SINGLE_ROUND_COMMIT_V2_CAPABILITY: &str = "dfs.write.single-round-commit.v2";
 pub const DAEMON_MAIN_CLUSTER_ROLE: &str = "daemon-main";
 pub const DAEMON_SHADOW_CLUSTER_ROLE: &str = "daemon-shadow";
 
@@ -73,6 +80,8 @@ pub fn main_daemon_capabilities(role: &ClusterMemberRole) -> Vec<CapabilityName>
             .expect("valid write-set protocol capability"),
         CapabilityName::new(DFS_WRITE_SINGLE_ROUND_COMMIT_V1_CAPABILITY)
             .expect("valid single-round write commit capability"),
+        CapabilityName::new(DFS_WRITE_SINGLE_ROUND_COMMIT_V2_CAPABILITY)
+            .expect("valid single-round holder statement capability"),
     ];
     if matches!(role, ClusterMemberRole::Voter) {
         capabilities.push(CapabilityName::new("cluster.kv.vote").expect("static capability"));

@@ -751,13 +751,24 @@ mod tests {
         )
         .expect("add deepseek account");
 
+        set_provider_chat_default(&client, "openai", "work").unwrap();
         remove_provider_account(&client, "openai", "work").expect("remove default account");
 
         let config = load_provider_config(&client).expect("provider config");
         assert_eq!(config.accounts.len(), 1);
-        assert_eq!(config.default_provider.as_deref(), Some("deepseek"));
-        assert_eq!(config.default_account.as_deref(), Some("default"));
-        assert_eq!(config.default_model.as_deref(), Some("deepseek-v4-flash"));
+        assert!(config.default_provider.is_none());
+        let selected = provider_forms(&client)
+            .into_iter()
+            .find(|a| a.is_default)
+            .unwrap();
+        assert_eq!(
+            (
+                selected.provider.as_str(),
+                selected.account.as_str(),
+                selected.default_model.as_str()
+            ),
+            ("deepseek", "default", "deepseek-v4-flash")
+        );
     }
 
     #[test]
@@ -930,7 +941,7 @@ pub fn migrate_legacy_device_login_provider_accounts(
 
 /// A human-friendly label for a provider id (falls back to the id itself).
 pub fn provider_display_name(id: &str) -> String {
-    match id {
+    match sinomo_runtime::api::lm::model_transport_id(id) {
         "claude" => "Claude",
         "anthropic" => "Anthropic",
         "openai" => "OpenAI",
@@ -939,11 +950,9 @@ pub fn provider_display_name(id: &str) -> String {
         "nvidia" => "NVIDIA",
         "grok" => "Grok (xAI)",
         "kimi" => "Kimi (Moonshot)",
-        "claude-code" => "Claude Code (CLI)",
+        "agy" => "Antigravity (isolated CLI)",
         "codex" => "Codex",
-        "codex-cli" => "Codex (CLI)",
         "github-copilot" => "GitHub Copilot",
-        "github-copilot-cli" => "GitHub Copilot (CLI)",
         OLLAMA_PROVIDER_ID => "Ollama",
         LM_STUDIO_PROVIDER_ID => "LM Studio",
         other => other,
@@ -1003,6 +1012,7 @@ pub const CONFIGURABLE_PROVIDERS: &[&str] = &[
     "anthropic",
     "openai",
     "gemini",
+    "agy",
     "deepseek",
     "nvidia",
     "grok",
@@ -1017,7 +1027,8 @@ pub fn provider_requires_api_key(provider: &str) -> bool {
     let Some(provider) = normalize_model_provider(provider) else {
         return true;
     };
-    provider != OLLAMA_PROVIDER_ID
+    provider != sinomo_lm::AGY_PROVIDER_ID
+        && provider != OLLAMA_PROVIDER_ID
         && provider != LM_STUDIO_PROVIDER_ID
         && !provider_uses_device_login(&provider)
 }
@@ -1074,11 +1085,9 @@ pub struct ProviderForm {
 /// Build the per-account configuration forms from `lm.providers`.
 pub fn provider_forms(client: &dyn ConfigClient) -> Vec<ProviderForm> {
     let config = load_provider_config(client).unwrap_or_default();
-    let default_provider = config
-        .default_provider
-        .as_deref()
-        .and_then(normalize_model_provider);
-    let default_account = normalize_provider_account_name(config.default_account.as_deref());
+    let health = load_provider_health(client);
+    let selected =
+        sinomo_runtime::api::lm::configured_chat_default(Some(&config), None, Some(&health));
     let mut counts = std::collections::BTreeMap::<String, usize>::new();
     for account in &config.accounts {
         let provider =
@@ -1102,7 +1111,10 @@ pub fn provider_forms(client: &dyn ConfigClient) -> Vec<ProviderForm> {
             .as_deref()
             .is_some_and(|key| !key.trim().is_empty());
         let has_api_key = has_inline_api_key;
-        let signed_in = if uses_device_login {
+        let signed_in = if provider == sinomo_lm::AGY_PROVIDER_ID {
+            SinomoDataDir::from_env_or_home()
+                .is_ok_and(|data| sinomo_lm::agy_account_signed_in(&data, &account_name))
+        } else if uses_device_login {
             provider_signed_in(&provider)
         } else if requires_api_key {
             has_api_key
@@ -1122,8 +1134,9 @@ pub fn provider_forms(client: &dyn ConfigClient) -> Vec<ProviderForm> {
             } else {
                 account_name.clone()
             },
-            is_default: default_provider.as_deref() == Some(provider.as_str())
-                && account_name == default_account,
+            is_default: selected
+                .as_ref()
+                .is_some_and(|s| s.provider == provider && s.account == account_name),
             enabled: account.enabled,
             supports_reasoning: model_supports_reasoning_effort(&provider, &default_model),
             known_models: sinomo_lm::provider_known_model_ids(&provider),
@@ -1413,51 +1426,28 @@ pub fn remove_provider_account(
         ));
     }
 
-    repair_provider_defaults_after_removal(&mut config, &provider, &account_name);
+    repair_provider_defaults_after_removal(&mut config);
     write_provider_config(client, &config)
 }
 
-fn repair_provider_defaults_after_removal(
-    config: &mut ModelConfig,
-    removed_provider: &str,
-    removed_account: &str,
-) {
-    if config.accounts.is_empty() {
-        config.default_provider = None;
-        config.default_account = None;
-        config.default_model = None;
-        return;
-    }
-
-    let default_provider = config
+fn repair_provider_defaults_after_removal(config: &mut ModelConfig) {
+    if let Some(provider) = config
         .default_provider
         .as_deref()
-        .and_then(normalize_model_provider);
-    let default_account = normalize_provider_account_name(config.default_account.as_deref());
-    let removed_default =
-        default_provider.as_deref() == Some(removed_provider) && default_account == removed_account;
-    let default_still_exists = default_provider.as_deref().is_some_and(|provider| {
-        config.accounts.iter().any(|account| {
-            normalize_model_provider(&account.provider).as_deref() == Some(provider)
-                && normalize_provider_account_name(Some(&account.account)) == default_account
-        })
-    });
-
-    if !removed_default && default_still_exists {
-        return;
+        .and_then(normalize_model_provider)
+    {
+        let account = normalize_provider_account_name(config.default_account.as_deref());
+        if config.accounts.iter().any(|a| {
+            normalize_model_provider(&a.provider).as_ref() == Some(&provider)
+                && normalize_provider_account_name(Some(&a.account)) == account
+        }) {
+            return;
+        }
     }
-
-    let fallback = config
-        .accounts
-        .iter()
-        .find(|account| account.enabled)
-        .or_else(|| config.accounts.first())
-        .expect("non-empty accounts has a fallback");
-    config.default_provider = Some(
-        normalize_model_provider(&fallback.provider).unwrap_or_else(|| fallback.provider.clone()),
-    );
-    config.default_account = Some(normalize_provider_account_name(Some(&fallback.account)));
-    config.default_model = fallback.default_model.clone();
+    // Automatic selection tracks future verification changes without pinning a replacement.
+    config.default_provider = None;
+    config.default_account = None;
+    config.default_model = None;
 }
 
 /// Set a provider's default model in `lm.providers` (empty clears it).
@@ -1784,27 +1774,13 @@ pub fn add_provider_account(
         provider: provider.clone(),
         account: account_name.clone(),
         default_model: optional_trimmed(model),
-        api_base_url: optional_trimmed(api_base_url),
+        api_base_url: if provider == sinomo_lm::AGY_PROVIDER_ID { None } else { optional_trimmed(api_base_url) },
         api_key: requires_api_key.then_some(api_key),
         enabled: true,
         options: LanguageModelProviderOptions::default(),
         model_options: Vec::new(),
     };
     upsert_provider_account_config(&mut config, account_config).map_err(|e| e.to_string())?;
-    if config.default_provider.is_none() {
-        config.default_provider = Some(provider.clone());
-    }
-    if config.default_account.is_none() {
-        config.default_account = Some(account_name.clone());
-    }
-    if config.default_model.is_none()
-        && let Some(account) = config.accounts.iter().find(|candidate| {
-            candidate.provider == provider
-                && normalize_provider_account_name(Some(&candidate.account)) == account_name
-        })
-    {
-        config.default_model = account.default_model.clone();
-    }
     write_provider_config(client, &config)
 }
 

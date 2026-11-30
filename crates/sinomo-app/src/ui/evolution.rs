@@ -14,7 +14,8 @@ use sui::{
 };
 
 use crate::backend::Backend;
-use crate::state::{Shared, Tab};
+use crate::state::Shared;
+use crate::ui::kit::{ThemeReader, clone_reader};
 use crate::ui::offline::{DaemonOfflinePanel, daemon_gate};
 use crate::ui::widgets;
 
@@ -231,13 +232,6 @@ impl EvolutionView {
             1
         }
     }
-}
-
-type ThemeReader = Rc<dyn Fn() -> sui::DefaultTheme>;
-
-fn clone_reader(reader: &ThemeReader) -> impl Fn() -> sui::DefaultTheme + 'static {
-    let reader = Rc::clone(reader);
-    move || reader()
 }
 
 pub fn view(shared: Shared) -> impl Widget {
@@ -667,7 +661,7 @@ fn goal_card(
                     .appearance(ButtonAppearance::Ghost)
                     .on_press(move || {
                         chat_shared.chat_mut().start_agent_chat("evolution-agent");
-                        chat_shared.set_active_tab(Tab::Sinomo);
+                        chat_shared.show_current_chat();
                     }),
             )
             .with_child(

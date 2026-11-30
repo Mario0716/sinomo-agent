@@ -1,0 +1,706 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" /><meta
+    name="viewport"
+    content="width=device-width,initial-scale=1"
+  /><title>Publications · Sinomo</title>
+  <style>
+    :root {
+      font:
+        16px/1.5 "Inter",
+        system-ui,
+        sans-serif;
+      color: #182724;
+      background: #f3f6f2;
+    }
+    * {
+      box-sizing: border-box;
+    }
+    body {
+      max-width: 1120px;
+      margin: auto;
+      padding: 32px clamp(16px, 4vw, 56px);
+    }
+    header,
+    .row {
+      display: flex;
+      gap: 12px;
+      align-items: center;
+      flex-wrap: wrap;
+    }
+    header {
+      justify-content: space-between;
+      padding-bottom: 20px;
+      border-bottom: 1px solid #becbc1;
+    }
+    h1,
+    h2,
+    h3 {
+      line-height: 1.2;
+    }
+    h1 {
+      font-weight: 560;
+      letter-spacing: -0.04em;
+      font-size: 2.4rem;
+      margin: 0;
+    }
+    h2 {
+      font-size: 1.2rem;
+    }
+    main {
+      display: grid;
+      grid-template-columns: minmax(230px, 1fr) minmax(280px, 2.4fr);
+      gap: 30px;
+      margin-top: 24px;
+    }
+    section,
+    aside {
+      min-width: 0;
+    }
+    aside {
+      padding-right: 20px;
+      border-right: 1px solid #c6d2c9;
+    }
+    button,
+    input,
+    select {
+      font: inherit;
+    }
+    button,
+    .button {
+      display: inline-block;
+      background: white;
+      color: #193f35;
+      border: 1px solid #a9bcb3;
+      border-radius: 6px;
+      padding: 7px 12px;
+      cursor: pointer;
+    }
+    button:disabled {
+      opacity: 0.55;
+      cursor: default;
+    }
+    .primary {
+      background: #185e48;
+      color: white;
+      border-color: #185e48;
+    }
+    label {
+      display: block;
+      margin: 10px 0;
+    }
+    select,
+    input[type="text"] {
+      max-width: 100%;
+      padding: 7px;
+      width: 100%;
+    }
+    iframe {
+      width: 100%;
+      height: 340px;
+      background: white;
+      border: 1px solid #b7c8bd;
+      border-radius: 6px;
+    }
+    a {
+      color: #165b47;
+    }
+    p {
+      margin: 0.7em 0;
+    }
+    #status {
+      min-height: 1.5em;
+      color: #354c43;
+    }
+    ul {
+      overflow-wrap: anywhere;
+      max-height: 220px;
+      overflow: auto;
+      padding-left: 20px;
+    }
+    .muted,
+    small {
+      color: #4d635a;
+    }
+    dialog {
+      max-width: 440px;
+      border: 1px solid #a9bcb3;
+      border-radius: 10px;
+      padding: 24px;
+    }
+    dialog::backdrop {
+      background: #17251e66;
+    }
+    [hidden] {
+      display: none !important;
+    }
+    @media (max-width: 720px) {
+      main {
+        grid-template-columns: 1fr;
+      }
+      aside {
+        border: 0;
+        padding: 0;
+      }
+    }
+  </style>
+  <header>
+    <h1>Publications</h1>
+    <div class="row">
+      <span id="identity"></span><button id="connect">Connect Google</button
+      ><button id="disconnect" hidden>Sign out of window</button>
+    </div>
+  </header>
+  <p role="status" aria-live="polite" id="status"></p>
+  <main>
+    <aside>
+      <h2>Hosting project</h2>
+      <label>Firebase project<select id="project" disabled></select></label
+      ><a
+        href="https://console.firebase.google.com/"
+        target="_blank"
+        rel="noopener noreferrer"
+        >Set up a Firebase project ↗</a
+      >
+      <button id="refresh" disabled>Refresh projects</button>
+      <h2>My publications</h2>
+      <label>Site<select id="site" disabled></select></label>
+      <p id="live"></p>
+      <button id="down" disabled>Take down site</button>
+    </aside>
+    <section>
+      <h2>Review site</h2>
+      <div class="row">
+        <label class="button"
+          >Choose site folder<input
+            type="file"
+            id="folder"
+            webkitdirectory
+            multiple
+            hidden /></label
+        ><label class="button"
+          >Open Sinomo draft<input type="file" id="file" accept=".json" hidden
+        /></label>
+      </div>
+      <p class="muted" id="empty">
+        Choose a static site with index.html at its root, or open a
+        .sinomo-site.json draft.
+      </p>
+      <div id="review" hidden>
+        <p id="summary"></p>
+        <iframe
+          id="preview"
+          title="Private static preview"
+          sandbox=""
+          referrerpolicy="no-referrer"
+        ></iframe
+        ><small
+          >Static preview. Scripts and external resources are disabled.</small
+        >
+        <details>
+          <summary>Files included</summary>
+          <ul id="paths"></ul>
+        </details>
+        <label id="newName"
+          >New public address
+          <input
+            id="slug"
+            type="text"
+            maxlength="30"
+            placeholder="my-report"
+          />.web.app</label
+        >
+        <p id="destination"></p>
+        <button id="publish" class="primary" disabled>
+          Review publication
+        </button>
+      </div>
+    </section>
+  </main>
+  <dialog id="confirm">
+    <h2 id="confirmTitle"></h2>
+    <p id="confirmText"></p>
+    <div class="row">
+      <button id="cancel">Cancel</button
+      ><button class="primary" id="approve"></button>
+    </div>
+  </dialog>
+  <dialog id="setup">
+    <h2>Connect Google</h2>
+    <p>
+      Select the Google desktop OAuth client configuration supplied by your
+      Sinomo administrator.
+    </p>
+    <input id="clientFile" type="file" accept=".json" />
+    <p><button id="closeSetup">Cancel</button></p>
+  </dialog>
+  <script type="module">
+    /* HOSTING_MODULE */
+    const $ = (id) => document.getElementById(id);
+    let client = null,
+      api = null,
+      draft = null,
+      current = null,
+      pending = null,
+      busy = false;
+    const status = (text) => ($("status").textContent = text);
+    function controls() {
+      $("connect").hidden = !!api;
+      $("disconnect").hidden = !api;
+      $("publish").disabled = busy || !api || !draft || !$("project").value;
+      $("down").disabled = busy || !current || current.type === "SITE_DISABLE";
+      $("newName").hidden = !!$("site").value;
+      $("destination").textContent = $("site").value
+        ? "Update https://" + $("site").value + ".web.app"
+        : "";
+      for (const name of ["project", "site", "refresh"])
+        $(name).disabled = busy || !api;
+      for (const name of [
+        "connect",
+        "disconnect",
+        "folder",
+        "file",
+        "slug",
+        "approve",
+      ])
+        $(name).disabled = busy;
+    }
+    async function task(fn) {
+      if (busy) return;
+      busy = true;
+      controls();
+      try {
+        await fn();
+      } catch (e) {
+        if (e.status === 401) resetLogin();
+        status(e.message || String(e));
+      } finally {
+        busy = false;
+        controls();
+      }
+    }
+    function option(value, label) {
+      return new Option(label, value);
+    }
+    async function sites(prefer) {
+      current = null;
+      $("live").replaceChildren();
+      $("site").replaceChildren(option("", "New site"));
+      if (!$("project").value) {
+        status("Create a Firebase project, then refresh projects.");
+        return;
+      }
+      const discovered = await api.sites($("project").value);
+      for (const s of discovered) {
+        if (!s.labels["sinomo-owner"]) continue;
+        const id = s.name.split("/").pop();
+        $("site").add(option(id, id));
+      }
+      if ([...$("site").options].some((o) => o.value === prefer))
+        $("site").value = prefer;
+      await inspect();
+      if (discovered.some((site) => !site.labels["sinomo-owner"])) {
+        status(
+          "Older Sinomo sites are available to adopt in the Cloud Resources panel.",
+        );
+      }
+    }
+    async function inspect() {
+      const id = $("site").value;
+      current = null;
+      $("live").replaceChildren();
+      if (!id) return;
+      current = await api.latest($("project").value, id);
+      if (!current || current.type === "SITE_DISABLE") {
+        $("live").textContent = "Offline";
+        return;
+      }
+      const a = document.createElement("a");
+      a.href = "https://" + id + ".web.app";
+      a.target = "_blank";
+      a.rel = "noopener noreferrer";
+      a.textContent = a.href;
+      const copy = document.createElement("button");
+      copy.textContent = "Copy link";
+      copy.onclick = () =>
+        task(async () => {
+          await navigator.clipboard.writeText(a.href);
+          status("Public link copied.");
+        });
+      $("live").append("Public · ", a, " ", copy);
+      if (current.message?.startsWith("Sinomo revision ")) {
+        const revision = document.createElement("small");
+        revision.textContent =
+          "Published revision " + current.message.slice(16, 28);
+        $("live").append(document.createElement("br"), revision);
+      }
+    }
+    async function projects() {
+      $("project").replaceChildren();
+      $("site").replaceChildren();
+      current = null;
+      $("live").replaceChildren();
+      for (const p of await api.projects())
+        $("project").add(
+          option(p.projectNumber, p.displayName + " (" + p.projectId + ")"),
+        );
+      await sites();
+    }
+    function resetLogin() {
+      api = null;
+      current = null;
+      $("project").replaceChildren();
+      $("site").replaceChildren();
+      $("live").replaceChildren();
+      $("identity").textContent = "";
+    }
+    $("disconnect").onclick = () => {
+      resetLogin();
+      controls();
+      status("Disconnected from this window.");
+    };
+    $("refresh").onclick = () => task(projects);
+    $("project").onchange = () => task(() => sites());
+    $("site").onchange = () => task(inspect);
+    const b64url = (bytes) =>
+      btoa(String.fromCharCode(...bytes))
+        .replaceAll("+", "-")
+        .replaceAll("/", "_")
+        .replaceAll("=", "");
+    async function signIn(popup) {
+      try {
+        const verifier = b64url(crypto.getRandomValues(new Uint8Array(48)));
+        const state = b64url(crypto.getRandomValues(new Uint8Array(32)));
+        const challenge = b64url(
+          new Uint8Array(
+            await crypto.subtle.digest(
+              "SHA-256",
+              new TextEncoder().encode(verifier),
+            ),
+          ),
+        );
+        const redirect_uri = location.origin + "/";
+        const args = new URLSearchParams({
+          client_id: client.client_id,
+          redirect_uri,
+          response_type: "code",
+          scope: "https://www.googleapis.com/auth/firebase",
+          state,
+          code_challenge: challenge,
+          code_challenge_method: "S256",
+          prompt: "select_account",
+        });
+        const code = await new Promise((resolve, reject) => {
+          const channel = new BroadcastChannel("sinomo-oauth-" + state);
+          const cleanup = () => {
+            channel.close();
+            clearTimeout(timer);
+          };
+          const timer = setTimeout(() => {
+            cleanup();
+            reject(new Error("Sign-in expired. Connect again."));
+          }, 300000);
+          channel.onmessage = (e) => {
+            if (e.data?.state !== state) return;
+            cleanup();
+            e.data.code
+              ? resolve(e.data.code)
+              : reject(new Error("Google sign-in was declined."));
+          };
+          popup.location.href =
+            "https://accounts.google.com/o/oauth2/v2/auth?" + args;
+        });
+        api = await Hosting.signIn(client, code, verifier, redirect_uri, owner);
+        $("identity").textContent = "Google connected";
+        status("");
+        await projects();
+      } finally {
+        popup.close();
+      }
+    }
+    $("connect").onclick = () => {
+      if (!client) {
+        $("setup").showModal();
+        return;
+      }
+      const popup = window.open(
+        "about:blank",
+        "_blank",
+        "popup,width=560,height=700",
+      );
+      if (!popup) {
+        status("Allow the Google sign-in popup and try again.");
+        return;
+      }
+      popup.opener = null;
+      task(() => signIn(popup));
+    };
+    $("clientFile").onchange = () =>
+      task(async () => {
+        const file = $("clientFile").files[0];
+        if (!file) return;
+        if (file.size > 16384)
+          throw new Error("Choose a Google desktop OAuth client JSON file.");
+        const conf = JSON.parse(await file.text()).installed;
+        if (!conf?.client_id?.endsWith(".apps.googleusercontent.com"))
+          throw new Error("Expected a Google desktop OAuth client.");
+        client = conf;
+        $("setup").close();
+        status("Click Connect Google to sign in.");
+      });
+    $("closeSetup").onclick = () => $("setup").close();
+    function guessMime(path) {
+      return (
+        {
+          html: "text/html",
+          htm: "text/html",
+          css: "text/css",
+          png: "image/png",
+          jpg: "image/jpeg",
+          jpeg: "image/jpeg",
+          gif: "image/gif",
+          svg: "image/svg+xml",
+          webp: "image/webp",
+          avif: "image/avif",
+          woff: "font/woff",
+          woff2: "font/woff2",
+        }[path.split(".").pop().toLowerCase()] || "application/octet-stream"
+      );
+    }
+    async function preview(site) {
+      const urls = new Map();
+      for (const [p, f] of site.files) {
+        if (!/^(image|font)\//.test(guessMime(p))) continue;
+        const data = await new Promise((ok, fail) => {
+          const r = new FileReader();
+          r.onload = () => ok(r.result);
+          r.onerror = () => fail(r.error);
+          r.readAsDataURL(new Blob([f.raw], { type: guessMime(p) }));
+        });
+        urls.set(p, data);
+      }
+      function asset(ref, base) {
+        try {
+          const u = new URL(ref, "https://preview.invalid/" + base);
+          if (u.origin === "https://preview.invalid")
+            return decodeURIComponent(u.pathname.slice(1));
+        } catch {}
+        return null;
+      }
+      // Parse in an inert template. The preview never shares the manager's origin.
+      const t = document.createElement("template");
+      t.innerHTML = await site.files.get("index.html").raw.text();
+      for (const el of t.content.querySelectorAll(
+        "script,iframe,object,embed,base,meta,form,source",
+      ))
+        el.remove();
+      for (const el of t.content.querySelectorAll("[srcset]"))
+        el.removeAttribute("srcset");
+      for (const el of t.content.querySelectorAll("[src]"))
+        el.setAttribute(
+          "src",
+          urls.get(asset(el.getAttribute("src"), "index.html")) || "data:,",
+        );
+      for (const el of t.content.querySelectorAll("link")) {
+        const path = asset(el.getAttribute("href"), "index.html");
+        if (el.rel === "stylesheet" && site.files.has(path)) {
+          const css = await site.files.get(path).raw.text();
+          const style = document.createElement("style");
+          style.textContent = css.replace(
+            /url\(\s*["']?([^)'"]+)["']?\s*\)/gi,
+            (_, ref) =>
+              'url("' + (urls.get(asset(ref, path)) || "data:,") + '")',
+          );
+          el.replaceWith(style);
+        } else el.remove();
+      }
+      // The opaque sandbox and CSP restrict this local, script-free approximation.
+      return (
+        "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; form-action 'none'; base-uri 'none'\">" +
+        t.innerHTML
+      );
+    }
+    function clearReview() {
+      draft = null;
+      pending = null;
+      $("review").hidden = true;
+      $("empty").hidden = false;
+      $("preview").removeAttribute("srcdoc");
+    }
+    async function review(entries, title) {
+      clearReview();
+      const next = await snapshot(entries);
+      const html = await preview(next);
+      draft = next;
+      $("preview").srcdoc = html;
+      $("summary").textContent =
+        (title || "Site") +
+        " · " +
+        next.files.size +
+        " files · " +
+        Math.ceil(next.size / 1024) +
+        " KiB · revision " +
+        next.revision.slice(0, 12);
+      $("paths").replaceChildren(
+        ...[...next.files.keys()].sort().map((p) => {
+          const li = document.createElement("li");
+          li.textContent = p;
+          return li;
+        }),
+      );
+      $("review").hidden = false;
+      $("empty").hidden = true;
+      $("slug").value =
+        "sinomo-" +
+        (title || "site")
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, "-")
+          .slice(0, 12)
+          .replace(/-$/, "") +
+        "-" +
+        crypto.randomUUID().slice(0, 8);
+      status("Private draft ready.");
+    }
+    async function importDraft(obj) {
+      if (
+        obj.format !== "sinomo-site-v1" ||
+        !Array.isArray(obj.files) ||
+        obj.files.length > MAX_FILES
+      )
+        throw new Error("Expected a sinomo-site-v1 draft.");
+      await review(
+        obj.files.map((f) => {
+          if (
+            typeof f.path !== "string" ||
+            (typeof f.text === "string") === (typeof f.base64 === "string")
+          )
+            throw new Error(
+              "Each draft file needs a path and either text or base64.",
+            );
+          const bytes =
+            typeof f.text === "string"
+              ? f.text
+              : Uint8Array.from(atob(f.base64), (c) => c.charCodeAt(0));
+          return { path: f.path, blob: new Blob([bytes]) };
+        }),
+        String(obj.title || "Site"),
+      );
+    }
+    $("folder").onchange = () =>
+      task(async () => {
+        const list = [...$("folder").files];
+        if (!list.length) return;
+        const root = list[0].webkitRelativePath.split("/")[0] + "/";
+        await review(
+          list.map((blob) => ({
+            path: blob.webkitRelativePath.slice(root.length),
+            blob,
+          })),
+          root.slice(0, -1),
+        );
+      });
+    $("file").onchange = () =>
+      task(async () => {
+        const f = $("file").files[0];
+        if (f) {
+          clearReview();
+          if (f.size > 48 * 1024 * 1024)
+            throw new Error("Draft exceeds 48 MiB.");
+          await importDraft(JSON.parse(await f.text()));
+        }
+      });
+    function confirmAction(action) {
+      const site = $("site").value || $("slug").value.trim();
+      id(site);
+      const project = $("project").value;
+      pending = {
+        action,
+        site,
+        project,
+        draft,
+        create: !$("site").value,
+        expected: current?.name || null,
+      };
+      $("confirmTitle").textContent =
+        action === "publish"
+          ? "Publish this revision?"
+          : "Take this site down?";
+      $("confirmText").textContent =
+        action === "publish"
+          ? "Anyone will be able to open https://" +
+            site +
+            ".web.app. This release contains exactly the " +
+            draft.files.size +
+            " reviewed files in " +
+            $("project").selectedOptions[0].textContent +
+            "."
+          : "The public page at https://" + site + ".web.app will go offline.";
+      $("approve").textContent =
+        action === "publish" ? "Publish site" : "Take down";
+      $("confirm").showModal();
+    }
+    $("publish").onclick = () => {
+      try {
+        confirmAction("publish");
+      } catch (e) {
+        status(e.message);
+      }
+    };
+    $("down").onclick = () => confirmAction("down");
+    $("cancel").onclick = () => $("confirm").close();
+    $("confirm").onclose = () => {
+      pending = null;
+    };
+    $("approve").onclick = () => {
+      const p = pending;
+      $("confirm").close();
+      if (!p) return;
+      task(async () => {
+        if (!(await fetch("./alive", { cache: "no-store" })).ok)
+          throw new Error("Reopen Publications from Sinomo.");
+        status("Contacting Firebase Hosting…");
+        if (p.create) {
+          try {
+            await api.create(p.project, p.site);
+          } catch (e) {
+            if (e.status === 409)
+              throw new Error(
+                "That public address is already in use. Choose another, or refresh to select an existing Sinomo site.",
+              );
+            throw e;
+          }
+          $("site").add(option(p.site, p.site));
+          $("site").value = p.site;
+          current = null;
+          $("live").textContent = "Site created. No revision published yet.";
+        }
+        if (p.action === "publish")
+          await api.publish(p.project, p.site, p.draft, p.expected);
+        else await api.takeDown(p.project, p.site, p.expected);
+        const outcome =
+          p.action === "publish" ? "Site published." : "Site taken down.";
+        try {
+          await inspect();
+          status(outcome);
+        } catch {
+          status(
+            outcome +
+              " Firebase accepted the release at https://" +
+              p.site +
+              ".web.app. Refresh to load its current status.",
+          );
+        }
+      });
+    };
+    controls();
+    /* Initial draft travels on the local client only. */
+    const context = await fetch("./context", { credentials: "omit" });
+    const owner = context.ok ? (await context.json()).owner : null;
+    const provisioned = await fetch("./client", { credentials: "omit" });
+    if (provisioned.ok) client = await provisioned.json();
+    const selected = await fetch("./selected", { credentials: "omit" });
+    if (selected.status === 200)
+      await task(async () => importDraft(await selected.json()));
+    else if (!selected.ok) status(await selected.text());
+  </script>
+</html>

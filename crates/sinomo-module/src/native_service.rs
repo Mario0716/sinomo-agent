@@ -180,6 +180,7 @@ fn materialize_module_service_snapshot_with_runtime(
         runtime.generations.clone(),
         data_dir_root.clone(),
     );
+    builder = crate::register_app_surface_service(builder, data_dir_root.clone());
     let active_operations = runtime.native_operations.clone();
     let module_snapshot_version = module_snapshot.snapshot.version().to_string();
     let service_registry_key = format!("{}.service_registry", options.host_observability_namespace);

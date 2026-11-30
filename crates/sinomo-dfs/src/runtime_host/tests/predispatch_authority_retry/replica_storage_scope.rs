@@ -219,6 +219,7 @@ fn exercise_replica_storage_scope(
             },
             prepared_prefix: prefix.clone(),
             holder_content: None,
+            holder_statement: false,
         }),
         durable_replication: None,
         batch: frames.clone(),
