@@ -21096,6 +21096,16 @@ mod tests {
             .expect("disable default provider account");
         reload_config_state(&mut state);
         assert_eq!(provider_ready_summary(&state.provider_forms), "1 ready");
+        // The automatic default follows the next enabled account.
+        assert_eq!(
+            provider_chat_default_summary(&state.provider_forms),
+            "DeepSeek / deepseek-v4-flash"
+        );
+
+        // An explicit default stays on its account while that account is disabled.
+        set_provider_chat_default(state.config.as_ref(), "openai", "work")
+            .expect("pin the disabled provider account as chat default");
+        reload_config_state(&mut state);
         assert_eq!(
             provider_chat_default_summary(&state.provider_forms),
             "OpenAI (work) / gpt-5 (disabled)"
