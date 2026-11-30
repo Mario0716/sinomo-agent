@@ -1375,7 +1375,7 @@ mod tests {
         let replacement_root = sinomo_testdir::TestDir::new(
             "sinomo-dfs-metadata-checkpoint-rotation-replacement-source",
         );
-        let replacement_checkpoint = file_system("replaced", 1);
+        let replacement_checkpoint = file_system("imposter", 1);
         append_file_system(replacement_root.path(), 1, replacement_checkpoint.clone());
         let replacement_bytes =
             fs::read(metadata_table_path(replacement_root.path())).expect("replacement bytes");
@@ -1440,7 +1440,7 @@ mod tests {
 
         let replacement_root =
             sinomo_testdir::TestDir::new("sinomo-dfs-metadata-checkpoint-borrow-race-replacement");
-        let replacement_checkpoint = file_system("replaced", 1);
+        let replacement_checkpoint = file_system("imposter", 1);
         append_file_system(replacement_root.path(), 1, replacement_checkpoint.clone());
         let replacement_bytes =
             fs::read(metadata_table_path(replacement_root.path())).expect("replacement bytes");

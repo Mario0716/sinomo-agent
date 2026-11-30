@@ -15,7 +15,6 @@ use std::time::{Instant, UNIX_EPOCH};
 use serde::Serialize;
 use serde::Serializer;
 use serde::ser::{SerializeSeq, SerializeStruct};
-use sinomo_core::object::{LengthMode, serde_ext as sinomo_object_serde};
 use sinomo_core::storage::durable_file;
 use time::OffsetDateTime;
 
@@ -40,7 +39,9 @@ use crate::metadata_tables::{
 /// Generation 11 requires maintained counts on authoritative live namespace rows.
 /// Prior format 10 is admitted only by the complete-cohort external converter;
 /// historical prepared bodies retain their original independently versioned codec.
-pub const METADATA_TABLE_SNAPSHOT_FORMAT_VERSION: u16 = 12;
+/// Format 13 writes journal entries, table-log batches and snapshot rows in the
+/// record encoding of `metadata_record_codec`.
+pub const METADATA_TABLE_SNAPSHOT_FORMAT_VERSION: u16 = 13;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct MetadataTableFileGeneration {
@@ -655,12 +656,13 @@ fn decode_current_metadata_table_batch(bytes: &[u8], path: &Path) -> Result<DfsM
             path.display()
         )));
     }
-    let batch: DfsMetadataTableBatch = sinomo_object_serde::from_bytes(bytes).map_err(|error| {
-        MetadataBackendError::replica_diverged(format!(
-            "invalid complete table batch at {}: {error}",
-            path.display()
-        ))
-    })?;
+    let batch: DfsMetadataTableBatch = crate::metadata_record_codec::decode_metadata_record(bytes)
+        .map_err(|error| {
+            MetadataBackendError::replica_diverged(format!(
+                "invalid complete table batch at {}: {error}",
+                path.display()
+            ))
+        })?;
     let proof = batch.prefix_proof.as_ref().ok_or_else(|| {
         MetadataBackendError::replica_diverged("table batch has no exact prefix".into())
     })?;
@@ -826,12 +828,8 @@ pub(crate) fn append_metadata_table_batch(
     }
     let create_dir_ms = create_dir_started.elapsed().as_millis();
     let encode_started = Instant::now();
-    let bytes = sinomo_object_serde::to_bytes(
-        batch,
-        crate::metadata_snapshot::SNAPSHOT_FORMAT,
-        LengthMode::U32,
-    )
-    .map_err(|source| MetadataBackendError::Serde(source.to_string()))?;
+    let bytes = crate::metadata_record_codec::encode_metadata_record(batch)
+        .map_err(|source| MetadataBackendError::Serde(source.to_string()))?;
     u32::try_from(bytes.len()).map_err(|_| {
         MetadataBackendError::Serde(format!(
             "DFS metadata table batch {} is too large: {} bytes",

@@ -28,6 +28,7 @@ place, and its activation also makes it primary at the next epoch. Original
 reservations, jobs and proofs remain data until the current authority path
 establishes their replacements.
 
-Current metadata snapshots use storage format 12; their operation journal uses
+Current metadata snapshots use storage format 13; their operation journal uses
 the V7 prepare/commit family. Older formats are read only here, and
-incompatible daemon versions must be upgraded.
+incompatible daemon versions must be upgraded. Format 12 has no conversion: a
+copy written in it is refused and recreated.

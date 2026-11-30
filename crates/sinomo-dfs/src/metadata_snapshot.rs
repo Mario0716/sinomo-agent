@@ -60,8 +60,12 @@ struct CopyCursor {
 fn error(detail: impl std::fmt::Display) -> MetadataBackendError {
     MetadataBackendError::Serde(detail.to_string())
 }
-fn encode<T: Serialize>(value: &T) -> std::result::Result<Vec<u8>, String> {
-    serde_ext::to_bytes(value, SNAPSHOT_FORMAT, LengthMode::U32).map_err(|e| e.to_string())
+/// The header is a plain document: it tells a reader the format of the rows.
+fn encode_header(header: &SnapshotHeader) -> std::result::Result<Vec<u8>, String> {
+    serde_ext::to_bytes(header, SNAPSHOT_FORMAT, LengthMode::U32).map_err(|e| e.to_string())
+}
+fn encode(record: &SnapshotRecord) -> std::result::Result<Vec<u8>, String> {
+    crate::metadata_record_codec::encode_metadata_record(record).map_err(|e| e.to_string())
 }
 fn next_map<K: Ord + Serialize + DeserializeOwned, V>(
     map: &BTreeMap<K, V>,
@@ -390,7 +394,10 @@ pub(crate) fn decode_snapshot_image_with_descriptor(
         .next_record(sinomo_core::storage::migration::stream::MAX_RECORD_BYTES as usize)
         .map_err(error)?
     {
-        apply_record(&mut tables, serde_ext::from_bytes(&bytes).map_err(error)?)?;
+        apply_record(
+            &mut tables,
+            crate::metadata_record_codec::decode_metadata_record(&bytes).map_err(error)?,
+        )?;
     }
     // next_record consumed and validated the real terminal footer/EOF. The
     // descriptor binds the existing stream chain, not a second serialization.
@@ -610,7 +617,7 @@ pub(crate) fn stage_snapshot(
     };
     let mut writer = MigrationStreamWriter::resume(
         &stage.path,
-        &encode(&stage.native_header).map_err(error)?,
+        &encode_header(&stage.native_header).map_err(error)?,
         &StreamCursor::default(),
     )
     .map_err(error)?;

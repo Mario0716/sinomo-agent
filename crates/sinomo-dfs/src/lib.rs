@@ -105,6 +105,7 @@ mod metadata_object_index;
 mod metadata_pages;
 mod metadata_read_snapshot;
 mod metadata_receipt;
+mod metadata_record_codec;
 mod metadata_records;
 pub use metadata_records::{DfsParentCountAction, DfsParentCountBinding, DfsParentCountOutcome, DfsParentCountParticipant, DfsParentCountPhase, DfsParentCountPlan, DfsParentCountReceipt, DfsParentCountRejection, DfsParentCountState};
 mod metadata_rejection;
@@ -138,6 +139,8 @@ pub use metadata_candidate::{
 pub use metadata_cursor::read_current_metadata_acknowledgement_floors;
 #[cfg(feature = "storage-conversion")]
 pub use metadata_journal::original_metadata_journal_document;
+#[cfg(feature = "storage-conversion")]
+pub use metadata_record_codec::plain_metadata_record_document;
 #[cfg(any(test, feature = "storage-conversion"))]
 pub use metadata_records::DfsMetadataTableOp as DfsMetadataCandidateRow;
 mod metadata_summary;

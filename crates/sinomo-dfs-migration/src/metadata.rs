@@ -806,9 +806,83 @@ fn write_json_checkpoint<T: Serialize>(path: &Path, value: &T) -> Result<String>
     .map_err(error)?;
     Ok(blake3::hash(&bytes).to_hex().to_string())
 }
+/// Storage formats this converter does not read. A copy written in one of
+/// them is recreated; it is neither converted nor taken for an original
+/// source.
+const FORMATS_WITHOUT_CONVERSION: &[u16] = &[12];
+
+/// Refuses a copy whose generation envelope, snapshot or table log declares a
+/// format without conversion.
+pub(crate) fn refuse_format_without_conversion(root: &Path) -> Result<()> {
+    let mut declared = Vec::new();
+    for relative in ["metadata-generation.sobj", "records/tables/snapshot.sobj"] {
+        let path = root.join(relative);
+        let mut header = [0u8; 6];
+        let stream = relative.ends_with("snapshot.sobj")
+            && path.exists()
+            && sinomo_core::storage::migration::stream::is_stream(&path).map_err(error)?;
+        if stream {
+            let bytes =
+                sinomo_core::storage::migration::stream::read_header(&path).map_err(error)?;
+            if bytes.len() >= 6 {
+                header.copy_from_slice(&bytes[..6]);
+            }
+        } else {
+            match File::open(&path) {
+                Ok(mut file) => {
+                    use std::io::Read as _;
+                    if file.read_exact(&mut header).is_err() {
+                        continue;
+                    }
+                }
+                Err(source) if source.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(source) => return Err(MetadataBackendError::Io { path, source }),
+            }
+        }
+        if &header[..4] == sinomo_core::object::MAGIC {
+            declared.push(u16::from_le_bytes([header[4], header[5]]));
+        }
+    }
+    for relative in [
+        "records/tables/materialized.checkpoint.slog",
+        "records/tables/materialized.slog",
+    ] {
+        let path = root.join(relative);
+        let mut file = match File::open(&path) {
+            Ok(file) => file,
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(source) => return Err(MetadataBackendError::Io { path, source }),
+        };
+        let record = sinomo_core::storage::durable_file::read_length_prefixed_record(
+            &mut file,
+            &path,
+            sinomo_core::storage::durable_file::DurableRecordReadOptions::new(
+                sinomo_core::storage::durable_file::DurableLengthEndian::Little,
+            ),
+        );
+        if let Ok(Some(record)) = record
+            && record.bytes.len() >= 6
+            && &record.bytes[..4] == sinomo_core::object::MAGIC
+        {
+            declared.push(u16::from_le_bytes([record.bytes[4], record.bytes[5]]));
+        }
+    }
+    match declared
+        .into_iter()
+        .find(|format| FORMATS_WITHOUT_CONVERSION.contains(format))
+    {
+        Some(format) => Err(error(format!(
+            "metadata storage at {} is in format {format}, which has no conversion to format {}; this copy must be recreated",
+            root.display(),
+            sinomo_dfs::METADATA_TABLE_SNAPSHOT_FORMAT_VERSION
+        ))),
+        None => Ok(()),
+    }
+}
 /// Exact generation DATA for the two unchanged native ACK encodings. This
 /// does not grant normal DFS admission or turn a source header into authority.
 pub(crate) fn original_native_root_format(root: &Path) -> Result<Option<u16>> {
+    refuse_format_without_conversion(root)?;
     if current_root(root)? {
         Ok(Some(sinomo_dfs::METADATA_TABLE_SNAPSHOT_FORMAT_VERSION))
     } else if metadata_root_at_format(root, 11)? {
@@ -1086,6 +1160,7 @@ pub fn discover_metadata_source(
     destination: &Path,
     default_source: &Path,
 ) -> Result<Option<PathBuf>> {
+    refuse_format_without_conversion(destination)?;
     if current_root(destination)? {
         return Ok(None);
     }
@@ -1113,6 +1188,7 @@ pub fn discover_metadata_source(
         }
         return Ok(Some(actual));
     }
+    refuse_format_without_conversion(default_source)?;
     if !default_source.exists() || current_root(default_source)? {
         return Ok(None);
     }
@@ -1149,6 +1225,7 @@ fn open_session_shell(
     staged_root: PathBuf,
 ) -> Result<Session> {
     let lock = retain_source_fence(source)?;
+    refuse_format_without_conversion(source)?;
     let inventory = source::discover(source)?;
     fs::create_dir_all(&staged_root).map_err(error)?;
     let progress = Progress {
@@ -1405,6 +1482,7 @@ pub(crate) fn read_verified_journal_document(
             "retained staged journal bytes are not the actual captured source frame",
         ));
     }
+    let bytes = source_document::evidence_document(bytes)?;
     let entry = source_document::decode_original_document(&bytes)?;
     Ok((entry, source_document::SourceRawDocument::row(bytes)))
 }
@@ -2122,10 +2200,52 @@ mod recovery_session_tests {
                 .unwrap();
         drop(MigrationStreamWriter::resume(&path, &header, &Default::default()).unwrap());
         let original = fs::read(&path).unwrap();
-        assert_eq!(sinomo_dfs::METADATA_TABLE_SNAPSHOT_FORMAT_VERSION, 12);
+        assert_eq!(sinomo_dfs::METADATA_TABLE_SNAPSHOT_FORMAT_VERSION, 13);
         assert!(!current_root(&root).unwrap());
         assert_eq!(discover_metadata_source(&root, &root).unwrap(), Some(root));
         assert_eq!(fs::read(path).unwrap(), original);
+    }
+
+    #[test]
+    fn a_copy_in_a_format_without_conversion_is_refused_wherever_it_declares_it() {
+        use sinomo_core::object::{LengthMode, serde_ext};
+        use sinomo_core::storage::migration::stream::MigrationStreamWriter;
+        let document = serde_ext::to_bytes(
+            &serde_json::json!({"format_version":12}),
+            12,
+            LengthMode::U32,
+        )
+        .unwrap();
+        let dir = sinomo_testdir::TestDir::new("metadata-format-without-conversion");
+        let envelope = dir.join("envelope");
+        fs::create_dir_all(&envelope).unwrap();
+        fs::write(envelope.join("metadata-generation.sobj"), &document).unwrap();
+        let snapshot = dir.join("snapshot");
+        let path = snapshot.join("records/tables/snapshot.sobj");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        drop(MigrationStreamWriter::resume(&path, &document, &Default::default()).unwrap());
+        let log = dir.join("log");
+        let path = log.join("records/tables/materialized.slog");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut record = u32::try_from(document.len())
+            .unwrap()
+            .to_le_bytes()
+            .to_vec();
+        record.extend_from_slice(&document);
+        fs::write(&path, record).unwrap();
+        for root in [envelope, snapshot, log] {
+            for refused in [
+                discover_metadata_source(&root, &root).map(drop),
+                original_native_root_format(&root).map(drop),
+            ] {
+                let refused = refused.unwrap_err().to_string();
+                assert!(
+                    refused.contains("format 12") && refused.contains("recreated"),
+                    "{}: {refused}",
+                    root.display()
+                );
+            }
+        }
     }
 
     #[test]

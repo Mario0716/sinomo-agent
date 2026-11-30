@@ -91,9 +91,18 @@ operator action.
 Metadata journal replication is bounded by both entry count and encoded batch size. Oversized single entries still advance by themselves so a large namespace operation cannot stall a follower cursor forever. Daemon maintenance drains multiple bounded batches per publish call, with a cap that keeps each maintenance pass finite while avoiding one-batch-per-interval convergence for large metadata backlogs.
 
 The table tail log is compacted into a streamed snapshot using storage format
-12, bounding reopen cost by the latest checkpoint and recent writes. Its storage
+13, bounding reopen cost by the latest checkpoint and recent writes. Its storage
 version is independent of the V7 operation family. `sinomo-dfs` accepts only
 current storage and wire formats.
+
+Journal entries, table-log batches and snapshot rows share one record
+encoding: an object document that declares the storage format, writes the field
+and variant names records repeat as tokens of a fixed
+[key table](../../docs/sinomo-object-format.md#key-tables), and uses 16-bit
+lengths when the record fits. The name list is append-only, because a name's
+position is its token in every stored record. File headers and the generation
+envelope are plain documents, so a reader learns the format before it needs the
+names.
 
 Each metadata shard has a storage record beside its configuration and write
 set. It names the current storage generation the shard serves and the evidence

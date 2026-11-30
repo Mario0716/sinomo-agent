@@ -122,9 +122,11 @@ pub(crate) fn read_generation(root: &Path) -> Result<GenerationEnvelope> {
     if envelope.format_version
         != crate::metadata_table_store::METADATA_TABLE_SNAPSHOT_FORMAT_VERSION
     {
-        return Err(MetadataBackendError::Serde(
-            "unsupported metadata generation envelope".into(),
-        ));
+        return Err(MetadataBackendError::Serde(format!(
+            "metadata storage declares format {} and this version reads format {}",
+            envelope.format_version,
+            crate::metadata_table_store::METADATA_TABLE_SNAPSHOT_FORMAT_VERSION
+        )));
     }
     if matches!(&envelope.state, GenerationState::Active { activation_digest, .. }
         if !activation_digest.strip_prefix("blake3:").is_some_and(|hex|

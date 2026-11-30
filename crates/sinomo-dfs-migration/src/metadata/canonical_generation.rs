@@ -970,7 +970,9 @@ mod tests {
         while let Some(record) = super::super::source::next(root.path(), &mut cursor).unwrap() {
             if let super::super::source::SourceRecord::JournalFrame { entry, exact_bytes } = record
             {
-                let document = super::super::source_document::SourceRawDocument::row(exact_bytes);
+                let document = super::super::source_document::SourceRawDocument::row(
+                    super::super::source_document::evidence_document(exact_bytes).unwrap(),
+                );
                 projection
                     .apply_journal_from_source(entry, &document.context().unwrap())
                     .unwrap();

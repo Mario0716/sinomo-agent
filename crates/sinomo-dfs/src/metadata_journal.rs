@@ -198,7 +198,7 @@ impl DfsMetadataJournalFrame<'static> {
                 "authored projection cannot carry a replica ACK".into(),
             ));
         }
-        let entry = sinomo_object_serde::from_bytes(inner)
+        let entry = crate::metadata_record_codec::decode_metadata_record(inner)
             .map_err(|e| MetadataBackendError::Serde(e.to_string()))?;
         if let Some(ack) = &ack {
             ack.validate(&entry)?;
@@ -229,8 +229,13 @@ pub fn original_metadata_journal_document(bytes: &[u8]) -> Result<&[u8]> {
         ));
     }
     if let Some(witness) = witness {
-        let entry = sinomo_object_serde::from_bytes(inner)
-            .map_err(|e| MetadataBackendError::Serde(e.to_string()))?;
+        // A source of an earlier format wraps a plain entry document.
+        let entry = if crate::metadata_record_codec::declares_record_format(inner) {
+            crate::metadata_record_codec::decode_metadata_record(inner)
+        } else {
+            sinomo_object_serde::from_bytes(inner)
+        }
+        .map_err(|e| MetadataBackendError::Serde(e.to_string()))?;
         witness.validate(&entry)?;
     }
     Ok(inner)
@@ -239,8 +244,9 @@ pub fn original_metadata_journal_document(bytes: &[u8]) -> Result<&[u8]> {
 pub(crate) fn decode_metadata_journal_frame_record(
     record: &crate::DfsMetadataJournalFrameRecord,
 ) -> Result<DfsMetadataJournalEntry> {
-    let entry: DfsMetadataJournalEntry = sinomo_object_serde::from_bytes(&record.exact_bytes)
-        .map_err(|source| MetadataBackendError::Serde(source.to_string()))?;
+    let entry: DfsMetadataJournalEntry =
+        crate::metadata_record_codec::decode_metadata_record(&record.exact_bytes)
+            .map_err(|source| MetadataBackendError::Serde(source.to_string()))?;
     if entry.sequence != record.sequence {
         return Err(MetadataBackendError::Serde(format!(
             "metadata journal frame declares sequence {} but decodes as {}",
@@ -251,7 +257,7 @@ pub(crate) fn decode_metadata_journal_frame_record(
 }
 
 fn encode_metadata_journal_entry(entry: &DfsMetadataJournalEntry) -> Result<Arc<[u8]>> {
-    let exact_bytes = sinomo_object_serde::to_bytes(entry, 1, LengthMode::U32)
+    let exact_bytes = crate::metadata_record_codec::encode_metadata_record(entry)
         .map_err(|source| MetadataBackendError::Serde(source.to_string()))?;
     u32::try_from(exact_bytes.len()).map_err(|_| {
         MetadataBackendError::Serde(format!(
@@ -4027,7 +4033,7 @@ mod tests {
         let encoded = replacements
             .iter()
             .map(|entry| {
-                sinomo_object_serde::to_bytes(entry, 1, LengthMode::U32)
+                crate::metadata_record_codec::encode_metadata_record(entry)
                     .expect("encode replacement entry")
             })
             .collect::<Vec<_>>();
@@ -4285,7 +4291,7 @@ mod tests {
             .expect("prime point cache")
             .expect("first entry");
 
-        let second_bytes = sinomo_object_serde::to_bytes(&second, 1, LengthMode::U32)
+        let second_bytes = crate::metadata_record_codec::encode_metadata_record(&second)
             .expect("encode second entry");
         let second_len = u32::try_from(second_bytes.len()).expect("bounded test entry");
         let split = second_bytes.len() / 2;

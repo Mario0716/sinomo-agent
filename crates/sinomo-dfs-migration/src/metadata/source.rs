@@ -499,6 +499,7 @@ fn next_inner(root: &Path, cursor: &mut SourceCursor) -> Result<Option<SourceRec
                         .map_err(|error| io(&path, error))?
                     {
                         Some(bytes) => {
+                            let bytes = super::source_document::evidence_document(bytes)?;
                             let value = decode(&bytes)?;
                             cursor.stream = Some(reader.cursor().clone());
                             let object = value.as_object().ok_or_else(|| {
@@ -672,7 +673,9 @@ fn next_inner(root: &Path, cursor: &mut SourceCursor) -> Result<Option<SourceRec
                 match &source.kind {
                     Kind::TableLog => SourceRecord::TableBatch {
                         batch: value,
-                        raw_document: super::source_document::SourceRawDocument::row(bytes),
+                        raw_document: super::source_document::SourceRawDocument::row(
+                            super::source_document::evidence_document(bytes)?,
+                        ),
                     },
                     Kind::JournalSegment => SourceRecord::JournalFrame {
                         entry: value,

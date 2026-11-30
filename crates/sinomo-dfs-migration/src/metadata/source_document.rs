@@ -29,9 +29,24 @@ impl SourceRawDocument {
 /// One source JSON decoder for actual SOBJ Bytes, lists, scalars and objects.
 /// Original type evidence remains in the document; no payload is normalized.
 pub(crate) fn decode_original_document(bytes: &[u8]) -> Result<serde_json::Value> {
-    DocumentView::parse(bytes).map_err(error)?;
-    let json = super::wire_json::journal_json(bytes)?;
+    let bytes = plain_document(bytes)?;
+    DocumentView::parse(&bytes).map_err(error)?;
+    let json = super::wire_json::journal_json(&bytes)?;
     serde_json::from_slice(&json).map_err(error)
+}
+/// A current record names its fields through the record encoding's tokens;
+/// every other document already carries its names.
+fn plain_document(bytes: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>> {
+    sinomo_dfs::plain_metadata_record_document(bytes).map_err(error)
+}
+/// The document kept as the evidence of a source record: a current record as
+/// its plain document, so that a reader of the evidence finds the names every
+/// original document carries, and any other document as it is.
+pub(crate) fn evidence_document(bytes: Vec<u8>) -> Result<Vec<u8>> {
+    Ok(match plain_document(&bytes)? {
+        std::borrow::Cow::Owned(plain) => plain,
+        std::borrow::Cow::Borrowed(_) => bytes,
+    })
 }
 pub(crate) enum SourcePayloadWire {
     /// Actual SOBJ Bytes, rather than a numeric JSON list with the same values.

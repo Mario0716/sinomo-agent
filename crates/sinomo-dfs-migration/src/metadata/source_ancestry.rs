@@ -395,7 +395,7 @@ impl SourceAncestryVerifier {
             }
             return Ok(());
         }
-        let entry: serde_json::Value = serde_ext::from_bytes(&self.frame).map_err(error)?;
+        let entry = super::source_document::decode_original_document(&self.frame)?;
         if entry.get("sequence").and_then(serde_json::Value::as_u64) != Some(chunk.sequence) {
             return Err(error("source ancestry exact frame changed its sequence"));
         }

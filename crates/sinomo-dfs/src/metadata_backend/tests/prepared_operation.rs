@@ -1998,7 +1998,8 @@ fn native_kernel_trace_observes_actual_hidden_prepare_and_visible_commit() {
     for packet in &packets {
         if !packet["exact_frame"].is_null() {
             let entry: DfsMetadataJournalEntry =
-                sinomo_core::object::serde_ext::from_bytes(&bytes(&packet["exact_frame"])).unwrap();
+                crate::metadata_record_codec::decode_metadata_record(&bytes(&packet["exact_frame"]))
+                    .unwrap();
             assert_eq!(serde_json::to_value(entry).unwrap(), packet["exact_entry"]);
         }
         let held: serde_json::Value =
