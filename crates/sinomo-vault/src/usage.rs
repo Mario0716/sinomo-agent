@@ -246,6 +246,17 @@ impl VaultService {
                 .store
                 .check_enrollment(&cluster_id, &local, &holder.member_key)?;
             let item = replica.store.item(&local, &revision)?;
+            if let Some(owner) = &item.module_owner
+                && (owner.isolated_recipient.is_some()
+                    || !matches!(input.action, vault::VaultAction::Firebase { .. })
+                    || workload
+                        != format!(
+                            "component/module-vault/{}/{}",
+                            owner.module, owner.namespace
+                        ))
+            {
+                return Err(Error::Denied);
+            }
             if !item.grants.contains(&grant) {
                 return Err(Error::Denied);
             }
@@ -259,7 +270,35 @@ impl VaultService {
             item: input.reference.clone(),
             policy_revision: revision.placement.revision,
         };
+        let guard = || -> vault::CredentialGuardFuture<'_> {
+            Box::pin(async {
+                let deny = |_| vault::CredentialEffectError::Invalid;
+                let (current, _) = authority::resolve(
+                    cluster,
+                    &cluster_id,
+                    &input.reference,
+                    &local,
+                    Some((origin, origin_key)),
+                )
+                .await
+                .map_err(deny)?;
+                if current != head {
+                    return Err(vault::CredentialEffectError::Invalid);
+                }
+                self.live
+                    .lock()
+                    .map_err(|_| vault::CredentialEffectError::Unavailable)?
+                    .store
+                    .check_enrollment(
+                        &cluster_id,
+                        &local,
+                        &revision.placement.recipients[&local].member_key,
+                    )
+                    .map_err(deny)
+            })
+        };
         let requested = match &input.action {
+            vault::VaultAction::Firebase { .. } => Some(vault::RenewalProtocol::GoogleCloud),
             vault::VaultAction::OAuth { provider, .. } => Some(*provider),
             vault::VaultAction::Voice {
                 provider: vault::VoiceProvider::Codex,
@@ -273,7 +312,7 @@ impl VaultService {
         if revision.renewal.is_none() {
             return self
                 .executor
-                .execute(&identity, &input.action, &item.value)
+                .execute_checked(&identity, &input.action, &item.value, &guard)
                 .await
                 .map_err(crate::renewal::effect_error);
         }
@@ -302,7 +341,7 @@ impl VaultService {
             )?;
         match self
             .executor
-            .execute(&identity, &input.action, &token)
+            .execute_checked(&identity, &input.action, &token, &guard)
             .await
         {
             Err(vault::CredentialEffectError::RefreshRequired) => {
@@ -342,7 +381,7 @@ impl VaultService {
                     return Err(Error::Reauthenticate);
                 }
                 self.executor
-                    .execute(&identity, &input.action, &actual)
+                    .execute_checked(&identity, &input.action, &actual, &guard)
                     .await
                     .map_err(crate::renewal::effect_error)
             }

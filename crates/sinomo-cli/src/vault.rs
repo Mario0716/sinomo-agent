@@ -10,6 +10,13 @@ use sinomo_runtime::{
 use std::collections::{BTreeMap, BTreeSet};
 
 enum Command {
+    ModuleApproval {
+        module: String,
+        artifact: String,
+        recipient: Option<String>,
+        previous: Option<String>,
+    },
+    RevokeModule(String),
     CutoverLocal(bool, Vec<sinomo_runtime::api::vault::ProviderBinding>),
     Cutover(Vec<sinomo_runtime::api::vault::ProviderBinding>),
     PrepareProvider {
@@ -49,6 +56,9 @@ fn spec() -> CliCommandSpec {
     CliCommandSpec::new("vault", "manage encrypted cluster credentials on this node")
         .help_on_empty()
         .with_children([
+            CliCommandSpec::new("approve-module","authorize an exact active module image to create private credentials").with_positionals([positional("module"),positional("artifact-hash")])
+                .with_options([CliOptionSpec::value("--isolated-recipient","public key held by the isolated module recipient",CliValueSpec::new("recipient","AGE_PUBLIC_KEY")), CliOptionSpec::value("--replace","extend the existing owner namespace to this approved replacement",CliValueSpec::new("previous","PREVIOUS_HASH"))]),
+            CliCommandSpec::new("revoke-module","withdraw this node's vault access from a module image").with_positionals([positional("module")]),
             CliCommandSpec::new("bind-provider-file","verify and bind a prepared file credential, then retire its unchanged source once every dependent account is bound")
                 .with_positionals([positional("provider"),positional("account"),positional("file-or-legacy-file"),positional("reference")]),
             CliCommandSpec::new("cutover-local-providers","publish verified local bindings and retire the selected original document")
@@ -149,6 +159,13 @@ fn parse(m: &CliCommandMatches) -> Result<Command, CliParseError> {
     let args = m.positionals();
     let reference = || ItemRef::parse(args.first().ok_or_else(invalid)?).ok_or_else(invalid);
     Ok(match m.command_name() {
+        "approve-module" => Command::ModuleApproval {
+            module: args.first().cloned().ok_or_else(invalid)?,
+            artifact: args.get(1).cloned().ok_or_else(invalid)?,
+            recipient: m.value("--isolated-recipient").map(str::to_owned),
+            previous: m.value("--replace").map(str::to_owned),
+        },
+        "revoke-module" => Command::RevokeModule(args.first().cloned().ok_or_else(invalid)?),
         "cutover-providers" | "cutover-local-providers" => {
             let (local, values) = if m.command_name() == "cutover-local-providers" {
                 (
@@ -325,6 +342,18 @@ fn run(command: Command) -> Result<(), CliCommandError> {
             );
             return Ok(());
         }
+        Command::ModuleApproval {
+            module,
+            artifact,
+            recipient,
+            previous,
+        } => OperatorCommand::ApproveModule {
+            module,
+            artifact,
+            recipient,
+            previous,
+        },
+        Command::RevokeModule(module) => OperatorCommand::RevokeModule { module },
         Command::PrepareProvider {
             provider,
             account,
@@ -363,6 +392,7 @@ fn run(command: Command) -> Result<(), CliCommandError> {
             let value = prompt("Private value: ")?;
             OperatorCommand::Create {
                 item: Item {
+                    module_owner: None,
                     renewal: None,
                     label,
                     value,
@@ -535,6 +565,7 @@ fn prepare_provider(
             location,
         },
         item: Item {
+            module_owner: None,
             renewal,
             label: format!("{} {account_name}", provider.as_str()),
             value,

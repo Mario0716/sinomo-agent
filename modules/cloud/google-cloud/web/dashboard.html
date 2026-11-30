@@ -493,6 +493,15 @@
             text,
             button("Revoke access", () => reviewRevoke(g), busy),
           );
+          if (g.needsMigration) {
+            tr.append(button("Move to vault", async () => {
+              try {
+                await documentControl({action:"migrate", project:g.project, site:g.site, grantId:g.grantId});
+                await loadGrants();
+                status("Site credential moved to the vault.");
+              } catch (e) { status(e.message); }
+            }, busy));
+          }
           $("grants").append(tr);
         }
       } catch (e) {

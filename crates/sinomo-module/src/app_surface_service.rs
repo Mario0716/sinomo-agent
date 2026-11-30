@@ -1,7 +1,7 @@
 //! Invocation owner for the application shell's module slots: workspace
 //! panels and app commands. The provider is resolved from the compiled UI
-//! catalog and invoked with the module's own authority; it receives no host
-//! callbacks.
+//! catalog. Document controls can use the invocation-bound module vault when the
+//! host has granted custody to the loaded image.
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -184,13 +184,14 @@ pub fn control_workspace_document(
     root: &Path,
     request: WorkspaceDocumentControlRequest,
 ) -> Result<serde_json::Value, String> {
-    document_control(root, request, None)
+    document_control(root, request, None, None)
 }
 
 fn document_control(
     root: &Path,
     request: WorkspaceDocumentControlRequest,
     body: Option<sinomo_module_api::NativeModuleStagedBody>,
+    preparer: Option<&dyn crate::NativeModuleRequestPreparer>,
 ) -> Result<serde_json::Value, String> {
     if serde_json::to_vec(&request.input)
         .map_err(|e| e.to_string())?
@@ -217,7 +218,14 @@ fn document_control(
     )?;
     let result: serde_json::Value = value(
         provider
-            .invoke_with_root(WORKSPACE_DOCUMENT_CONTROL, &request, None, Some(root), body)
+            .invoke_with_root(
+                WORKSPACE_DOCUMENT_CONTROL,
+                &request,
+                None,
+                Some(root),
+                body,
+                preparer,
+            )
             .map_err(|e| e.to_string())?,
     )?;
     if serde_json::to_vec(&result)
@@ -264,12 +272,16 @@ pub fn run_app_command(
 }
 
 pub struct HostedAppSurfaceService {
+    preparer: Option<std::sync::Arc<dyn crate::NativeModuleRequestPreparer>>,
     data_dir_root: PathBuf,
 }
 
 impl HostedAppSurfaceService {
     pub fn new(data_dir_root: PathBuf) -> Self {
-        Self { data_dir_root }
+        Self {
+            data_dir_root,
+            preparer: None,
+        }
     }
 }
 
@@ -351,6 +363,7 @@ impl Service for HostedAppSurfaceService {
 
     fn handle(&self, mut ctx: ServiceContext, request: ObjectRpcRequest) -> ServiceFuture<'_> {
         let root = self.data_dir_root.clone();
+        let preparer = self.preparer.clone();
         Box::pin(async move {
             match request.route.as_str() {
                 WORKSPACE_PANEL_ROUTE => {
@@ -374,7 +387,7 @@ impl Service for HostedAppSurfaceService {
                 WORKSPACE_DOCUMENT_CONTROL_ROUTE => {
                     let payload = ctx.decode_request_body(&request).await?;
                     let result = tokio::task::spawn_blocking(move || {
-                        control_workspace_document(&root, payload)
+                        document_control(&root, payload, None, preparer.as_deref())
                     })
                     .await
                     .map_err(|e| ServiceError::Service(e.to_string()))?
@@ -407,7 +420,7 @@ impl Service for HostedAppSurfaceService {
                     .await?;
                     let result = tokio::task::spawn_blocking(move || {
                         let _staging = staging;
-                        document_control(&root, payload, Some(body))
+                        document_control(&root, payload, Some(body), preparer.as_deref())
                     })
                     .await
                     .map_err(|e| ServiceError::Service(e.to_string()))?
@@ -428,6 +441,17 @@ impl Service for HostedAppSurfaceService {
             Ok(ServiceDisposition::Continue)
         })
     }
+}
+
+pub(crate) fn register_app_surface_with_vault(
+    builder: ServiceRegistryBuilder,
+    data_dir_root: PathBuf,
+    preparer: std::sync::Arc<dyn crate::NativeModuleRequestPreparer>,
+) -> ServiceRegistryBuilder {
+    builder.register(HostedAppSurfaceService {
+        data_dir_root,
+        preparer: Some(preparer),
+    })
 }
 
 pub fn register_app_surface_service(

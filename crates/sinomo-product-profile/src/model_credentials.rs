@@ -49,3 +49,56 @@ pub(crate) fn factory() -> Result<StaticComponentFactory, ComponentError> {
         Ok(())
     })
 }
+
+struct Effects(Arc<dyn sinomo_runtime::api::vault::CredentialEffects>);
+pub(crate) fn effect_host() -> Arc<dyn sinomo_runtime::api::vault::CredentialEffects> {
+    Arc::new(Effects(sinomo_lm::vault::new_effect_host()))
+}
+impl sinomo_runtime::api::vault::CredentialEffects for Effects {
+    fn redeem_firebase<'a>(
+        &'a self,
+        proof: &'a sinomo_runtime::api::vault::FirebaseProof,
+        code: &'a str,
+        client_secret: Option<&'a str>,
+    ) -> sinomo_runtime::api::vault::CredentialRefreshFuture<'a> {
+        Box::pin(sinomo_google_cloud::redeem_firebase(
+            proof,
+            code,
+            client_secret,
+        ))
+    }
+    fn execute<'a>(
+        &'a self,
+        id: &'a sinomo_runtime::api::vault::EffectIdentity,
+        action: &'a sinomo_runtime::api::vault::VaultAction,
+        value: &'a sinomo_runtime::api::vault::SecretValue,
+    ) -> sinomo_runtime::api::vault::CredentialEffectFuture<'a> {
+        if matches!(
+            action,
+            sinomo_runtime::api::vault::VaultAction::Firebase { .. }
+        ) {
+            Box::pin(async { Err(sinomo_runtime::api::vault::CredentialEffectError::Invalid) })
+        } else {
+            self.0.execute(id, action, value)
+        }
+    }
+    fn execute_checked<'a>(
+        &'a self,
+        id: &'a sinomo_runtime::api::vault::EffectIdentity,
+        action: &'a sinomo_runtime::api::vault::VaultAction,
+        value: &'a sinomo_runtime::api::vault::SecretValue,
+        guard: &'a sinomo_runtime::api::vault::CredentialGuard<'a>,
+    ) -> sinomo_runtime::api::vault::CredentialEffectFuture<'a> {
+        if matches!(
+            action,
+            sinomo_runtime::api::vault::VaultAction::Firebase { .. }
+        ) {
+            Box::pin(sinomo_google_cloud::protected_site(action, value, guard))
+        } else {
+            self.0.execute_checked(id, action, value, guard)
+        }
+    }
+    fn invalidate(&self, item: Option<&sinomo_runtime::api::vault::ItemRef>, keep: Option<u64>) {
+        self.0.invalidate(item, keep)
+    }
+}

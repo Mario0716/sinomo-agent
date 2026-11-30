@@ -73,6 +73,7 @@ pub enum ActiveNativeComponentResponse<T> {
 pub struct ActiveNativeComponent {
     module: Arc<NativeModule>,
     offer: ServiceOffer,
+    verified_digest: Option<String>,
     _invocation_lease: Option<crate::ModuleInvocationLease>,
     cancellation_registry: Option<crate::NativeModuleOperationCancellationRegistry>,
 }
@@ -98,6 +99,7 @@ impl ActiveNativeComponent {
         Ok(Self {
             module: Arc::new(module),
             offer: candidate.offer,
+            verified_digest: Some(candidate.content_hash),
             _invocation_lease: candidate.lease,
             cancellation_registry: candidate.cancellation_registry,
         })
@@ -143,6 +145,7 @@ impl ActiveNativeComponent {
         Ok(Self {
             module,
             offer: candidate.offer,
+            verified_digest: Some(candidate.content_hash),
             _invocation_lease: candidate.lease,
             cancellation_registry: candidate.cancellation_registry,
         })
@@ -171,6 +174,7 @@ impl ActiveNativeComponent {
         Ok(Self {
             module: Arc::new(module),
             offer: candidate.offer,
+            verified_digest: Some(candidate.content_hash),
             _invocation_lease: candidate.lease,
             cancellation_registry: candidate.cancellation_registry,
         })
@@ -197,6 +201,7 @@ impl ActiveNativeComponent {
         Ok(Self {
             module: Arc::new(module),
             offer,
+            verified_digest: None,
             _invocation_lease: None,
             cancellation_registry: None,
         })
@@ -253,7 +258,7 @@ impl ActiveNativeComponent {
         Request: Serialize,
         Response: DeserializeOwned,
     {
-        self.invoke_with_root(operation, request, callbacks, None, None)
+        self.invoke_with_root(operation, request, callbacks, None, None, None)
     }
 
     pub(crate) fn invoke_with_root<Request: Serialize, Response: DeserializeOwned>(
@@ -263,6 +268,7 @@ impl ActiveNativeComponent {
         callbacks: Option<Arc<dyn NativeModuleHostCallbacks>>,
         root: Option<&Path>,
         request_body: Option<sinomo_module_api::NativeModuleStagedBody>,
+        vault_host: Option<&dyn crate::NativeModuleRequestPreparer>,
     ) -> Result<ActiveNativeComponentResponse<Response>, ActiveNativeComponentError> {
         if !self
             .module
@@ -300,6 +306,29 @@ impl ActiveNativeComponent {
                 .ensure_active()
                 .map_err(|e| ActiveNativeComponentError::StateDescriptor(e.to_string()))?;
         }
+        let callbacks = if let (Some(preparer), Some(root), Some(hash), Some(registration)) = (
+            vault_host,
+            root,
+            self.verified_digest.as_ref(),
+            cancellation_registration.as_ref(),
+        ) {
+            let err = |e: String| ActiveNativeComponentError::StateDescriptor(e);
+            let id = crate::parse_native_dylib_module_id(&self.descriptor().module_id)
+                .map_err(|e| err(e.to_string()))?;
+            let image = crate::read_native_dylib_module_loader_state(root, &id)
+                .map_err(|e| err(e.to_string()))?
+                .ok_or_else(|| err("Module disabled".into()))?;
+            if &image.content_hash != hash {
+                return Err(err("Module changed before vault dispatch".into()));
+            }
+            preparer
+                .host_services_for_artifact(root, self.descriptor(), &image, &registration.token())
+                .map_err(|e| err(e.to_string()))?
+                .remove(sinomo_module_api::vault::INTERFACE)
+                .or(callbacks)
+        } else {
+            callbacks
+        };
         let callbacks = if let Some(registration) = &cancellation_registration {
             Some(Arc::new(InvocationCancellationCallbacks {
                 parent: callbacks,

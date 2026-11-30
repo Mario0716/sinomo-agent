@@ -228,6 +228,39 @@ impl ComponentCatalog {
     }
 }
 
+impl ComponentCatalog {
+    fn invocation_host_services(
+        &self,
+        data_dir_root: &std::path::Path,
+        descriptor: &sinomo_module_api::NativeModuleDescriptor,
+        artifact: Option<&crate::NativeDylibModuleLoaderState>,
+        cancellation: &crate::NativeModuleOperationCancellationToken,
+    ) -> Result<
+        BTreeMap<String, Arc<dyn crate::NativeModuleHostCallbacks>>,
+        sinomo_core::network::NetworkError,
+    > {
+        let mut services = BTreeMap::new();
+        for preparer in self.native_request_preparers.values() {
+            let contributed = match artifact {
+                Some(artifact) => preparer.host_services_for_artifact(
+                    data_dir_root,
+                    descriptor,
+                    artifact,
+                    cancellation,
+                )?,
+                None => preparer.host_services(data_dir_root, descriptor, cancellation)?,
+            };
+            for (interface, service) in contributed {
+                if services.insert(interface.clone(), service).is_some() {
+                    return Err(sinomo_core::network::NetworkError::Serialization {
+                        detail: format!("duplicate host service {interface}"),
+                    });
+                }
+            }
+        }
+        Ok(services)
+    }
+}
 impl crate::NativeModuleRequestPreparer for ComponentCatalog {
     fn host_services(
         &self,
@@ -238,21 +271,20 @@ impl crate::NativeModuleRequestPreparer for ComponentCatalog {
         BTreeMap<String, Arc<dyn crate::NativeModuleHostCallbacks>>,
         sinomo_core::network::NetworkError,
     > {
-        let mut services = BTreeMap::new();
-        for preparer in self.native_request_preparers.values() {
-            for (interface, service) in
-                preparer.host_services(data_dir_root, descriptor, cancellation)?
-            {
-                if services.insert(interface.clone(), service).is_some() {
-                    return Err(sinomo_core::network::NetworkError::Serialization {
-                        detail: format!("duplicate host service {interface}"),
-                    });
-                }
-            }
-        }
-        Ok(services)
+        self.invocation_host_services(data_dir_root, descriptor, None, cancellation)
     }
-
+    fn host_services_for_artifact(
+        &self,
+        data_dir_root: &std::path::Path,
+        descriptor: &sinomo_module_api::NativeModuleDescriptor,
+        artifact: &crate::NativeDylibModuleLoaderState,
+        cancellation: &crate::NativeModuleOperationCancellationToken,
+    ) -> Result<
+        BTreeMap<String, Arc<dyn crate::NativeModuleHostCallbacks>>,
+        sinomo_core::network::NetworkError,
+    > {
+        self.invocation_host_services(data_dir_root, descriptor, Some(artifact), cancellation)
+    }
     fn id(&self) -> &'static str {
         "component-catalog"
     }

@@ -36,6 +36,19 @@ pub trait NativeModuleRequestPreparer: Send + Sync {
         Ok(Default::default())
     }
 
+    /// The loaded image was checked against this exact content hash. An invocation
+    /// must not infer its authority from a newer loader record read after dispatch.
+    fn host_services_for_artifact(
+        &self,
+        data: &Path,
+        descriptor: &sinomo_module_api::NativeModuleDescriptor,
+        _artifact: &crate::NativeDylibModuleLoaderState,
+        cancellation: &NativeModuleOperationCancellationToken,
+    ) -> Result<std::collections::BTreeMap<String, Arc<dyn NativeModuleHostCallbacks>>, NetworkError>
+    {
+        self.host_services(data, descriptor, cancellation)
+    }
+
     fn prepare(
         &self,
         data_dir_root: &Path,
@@ -180,7 +193,11 @@ fn materialize_module_service_snapshot_with_runtime(
         runtime.generations.clone(),
         data_dir_root.clone(),
     );
-    builder = crate::register_app_surface_service(builder, data_dir_root.clone());
+    builder = crate::app_surface_service::register_app_surface_with_vault(
+        builder,
+        data_dir_root.clone(),
+        request_preparer.clone(),
+    );
     let active_operations = runtime.native_operations.clone();
     let module_snapshot_version = module_snapshot.snapshot.version().to_string();
     let service_registry_key = format!("{}.service_registry", options.host_observability_namespace);
@@ -472,9 +489,10 @@ fn invoke_native_module_service_request(
     let host_data_dir_root = data_dir_root.to_string_lossy().into_owned();
     let callbacks: Arc<dyn NativeModuleHostCallbacks> = Arc::new(
         DefaultNativeModuleHostCallbacks::new(cancellation_token.clone(), data_dir_root.clone())
-            .with_services(request_preparer.host_services(
+            .with_services(request_preparer.host_services_for_artifact(
                 &data_dir_root,
                 descriptor,
+                &state,
                 &cancellation_token,
             )?),
     );

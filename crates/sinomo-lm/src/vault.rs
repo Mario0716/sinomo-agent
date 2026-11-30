@@ -402,7 +402,7 @@ mod tests {
             assert_eq!(call.reference,key);
             assert_eq!(call.agent.as_ref(),Some(&expected));
             let (provider,endpoint,payload)=match call.action {
-                VaultAction::Voice{..}|VaultAction::OAuth{..}|VaultAction::OpenAiHosted{..}=>return Err("unexpected hosted request".into()),
+                VaultAction::Firebase{..}|VaultAction::Voice{..}|VaultAction::OAuth{..}|VaultAction::OpenAiHosted{..}=>return Err("unexpected hosted request".into()),
                 VaultAction::ProviderChat{provider,endpoint,payload}=>(provider,endpoint,payload),
                 VaultAction::DeepSeekChat{endpoint,payload}=>(ApiKeyProvider::Deepseek,endpoint,payload),
                 VaultAction::ProviderModels{provider,cursor,..}=>{

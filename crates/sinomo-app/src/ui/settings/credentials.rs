@@ -62,6 +62,7 @@ impl CredentialForm {
                 }
                 OperatorCommand::Create {
                     item: Item {
+                        module_owner: None,
                         renewal: None,
                         label: self.label.clone(),
                         value: SecretValue::new(std::mem::take(&mut *self.value)),

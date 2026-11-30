@@ -173,9 +173,12 @@ pub fn base_component_catalog(
         profile.host_role,
         ComponentHostRole::Main | ComponentHostRole::Embedded
     ) {
+        let module_vault = Arc::new(sinomo_runtime::vault::ModuleVaultHost::default());
+        builder = builder.register_native_request_preparer(module_vault.clone())?;
         builder = builder.register_factory(Arc::new(
             sinomo_runtime::vault::component_factory(
-                sinomo_lm::vault::new_effect_host,
+                module_vault,
+                model_credentials::effect_host,
                 Arc::new(sinomo_lm::vault::refresh_credential),
             )
             .expect("valid credential vault descriptor"),

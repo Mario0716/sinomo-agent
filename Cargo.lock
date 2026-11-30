@@ -11690,6 +11690,7 @@ dependencies = [
 name = "sinomo-google-cloud"
 version = "0.1.0"
 dependencies = [
+ "age",
  "base64 0.22.1",
  "flate2",
  "getrandom 0.4.3",
@@ -11706,6 +11707,7 @@ dependencies = [
  "tiny_http",
  "tokio",
  "url",
+ "zeroize",
 ]
 
 [[package]]
@@ -11967,6 +11969,7 @@ name = "sinomo-product-profile"
 version = "0.1.0"
 dependencies = [
  "sinomo-actions",
+ "sinomo-google-cloud",
  "sinomo-lm",
  "sinomo-runtime",
  "tokio",
@@ -12538,6 +12541,7 @@ dependencies = [
  "sinomo-config",
  "sinomo-core",
  "sinomo-module",
+ "sinomo-module-api",
  "subtle",
  "tempfile",
  "thiserror 2.0.20",

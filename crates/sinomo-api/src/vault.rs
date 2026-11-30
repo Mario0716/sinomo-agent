@@ -1,6 +1,7 @@
 //! Credential vault wire contracts. Secret-bearing values deliberately omit Debug.
 use serde::{Deserialize, Serialize};
 use sinomo_core::Id;
+pub use sinomo_module_api::vault::FirebaseProof;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const CHALLENGE: &str = "/vault/v1/operator/challenge";
@@ -90,10 +91,19 @@ impl SecretValue {
 #[derive(Serialize, Deserialize)]
 pub struct Item {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub module_owner: Option<ModuleOwner>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub renewal: Option<RenewalProtocol>,
     pub label: String,
     pub value: SecretValue,
     pub grants: BTreeSet<UseGrant>,
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+pub struct ModuleOwner {
+    pub namespace: Id,
+    pub module: String,
+    pub isolated_recipient: Option<String>,
 }
 
 /// Ephemeral encryption keys are bound to a fresh client nonce by the local daemon.
@@ -128,6 +138,15 @@ pub struct OperatorRequest {
 
 #[derive(Serialize, Deserialize)]
 pub enum OperatorCommand {
+    ApproveModule {
+        module: String,
+        artifact: String,
+        recipient: Option<String>,
+        previous: Option<String>,
+    },
+    RevokeModule {
+        module: String,
+    },
     CutoverLocalProviders {
         legacy: bool,
         bindings: Vec<ProviderBinding>,
@@ -290,6 +309,14 @@ impl ApiKeyProvider {
 }
 #[derive(Serialize, Deserialize)]
 pub enum VaultAction {
+    Firebase {
+        endpoint: String,
+        site: sinomo_module_api::vault::FirebaseSite,
+        action: sinomo_module_api::vault::FirebaseAction,
+        expected_release: Option<String>,
+        version: Option<String>,
+        confirm_site: Option<String>,
+    },
     Voice {
         provider: VoiceProvider,
         endpoint: String,
@@ -325,6 +352,7 @@ pub enum VaultAction {
 impl VaultAction {
     pub fn operation(&self) -> &'static str {
         match self {
+            Self::Firebase { action, .. } => action.operation(),
             Self::Voice { provider, .. } => match provider {
                 VoiceProvider::OpenAi => "provider.openai.voice",
                 VoiceProvider::Codex => "provider.codex.voice",
@@ -338,7 +366,7 @@ impl VaultAction {
     }
     pub fn destination(&self) -> &str {
         match self {
-            Self::Voice { endpoint, .. } => endpoint,
+            Self::Firebase { endpoint, .. } | Self::Voice { endpoint, .. } => endpoint,
             Self::OpenAiHosted { endpoint, .. } => endpoint,
             Self::OAuth { endpoint, .. } => endpoint,
             Self::ProviderModels { endpoint, .. }
@@ -620,7 +648,31 @@ pub struct EffectIdentity {
     pub item: ItemRef,
     pub policy_revision: u64,
 }
+pub type CredentialGuardFuture<'a> = std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<(), CredentialEffectError>> + Send + 'a>,
+>;
+pub type CredentialGuard<'a> = dyn Fn() -> CredentialGuardFuture<'a> + Send + Sync + 'a;
 pub trait CredentialEffects: Send + Sync {
+    fn execute_checked<'a>(
+        &'a self,
+        identity: &'a EffectIdentity,
+        action: &'a VaultAction,
+        value: &'a SecretValue,
+        guard: &'a CredentialGuard<'a>,
+    ) -> CredentialEffectFuture<'a> {
+        Box::pin(async move {
+            guard().await?;
+            self.execute(identity, action, value).await
+        })
+    }
+    fn redeem_firebase<'a>(
+        &'a self,
+        _proof: &'a sinomo_module_api::vault::FirebaseProof,
+        _code: &'a str,
+        _client_secret: Option<&'a str>,
+    ) -> CredentialRefreshFuture<'a> {
+        Box::pin(async { Err(CredentialEffectError::Invalid) })
+    }
     fn execute<'a>(
         &'a self,
         identity: &'a EffectIdentity,

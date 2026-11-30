@@ -1,3 +1,5 @@
+#[path = "module_store.rs"]
+pub(crate) mod modules;
 use crate::{Error, Item, MAX_ENVELOPE_BYTES, Result, Revision, RevisionExt, crypto};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use sinomo_core::{Id, local::SinomoDataDir};

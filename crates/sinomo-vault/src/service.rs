@@ -45,9 +45,9 @@ pub(crate) struct VaultService {
     pub(crate) refresher: Arc<crate::CredentialRefresher>,
     pub(crate) executor: Arc<dyn vault::CredentialEffects>,
     foreground: Arc<Mutex<BTreeMap<Id, Foreground>>>,
-    cluster: Option<Arc<dyn ClusterAccess>>,
+    pub(crate) cluster: Option<Arc<dyn ClusterAccess>>,
     unlocked: Arc<tokio::sync::Notify>,
-    wake: Arc<tokio::sync::Notify>,
+    pub(crate) wake: Arc<tokio::sync::Notify>,
     pub(crate) changes: tokio::sync::watch::Sender<u64>,
     pub(crate) pending: Arc<Mutex<BTreeMap<Id, crate::usage::PendingUse>>>,
     pub(crate) data: SinomoDataDir,
@@ -74,6 +74,7 @@ pub fn register_storage_paths(
 }
 
 pub fn component_factory(
+    module_host: Arc<crate::ModuleVaultHost>,
     make_executor: fn() -> Arc<dyn vault::CredentialEffects>,
     refresher: Arc<crate::CredentialRefresher>,
 ) -> std::result::Result<StaticComponentFactory, ComponentError> {
@@ -92,6 +93,16 @@ pub fn component_factory(
     let descriptor = ComponentDescriptor::new(OWNER, env!("CARGO_PKG_VERSION"))
         .with_display_name("Credential vault")
         .with_offer(offer)
+        .with_offer(
+            ServiceOffer::new(
+                "module-private-storage",
+                sinomo_module_api::vault::INTERFACE,
+                sinomo_module_api::vault::VERSION,
+            )
+            .with_operation(sinomo_module::ServiceOperationOffer::new(
+                sinomo_module_api::vault::ACCESS,
+            )),
+        )
         .with_offer(peer_offer);
     StaticComponentFactory::new(descriptor, move |ctx, scope| {
         let live = Arc::new(Mutex::new(LiveReplica {
@@ -153,6 +164,10 @@ pub fn component_factory(
                     }
                 }),
             );
+        }
+        if let Some(runtime) = ctx.runtime() {
+            let binding = module_host.activate(service.clone(), runtime.clone());
+            scope.defer(move || drop(binding));
         }
         let idle_tickets = service.foreground.clone();
         scope.set_services(ServiceRegistryBuilder::default().register(service).build());
@@ -312,6 +327,26 @@ impl VaultService {
                 store.check_enrollment(&cluster_id, &node, &local.member_key)?;
                 match command {
                     OperatorCommand::Enroll | OperatorCommand::Identity => (),
+                    OperatorCommand::ApproveModule {
+                        module,
+                        artifact,
+                        recipient,
+                        previous,
+                    } => {
+                        let module_id = sinomo_module::parse_native_dylib_module_id(&module)
+                            .map_err(|_| Error::Invalid)?;
+                        let state = sinomo_module::read_native_dylib_module_loader_state(
+                            &self.data.root(),
+                            &module_id,
+                        )
+                        .map_err(|_| Error::Stale)?
+                        .ok_or(Error::Denied)?;
+                        if state.content_hash != artifact {
+                            return Err(Error::SourceChanged);
+                        }
+                        store.approve_module(&module, &artifact, recipient, previous.as_deref())?;
+                    }
+                    OperatorCommand::RevokeModule { module } => store.revoke_module(&module)?,
                     OperatorCommand::ProbeProvider {
                         reference,
                         provider,
@@ -402,6 +437,9 @@ impl VaultService {
                         item,
                         mut recipients,
                     } => {
+                        if item.module_owner.is_some() {
+                            return Err(Error::Denied);
+                        }
                         recipients
                             .entry(node.clone())
                             .or_insert_with(|| local.clone());
@@ -425,6 +463,9 @@ impl VaultService {
                         item,
                         mut recipients,
                     } => {
+                        if item.module_owner.is_some() {
+                            return Err(Error::Denied);
+                        }
                         recipients
                             .entry(node.clone())
                             .or_insert_with(|| local.clone());
@@ -592,6 +633,9 @@ impl VaultService {
             return Err(Error::Denied);
         }
         let mut item = store.item(node, &current)?;
+        if item.module_owner.is_some() && matches!(edit, Some(ItemEdit::Rotate(_))) {
+            return Err(Error::Denied);
+        }
         let mut prior_token = None;
         if current.renewal.is_some() && !matches!(&edit, Some(ItemEdit::Rotate(_))) {
             match self

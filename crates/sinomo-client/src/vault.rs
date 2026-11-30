@@ -141,6 +141,7 @@ pub fn store_oauth_account(
         let grants = vault::provider_use_grants(&node, &recipient.member_key, scopes);
         OperatorCommand::Create {
             item: Item {
+                module_owner: None,
                 renewal: Some(provider),
                 label,
                 value,

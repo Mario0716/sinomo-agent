@@ -426,3 +426,7 @@ mod tests {
         assert!(verify_head(&entry, &cluster, &reference).is_err());
     }
 }
+
+pub(crate) fn is_tombstone(entry: &KvEntry, cluster: &Id, reference: &ItemRef) -> Result<bool> {
+    Ok(verify_head(entry, cluster, reference)?.revision.is_none())
+}

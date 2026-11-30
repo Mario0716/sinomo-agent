@@ -11,7 +11,7 @@ use std::{
 };
 
 #[derive(Default)]
-struct Authority(Mutex<InProcessKvStore>);
+pub(crate) struct Authority(pub(crate) Mutex<InProcessKvStore>);
 type Reply<'a, T> = Pin<Box<dyn Future<Output = std::result::Result<T, ServiceError>> + Send + 'a>>;
 fn proof(revision: KvRevision) -> KvAuthorityProof {
     KvAuthorityProof {
@@ -136,6 +136,7 @@ impl Fixture {
         };
         let (base, envelope) = placement
             .encrypt(&Item {
+                module_owner: None,
                 label: "subscription".into(),
                 value: SecretValue::new("old".into()),
                 renewal: Some(vault::RenewalProtocol::Codex),
@@ -301,6 +302,7 @@ async fn interrupted_refresh_can_only_finish_from_its_durable_receipt() {
         Err(Error::RefreshPending)
     ));
     let item = Item {
+        module_owner: None,
         renewal: f.base.renewal,
         label: String::new(),
         grants: Default::default(),

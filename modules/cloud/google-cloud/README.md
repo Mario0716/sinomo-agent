@@ -90,11 +90,25 @@ also remain available through the existing system-browser commands.
    site again. Revoking the OAuth app in your Google Account can affect
    multiple site grants.
 
-The node stores renewable credentials in `agent-grants.sqlite` in the module's
-runtime directory, readable by the daemon's OS account. Protect that directory
-and its backups. Google grants the Firebase OAuth scope. Sinomo enforces the
-narrower site and operation permissions on every agent call. Grants stay on
-the enrolled node. Agents receive site details and operation results.
+Enroll and unlock the hosting node's vault before authorizing a site. Approve
+the active Google Cloud module image with the content hash shown by the module
+loader.
+
+```sh
+sinomo vault approve-module module.google-cloud "$MODULE_HASH"
+```
+
+The grant store keeps site identities, allowed operations and opaque vault
+references. The vault holds the renewable Google credentials. The module checks
+site permissions and the credential executor verifies the site's Google labels
+and reviewed release before applying a change. Agents receive the result.
+Use **Move to vault** for an existing grant. Historical database backups can
+contain the old Google token and should be protected or retired.
+
+For a reviewed upgrade, pass `--replace "$PREVIOUS_HASH"` with the new hash
+to keep the same private namespace. A fresh approval starts a separate
+namespace. Use `sinomo vault revoke-module module.google-cloud` to withdraw
+this node's approval. Google Account controls handle upstream revocation.
 
 ## Publish, update and take down
 

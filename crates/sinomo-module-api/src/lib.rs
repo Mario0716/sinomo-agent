@@ -13,6 +13,7 @@ pub mod host;
 pub mod observe;
 pub mod panels;
 pub mod sessions;
+pub mod vault;
 mod ui;
 
 pub use component::*;

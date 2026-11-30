@@ -1,8 +1,10 @@
 //! Node-private state. The SQLite transaction serializes revocation, token rotation
 //! and Firebase effects across invocations, including during module replacement.
+use crate::google_client::Client;
+use sinomo_module_api::vault::{ModuleSecretRequest as Request, ModuleSecretReply as Reply};
 use super::{
-    google::{Error, Google, OAuthClient, Result, require},
-    hosting::{Hosting, Site},
+    google::{Error, OAuthClient, Result, require},
+    hosting::Site,
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
@@ -34,7 +36,9 @@ fn secret() -> Result<String> {
 #[derive(Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Credential {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     client_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     refresh: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access: Option<String>,
@@ -42,54 +46,6 @@ pub(crate) struct Credential {
     expires: i64,
     #[serde(default)]
     pub needs_reconnect: bool,
-}
-impl Credential {
-    pub async fn access(&mut self, dir: &Path, google: &Google) -> Result<String> {
-        require(
-            !self.needs_reconnect,
-            "Reconnect the site grant before running agent operations.",
-        )?;
-        if let Some(access) = &self.access
-            && self.expires > now_ms() + 60000
-        {
-            return Ok(access.clone());
-        }
-        let client = OAuthClient::configured(dir)?;
-        require(
-            self.client_id == client.client_id,
-            "The OAuth application changed. Reconnect this site grant.",
-        )?;
-        match google
-            .token(
-                &client,
-                vec![
-                    ("grant_type", "refresh_token"),
-                    ("refresh_token", &self.refresh),
-                ],
-            )
-            .await
-        {
-            Ok(tokens) => {
-                if let Some(refresh) = tokens.refresh_token.filter(|s| !s.is_empty()) {
-                    self.refresh = refresh;
-                }
-                self.expires = now_ms().saturating_add(
-                    i64::try_from(tokens.expires_in)
-                        .unwrap_or(i64::MAX)
-                        .saturating_mul(1000),
-                );
-                self.access = Some(tokens.access_token.clone());
-                Ok(tokens.access_token)
-            }
-            Err(e) => {
-                if matches!(e, Error::InvalidGrant) {
-                    self.needs_reconnect = true;
-                    self.access = None;
-                }
-                Err(e)
-            }
-        }
-    }
 }
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -101,12 +57,14 @@ struct Grant {
     authorized_at: String,
     #[serde(flatten)]
     credential: Credential,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    vault_reference: Option<String>,
     #[serde(default)]
     last_operation: Value,
 }
 impl Grant {
     fn summary(&self) -> Value {
-        json!({"project":self.target.project,"site":self.target.site,"identity":self.target.identity,"owner":self.target.owner,"actions":self.actions,"grantId":self.grant_id,"authorizedAt":self.authorized_at,"needsReconnect":self.credential.needs_reconnect,"lastOperation":self.last_operation})
+        json!({"needsMigration":self.vault_reference.is_none(),"project":self.target.project,"site":self.target.site,"identity":self.target.identity,"owner":self.target.owner,"actions":self.actions,"grantId":self.grant_id,"authorizedAt":self.authorized_at,"needsReconnect":self.credential.needs_reconnect,"lastOperation":self.last_operation})
     }
 }
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
@@ -118,7 +76,8 @@ struct Pending {
     actions: Vec<String>,
     redirect: String,
     client_id: String,
-    verifier: String,
+    #[serde(default)]
+    proof: Option<String>,
     state: String,
     expires: i64,
 }
@@ -153,7 +112,7 @@ pub(crate) async fn run(
     owner: &str,
     op: &str,
     input: &Value,
-    google: &Google,
+    vault: Option<&Client>,
     cancel: impl std::future::Future<Output = ()>,
 ) -> Result<Value> {
     std::fs::create_dir_all(dir).map_err(|_| Error::from("Cannot open module state."))?;
@@ -192,9 +151,9 @@ pub(crate) async fn run(
     let mut state = original.clone();
     let work = async {
         if op == "control" {
-            state.control(dir, owner, input, google).await
+            state.control(dir, owner, input, vault).await
         } else {
-            state.agent(dir, owner, op, input, google).await
+            state.agent(owner, op, input, vault).await
         }
     };
     let result = tokio::select! {biased; _=cancel=>Err("Operation interrupted. Inspect the site before retrying a change.".into()), result=work=>result};
@@ -212,7 +171,7 @@ impl State {
         dir: &Path,
         owner: &str,
         v: &Value,
-        google: &Google,
+        vault: Option<&Client>,
     ) -> Result<Value> {
         match field(v, "action")? {
             "status" => {
@@ -220,17 +179,69 @@ impl State {
                     json!({"grants":self.grants.values().map(Grant::summary).collect::<Vec<_>>()}),
                 );
             }
-            "complete" => return self.complete(dir, owner, v, google).await,
-            "begin" | "revoke" => {}
+            "complete" => {
+                return self
+                    .complete(
+                        dir,
+                        owner,
+                        v,
+                        vault.ok_or("Approve the Google Cloud module in the vault.")?,
+                    )
+                    .await;
+            }
+            "begin" | "revoke" | "migrate" => {}
             _ => return Err("Unknown grant control.".into()),
         }
         let key = Site::key(v)?;
+        if v["action"] == "migrate" {
+            let grant = self.grants.get_mut(&key).ok_or("Unknown site grant.")?;
+            require(
+                grant.target.owner == owner && v["grantId"] == grant.grant_id,
+                "The selected grant changed.",
+            )?;
+            if grant.vault_reference.is_some() {
+                return Ok(grant.summary());
+            }
+            let vault = vault.ok_or("Approve the Google Cloud module in the vault.")?;
+            let client = if dir
+                .join("desktop-oauth-client.json")
+                .try_exists()
+                .map_err(|_| Error::from("Cannot inspect the configured OAuth application."))?
+            {
+                let client = OAuthClient::configured(dir)?;
+                require(
+                    grant.credential.client_id == client.client_id,
+                    "The configured OAuth application changed.",
+                )?;
+                Some(client)
+            } else {
+                None
+            };
+            require(
+                !grant.credential.client_id.is_empty()
+                    && !grant.credential.refresh.is_empty()
+                    && !grant.credential.needs_reconnect,
+                "Reconnect this Google Cloud grant.",
+            )?;
+            let token = json!({"client_id":grant.credential.client_id,"client_secret":client.and_then(|c|c.client_secret),"access_token":grant.credential.access,"expires_at":grant.credential.expires/1000,"refresh_token":grant.credential.refresh});
+            grant.vault_reference =
+                Some(vault.store(&grant.grant_id, &grant.target, &grant.actions, token)?);
+            grant.credential = Credential::default();
+            return Ok(grant.summary());
+        }
         if v["action"] == "revoke" {
             if let Some(g) = self.grants.get(&key) {
                 require(
                     v["grantId"] == g.grant_id,
                     "The grant changed. Refresh before revoking.",
                 )?;
+                if g.vault_reference.is_some() {
+                    vault
+                        .ok_or("The module vault is unavailable.")?
+                        .call(Request::Retire {
+                            name: g.grant_id.clone(),
+                        })?;
+                }
                 self.grants.remove(&key);
             }
             if self.pending.as_ref().is_some_and(|p| p.key == key) {
@@ -268,15 +279,28 @@ impl State {
         let verifier = secret()?;
         let state = secret()?;
         let response = json!({"state":state,"challenge":URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes())),"clientId":client.client_id});
+        let expires = now_ms() + 300000;
+        let grant_id = URL_SAFE_NO_PAD.encode(Sha256::digest(state.as_bytes()));
+        let sealed = vault
+            .ok_or("Approve the Google Cloud module in the vault.")?
+            .seal_proof(
+                &grant_id,
+                &target,
+                &actions,
+                client.client_id.clone(),
+                redirect.to_string(),
+                verifier,
+                expires,
+            )?;
         self.pending = Some(Pending {
             key,
             target,
             actions,
             redirect: redirect.into(),
             client_id: client.client_id,
-            verifier,
+            proof: Some(URL_SAFE_NO_PAD.encode(sealed)),
             state,
-            expires: now_ms() + 300000,
+            expires,
         });
         Ok(response)
     }
@@ -285,7 +309,7 @@ impl State {
         dir: &Path,
         owner: &str,
         v: &Value,
-        google: &Google,
+        vault: &Client,
     ) -> Result<Value> {
         let pending = self
             .pending
@@ -313,37 +337,33 @@ impl State {
             .pending
             .take()
             .expect("validated pending authorization");
-        let tokens = google
-            .token(
-                &client,
-                vec![
-                    ("grant_type", "authorization_code"),
-                    ("code", code),
-                    ("code_verifier", &p.verifier),
-                    ("redirect_uri", &p.redirect),
-                ],
-            )
-            .await?;
-        let refresh = tokens
-            .refresh_token
-            .filter(|s| !s.is_empty())
-            .ok_or("Google did not issue offline access. Authorize again.")?;
-        let mut api = Hosting::manual(google, &tokens.access_token);
-        let site = api.owned(&p.target).await?;
-        require(
-            !p.actions.iter().any(|s| s == "delete") || site["type"] == "USER_SITE",
-            "The default Hosting site cannot be deleted.",
+        let grant_id = URL_SAFE_NO_PAD.encode(Sha256::digest(p.state.as_bytes()));
+        let proof = URL_SAFE_NO_PAD
+            .decode(p.proof.ok_or("Restart this authorization in the vault.")?)
+            .map_err(|_| Error::from("Invalid pending authorization."))?;
+        let reference = vault.complete(
+            &grant_id,
+            &p.target,
+            &p.actions,
+            proof,
+            code.into(),
+            client.client_secret,
         )?;
+        if let Some(old) = self.grants.get(&p.key)
+            && old.vault_reference.is_some()
+            && old.grant_id != grant_id
+        {
+            vault.call(Request::Retire {
+                name: old.grant_id.clone(),
+            })?;
+        }
         let grant = Grant {
             target: p.target,
             actions: p.actions,
-            grant_id: secret()?,
+            grant_id,
             authorized_at: stamp(),
-            credential: Credential {
-                client_id: p.client_id,
-                refresh,
-                ..Default::default()
-            },
+            credential: Default::default(),
+            vault_reference: Some(reference),
             last_operation: Value::Null,
         };
         let result = grant.summary();
@@ -352,11 +372,10 @@ impl State {
     }
     async fn agent(
         &mut self,
-        dir: &Path,
         owner: &str,
         op: &str,
         v: &Value,
-        google: &Google,
+        vault: Option<&Client>,
     ) -> Result<Value> {
         if op == "list" {
             return Ok(
@@ -378,27 +397,49 @@ impl State {
             !g.credential.needs_reconnect,
             "Reconnect the site grant before running agent operations.",
         )?;
-        let target = &g.target;
-        let mut api = Hosting::delegated(google, dir, &mut g.credential);
-        if op == "inspect" {
-            api.owned(target).await?;
-            let release = api.latest(&target.site).await?;
-            let previous =
-                if release["type"] == "SITE_DISABLE" && g.actions.iter().any(|a| a == "restore") {
-                    api.previous(&target.site).await?
-                } else {
-                    Value::Null
-                };
-            let mut result = g.summary();
-            result["live"] = json!(!release.is_null() && release["type"] != "SITE_DISABLE");
-            result["release"] = release["name"].clone();
-            result["restorableVersion"] = previous["version"]["name"].clone();
-            return Ok(result);
+        let vault = vault.ok_or("The module vault is unavailable.")?;
+        let reference = g
+            .vault_reference
+            .clone()
+            .ok_or("Migrate or reconnect this retained site grant before use.")?;
+        let site = serde_json::from_value(
+            serde_json::to_value(&g.target).map_err(|_| Error::from("Invalid site."))?,
+        )
+        .map_err(|_| Error::from("Invalid site."))?;
+        let action = serde_json::from_value(op.into())
+            .map_err(|_| Error::from("Invalid Hosting action."))?;
+        let expected = if op == "inspect" {
+            &Value::Null
+        } else {
+            super::hosting::expected(v)?
+        };
+        let response = vault.call(Request::UseFirebase {
+            reference,
+            site,
+            action,
+            expected_release: expected.as_str().map(str::to_owned),
+            version: v["version"].as_str().map(str::to_owned),
+            confirm_site: v["confirmSite"].as_str().map(str::to_owned),
+        });
+        if matches!(response, Err(Error::InvalidGrant)) {
+            g.credential.needs_reconnect = true;
         }
-        let expected = super::hosting::expected(v)?;
-        let result = api.change(op, target, v, expected).await?;
-        let receipt = json!({"release":result["name"],"action":op,"project":target.project,"site":target.site,"identity":target.identity,"priorRelease":expected,"completedAt":stamp()});
+        let Reply::Firebase(result) = response? else {
+            return Err("Invalid protected Hosting result.".into());
+        };
+        if op == "inspect" {
+            let mut summary = g.summary();
+            for field in ["live", "release", "restorableVersion"] {
+                summary[field] = result[field].clone();
+            }
+            return Ok(summary);
+        }
+        let target = &g.target;
+        let receipt = json!({"release":result["release"],"action":op,"project":target.project,"site":target.site,"identity":target.identity,"priorRelease":expected,"completedAt":stamp()});
         if op == "delete" {
+            vault.call(Request::Retire {
+                name: g.grant_id.clone(),
+            })?;
             self.grants.remove(&key);
         } else {
             g.last_operation = receipt.clone();

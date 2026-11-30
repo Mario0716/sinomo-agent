@@ -134,7 +134,7 @@ impl<'a> Draft<'a> {
         Ok(Self { manifest, files })
     }
 }
-impl Hosting<'_> {
+impl Hosting<'_, '_> {
     pub(crate) async fn publish(
         &mut self,
         target: &Site,

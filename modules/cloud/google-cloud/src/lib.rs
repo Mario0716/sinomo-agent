@@ -3,6 +3,9 @@
 mod agents;
 mod google;
 mod grants;
+mod google_client;
+mod google_broker;
+pub use google_broker::{protected_site, redeem_firebase};
 mod hosting;
 mod publish;
 use serde::Serialize;
@@ -143,6 +146,7 @@ pub fn descriptor() -> NativeModuleDescriptor {
         },
         component: ComponentDescriptor::new(MODULE, env!("CARGO_PKG_VERSION"))
             .with_display_name("Google Cloud")
+            .require(ServiceRequirement::new(vault::INTERFACE,vault::VERSION).with_operation(vault::ACCESS))
             .with_offer(ServiceOffer::new(DASHBOARD_SERVICE, WORKSPACE_DOCUMENT_INTERFACE, "1.0.0").with_operation(ServiceOperationOffer::new(WORKSPACE_DOCUMENT_GET)).with_operation(ServiceOperationOffer::new(WORKSPACE_DOCUMENT_CONTROL)))
             .with_offer(
                 ServiceOffer::new(SERVICE, APP_COMMAND_INTERFACE, "1.0.0")

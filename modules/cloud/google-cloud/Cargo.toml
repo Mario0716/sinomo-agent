@@ -19,6 +19,8 @@ cache-key = "module/cloud/google-cloud"
 source = "rollout:modules/cloud/google-cloud"
 
 [dependencies]
+age.workspace = true
+zeroize.workspace = true
 sinomo-module-api.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -1,7 +1,7 @@
 //! Firebase Hosting operations shared by manual and delegated callers.
 use crate::{
     google::{Error, Google, OAuthClient, Result, require},
-    grants::{Credential, field},
+    grants::field,
 };
 use reqwest::{Method, RequestBuilder};
 use serde::{Deserialize, Serialize};
@@ -69,29 +69,25 @@ pub(crate) fn version_of(site: &str, name: &str) -> bool {
                     .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
         })
 }
-enum Auth<'a> {
-    Manual(&'a str),
-    Grant(&'a Path, &'a mut Credential),
-}
-pub(crate) struct Hosting<'a> {
+pub(crate) struct Hosting<'a, 'g> {
     pub google: &'a Google,
-    auth: Auth<'a>,
-    refreshed: bool,
+    token: &'a str,
+    guard: Option<&'g sinomo_runtime::api::vault::CredentialGuard<'g>>,
 }
-impl<'a> Hosting<'a> {
+impl<'a, 'g> Hosting<'a, 'g> {
     pub fn manual(google: &'a Google, token: &'a str) -> Self {
         Self {
             google,
-            auth: Auth::Manual(token),
-            refreshed: false,
+            token,
+            guard: None,
         }
     }
-    pub fn delegated(google: &'a Google, dir: &'a Path, credential: &'a mut Credential) -> Self {
-        Self {
-            google,
-            auth: Auth::Grant(dir, credential),
-            refreshed: false,
-        }
+    pub(crate) fn with_guard(
+        mut self,
+        guard: Option<&'g sinomo_runtime::api::vault::CredentialGuard<'g>>,
+    ) -> Self {
+        self.guard = guard;
+        self
     }
     pub(crate) async fn call(
         &mut self,
@@ -107,24 +103,10 @@ impl<'a> Hosting<'a> {
         url: &str,
         body: impl Fn(RequestBuilder) -> RequestBuilder,
     ) -> Result<reqwest::Response> {
-        loop {
-            let token = match &mut self.auth {
-                Auth::Manual(t) => t.to_string(),
-                Auth::Grant(dir, c) => c.access(dir, self.google).await?,
-            };
-            let result =
-                Google::send(body(self.google.request(method.clone(), url, &token)?)).await;
-            if matches!(result, Err(Error::Http(401)))
-                && let Auth::Grant(_, c) = &mut self.auth
-            {
-                c.access = None;
-                if method == Method::GET && !self.refreshed {
-                    self.refreshed = true;
-                    continue;
-                }
-            }
-            return result;
+        if let Some(guard) = self.guard {
+            guard().await.map_err(|_| Error::Transport)?;
         }
+        Google::send(body(self.google.request(method, url, self.token)?)).await
     }
     pub(crate) async fn get(&mut self, url: &str) -> Result<Value> {
         self.call(Method::GET, url, |r| r).await

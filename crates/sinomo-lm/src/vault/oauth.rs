@@ -57,12 +57,17 @@ pub fn refresh_credential<'a>(
                         .filter(|s| !s.is_empty())
                         .ok_or(Error::ReauthenticationRequired)
                 };
-                client.post("https://oauth2.googleapis.com/token").form(&[
+                let mut fields = vec![
                     ("grant_type", "refresh_token"),
                     ("refresh_token", param("refresh_token")?),
                     ("client_id", param("client_id")?),
-                    ("client_secret", param("client_secret")?),
-                ])
+                ];
+                if let Some(secret) = old["client_secret"].as_str().filter(|v| !v.is_empty()) {
+                    fields.push(("client_secret", secret));
+                }
+                client
+                    .post("https://oauth2.googleapis.com/token")
+                    .form(&fields)
             }
             Provider::GitHubCopilot => return Err(Error::ReauthenticationRequired),
         };

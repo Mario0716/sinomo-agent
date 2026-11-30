@@ -81,7 +81,7 @@ pub(crate) struct Tokens {
     scope: Option<String>,
 }
 pub(crate) struct Google {
-    client: std::cell::OnceCell<Client>,
+    client: std::sync::OnceLock<Client>,
     pub hosting: String,
     pub upload: String,
     pub projects: String,

@@ -436,6 +436,7 @@ impl VaultService {
             }
         };
         let item = Item {
+            module_owner: None,
             renewal: Some(protocol),
             value: new_token,
             label: String::new(),
@@ -484,4 +485,4 @@ pub(crate) fn effect_error(e: CredentialEffectError) -> Error {
 
 #[cfg(test)]
 #[path = "renewal_tests.rs"]
-mod tests;
+pub(crate) mod tests;

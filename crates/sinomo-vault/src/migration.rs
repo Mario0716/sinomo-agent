@@ -172,6 +172,7 @@ mod tests {
             location: ProviderImportLocation::ClusterAccount,
         };
         let mut item = Item {
+            module_owner: None,
             renewal: None,
             label: "work".into(),
             value: SecretValue::new("fixture-api-key".into()),

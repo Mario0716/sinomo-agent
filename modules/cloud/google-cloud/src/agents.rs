@@ -130,6 +130,8 @@ pub(super) fn execute(
     // runtime and TLS state on our worker before the invocation lease ends.
     let stop = Arc::new(AtomicBool::new(false));
     let signal = Arc::clone(&stop);
+    let (send, requests) = std::sync::mpsc::sync_channel(1);
+    let vault = crate::google_client::Client(send);
     let worker = thread::Builder::new()
         .name("google-cloud".into())
         .spawn(move || {
@@ -147,6 +149,7 @@ pub(super) fn execute(
                 };
                 dispatch(
                     &Google::new(),
+                    Some(&vault),
                     &dir,
                     &owner,
                     action,
@@ -162,7 +165,9 @@ pub(super) fn execute(
         if cancelled() {
             stop.store(true, Ordering::Release);
         }
-        thread::sleep(Duration::from_millis(10));
+        if let Ok(request) = requests.recv_timeout(Duration::from_millis(10)) {
+            crate::google_client::service(host, request);
+        }
     }
     let mut result = worker.join().map_err(|_| "Google Cloud worker failed.")??;
     if is_status {
@@ -173,6 +178,7 @@ pub(super) fn execute(
 
 pub(crate) async fn dispatch(
     google: &Google,
+    vault: Option<&crate::google_client::Client>,
     dir: &Path,
     owner: &str,
     action: &str,
@@ -197,7 +203,7 @@ pub(crate) async fn dispatch(
             }
         });
     }
-    grants::run(dir, owner, action, input, google, cancel)
+    grants::run(dir, owner, action, input, vault, cancel)
         .await
         .map_err(|e| e.to_string())
 }

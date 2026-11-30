@@ -3,6 +3,9 @@ mod authority;
 mod crypto;
 mod cutover;
 mod migration;
+mod module_bridge;
+mod module_ops;
+pub use module_bridge::ModuleVaultHost;
 mod renewal;
 mod sync;
 mod usage;
@@ -198,6 +201,7 @@ mod tests {
         };
         let secret = "synthetic-vault-test-credential";
         let item = Item {
+            module_owner: None,
             renewal: None,
             label: "private account label".into(),
             value: SecretValue::new(secret.into()),

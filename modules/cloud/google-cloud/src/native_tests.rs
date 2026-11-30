@@ -1,4 +1,7 @@
-use super::{google::Google, grants, hosting};
+use super::{
+    google::{Google, OAuthClient},
+    grants, hosting,
+};
 use base64::{
     Engine,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
@@ -64,10 +67,165 @@ where
         Server(server, Some(t), stop),
     )
 }
+// This peer substitutes the host callback in module domain tests. It uses the
+// real recipient-encrypted ABI and Hosting adapter against the fixture transport.
+fn fixture_broker(
+    dir: &Path,
+    g: &Google,
+) -> (crate::google_client::Client, std::thread::JoinHandle<()>) {
+    use sinomo_module_api::vault::{self as w, ModuleSecretRequest as Q, ModuleSecretReply as R};
+    use sinomo_runtime::api::vault::{VaultAction, SecretValue, CredentialEffectError as Failure};
+    use std::{collections::BTreeMap, sync::OnceLock};
+    type Records = BTreeMap<(std::path::PathBuf, String), Value>;
+    static RECORDS: OnceLock<Mutex<Records>> = OnceLock::new();
+    let root = dir.to_path_buf();
+    let oauth = OAuthClient::configured(dir).ok();
+    let google = Google::fixture(g.hosting.strip_suffix("/v1beta1").unwrap());
+    let (tx, rx) = std::sync::mpsc::sync_channel::<crate::google_client::Pending>(1);
+    let worker = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        static KEY: OnceLock<age::x25519::Identity> = OnceLock::new();
+        let key = KEY.get_or_init(age::x25519::Identity::generate);
+        while let Ok((request, reply)) = rx.recv() {
+            let records = RECORDS.get_or_init(Default::default);
+            let outcome = rt.block_on(async {
+                match request {
+                    Q::Recipient => R::Recipient {
+                        key: key.to_public().to_string(),
+                        namespace: "fixture-namespace".into(),
+                    },
+                    Q::ConnectFirebase {
+                        name,
+                        envelope,
+                        site,
+                        actions,
+                    } => {
+                        let data = age::decrypt(key, &envelope).unwrap();
+                        let msg: w::PrivateInput = serde_json::from_slice(&data).unwrap();
+                        assert_eq!(msg.name, name);
+                        let mut tokens = match msg.value {
+                            w::InputValue::Firebase { tokens, .. } => tokens,
+                            w::InputValue::FirebaseCode {
+                                proof,
+                                code,
+                                client_secret,
+                            } => {
+                                let proof = age::decrypt(key, &proof).unwrap();
+                                let input: w::PrivateInput =
+                                    serde_json::from_slice(&proof).unwrap();
+                                let w::InputValue::FirebaseProof(p) = input.value else {
+                                    panic!("expected proof")
+                                };
+                                match crate::google_broker::redeem_at(
+                                    &google,
+                                    &p,
+                                    &code,
+                                    client_secret.as_deref(),
+                                )
+                                .await
+                                {
+                                    Ok(v) => serde_json::from_str(v.expose_secret()).unwrap(),
+                                    Err(_) => return R::Reconnect,
+                                }
+                            }
+                            _ => panic!("wrong credential type"),
+                        };
+                        tokens["site"] = json!(site);
+                        tokens["actions"] = json!(actions);
+                        records
+                            .lock()
+                            .unwrap()
+                            .insert((root.clone(), name.clone()), tokens);
+                        R::Stored {
+                            reference: name,
+                            revision: 2,
+                        }
+                    }
+                    Q::UseFirebase {
+                        reference,
+                        site,
+                        action,
+                        expected_release,
+                        version,
+                        confirm_site,
+                    } => {
+                        let id = (root.clone(), reference);
+                        let mut token = records.lock().unwrap().get(&id).unwrap().clone();
+                        let action = VaultAction::Firebase {
+                            endpoint: site.destination().unwrap(),
+                            site,
+                            action,
+                            expected_release,
+                            version,
+                            confirm_site,
+                        };
+                        let mut refreshed = false;
+                        loop {
+                            match crate::google_broker::protected_site_at(
+                                &google,
+                                &action,
+                                &SecretValue::new(token.to_string()),
+                                None,
+                            )
+                            .await
+                            {
+                                Ok(v) => break R::Firebase(v),
+                                Err(Failure::RefreshRequired) if !refreshed => {
+                                    refreshed = true;
+                                    let Some(oauth) = oauth.as_ref() else {
+                                        break R::Reconnect;
+                                    };
+                                    let Ok(t) = google
+                                        .token(
+                                            oauth,
+                                            vec![
+                                                ("grant_type", "refresh_token"),
+                                                (
+                                                    "refresh_token",
+                                                    token["refresh_token"].as_str().unwrap(),
+                                                ),
+                                            ],
+                                        )
+                                        .await
+                                    else {
+                                        break R::Reconnect;
+                                    };
+                                    token["access_token"] = t.access_token.into();
+                                    if let Some(refresh) = t.refresh_token {
+                                        token["refresh_token"] = refresh.into();
+                                    }
+                                    token["expires_at"] =
+                                        (time::OffsetDateTime::now_utc().unix_timestamp() + 3600)
+                                            .into();
+                                    records.lock().unwrap().insert(id.clone(), token.clone());
+                                }
+                                Err(_) => break R::ReviewSite,
+                            }
+                        }
+                    }
+                    Q::Retire { name } => {
+                        records.lock().unwrap().remove(&(root.clone(), name));
+                        R::Retired
+                    }
+                    _ => panic!("unexpected fixture operation"),
+                }
+            });
+            let _ = reply.send(Ok(outcome));
+        }
+    });
+    (crate::google_client::Client(tx), worker)
+}
 async fn invoke(dir: &Path, g: &Google, op: &str, input: Value) -> Result<Value, String> {
-    grants::run(dir, OWNER, op, &input, g, std::future::pending())
+    let (peer, worker) = fixture_broker(dir, g);
+    let result = grants::run(dir, OWNER, op, &input, Some(&peer), std::future::pending())
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string());
+    drop(peer);
+    worker.join().unwrap();
+    result
 }
 #[tokio::test]
 async fn enroll_refresh_rotate_restrict_and_revoke() {
@@ -195,7 +353,7 @@ async fn enroll_refresh_rotate_restrict_and_revoke() {
         invoke(dir, &g, "offline", input.clone())
             .await
             .unwrap_err()
-            .contains("ownership changed")
+            .contains("ownership")
     );
     state.lock().unwrap().identity = None;
     assert_eq!(
@@ -251,7 +409,7 @@ async fn enroll_refresh_rotate_restrict_and_revoke() {
 }
 
 #[tokio::test]
-async fn reads_existing_node_sqlite_grants_without_reauthorization() {
+async fn moves_retained_sqlite_grants_into_the_vault_without_reauthorization() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("agent-grants.sqlite");
     let db = Connection::open(&path).unwrap();
@@ -281,6 +439,26 @@ async fn reads_existing_node_sqlite_grants_without_reauthorization() {
             },
         )
     });
+    assert!(
+        invoke(dir.path(), &g, "inspect", target())
+            .await
+            .unwrap_err()
+            .contains("Migrate")
+    );
+    invoke(
+        dir.path(),
+        &g,
+        "control",
+        json!({"action":"migrate","project":"123","site":"report","grantId":"existing"}),
+    )
+    .await
+    .unwrap();
+    let bytes = std::fs::read(dir.path().join("agent-grants.sqlite")).unwrap();
+    assert!(
+        !bytes
+            .windows(b"previous-access".len())
+            .any(|s| s == b"previous-access")
+    );
     let r = invoke(dir.path(), &g, "inspect", target()).await.unwrap();
     assert_eq!(r["release"], "prior-release");
     assert_eq!(r["grantId"], "existing");
@@ -311,9 +489,12 @@ fn browser_fixture() {
             f.write_all(&STANDARD.decode(s).unwrap()).unwrap();
             f
         });
+        let google = Google::fixture(&base);
+        let (peer, worker) = fixture_broker(tmp.path(), &google);
         let run = runtime.block_on(async {
             crate::agents::dispatch(
-                &Google::fixture(&base),
+                &google,
+                Some(&peer),
                 tmp.path(),
                 &owner,
                 op,
@@ -323,6 +504,8 @@ fn browser_fixture() {
             )
             .await
         });
+        drop(peer);
+        worker.join().unwrap();
         let result = match run {
             Ok(mut value) => {
                 if op == "list" || v["action"] == "status" {
@@ -500,7 +683,7 @@ async fn publication_confines_uploads_rechecks_identity_and_reconciles_a_lost_re
         (0, "destination"),
         (1, "outside"),
         (2, "finalize"),
-        (3, "ownership changed"),
+        (3, "ownership"),
     ] {
         {
             let mut s = cloud.lock().unwrap();
@@ -553,7 +736,7 @@ async fn offline_consent_is_single_use_and_cannot_cross_the_agent_boundary() {
     let err = invoke(dir.path(), &google, "control", complete.clone())
         .await
         .unwrap_err();
-    assert!(err.contains("did not issue offline access"));
+    assert!(err.contains("Reconnect to Google"));
     assert!(
         invoke(dir.path(), &google, "control", complete)
             .await
@@ -576,6 +759,7 @@ async fn offline_consent_is_single_use_and_cannot_cross_the_agent_boundary() {
     );
     let result = crate::agents::dispatch(
         &google,
+        None,
         dir.path(),
         OWNER,
         "list",
@@ -597,7 +781,7 @@ async fn cancelled_grant_operation_releases_the_database_without_a_cloud_write()
         OWNER,
         "control",
         &json!({"action":"status"}),
-        &google,
+        None,
         std::future::ready(()),
     )
     .await
