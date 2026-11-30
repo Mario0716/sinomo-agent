@@ -34,7 +34,7 @@ impl ReplicaStore {
         }
     }
 
-    fn connect(&self, create: bool) -> Result<Connection> {
+    pub(crate) fn connect(&self, create: bool) -> Result<Connection> {
         let parent = self.path.parent().ok_or(Error::Storage)?;
         if create {
             fs::create_dir_all(parent).map_err(|_| Error::Storage)?;
@@ -141,6 +141,13 @@ impl ReplicaStore {
         Ok(())
     }
 
+    pub(crate) fn storage_key(&self) -> Result<&[u8; 32]> {
+        self.keys
+            .as_ref()
+            .map(|keys| &*keys.storage)
+            .ok_or(Error::Locked)
+    }
+
     pub(crate) fn signer(&self) -> Result<ring::signature::Ed25519KeyPair> {
         self.keys.as_ref().ok_or(Error::Locked)?.signer()
     }
@@ -155,11 +162,22 @@ impl ReplicaStore {
     /// The caller obtains the expected revision and local node ID from the
     /// authority. The sender cannot select them by supplying a transfer body.
     pub(crate) fn accept(&self, node: &Id, revision: &Revision, envelope: &[u8]) -> Result<()> {
+        self.accept_with_refresh_receipt(node, revision, envelope, None)
+    }
+    pub(crate) fn accept_with_refresh_receipt(
+        &self,
+        node: &Id,
+        revision: &Revision,
+        envelope: &[u8],
+        operation: Option<&Id>,
+    ) -> Result<()> {
         let keys = self.keys.as_ref().ok_or(Error::Locked)?;
         revision.decode(keys, node, envelope)?;
         let sealed = crypto::seal(&keys.storage, &revision.ciphertext_digest, envelope)?;
         // Rewriting the same verified content also repairs a damaged local copy.
-        self.connect(false)?.execute(
+        let mut db = self.connect(false)?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
             "INSERT INTO revisions(digest,item,version,sealed) VALUES(?1,?2,?3,?4)
              ON CONFLICT(digest) DO UPDATE SET sealed=excluded.sealed,item=excluded.item",
             params![
@@ -168,6 +186,47 @@ impl ReplicaStore {
                 i64::try_from(revision.placement.revision).map_err(|_| Error::Invalid)?,
                 sealed
             ],
+        )?;
+        if let Some(operation) = operation {
+            tx.execute_batch("CREATE TABLE IF NOT EXISTS refresh_results(operation TEXT PRIMARY KEY, sealed BLOB NOT NULL) WITHOUT ROWID;")?;
+            let value = crypto::seal(
+                &keys.storage,
+                operation.as_str().as_bytes(),
+                &serde_json::to_vec(revision).map_err(|_| Error::Invalid)?,
+            )?;
+            tx.execute(
+                "INSERT INTO refresh_results VALUES(?1,?2)",
+                params![operation.as_str(), value],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn refresh_receipt(&self, operation: &Id) -> Result<Option<Revision>> {
+        let db = self.connect(false)?;
+        let present:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='refresh_results')",[],|r|r.get(0))?;
+        if !present {
+            return Ok(None);
+        }
+        let sealed: Option<Vec<u8>> = db
+            .query_row(
+                "SELECT sealed FROM refresh_results WHERE operation=?1",
+                [operation.as_str()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        sealed
+            .map(|s| {
+                let plain = crypto::open(self.storage_key()?, operation.as_str().as_bytes(), &s)?;
+                serde_json::from_slice(&plain).map_err(|_| Error::Crypto)
+            })
+            .transpose()
+    }
+    pub(crate) fn forget_refresh_receipt(&self, operation: &Id) -> Result<()> {
+        self.connect(false)?.execute(
+            "DELETE FROM refresh_results WHERE operation=?1",
+            [operation.as_str()],
         )?;
         Ok(())
     }

@@ -330,6 +330,8 @@ pub struct SettingsState {
     pub provider_add_account: String,
     pub provider_add_api_key: String,
     credentials: credentials::CredentialForm,
+    provider_login_passphrase: zeroize::Zeroizing<String>,
+    provider_login_reset: u64,
     pub provider_add_model: String,
     pub provider_add_base_url: String,
     pub provider_add_error: Option<String>,
@@ -730,6 +732,7 @@ struct SettingsFeedbackStructure {
 #[derive(Clone, Debug, PartialEq)]
 struct SettingsStructureSnapshot {
     credential_reset: u64,
+    provider_login_reset: u64,
     credential_feedback: String,
     node_target: (Option<String>, bool, Option<String>),
     selected: Option<SettingsSection>,
@@ -797,7 +800,11 @@ pub(crate) fn settings_structure_key(shared: &Shared) -> SettingsStructureKey {
             add_provider_index: settings.provider_add_provider_index,
             add_auth: if settings.provider_add_uses_device_login() {
                 ProviderAddAuth::DeviceLogin
-            } else if settings.provider_add_provider() == "deepseek" {
+            } else if sinomo_runtime::api::vault::ApiKeyProvider::from_id(
+                settings.provider_add_provider(),
+            )
+            .is_some()
+            {
                 ProviderAddAuth::Vault
             } else if settings.provider_add_requires_api_key() {
                 ProviderAddAuth::ApiKey
@@ -967,6 +974,7 @@ pub(crate) fn settings_structure_key(shared: &Shared) -> SettingsStructureKey {
         };
         SettingsStructureSnapshot {
             credential_reset: settings.credentials.reset,
+            provider_login_reset: settings.provider_login_reset,
             credential_feedback: settings.credentials.feedback.clone(),
             node_target: (
                 settings.module_selected_node_id.clone(),
@@ -1937,6 +1945,8 @@ impl SettingsState {
             provider_add_account: "default".to_string(),
             provider_add_api_key: String::new(),
             credentials: Default::default(),
+            provider_login_passphrase: Default::default(),
+            provider_login_reset: 0,
             provider_add_model: provider_default_model(CONFIGURABLE_PROVIDERS[0]),
             provider_add_base_url: String::new(),
             provider_add_error: None,
@@ -2062,6 +2072,8 @@ impl SettingsState {
             provider_add_account: "default".to_string(),
             provider_add_api_key: String::new(),
             credentials: Default::default(),
+            provider_login_passphrase: Default::default(),
+            provider_login_reset: 0,
             provider_add_model: provider_default_model(CONFIGURABLE_PROVIDERS[0]),
             provider_add_base_url: String::new(),
             provider_add_error: None,
@@ -3235,6 +3247,10 @@ impl SettingsState {
         {
             self.credentials = Default::default();
         }
+        if section != SettingsSection::Providers {
+            self.provider_login_passphrase = Default::default();
+            self.provider_login_reset = self.provider_login_reset.wrapping_add(1);
+        }
         self.selected = Some(section);
     }
 
@@ -3733,7 +3749,9 @@ impl SettingsState {
     }
 
     fn provider_add_can_submit(&self) -> bool {
-        !self.provider_add_requires_api_key() || !self.provider_add_api_key.trim().is_empty()
+        !self.provider_add_requires_api_key()
+            || sinomo_runtime::api::vault::ItemRef::parse(self.provider_add_api_key.trim())
+                .is_some()
     }
 
     fn set_provider_add_provider(&mut self, index: usize) {
@@ -4209,13 +4227,36 @@ impl SettingsState {
         }
         let provider = form.provider.clone();
         let account = form.account.clone();
+        if !self.selected_settings_node_is_local()
+            || !sinomo_client::vault::private_entry_available(&self.data_dir)
+        {
+            self.provider_action_error = Some("Sign in on the enrolled local node.".into());
+            return;
+        }
+        if self.provider_login_passphrase.is_empty() {
+            self.provider_action_error =
+                Some("Enter the vault passphrase for provider sign-in.".into());
+            return;
+        }
+        let passphrase = sinomo_runtime::api::vault::SecretValue::new(std::mem::take(
+            &mut *self.provider_login_passphrase,
+        ));
+        self.provider_login_reset = self.provider_login_reset.wrapping_add(1);
+        let data = self.data_dir.clone();
+        let config = self.config.clone();
+        let worker_account = account.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         let worker_provider = provider.clone();
         let spawned = std::thread::Builder::new()
             .name("sinomo-app-device-login".to_string())
             .spawn(move || {
-                let result =
-                    run_provider_device_login(&worker_provider, |verification_uri, user_code| {
+                let result = run_provider_device_login(
+                    &data,
+                    config.as_ref(),
+                    &worker_provider,
+                    &worker_account,
+                    passphrase,
+                    |verification_uri, user_code| {
                         let _ = tx.send(DeviceLoginEvent::Prompt {
                             verification_uri,
                             user_code,
@@ -10013,9 +10054,32 @@ fn provider_advanced_settings(
                 s.settings_mut().begin_device_login(index, waker);
             })
         };
+        let resets = settings_projection(shared, "provider sign-in credential cleared", |s| {
+            s.provider_login_reset
+        });
+        let ready = sinomo_client::vault::private_entry_available(&shared.settings().data_dir)
+            && shared.settings().selected_settings_node_is_local();
+        let secret_field = if ready {
+            let shared = shared.clone();
+            let reader = reader.clone();
+            widgets::Boxed::new(RebuildOnChange::key_from(resets, move |_| {
+                let s = shared.clone();
+                WidgetPod::new(
+                    PasswordInput::new("provider-sign-in-vault-passphrase")
+                        .placeholder("Vault passphrase")
+                        .theme_when(clone_reader(&reader))
+                        .on_change(move |v| {
+                            s.settings_mut().provider_login_passphrase = zeroize::Zeroizing::new(v)
+                        }),
+                )
+            }))
+        } else {
+            widgets::Boxed::new(Label::new("Sign in on an enrolled private node."))
+        };
         let auth = Stack::vertical()
             .gap(6.0)
             .alignment(Alignment::Stretch)
+            .with_child(secret_field)
             .with_child(status_reflector(shared, index, reader))
             .with_child(Stack::horizontal().with_child(button));
         body = body.with_child(
@@ -10040,7 +10104,7 @@ fn provider_advanced_settings(
             shared,
             reader,
             &format!("provider-{index}-api-key"),
-            if form.provider == "deepseek" {
+            if sinomo_runtime::api::vault::ApiKeyProvider::from_id(&form.provider).is_some() {
                 "Vault reference"
             } else {
                 "API key"
@@ -17229,6 +17293,14 @@ pub fn view(shared: Shared) -> impl Widget {
 
 #[cfg(test)]
 mod tests {
+    fn fixture_vault_reference(name: &str) -> String {
+        sinomo_runtime::api::vault::ItemRef {
+            item: sinomo_runtime::core::Id::derived("vault-test-account", name.as_bytes()),
+            owner_key: [5; 32],
+        }
+        .encode()
+    }
+
     use super::*;
     use crate::backend::Backend;
     use crate::state::{AppState, Shared};
@@ -18726,7 +18798,7 @@ mod tests {
             state.config.as_ref(),
             "openai",
             "default",
-            "sk-test",
+            &fixture_vault_reference("sk-test"),
             "gpt-5.2-codex",
             "",
         )
@@ -20654,8 +20726,15 @@ mod tests {
         let shared = Shared::new(AppState::ready(backend.clone()));
         {
             let config = shared.settings().config.clone();
-            add_provider_account(config.as_ref(), "openai", "work", "sk-work", "gpt-5", "")
-                .expect("add provider account");
+            add_provider_account(
+                config.as_ref(),
+                "openai",
+                "work",
+                &fixture_vault_reference("sk-work"),
+                "gpt-5",
+                "",
+            )
+            .expect("add provider account");
         }
         reload_config_state(&mut shared.settings_mut());
         let before_signature = provider_section_signature(&shared);
@@ -20707,7 +20786,7 @@ mod tests {
             state.config.as_ref(),
             "openai",
             "work",
-            "sk-work",
+            &fixture_vault_reference("sk-work"),
             "gpt-5",
             "",
         )
@@ -20716,7 +20795,7 @@ mod tests {
             state.config.as_ref(),
             "deepseek",
             "default",
-            "sk-deep",
+            &fixture_vault_reference("sk-deep"),
             "deepseek-v4-flash",
             "",
         )
@@ -20774,10 +20853,10 @@ mod tests {
             "API-key providers should not be addable with an empty credential"
         );
 
-        state.set_provider_add_api_key("sk-test".to_string());
+        state.set_provider_add_api_key(fixture_vault_reference("work"));
         assert!(
             state.provider_add_can_submit(),
-            "typing an API key should enable the add action"
+            "a valid vault reference should enable the add action"
         );
 
         state.set_provider_add_provider(
@@ -21112,7 +21191,7 @@ mod tests {
             state.config.as_ref(),
             "openai",
             "work",
-            "sk-work",
+            &fixture_vault_reference("sk-work"),
             "gpt-5",
             "",
         )
@@ -21154,7 +21233,7 @@ mod tests {
             state.config.as_ref(),
             "openai",
             "work",
-            "sk-work",
+            &fixture_vault_reference("sk-work"),
             "gpt-5",
             "",
         )
@@ -21163,7 +21242,7 @@ mod tests {
             state.config.as_ref(),
             "deepseek",
             "default",
-            "sk-deep",
+            &fixture_vault_reference("sk-deep"),
             "deepseek-v4-flash",
             "",
         )
@@ -21207,8 +21286,15 @@ mod tests {
         let shared = Shared::new(AppState::ready(backend));
         {
             let config = shared.settings().config.clone();
-            add_provider_account(config.as_ref(), "openai", "work", "sk-work", "gpt-5", "")
-                .expect("add provider account");
+            add_provider_account(
+                config.as_ref(),
+                "openai",
+                "work",
+                &fixture_vault_reference("sk-work"),
+                "gpt-5",
+                "",
+            )
+            .expect("add provider account");
         }
         {
             let mut app = shared.borrow_mut();
@@ -21272,8 +21358,15 @@ mod tests {
         let now = current_settings_unix_timestamp();
         {
             let config = shared.settings().config.clone();
-            add_provider_account(config.as_ref(), "openai", "work", "sk-work", "gpt-5", "")
-                .expect("add provider account");
+            add_provider_account(
+                config.as_ref(),
+                "openai",
+                "work",
+                &fixture_vault_reference("sk-work"),
+                "gpt-5",
+                "",
+            )
+            .expect("add provider account");
         }
         {
             let mut app = shared.borrow_mut();
@@ -21418,7 +21511,7 @@ mod tests {
                 config.as_ref(),
                 "deepseek",
                 "default",
-                "sk-test",
+                &fixture_vault_reference("sk-test"),
                 sinomo_runtime::api::lm::DEEPSEEK_DEFAULT_MODEL,
                 "",
             )
@@ -21462,13 +21555,20 @@ mod tests {
         let shared = Shared::new(AppState::ready(backend));
         {
             let config = shared.settings().config.clone();
-            add_provider_account(config.as_ref(), "openai", "work", "sk-work", "gpt-5", "")
-                .expect("add openai provider account");
+            add_provider_account(
+                config.as_ref(),
+                "openai",
+                "work",
+                &fixture_vault_reference("sk-work"),
+                "gpt-5",
+                "",
+            )
+            .expect("add openai provider account");
             add_provider_account(
                 config.as_ref(),
                 "deepseek",
                 "default",
-                "sk-deep",
+                &fixture_vault_reference("sk-deep"),
                 "deepseek-v4-flash",
                 "",
             )
@@ -21548,8 +21648,15 @@ mod tests {
         let shared = Shared::new(AppState::ready(backend));
         {
             let config = shared.settings().config.clone();
-            add_provider_account(config.as_ref(), "openai", "work", "sk-work", "gpt-5", "")
-                .expect("add provider account");
+            add_provider_account(
+                config.as_ref(),
+                "openai",
+                "work",
+                &fixture_vault_reference("sk-work"),
+                "gpt-5",
+                "",
+            )
+            .expect("add provider account");
         }
         {
             let mut app = shared.borrow_mut();
@@ -21640,8 +21747,15 @@ mod tests {
         let shared = Shared::new(AppState::ready(backend));
         {
             let config = shared.settings().config.clone();
-            add_provider_account(config.as_ref(), "openai", "work", "sk-work", "gpt-5", "")
-                .expect("add provider account");
+            add_provider_account(
+                config.as_ref(),
+                "openai",
+                "work",
+                &fixture_vault_reference("sk-work"),
+                "gpt-5",
+                "",
+            )
+            .expect("add provider account");
         }
         {
             let mut app = shared.borrow_mut();
@@ -21725,8 +21839,15 @@ mod tests {
         let shared = Shared::new(AppState::ready(backend));
         {
             let config = shared.settings().config.clone();
-            add_provider_account(config.as_ref(), "openai", "work", "sk-work", "gpt-5", "")
-                .expect("add provider account");
+            add_provider_account(
+                config.as_ref(),
+                "openai",
+                "work",
+                &fixture_vault_reference("sk-work"),
+                "gpt-5",
+                "",
+            )
+            .expect("add provider account");
         }
         {
             let mut app = shared.borrow_mut();
@@ -22389,7 +22510,7 @@ mod tests {
             config.as_ref(),
             "openai",
             "work",
-            "sk-navigation-preview",
+            &fixture_vault_reference("sk-navigation-preview"),
             "gpt-5",
             "",
         )

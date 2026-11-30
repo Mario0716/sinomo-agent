@@ -9611,6 +9611,7 @@ mod tests {
                 peer.restore_snapshot(snapshot.clone()).unwrap();
                 assert!(
                     peer.append_entries(RaftAppendEntriesRequest {
+                        writer_protocol: Default::default(),
                         term: pending.term,
                         leader_id: state.local_node_id.clone(),
                         prev_log_index: snapshot.last_included_index,
@@ -9673,6 +9674,7 @@ mod tests {
             for peer in &mut peers {
                 assert!(
                     peer.append_entries(RaftAppendEntriesRequest {
+                        writer_protocol: Default::default(),
                         term: next.term,
                         leader_id: state.local_node_id.clone(),
                         prev_log_index: pending.index,

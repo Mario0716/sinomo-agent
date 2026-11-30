@@ -1732,6 +1732,8 @@ pub async fn create_realtime_webrtc_call(
     let url = config.realtime_call_url();
     let session = realtime_call_session_payload(config);
     let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
         .connect_timeout(config.connect_timeout())
         .build()
         .map_err(|source| RealtimeAudioError::WebSocket {

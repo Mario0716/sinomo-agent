@@ -29,6 +29,14 @@ fn publish_authenticated_cluster_raft_append_term(
     authenticated_peer: &ClusterAuthenticatedPeer,
 ) -> Result<(), NetworkError> {
     let local_state = read_cluster_state_without_kv_cached_shared(paths)?;
+    if request.append.writer_protocol == sinomo_kv::RaftWriterProtocol::Legacy {
+        paths
+            .kv_paths()
+            .raft_wal_paths(&local_state.local_node_id)
+            .read_persisted_hard_state()
+            .and_then(|state| state.check_writer_protocol(request.append.writer_protocol))
+            .map_err(kv_err)?;
+    }
     if request.state.cluster_id != local_state.cluster_id
         || request.append.term <= local_state.term
         || !sinomo_kv::cluster_kv_raft_node_is_voter(&local_state, &request.append.leader_id)
@@ -53,6 +61,14 @@ fn publish_authenticated_cluster_raft_vote_term(
     authenticated_peer: &ClusterAuthenticatedPeer,
 ) -> Result<(), NetworkError> {
     let local_state = read_cluster_state_without_kv_cached_shared(paths)?;
+    if request.vote.writer_protocol == sinomo_kv::RaftWriterProtocol::Legacy {
+        paths
+            .kv_paths()
+            .raft_wal_paths(&local_state.local_node_id)
+            .read_persisted_hard_state()
+            .and_then(|state| state.check_writer_protocol(request.vote.writer_protocol))
+            .map_err(kv_err)?;
+    }
     if request.state.cluster_id != local_state.cluster_id
         || request.vote.term <= local_state.term
         || !sinomo_kv::cluster_kv_raft_candidate_is_authorized_voter(

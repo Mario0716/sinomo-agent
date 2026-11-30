@@ -89,7 +89,6 @@ use sinomo_lm::{
     model_runtime_config_from_cluster_kv_snapshot, normalize_model_id_for_provider,
     normalize_model_provider, normalize_provider_account_name, provider_account_config,
     provider_api_key_from_env, provider_options_for_model, resolve_default_model_with_health,
-    save_provider_api_key_in_model_config, stored_provider_api_key,
     stored_provider_api_key_in_data_dir, subscription_usage_provider_ids,
     test_provider_account_credentials, test_provider_credentials, upsert_provider_account_config,
     write_default_model_config,
@@ -5407,6 +5406,17 @@ fn register_hosted_model_tools_for_workspace(
 fn active_hosted_model_backend(
     data_dir: &SinomoDataDir,
 ) -> Option<Arc<dyn HostedModelToolBackend>> {
+    let (config, cutover) = sinomo_lm::vault::provider_configuration(data_dir).ok()?;
+    if let Some(backend) = sinomo_lm::vault::VaultHostedModel::for_config(data_dir, &config) {
+        return Some(Arc::new(backend));
+    }
+    if cutover
+        || config.accounts.iter().any(|a| {
+            matches!(a.provider.as_str(), "openai" | "codex") && a.credential_ref.is_some()
+        })
+    {
+        return None;
+    }
     if let Some(api_key) = provider_api_key_from_env(OpenAiProvider::PROVIDER_ID)
         .map(|(api_key, _source)| api_key)
         .or_else(|| {

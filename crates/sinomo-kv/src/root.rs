@@ -314,6 +314,8 @@ mod model;
 mod observations;
 mod paths;
 mod performance_metrics;
+mod writer_protocol;
+pub use writer_protocol::{RaftWriterProtocol, VAULT_WRITER_FLOOR_KEY, vault_cutover_transaction};
 mod raft;
 mod request;
 mod rpc;

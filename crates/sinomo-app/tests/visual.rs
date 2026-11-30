@@ -98,7 +98,7 @@ fn boot_settings_with_provider_accounts(
         config.as_ref(),
         "openai",
         "work",
-        "sk-visual-openai",
+        &fixture_vault_reference("sk-visual-openai"),
         "gpt-5",
         "",
     )
@@ -107,7 +107,7 @@ fn boot_settings_with_provider_accounts(
         config.as_ref(),
         "deepseek",
         "default",
-        "sk-visual-deepseek",
+        &fixture_vault_reference("sk-visual-deepseek"),
         "deepseek-v4-flash",
         "",
     )
@@ -2878,4 +2878,12 @@ fn capture_chat_selection_menu() {
     let path = dir.join("sinomo-app-chat-selection-menu.png");
     shot.write_png(&path).expect("write png");
     println!("wrote {}", path.display());
+}
+
+fn fixture_vault_reference(name: &str) -> String {
+    sinomo_runtime::api::vault::ItemRef {
+        item: sinomo_runtime::core::Id::derived("vault-test-account", name.as_bytes()),
+        owner_key: [5; 32],
+    }
+    .encode()
 }

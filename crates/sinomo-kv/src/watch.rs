@@ -480,6 +480,9 @@ pub fn cluster_raft_append_request_needs_watch_event_fanout(
 
 pub fn cluster_kv_snapshot_compare(snapshot: &KvSnapshot, compare: &KvCompare) -> bool {
     match compare {
+        KvCompare::VaultWriterFloorMissing {} => {
+            snapshot.get(crate::VAULT_WRITER_FLOOR_KEY).is_none()
+        }
         KvCompare::Exists { key } => snapshot.get(key).is_some(),
         KvCompare::Missing { key } => snapshot.get(key).is_none(),
         KvCompare::ValueEquals { key, value } => snapshot

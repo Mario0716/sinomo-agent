@@ -224,8 +224,18 @@ cluster. To join another installation, follow the
 
 ## 5. Configure a Model Provider
 
-`sinomo models help` lists the model provider IDs. Authenticate the one you
-intend to use; local Ollama and LM Studio runtimes need no credentials:
+`sinomo models help` lists the model provider IDs. For a Sinomo-managed provider,
+initialize the vault once on the node that will hold the credential. Enroll it
+in the cluster and unlock it before connecting the account. Local Ollama and
+LM Studio runtimes can run without credentials.
+
+```sh
+sinomo vault init
+sinomo vault enroll
+sinomo vault unlock
+```
+
+Connect and test the selected provider:
 
 ```sh
 PROVIDER=your-provider-id
@@ -239,7 +249,13 @@ API key depending on the adapter. Relevant environment variables are listed by
 `sinomo help`. Sinomo-owned credential material lives in the selected data
 directory. A provider CLI or operating-system credential store may retain
 additional state elsewhere; back up or revoke it through that owning system.
-Never commit credentials or copy them into a shared SIFS path.
+Use **Settings → Credentials** or `sinomo vault help` to manage private items,
+approved replicas and workload grants. Replicas exchange encrypted items over
+protected Sinomo routes. An agent can use a grant from a node that holds no
+copy. Keep vault passphrases and upstream credentials out of SIFS and chat.
+
+For an installation with retained provider keys, follow the
+[provider credential cutover procedure](cluster-operations.md#provider-credential-cutover).
 
 The `agy` provider runs the official Antigravity CLI in a private Linux
 namespace. Install `agy` on the execution node and put it on the service user's

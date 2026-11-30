@@ -9404,6 +9404,7 @@ mod tests {
                 &state.local_node_id,
                 None,
                 sinomo_kv::RaftAppendEntriesRequest {
+                    writer_protocol: Default::default(),
                     term: first_term,
                     leader_id: remote.clone(),
                     prev_log_index: metadata.last_log_index,
@@ -9425,6 +9426,7 @@ mod tests {
                 &state.local_node_id,
                 None,
                 sinomo_kv::RaftAppendEntriesRequest {
+                    writer_protocol: Default::default(),
                     term: first_term.saturating_add(1),
                     leader_id: remote.clone(),
                     prev_log_index: metadata.last_log_index,
@@ -9483,6 +9485,7 @@ mod tests {
                 &state.local_node_id,
                 None,
                 sinomo_kv::RaftAppendEntriesRequest {
+                    writer_protocol: Default::default(),
                     term: metadata.current_term.saturating_add(1),
                     leader_id: remote.clone(),
                     prev_log_index: metadata.last_log_index,
@@ -9550,6 +9553,7 @@ mod tests {
             .local_vote_metadata(&state.local_node_id)
             .expect("local vote metadata");
         let heartbeat = sinomo_kv::RaftAppendEntriesRequest {
+            writer_protocol: Default::default(),
             term: metadata.current_term.saturating_add(1),
             leader_id: remote.clone(),
             prev_log_index: metadata.last_log_index,
@@ -9767,6 +9771,7 @@ mod tests {
                 &state.local_node_id,
                 None,
                 sinomo_kv::RaftAppendEntriesRequest {
+                    writer_protocol: Default::default(),
                     term: metadata.current_term.saturating_add(1),
                     leader_id: stale_leader.clone(),
                     prev_log_index: metadata.last_log_index,
@@ -9909,6 +9914,7 @@ mod tests {
                 &state.local_node_id,
                 None,
                 sinomo_kv::RaftAppendEntriesRequest {
+                    writer_protocol: Default::default(),
                     term: metadata.current_term.saturating_add(1),
                     leader_id: remote.clone(),
                     prev_log_index: metadata.last_log_index,
@@ -10196,6 +10202,7 @@ mod tests {
                 &state.local_node_id,
                 None,
                 sinomo_kv::RaftAppendEntriesRequest {
+                    writer_protocol: Default::default(),
                     term: metadata.current_term.saturating_add(1),
                     leader_id: leader.clone(),
                     prev_log_index: metadata.last_log_index,

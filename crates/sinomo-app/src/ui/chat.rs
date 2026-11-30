@@ -9747,7 +9747,24 @@ async fn run_chat_media_call_async(
         account: "default".into(),
     });
     config.turn_detection = sinomo_lm::RealtimeAudioTurnDetection::SemanticVad;
-    authorize_chat_media_realtime_config(&data_dir, &mut config)?;
+    let credential_node = data_dir.clone();
+    let (configured, protected) = tokio::task::spawn_blocking(move || {
+        let mut config = config;
+        let reference = sinomo_lm::vault::voice::binding(&credential_node, &mut config)
+            .map_err(|e| e.to_string())?;
+        if reference.is_some() && !sinomo_client::vault::foreground_available(&credential_node) {
+            return Err(
+                "Unlock Credentials on this device to start a protected voice session.".to_string(),
+            );
+        }
+        if reference.is_none() {
+            authorize_chat_media_realtime_config(&credential_node, &mut config)?;
+        }
+        Ok::<_, String>((config, reference))
+    })
+    .await
+    .map_err(|_| "Voice credential lookup failed.".to_string())??;
+    let mut config = configured;
     if provider == sinomo_lm::RealtimeAudioProvider::OpenAi {
         config.tools = realtime_audio_tool_definitions();
         if !config.tools.is_empty() {
@@ -9957,7 +9974,21 @@ async fn run_chat_media_call_async(
         )),
     );
     let Some(connect_result) = await_chat_media_operation(
-        sinomo_lm::connect_realtime_session(config.clone()),
+        async {
+            if let Some(reference) = protected {
+                let data = data_dir.clone();
+                sinomo_lm::vault::voice::connect(
+                    config.clone(),
+                    reference,
+                    Arc::new(move |item, action| {
+                        sinomo_client::vault::use_foreground(&data, item, action)
+                    }),
+                )
+                .await
+            } else {
+                sinomo_lm::connect_realtime_session(config.clone()).await
+            }
+        },
         &cancelled,
         || {
             release_chat_media_microphone_if_unrequested(

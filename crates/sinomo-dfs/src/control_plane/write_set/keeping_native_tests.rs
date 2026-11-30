@@ -109,15 +109,11 @@ use sinomo_core::network::PeerPathVerdict;
 /// The keys one KV request compares and writes, for assertion messages.
 fn kv_request_keys(request: &sinomo_core::kv::KvTxnRequest) -> String {
     use sinomo_core::kv::{KvCompare, KvOp};
-    let compares = request.txn.compares.iter().map(|compare| match compare {
-        KvCompare::Exists { key }
-        | KvCompare::Missing { key }
-        | KvCompare::ValueEquals { key, .. }
-        | KvCompare::VersionEquals { key, .. }
-        | KvCompare::CreateRevisionEquals { key, .. }
-        | KvCompare::ModifyRevisionEquals { key, .. }
-        | KvCompare::LeaseEquals { key, .. } => key.clone(),
-    });
+    let compares = request
+        .txn
+        .compares
+        .iter()
+        .map(|compare| compare.key().to_owned());
     let writes = request.txn.success.iter().filter_map(|op| match op {
         KvOp::Put { key, .. } | KvOp::Delete { key } => Some(key.clone()),
         KvOp::DeletePrefix { prefix } => Some(prefix.clone()),

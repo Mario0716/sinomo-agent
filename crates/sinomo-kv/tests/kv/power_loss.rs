@@ -220,6 +220,7 @@ fn snapshot_crash_before_wal_rewrite_keeps_replacement_entries() {
 
         let response = node
             .append_entries(RaftAppendEntriesRequest {
+                writer_protocol: Default::default(),
                 term: 3,
                 leader_id: replacement_leader_id,
                 prev_log_index: 4,

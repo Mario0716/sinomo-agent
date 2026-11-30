@@ -104,16 +104,29 @@ pub struct OpenAiImageRequest {
     pub background: Option<String>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
 pub struct OpenAiImageResponse {
     pub usage: Option<LanguageModelUsage>,
     pub model: String,
+    #[serde(with = "image_bytes")]
     pub bytes: Vec<u8>,
     pub media_type: String,
     pub output_format: String,
     pub size: Option<String>,
 }
 
+mod image_bytes {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use serde::{Serialize, Deserialize};
+    pub fn serialize<S: serde::Serializer>(v: &[u8], s: S) -> Result<S::Ok, S::Error> {
+        STANDARD.encode(v).serialize(s)
+    }
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        STANDARD
+            .decode(String::deserialize(d)?)
+            .map_err(serde::de::Error::custom)
+    }
+}
 impl OpenAiProvider {
     pub const PROVIDER_ID: &'static str = sinomo_runtime::api::lm::OPENAI_PROVIDER_ID;
 
@@ -122,6 +135,20 @@ impl OpenAiProvider {
             config,
             http: Client::new(),
         }
+    }
+
+    #[cfg(feature = "vault-executor")]
+    pub(crate) fn with_private_http(
+        mut self,
+    ) -> Result<Self, sinomo_runtime::api::vault::CredentialEffectError> {
+        self.http = Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .timeout(std::time::Duration::from_secs(85))
+            .build()
+            .map_err(|_| sinomo_runtime::api::vault::CredentialEffectError::Unavailable)?;
+        Ok(self)
     }
 
     pub fn credentials_path(&self) -> Option<PathBuf> {
@@ -393,19 +420,7 @@ impl LanguageModelProvider for OpenAiProvider {
                 detail: source.to_string(),
             }
         })?;
-        let content = extract_openai_response_text(&value);
-        let tool_calls = extract_openai_tool_calls(&value);
-        let items = openai_response_items(&value, Self::PROVIDER_ID, &model, &tool_calls);
-        let usage = crate::usage::openai(&value);
-
-        Ok(LanguageModelResponse {
-            provider: Self::PROVIDER_ID.to_string(),
-            model,
-            content,
-            items,
-            tool_calls,
-            usage,
-        })
+        Ok(response_from_value(&value, Self::PROVIDER_ID, &model))
     }
 
     fn complete_streaming_events(
@@ -451,6 +466,24 @@ impl LanguageModelProvider for OpenAiProvider {
             model: model.clone(),
         });
         stream_openai_responses_response(response, Self::PROVIDER_ID, &model, on_event)
+    }
+}
+
+pub(crate) fn response_from_value(
+    value: &serde_json::Value,
+    provider: &str,
+    model: &str,
+) -> LanguageModelResponse {
+    let content = extract_openai_response_text(value);
+    let tool_calls = extract_openai_tool_calls(value);
+    let items = openai_response_items(value, provider, model, &tool_calls);
+    LanguageModelResponse {
+        provider: provider.into(),
+        model: model.into(),
+        content,
+        items,
+        tool_calls,
+        usage: crate::usage::openai(value),
     }
 }
 

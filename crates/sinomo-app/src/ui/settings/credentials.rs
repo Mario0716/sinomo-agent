@@ -14,6 +14,7 @@ pub(super) struct CredentialForm {
     recipient: String,
     workload: String,
     endpoint: String,
+    operation: String,
     pub(super) feedback: String,
     pub(super) reset: u64,
 }
@@ -61,6 +62,7 @@ impl CredentialForm {
                 }
                 OperatorCommand::Create {
                     item: Item {
+                        renewal: None,
                         label: self.label.clone(),
                         value: SecretValue::new(std::mem::take(&mut *self.value)),
                         grants: BTreeSet::new(),
@@ -80,7 +82,11 @@ impl CredentialForm {
                     source_node,
                     source_member_key: recipient.member_key,
                     workload: self.workload.clone(),
-                    operation: "provider.deepseek.chat".into(),
+                    operation: if self.operation.is_empty() {
+                        "provider.deepseek.chat".into()
+                    } else {
+                        self.operation.clone()
+                    },
                     destination: self.endpoint.clone(),
                 };
                 if matches!(action, Action::Grant) {
@@ -308,8 +314,14 @@ pub(super) fn section(shared: &Shared, reader: &ThemeReader) -> impl Widget + us
                 false,
             ))
             .with_child(entry(
+                "vault-operation",
+                "Operation (default: provider.deepseek.chat)",
+                |f, v| f.operation = v,
+                false,
+            ))
+            .with_child(entry(
                 "vault-destination",
-                "DeepSeek completion endpoint",
+                "Approved HTTPS endpoint",
                 |f, v| f.endpoint = v,
                 false,
             ))

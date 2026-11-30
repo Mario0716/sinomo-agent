@@ -22,6 +22,7 @@ fn append(
     commit: u64,
 ) -> RaftAppendEntriesRequest {
     RaftAppendEntriesRequest {
+        writer_protocol: Default::default(),
         term,
         leader_id: id(leader),
         prev_log_index: prev,
@@ -110,6 +111,7 @@ fn installed_snapshot_must_reject_stale_candidate() {
     .unwrap();
     let vote = node
         .request_vote(RaftRequestVoteRequest {
+            writer_protocol: Default::default(),
             term: 3,
             candidate_id: id("stale-candidate"),
             last_log_index: 4,
@@ -249,6 +251,7 @@ fn crash_after_snapshot_write_discards_conflicting_wal_suffix() {
         assert!(reopened.log().is_empty());
         let vote = reopened
             .request_vote(RaftRequestVoteRequest {
+                writer_protocol: Default::default(),
                 term: 3,
                 candidate_id: id("stale-candidate"),
                 last_log_index: 4,

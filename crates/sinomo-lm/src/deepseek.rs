@@ -98,16 +98,7 @@ impl DeepSeekProvider {
     pub fn list_models(&self) -> Result<Vec<String>, LanguageModelError> {
         crate::catalog::list_models(
             &self.http,
-            &crate::catalog::endpoint(
-                self.config
-                    .api_base_url
-                    .trim_end_matches('/')
-                    .trim_end_matches("/chat/completions")
-                    .trim_end_matches("/messages")
-                    .trim_end_matches("/anthropic/v1")
-                    .trim_end_matches("/anthropic"),
-                "models",
-            ),
+            &catalog_endpoint(&self.config.api_base_url),
             deepseek_headers(
                 &self.api_key()?,
                 Self::PROVIDER_ID,
@@ -308,6 +299,17 @@ impl LanguageModelProvider for DeepSeekProvider {
         });
         stream_openai_chat_completion_response(response, Self::PROVIDER_ID, &model, on_event)
     }
+}
+
+pub(crate) fn catalog_endpoint(base: &str) -> String {
+    crate::catalog::endpoint(
+        base.trim_end_matches('/')
+            .trim_end_matches("/chat/completions")
+            .trim_end_matches("/messages")
+            .trim_end_matches("/anthropic/v1")
+            .trim_end_matches("/anthropic"),
+        "models",
+    )
 }
 
 /// The exact HTTP destination to bind to a vault use grant.

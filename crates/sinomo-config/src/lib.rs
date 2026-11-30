@@ -56,7 +56,7 @@ impl ConfigKey {
         )
     }
 
-    fn local_relative_path(&self) -> PathBuf {
+    pub fn local_relative_path(&self) -> PathBuf {
         PathBuf::from(key_storage_path(&self.0))
     }
 }
@@ -231,6 +231,10 @@ pub struct ConfigSchemaField {
     pub value: ConfigSchemaValue,
     #[serde(default = "default_schema_field_required")]
     pub required: bool,
+    /// Existing documents may contain this field. New documents must omit its
+    /// value. Retained secrets are read by their migration owner.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub retained_only: bool,
     /// Field-level default used by schema clients when materializing new
     /// objects or collection entries. The owning typed config remains the
     /// authority for applying defaults at read time; use `optional()` as well
@@ -252,12 +256,18 @@ impl ConfigSchemaField {
             description: description.into(),
             value,
             required: true,
+            retained_only: false,
             default_value: None,
         }
     }
 
     pub fn optional(mut self) -> Self {
         self.required = false;
+        self
+    }
+
+    pub fn retained_only(mut self) -> Self {
+        self.retained_only = true;
         self
     }
 
@@ -309,6 +319,33 @@ pub enum ConfigSchemaValue {
 }
 
 impl ConfigSchemaValue {
+    fn declares_retained_fields(&self) -> bool {
+        match self {
+            Self::Object { fields, .. } => fields
+                .iter()
+                .any(|f| f.retained_only || f.value.declares_retained_fields()),
+            Self::List { value } | Self::Map { value } => value.declares_retained_fields(),
+            _ => false,
+        }
+    }
+
+    fn has_retained_values(&self, input: &Value) -> bool {
+        match self {
+            Self::Object { fields, .. } => fields.iter().any(|field| {
+                input.get(&field.name).is_some_and(|v| {
+                    (field.retained_only && !v.is_null()) || field.value.has_retained_values(v)
+                })
+            }),
+            Self::Map { value } => input
+                .as_object()
+                .is_some_and(|m| m.values().any(|v| value.has_retained_values(v))),
+            Self::List { value } => input
+                .as_array()
+                .is_some_and(|list| list.iter().any(|v| value.has_retained_values(v))),
+            _ => false,
+        }
+    }
+
     pub fn bool() -> Self {
         Self::Bool
     }
@@ -595,6 +632,23 @@ impl ConfigDefinition {
 
     pub fn local_path(&self, data_dir: &SinomoDataDir) -> PathBuf {
         configs_dir(data_dir).join(self.key.local_relative_path())
+    }
+
+    pub fn has_retained_values(&self, value: &Value) -> bool {
+        self.schema
+            .as_ref()
+            .is_some_and(|schema| schema.value.has_retained_values(value))
+    }
+
+    pub fn validate_write_value(&self, value: &Value) -> Result<(), ConfigError> {
+        if self.has_retained_values(value) {
+            return Err(ConfigError::InvalidValue {
+                key: self.key.to_string(),
+                detail: "a retained field requires migration before this document can be written"
+                    .into(),
+            });
+        }
+        self.validate_value(value)
     }
 
     pub fn validate_value(&self, value: &Value) -> Result<(), ConfigError> {
@@ -912,7 +966,7 @@ impl ConfigStore {
         target: ConfigWriteTarget,
     ) -> Result<ConfigWriteResult, ConfigError> {
         let definition = self.registry.get(key)?.clone();
-        definition.validate_value(&value)?;
+        definition.validate_write_value(&value)?;
         write_config(data_dir, cluster, &definition, value, target)
     }
 
@@ -940,7 +994,7 @@ impl ConfigStore {
         request_id: Option<KvRequestId>,
     ) -> Result<ConfigWriteResult, ConfigError> {
         let definition = self.registry.get(key)?.clone();
-        definition.validate_value(&value)?;
+        definition.validate_write_value(&value)?;
         write_config_async(data_dir, cluster, &definition, value, target, request_id).await
     }
 
@@ -1251,7 +1305,7 @@ pub fn cluster_config_put_op(
     definition: &ConfigDefinition,
     value: Value,
 ) -> Result<KvOp, ConfigError> {
-    definition.validate_value(&value)?;
+    definition.validate_write_value(&value)?;
     let document = ConfigDocument::new(definition.key.clone(), value);
     KvOp::put_serde(definition.cluster_key(), &document, None).map_err(ConfigError::Kv)
 }
@@ -1522,6 +1576,15 @@ fn read_or_migrate_local_config(
             continue;
         }
         let value = read_config_json_document_or_value(&path, definition)?;
+        if definition.has_retained_values(&value) {
+            // Observing a legacy secret must not copy it into another plaintext file.
+            return Ok(Some(ConfigResolution {
+                key: definition.key.clone(),
+                value,
+                source: ConfigValueSource::Local,
+                definition: definition.clone(),
+            }));
+        }
         write_local_config(data_dir, definition, value.clone())?;
         return Ok(Some(ConfigResolution {
             key: definition.key.clone(),
@@ -1533,12 +1596,140 @@ fn read_or_migrate_local_config(
     Ok(None)
 }
 
+fn config_io(path: &Path, e: std::io::Error) -> ConfigError {
+    ConfigError::Io {
+        path: path.display().to_string(),
+        detail: e.to_string(),
+    }
+}
+fn lock_credential_config(path: &Path) -> Result<fs::File, ConfigError> {
+    let lock = path.with_extension("json.migration.lock");
+    if let Some(parent) = lock.parent() {
+        fs::create_dir_all(parent).map_err(|e| config_io(parent, e))?;
+    }
+    let guard = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock)
+        .map_err(|e| config_io(&lock, e))?;
+    fs2::FileExt::lock_exclusive(&guard).map_err(|e| config_io(&lock, e))?;
+    Ok(guard)
+}
+
+/// Publish a verified retained JSON document under the same writer lock used
+/// by ordinary configuration edits. Leave a concurrently replaced source intact.
+pub fn publish_retained_local(
+    data: &SinomoDataDir,
+    key: &ConfigKey,
+    source_relative: &Path,
+    expected: &[u8],
+    replacement: &Value,
+) -> Result<(), ConfigError> {
+    let canonical = Path::new("configs").join(key.local_relative_path());
+    if key.as_str() != "lm.providers"
+        || (source_relative != canonical && source_relative != Path::new("config/models.json"))
+        || replacement.get("accounts").is_some_and(|accounts| {
+            accounts.as_array().is_none_or(|list| list.iter().any(|a| a.get("api_key").is_some_and(|key| !key.is_null())))
+        })
+    {
+        return Err(ConfigError::InvalidValue {
+            key: key.to_string(),
+            detail: "Expected reference-only provider settings at a registered provider path.".into(),
+        });
+    }
+    let source = data.root().join(source_relative);
+    let target = configs_dir(data).join(key.local_relative_path());
+    let _guard = lock_credential_config(&target)?;
+    let conflict = || ConfigError::InvalidValue {
+        key: key.to_string(),
+        detail: "Retained configuration changed before publication.".into(),
+    };
+    if !fs::symlink_metadata(&source)
+        .map_err(|e| config_io(&source, e))?
+        .file_type()
+        .is_file()
+    {
+        return Err(conflict());
+    }
+    let current = sinomo_core::storage::durable_file::read_optional_object_file_bytes(
+        &source,
+        16 * 1024 * 1024,
+    )
+    .map_err(|_| conflict())?
+    .ok_or_else(conflict)?;
+    if current != expected {
+        return Err(conflict());
+    }
+    if target != source && target.try_exists().map_err(|e| config_io(&target, e))? {
+        let bytes = sinomo_core::storage::durable_file::read_optional_object_file_bytes(
+            &target,
+            16 * 1024 * 1024,
+        )
+        .map_err(|_| conflict())?
+        .ok_or_else(conflict)?;
+        let doc: ConfigDocument = serde_json::from_slice(&bytes).map_err(|_| conflict())?;
+        if doc.key != *key || &doc.value != replacement {
+            return Err(conflict());
+        }
+    } else {
+        let bytes =
+            serde_json::to_vec_pretty(&ConfigDocument::new(key.clone(), replacement.clone()))
+                .map_err(|_| conflict())?;
+        sinomo_core::storage::durable_file::write_file_atomic(
+            &target,
+            &bytes,
+            sinomo_core::storage::durable_file::DurableAtomicFileOptions::new(
+                "providers.json",
+                "vault",
+            )
+            .sync_all(),
+        )
+        .map_err(|_| conflict())?;
+    }
+    if target != source {
+        fs::remove_file(&source).map_err(|e| config_io(&source, e))?;
+        #[cfg(unix)]
+        if let Some(parent) = source.parent() {
+            fs::File::open(parent)
+                .and_then(|p| p.sync_all())
+                .map_err(|e| config_io(parent, e))?;
+        }
+    }
+    Ok(())
+}
+
 fn write_local_config(
     data_dir: &SinomoDataDir,
     definition: &ConfigDefinition,
     value: Value,
 ) -> Result<PathBuf, ConfigError> {
     let path = definition.local_path(data_dir);
+    let _guard = if definition
+        .schema
+        .as_ref()
+        .is_some_and(|s| s.value.declares_retained_fields())
+    {
+        let guard = lock_credential_config(&path)?;
+        for source in std::iter::once(path.clone()).chain(
+            definition
+                .local_legacy_paths
+                .iter()
+                .map(|p| data_dir.root().join(p)),
+        ) {
+            if source.try_exists().map_err(|e| config_io(&source, e))? {
+                let stored = read_config_json_document_or_value(&source, definition)?;
+                if definition.has_retained_values(&stored) {
+                    return Err(ConfigError::InvalidValue{key:definition.key.to_string(),detail:"Verify and publish retained credential bindings before editing provider accounts.".into()});
+                }
+                break;
+            }
+        }
+        Some(guard)
+    } else {
+        None
+    };
     let document = ConfigDocument::new(definition.key.clone(), value);
     write_json_atomic(&path, &document)?;
     Ok(path)
@@ -3631,5 +3822,52 @@ mod tests {
         assert!(frames.lock().expect("frames").is_empty());
         assert_eq!(cluster.local_get_calls.load(Ordering::Relaxed), 0);
         assert_eq!(cluster.authoritative_get_calls.load(Ordering::Relaxed), 1);
+    }
+}
+
+#[cfg(test)]
+mod local_provider_migration_tests {
+    use super::*;
+    #[test]
+    fn verified_publication_preserves_concurrent_edits_and_can_finish_retirement() {
+        let temp = sinomo_testdir::TestDir::new("retire-local-provider");
+        let data = SinomoDataDir::new(temp.path());
+        let key = ConfigKey::new("lm.providers").unwrap();
+        let relative = Path::new("config/models.json");
+        let source = data.root().join(relative);
+        fs::create_dir_all(source.parent().unwrap()).unwrap();
+        let original = br#"{"accounts":[{"provider":"openai","api_key":"synthetic"}]}"#;
+        fs::write(&source, original).unwrap();
+        let replacement = serde_json::json!({"accounts":[{"provider":"openai","credential_ref":"fixture"}],"option":1});
+        assert!(
+            publish_retained_local(&data, &key, relative, b"other revision", &replacement).is_err()
+        );
+        assert_eq!(fs::read(&source).unwrap(), original);
+        publish_retained_local(&data, &key, relative, original, &replacement).unwrap();
+        let target = configs_dir(&data).join(key.local_relative_path());
+        let committed = fs::read(&target).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<ConfigDocument>(&committed)
+                .unwrap()
+                .value,
+            replacement
+        );
+        assert!(!source.exists());
+        // Simulate an interruption after canonical publication but before source removal.
+        fs::write(&source, original).unwrap();
+        assert!(
+            publish_retained_local(
+                &data,
+                &key,
+                relative,
+                original,
+                &serde_json::json!({"option":2})
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read(&source).unwrap(), original);
+        publish_retained_local(&data, &key, relative, original, &replacement).unwrap();
+        assert_eq!(fs::read(target).unwrap(), committed);
+        assert!(!source.exists());
     }
 }

@@ -12063,6 +12063,7 @@ fn network_raft_handlers_reject_mismatched_authenticated_peer() {
     let vote_request = sinomo_runtime::kv::ClusterRaftVoteRequest {
         state: state.clone(),
         vote: sinomo_runtime::kv::RaftRequestVoteRequest {
+            writer_protocol: Default::default(),
             term: vote_metadata.current_term.saturating_add(1),
             candidate_id: state.local_node_id.clone(),
             last_log_index: vote_metadata.last_log_index,
@@ -12094,6 +12095,7 @@ fn network_raft_handlers_reject_mismatched_authenticated_peer() {
         snapshot: None,
         read_index_probe: false,
         append: sinomo_runtime::kv::RaftAppendEntriesRequest {
+            writer_protocol: Default::default(),
             term: 1,
             leader_id: remote_node_id.clone(),
             prev_log_index: 0,
@@ -12117,6 +12119,7 @@ fn network_raft_handlers_reject_mismatched_authenticated_peer() {
     let forged_vote = sinomo_runtime::kv::ClusterRaftVoteRequest {
         state: forged_state,
         vote: sinomo_runtime::kv::RaftRequestVoteRequest {
+            writer_protocol: Default::default(),
             term: 2,
             candidate_id: remote_node_id.clone(),
             last_log_index: 0,

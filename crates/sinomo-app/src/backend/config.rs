@@ -292,6 +292,14 @@ pub fn cluster_provider_summaries(client: &dyn ConfigClient) -> Vec<ProviderSumm
 
 #[cfg(test)]
 mod tests {
+    fn fixture_vault_reference(name: &str) -> String {
+        sinomo_runtime::api::vault::ItemRef {
+            item: sinomo_runtime::core::Id::derived("vault-test-account", name.as_bytes()),
+            owner_key: [5; 32],
+        }
+        .encode()
+    }
+
     use super::*;
     use std::sync::Arc;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -453,13 +461,20 @@ mod tests {
     fn provider_config_supports_multiple_accounts_for_same_provider() {
         let (client, _root) = test_client("multiple-accounts");
 
-        add_provider_account(&client, "openai", "work", "sk-work", "gpt-5", "")
-            .expect("add work account");
+        add_provider_account(
+            &client,
+            "openai",
+            "work",
+            &fixture_vault_reference("sk-work"),
+            "gpt-5",
+            "",
+        )
+        .expect("add work account");
         add_provider_account(
             &client,
             "openai",
             "personal",
-            "sk-personal",
+            &fixture_vault_reference("sk-personal"),
             "gpt-5-mini",
             "",
         )
@@ -470,12 +485,16 @@ mod tests {
         assert!(config.accounts.iter().any(|account| {
             account.provider == "openai"
                 && account.account == "work"
-                && account.api_key.as_deref() == Some("sk-work")
+                && account.api_key.is_none()
+                && account.credential_ref.as_deref()
+                    == Some(fixture_vault_reference("sk-work").as_str())
         }));
         assert!(config.accounts.iter().any(|account| {
             account.provider == "openai"
                 && account.account == "personal"
-                && account.api_key.as_deref() == Some("sk-personal")
+                && account.api_key.is_none()
+                && account.credential_ref.as_deref()
+                    == Some(fixture_vault_reference("sk-personal").as_str())
         }));
 
         let forms = provider_forms(&client);
@@ -615,7 +634,7 @@ mod tests {
             &client,
             "deepseek",
             "default",
-            "sk-test",
+            &fixture_vault_reference("sk-test"),
             sinomo_runtime::api::lm::DEEPSEEK_DEFAULT_MODEL,
             "",
         )
@@ -690,13 +709,20 @@ mod tests {
     #[test]
     fn disabling_one_provider_account_keeps_other_accounts_available() {
         let (client, _root) = test_client("disable-one-account");
-        add_provider_account(&client, "openai", "work", "sk-work", "gpt-5", "")
-            .expect("add work account");
+        add_provider_account(
+            &client,
+            "openai",
+            "work",
+            &fixture_vault_reference("sk-work"),
+            "gpt-5",
+            "",
+        )
+        .expect("add work account");
         add_provider_account(
             &client,
             "openai",
             "personal",
-            "sk-personal",
+            &fixture_vault_reference("sk-personal"),
             "gpt-5-mini",
             "",
         )
@@ -712,13 +738,20 @@ mod tests {
     #[test]
     fn removing_one_provider_account_keeps_other_accounts_available() {
         let (client, _root) = test_client("remove-one-account");
-        add_provider_account(&client, "openai", "work", "sk-work", "gpt-5", "")
-            .expect("add work account");
+        add_provider_account(
+            &client,
+            "openai",
+            "work",
+            &fixture_vault_reference("sk-work"),
+            "gpt-5",
+            "",
+        )
+        .expect("add work account");
         add_provider_account(
             &client,
             "openai",
             "personal",
-            "sk-personal",
+            &fixture_vault_reference("sk-personal"),
             "gpt-5-mini",
             "",
         )
@@ -729,7 +762,11 @@ mod tests {
         let config = load_provider_config(&client).expect("provider config");
         assert_eq!(config.accounts.len(), 1);
         assert_eq!(config.accounts[0].account, "personal");
-        assert_eq!(config.accounts[0].api_key.as_deref(), Some("sk-personal"));
+        assert!(config.accounts[0].api_key.is_none());
+        assert_eq!(
+            config.accounts[0].credential_ref.as_deref(),
+            Some(fixture_vault_reference("sk-personal").as_str())
+        );
 
         let summaries = cluster_provider_summaries(&client);
         assert_eq!(summaries.len(), 1);
@@ -776,8 +813,15 @@ mod tests {
     #[test]
     fn removing_default_provider_account_repairs_defaults() {
         let (client, _root) = test_client("remove-default-account");
-        add_provider_account(&client, "openai", "work", "sk-work", "gpt-5", "")
-            .expect("add work account");
+        add_provider_account(
+            &client,
+            "openai",
+            "work",
+            &fixture_vault_reference("sk-work"),
+            "gpt-5",
+            "",
+        )
+        .expect("add work account");
         add_provider_account(
             &client,
             "deepseek",
@@ -815,13 +859,20 @@ mod tests {
     #[test]
     fn setting_provider_chat_default_updates_account_and_model() {
         let (client, _root) = test_client("set-chat-default-account");
-        add_provider_account(&client, "openai", "work", "sk-work", "gpt-5", "")
-            .expect("add work account");
+        add_provider_account(
+            &client,
+            "openai",
+            "work",
+            &fixture_vault_reference("sk-work"),
+            "gpt-5",
+            "",
+        )
+        .expect("add work account");
         add_provider_account(
             &client,
             "openai",
             "personal",
-            "sk-personal",
+            &fixture_vault_reference("sk-personal"),
             "gpt-5-mini",
             "",
         )
@@ -853,7 +904,7 @@ mod tests {
             &client,
             "anthropic",
             "default",
-            "sk-test",
+            &fixture_vault_reference("sk-test"),
             "claude-sonnet-4-20250514",
             "",
         )
@@ -1157,7 +1208,7 @@ pub fn provider_forms(client: &dyn ConfigClient) -> Vec<ProviderForm> {
             SinomoDataDir::from_env_or_home()
                 .is_ok_and(|data| sinomo_lm::agy_account_signed_in(&data, &account_name))
         } else if uses_device_login {
-            provider_signed_in(&provider)
+            account.credential_ref.is_some() || provider_signed_in(&provider)
         } else if requires_api_key {
             has_api_key
         } else {
@@ -1364,74 +1415,62 @@ pub fn test_provider_connection(
 /// it off the UI thread. `on_prompt(verification_uri, user_code)` is invoked once the device code
 /// is issued so the UI can show it.
 pub fn run_provider_device_login(
+    data: &SinomoDataDir,
+    config_client: &dyn ConfigClient,
     provider: &str,
+    account: &str,
+    passphrase: sinomo_runtime::api::vault::SecretValue,
     on_prompt: impl FnOnce(String, String),
 ) -> Result<(), String> {
-    match provider {
-        "codex" => {
-            let (provider, _) = sinomo_lm::codex_provider().map_err(|error| error.to_string())?;
-            let device = provider
-                .device_login_start()
-                .map_err(|error| error.to_string())?;
-            on_prompt(device.verification_uri.clone(), device.user_code.clone());
-            let started = Instant::now();
-            let expires = Duration::from_secs(device.expires_in);
-            let interval = Duration::from_secs(device.interval.max(5));
-            loop {
-                if started.elapsed() >= expires {
-                    return Err("device authorization expired".to_string());
-                }
-                std::thread::sleep(interval);
-                if provider
-                    .device_login_poll(&device)
-                    .map_err(|error| error.to_string())?
-                    .tokens
-                    .is_some()
-                {
-                    sinomo_lm::test_provider_credentials("codex")
-                        .map_err(|error| error.to_string())?;
-                    return Ok(());
-                }
-            }
-        }
-        "github-copilot" => {
-            let (provider, _) =
-                sinomo_lm::github_copilot_provider().map_err(|error| error.to_string())?;
-            let device = provider
-                .device_login_start()
-                .map_err(|error| error.to_string())?;
-            on_prompt(device.verification_uri.clone(), device.user_code.clone());
-            let started = Instant::now();
-            let expires = Duration::from_secs(device.expires_in.max(900));
-            let mut interval = Duration::from_secs(device.interval.max(5));
-            loop {
-                if started.elapsed() >= expires {
-                    return Err("device authorization expired".to_string());
-                }
-                std::thread::sleep(interval);
-                let poll = provider
-                    .device_login_poll(&device.device_code)
-                    .map_err(|error| error.to_string())?;
-                if poll.access_token.is_some() {
-                    sinomo_lm::test_provider_credentials("github-copilot")
-                        .map_err(|error| error.to_string())?;
-                    return Ok(());
-                }
-                match poll.error.as_deref() {
-                    Some("authorization_pending") | None => {}
-                    Some("slow_down") => {
-                        interval += Duration::from_secs(poll.interval.unwrap_or(5));
-                    }
-                    Some("expired_token") => return Err("device authorization expired".to_string()),
-                    Some("access_denied") => return Err("device authorization denied".to_string()),
-                    Some(error) => {
-                        return Err(poll.error_description.unwrap_or_else(|| error.to_string()));
-                    }
-                }
-            }
-        }
-        other => Err(format!("provider `{other}` does not use device login")),
+    use sinomo_runtime::api::vault::{RenewalProtocol, SecretValue, OperatorCommand};
+    if !sinomo_client::vault::private_entry_available(data) {
+        return Err("Use an enrolled private node for sign-in.".into());
     }
+    let protocol =
+        RenewalProtocol::from_provider(provider).ok_or("Unsupported provider sign-in.")?;
+    let before = editable_provider_config(config_client)?;
+    let original = before
+        .accounts
+        .iter()
+        .find(|a| a.provider == provider && a.account == account)
+        .cloned();
+    sinomo_client::vault::manage(
+        data,
+        SecretValue::new(passphrase.expose_secret().into()),
+        OperatorCommand::Identity,
+    )?;
+    let token = sinomo_lm::vault::acquire_device_credential(protocol, on_prompt)?;
+    let mut config = editable_provider_config(config_client)?;
+    let existing = config
+        .accounts
+        .iter()
+        .find(|a| a.provider == provider && a.account == account);
+    if existing != original.as_ref() {
+        return Err("The account changed during sign-in. Review its configuration.".into());
+    }
+    let base = existing
+        .and_then(|a| a.api_base_url.clone())
+        .map(Ok)
+        .unwrap_or_else(|| sinomo_lm::vault::oauth_base(protocol))
+        .map_err(|_| "Invalid provider")?;
+    let model = sinomo_lm::effective_model_name(
+        provider,
+        existing
+            .and_then(|a| a.default_model.as_deref())
+            .unwrap_or(sinomo_lm::PROVIDER_DEFAULT_MODEL),
+    );
+    let reference = sinomo_client::vault::store_oauth_account(
+        data,
+        passphrase,
+        existing.and_then(|a| a.credential_ref.as_deref()),
+        format!("{provider} {account}"),
+        protocol,
+        sinomo_lm::vault::oauth_grants(protocol, &base, &model),
+        token,
+    )?;
+    sinomo_lm::bind_vault_provider_account(&mut config, provider, Some(account), &reference)
+        .map_err(|e| e.to_string())?;
+    write_provider_config(config_client, &config)
 }
 
 /// Toggle a provider account enabled/disabled in `lm.providers`.
@@ -1454,7 +1493,7 @@ pub fn remove_provider_account(
 ) -> Result<(), String> {
     let provider = normalize_configurable_provider(provider)?;
     let account_name = normalize_provider_account_name(Some(account));
-    let mut config = load_provider_config(client).unwrap_or_default();
+    let mut config = editable_provider_config(client)?;
     let before = config.accounts.len();
     config.accounts.retain(|candidate| {
         normalize_model_provider(&candidate.provider).as_deref() != Some(provider.as_str())
@@ -1513,7 +1552,7 @@ pub fn set_provider_chat_default(
 ) -> Result<(), String> {
     let provider = normalize_configurable_provider(provider)?;
     let account_name = normalize_provider_account_name(Some(account));
-    let mut config = load_provider_config(client).unwrap_or_default();
+    let mut config = editable_provider_config(client)?;
     let default_model = config
         .accounts
         .iter()
@@ -1595,7 +1634,7 @@ fn update_provider_context_options(
 ) -> Result<(), String> {
     let provider = normalize_configurable_provider(provider)?;
     let account_name = normalize_provider_account_name(Some(account));
-    let mut config = load_provider_config(client).unwrap_or_default();
+    let mut config = editable_provider_config(client)?;
     let mut account = config
         .accounts
         .iter()
@@ -1777,18 +1816,15 @@ pub fn set_provider_api_key(
     if api_key.is_empty() {
         return Err("API key cannot be empty".to_string());
     }
-    if provider == "deepseek" {
-        let reference = sinomo_runtime::api::vault::ItemRef::parse(api_key)
-            .ok_or("Enter a vault item reference for this DeepSeek account.")?
-            .encode();
-        return update_provider_account(client, provider, account, move |account| {
-            account.credential_ref = Some(reference);
-            account.api_key = None;
-        });
+    if sinomo_runtime::api::vault::ApiKeyProvider::from_id(provider).is_none() {
+        return Err("This provider uses its own sign-in flow.".into());
     }
-    let api_key = api_key.to_string();
+    let reference = sinomo_runtime::api::vault::ItemRef::parse(api_key)
+        .ok_or("Enter a vault item reference for this provider account.")?
+        .encode();
     update_provider_account(client, provider, account, move |account| {
-        account.api_key = Some(api_key);
+        account.credential_ref = Some(reference);
+        account.api_key = None;
     })
 }
 
@@ -1809,7 +1845,7 @@ pub fn add_provider_account(
         return Err("API key cannot be empty".to_string());
     }
 
-    let mut config = load_provider_config(client).unwrap_or_default();
+    let mut config = editable_provider_config(client)?;
     if config.accounts.iter().any(|candidate| {
         normalize_model_provider(&candidate.provider).as_deref() == Some(provider.as_str())
             && normalize_provider_account_name(Some(&candidate.account)) == account_name
@@ -1821,10 +1857,10 @@ pub fn add_provider_account(
         ));
     }
 
-    let reference = if provider == "deepseek" {
+    let reference = if sinomo_runtime::api::vault::ApiKeyProvider::from_id(&provider).is_some() {
         Some(
             sinomo_runtime::api::vault::ItemRef::parse(&api_key)
-                .ok_or("Enter a vault item reference for this DeepSeek account.")?
+                .ok_or("Enter a vault item reference for this provider account.")?
                 .encode(),
         )
     } else {
@@ -1854,7 +1890,7 @@ fn update_provider_account(
 ) -> Result<(), String> {
     let provider = normalize_configurable_provider(provider)?;
     let account_name = normalize_provider_account_name(Some(account));
-    let mut config = load_provider_config(client).unwrap_or_default();
+    let mut config = editable_provider_config(client)?;
     let mut account = config
         .accounts
         .iter()
@@ -1894,6 +1930,24 @@ fn normalize_configurable_provider(provider: &str) -> Result<String, String> {
 fn optional_trimmed(value: &str) -> Option<String> {
     let value = value.trim();
     (!value.is_empty()).then(|| value.to_string())
+}
+
+fn editable_provider_config(client: &dyn ConfigClient) -> Result<ModelConfig, String> {
+    let resolved = client
+        .get(LM_PROVIDER_CONFIG_KEY)
+        .map_err(|_| "Could not read current provider accounts.")?;
+    let config: ModelConfig = serde_json::from_value(resolved.value)
+        .map_err(|_| "Invalid provider account configuration.")?;
+    if config
+        .accounts
+        .iter()
+        .any(|account| account.api_key.is_some())
+    {
+        return Err(
+            "Retained provider keys require vault migration before editing these accounts.".into(),
+        );
+    }
+    Ok(config)
 }
 
 fn write_provider_config(client: &dyn ConfigClient, config: &ModelConfig) -> Result<(), String> {

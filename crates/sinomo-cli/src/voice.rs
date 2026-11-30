@@ -189,7 +189,24 @@ fn run_voice_call(options: VoiceCallOptions) -> Result<(), CliError> {
     if let Some(offer) = read_webrtc_offer(&options)? {
         config.transport = sinomo_lm::RealtimeAudioTransport::webrtc(offer);
     }
-    authorize_realtime_voice_config(&data_dir, &mut config)?;
+    let protected =
+        sinomo_lm::vault::voice::binding(&data_dir, &mut config).map_err(realtime_audio_error)?;
+    if protected.is_some() {
+        if !sinomo_client::vault::foreground_available(&data_dir) {
+            let passphrase =
+                crate::vault::prompt("Vault passphrase: ").map_err(|e| CliError::AuthProvider {
+                    detail: e.to_string(),
+                })?;
+            sinomo_client::vault::manage(
+                &data_dir,
+                passphrase,
+                sinomo_runtime::api::vault::OperatorCommand::AuthenticateForeground,
+            )
+            .map_err(|detail| CliError::AuthProvider { detail })?;
+        }
+    } else {
+        authorize_realtime_voice_config(&data_dir, &mut config)?;
+    }
 
     let default_output = sinomo_agent::AgentStoragePaths::from_data_dir(&data_dir)
         .session_audio_dir_for_session(&session_id)
@@ -203,6 +220,7 @@ fn run_voice_call(options: VoiceCallOptions) -> Result<(), CliError> {
             detail: source.to_string(),
         })?;
     let report = runtime.block_on(run_voice_call_async(
+        protected,
         data_dir,
         session_id,
         config,
@@ -473,6 +491,7 @@ struct NativeVoiceLoopReport {
 }
 
 async fn run_voice_call_async(
+    protected: Option<sinomo_runtime::api::vault::ItemRef>,
     data_dir: SinomoDataDir,
     session_id: SessionId,
     config: sinomo_lm::RealtimeAudioSessionConfig,
@@ -482,9 +501,18 @@ async fn run_voice_call_async(
     let provider_id = config.provider.provider_id().to_string();
     let model = config.model.clone();
     let store = sinomo_agent::FileAgentSessionStore::for_data_dir(&data_dir);
-    let mut session = sinomo_lm::connect_realtime_session(config.clone())
+    let mut session = if let Some(reference) = protected {
+        let data = data_dir.clone();
+        sinomo_lm::vault::voice::connect(
+            config.clone(),
+            reference,
+            Arc::new(move |item, action| sinomo_client::vault::use_foreground(&data, item, action)),
+        )
         .await
-        .map_err(realtime_audio_error)?;
+    } else {
+        sinomo_lm::connect_realtime_session(config.clone()).await
+    }
+    .map_err(realtime_audio_error)?;
     let mut state = VoiceCallState::default();
     let mut output = open_voice_output(&output_path)?;
     if let Some(call) = session.negotiated_call().cloned() {

@@ -36,6 +36,11 @@ pub struct KvWalPaths {
     pub snapshot: PathBuf,
 }
 
+#[derive(Serialize, Deserialize)]
+struct VaultWriterHardState<T> {
+    vault_writer_v1: T,
+}
+
 impl KvWalPaths {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         let root = root.into();
@@ -76,8 +81,21 @@ impl KvWalPaths {
         }
         #[cfg(test)]
         record_persisted_hard_state_actual_read_for_test(&self.hard_state);
-        let hard_state =
-            read_optional_object::<RaftHardState>(&self.hard_state)?.unwrap_or_default();
+        let hard_state = match read_optional_object_file_bytes(&self.hard_state)? {
+            None => RaftHardState::default(),
+            Some(bytes) => match decode_object_file::<RaftHardState>(&self.hard_state, &bytes) {
+                Ok(legacy) => legacy,
+                Err(_) => {
+                    let mut sealed = decode_object_file::<VaultWriterHardState<RaftHardState>>(
+                        &self.hard_state,
+                        &bytes,
+                    )?
+                    .vault_writer_v1;
+                    sealed.vault_writer_required = true;
+                    sealed
+                }
+            },
+        };
         if let Some(identity) = identity {
             cache_store_hard_state(&self.hard_state, identity, hard_state.clone());
         }
@@ -85,7 +103,16 @@ impl KvWalPaths {
     }
 
     pub fn write_persisted_hard_state(&self, hard_state: &RaftHardState) -> Result<(), KvError> {
-        write_object_file(&self.hard_state, hard_state)?;
+        if hard_state.vault_writer_required {
+            write_object_file(
+                &self.hard_state,
+                &VaultWriterHardState {
+                    vault_writer_v1: hard_state,
+                },
+            )?;
+        } else {
+            write_object_file(&self.hard_state, hard_state)?;
+        }
         if let Some(identity) = optional_file_identity(&self.hard_state) {
             cache_store_hard_state(&self.hard_state, identity, hard_state.clone());
         }

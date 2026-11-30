@@ -46,6 +46,12 @@ impl VaultService {
         let (cluster_id, local) = self.local_ids()?;
         let mut pending = false;
         for (reference, head) in authority::heads(cluster, &cluster_id).await? {
+            self.executor.invalidate(
+                Some(&reference),
+                head.as_ref()
+                    .filter(|r| r.placement.recipients.contains_key(&local))
+                    .map(|r| r.placement.revision),
+            );
             let Some(revision) = head.filter(|r| r.placement.recipients.contains_key(&local))
             else {
                 // A later, newly admitted revision must survive cleanup for an earlier head.
@@ -60,7 +66,7 @@ impl VaultService {
                 }
                 continue;
             };
-            {
+            let has_base = {
                 let replica = self.live.lock().map_err(|_| Error::Storage)?;
                 if replica
                     .store
@@ -73,9 +79,21 @@ impl VaultService {
                 {
                     continue;
                 }
-                if replica.store.envelope(&revision).is_ok() {
-                    continue;
+                replica.store.envelope(&revision).is_ok()
+            };
+            if has_base {
+                if revision.renewal.is_some() {
+                    let (entry, current) =
+                        authority::resolve(cluster, &cluster_id, &reference, &local, None).await?;
+                    match self
+                        .effective_token(cluster, &reference, &local, &entry, &current, None)
+                        .await
+                    {
+                        Ok(_) | Err(Error::RefreshPending | Error::Reauthenticate) => (),
+                        Err(_) => pending = true,
+                    }
                 }
+                continue;
             }
             let mut accepted = false;
             for holder in revision

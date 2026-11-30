@@ -13,6 +13,7 @@ ring = "r2"
 
 [features]
 default = []
+vault-executor = []
 cli = ["sinomo-runtime/cli-client"]
 test-cases = ["sinomo-runtime/host"]
 # Deterministic provider that replays scripted model exchanges, for tests that
@@ -23,6 +24,9 @@ scripted-provider = []
 webrtc-media = ["dep:webrtc", "dep:rtc", "dep:audiopus", "dep:async-trait"]
 
 [dependencies]
+sinomo-client = { path = "../sinomo-client" }
+zeroize.workspace = true
+fs2.workspace = true
 tempfile.workspace = true
 tracing.workspace = true
 async-trait = { version = "0.1", optional = true }

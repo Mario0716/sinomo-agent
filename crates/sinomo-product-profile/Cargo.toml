@@ -17,7 +17,7 @@ default = ["native-workers"]
 native-workers = []
 
 [dependencies]
-sinomo-lm.workspace = true
+sinomo-lm = {workspace=true,features=["vault-executor"]}
 tokio.workspace = true
 sinomo-actions.workspace = true
 sinomo-runtime = { path = "../sinomo-runtime" }

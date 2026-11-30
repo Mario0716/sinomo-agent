@@ -124,6 +124,27 @@ pub(crate) async fn publish(
     signer: &signature::Ed25519KeyPair,
     revision: Option<Revision>,
 ) -> Result<()> {
+    publish_with_renewal(
+        cluster,
+        cluster_id,
+        reference,
+        predecessor,
+        signer,
+        revision,
+        None,
+    )
+    .await
+}
+
+pub(crate) async fn publish_with_renewal(
+    cluster: &dyn ClusterAccess,
+    cluster_id: &Id,
+    reference: &ItemRef,
+    predecessor: &KvEntry,
+    signer: &signature::Ed25519KeyPair,
+    revision: Option<Revision>,
+    expected_renewal: Option<&KvEntry>,
+) -> Result<()> {
     if signer.public_key().as_ref() != reference.owner_key || predecessor.key != reference.key() {
         return Err(Error::Denied);
     }
@@ -142,6 +163,7 @@ pub(crate) async fn publish(
     }) {
         return Err(Error::Stale);
     }
+    let renewable = revision.as_ref().is_some_and(|r| r.renewal.is_some());
     let head = Head {
         cluster: cluster_id.clone(),
         reference: reference.clone(),
@@ -151,7 +173,7 @@ pub(crate) async fn publish(
     };
     let signature = signer.sign(&head.message()?).as_ref().to_vec();
     let key = reference.key();
-    let txn = KvTxn {
+    let mut txn = KvTxn {
         compares: vec![KvCompare::ModifyRevisionEquals {
             key: key.clone(),
             revision: predecessor.modify_revision,
@@ -162,6 +184,29 @@ pub(crate) async fn publish(
         ],
         failure: vec![],
     };
+    if renewable {
+        let slot = crate::renewal::slot_key(reference, version);
+        txn.compares.push(KvCompare::Missing { key: slot.clone() });
+        txn.success.push(
+            KvOp::put_serde(slot, &crate::renewal::Slot::Initial, None)
+                .map_err(|_| Error::Invalid)?,
+        );
+    }
+    if predecessor.version.0 > 1
+        && verify_head(predecessor, cluster_id, reference)?
+            .revision
+            .is_some_and(|r| r.renewal.is_some())
+    {
+        txn.success.push(KvOp::Delete {
+            key: crate::renewal::slot_key(reference, predecessor.version.0),
+        });
+    }
+    if let Some(expected) = expected_renewal {
+        txn.compares.push(KvCompare::ModifyRevisionEquals {
+            key: expected.key.clone(),
+            revision: expected.modify_revision,
+        });
+    }
     let result = cluster
         .kv_commit_compact_async(KvTxnRequest::generated(txn))
         .await

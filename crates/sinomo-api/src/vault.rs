@@ -34,6 +34,8 @@ pub struct Recipient {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Revision {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renewal: Option<RenewalProtocol>,
     pub placement: Placement,
     /// Digest of randomized ciphertext, never of a credential or a user label.
     pub ciphertext_digest: [u8; 32],
@@ -46,6 +48,30 @@ pub struct UseGrant {
     pub workload: String,
     pub operation: String,
     pub destination: String,
+}
+
+/// Principals for newly connected provider accounts on the selected node.
+pub fn provider_use_grants(
+    node: &Id,
+    member_key: &str,
+    scopes: impl IntoIterator<Item = (String, String)>,
+) -> BTreeSet<UseGrant> {
+    let mut grants = BTreeSet::new();
+    for (operation, destination) in scopes {
+        for principal in [FOREGROUND_HOST, MODEL_HOST] {
+            if principal == MODEL_HOST && operation.ends_with(".voice") {
+                continue;
+            }
+            grants.insert(UseGrant {
+                source_node: node.clone(),
+                source_member_key: member_key.into(),
+                workload: format!("component/{principal}"),
+                operation: operation.clone(),
+                destination: destination.clone(),
+            });
+        }
+    }
+    grants
 }
 
 #[derive(Serialize, Deserialize, zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
@@ -63,6 +89,8 @@ impl SecretValue {
 /// Private item fields. Deliberately has no Debug, Display or Clone implementation.
 #[derive(Serialize, Deserialize)]
 pub struct Item {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renewal: Option<RenewalProtocol>,
     pub label: String,
     pub value: SecretValue,
     pub grants: BTreeSet<UseGrant>,
@@ -100,6 +128,31 @@ pub struct OperatorRequest {
 
 #[derive(Serialize, Deserialize)]
 pub enum OperatorCommand {
+    CutoverLocalProviders {
+        legacy: bool,
+        bindings: Vec<ProviderBinding>,
+    },
+    AuthenticateForeground,
+    BindRetainedProvider {
+        provider: String,
+        account: String,
+        reference: ItemRef,
+        legacy: bool,
+        expected: Option<SecretValue>,
+    },
+    InspectProvider {
+        reference: ItemRef,
+        action: VaultAction,
+    },
+    CutoverProviders {
+        bindings: Vec<ProviderBinding>,
+    },
+    ProbeProvider {
+        reference: ItemRef,
+        provider: ApiKeyProvider,
+        endpoint: String,
+        model: String,
+    },
     Probe {
         reference: ItemRef,
         endpoint: String,
@@ -117,6 +170,11 @@ pub enum OperatorCommand {
     Unlock,
     Lock,
     Identity,
+    ImportProvider {
+        source: ProviderImportSource,
+        item: Item,
+        recipients: BTreeMap<Id, Recipient>,
+    },
     Create {
         item: Item,
         recipients: BTreeMap<Id, Recipient>,
@@ -136,6 +194,12 @@ pub enum OperatorCommand {
 
 #[derive(Serialize, Deserialize)]
 pub struct OperatorReply {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foreground: Option<ForegroundTicket>,
+    #[serde(default)]
+    pub may_retire_source: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_result: Option<serde_json::Value>,
     pub replicas: BTreeMap<Id, ReplicaState>,
     pub items: Vec<ItemSummary>,
     pub node: Option<Id>,
@@ -151,6 +215,8 @@ pub struct Transfer {
 }
 
 pub const FETCH: &str = "/vault/v1/fetch";
+pub const WRITER_PROTOCOL: &str = "/vault/v1/writer/protocol";
+pub const VERIFY_PROVIDER: &str = "/vault/v1/provider/verify-import";
 pub const READY: &str = "/vault/v1/ready";
 pub const FORWARD: &str = "/vault/v1/use/forward";
 pub const CONFIRM: &str = "/vault/v1/use/confirm";
@@ -164,8 +230,93 @@ pub struct UseRequest {
     pub action: VaultAction,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ApiKeyProvider {
+    Openai,
+    Anthropic,
+    Deepseek,
+    Gemini,
+    Nvidia,
+    Grok,
+    Kimi,
+}
+impl ApiKeyProvider {
+    pub fn from_id(id: &str) -> Option<Self> {
+        Some(match id {
+            "openai" => Self::Openai,
+            "anthropic" => Self::Anthropic,
+            "deepseek" => Self::Deepseek,
+            "gemini" => Self::Gemini,
+            "nvidia" => Self::Nvidia,
+            "grok" => Self::Grok,
+            "kimi" => Self::Kimi,
+            _ => return None,
+        })
+    }
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Openai => "openai",
+            Self::Anthropic => "anthropic",
+            Self::Deepseek => "deepseek",
+            Self::Gemini => "gemini",
+            Self::Nvidia => "nvidia",
+            Self::Grok => "grok",
+            Self::Kimi => "kimi",
+        }
+    }
+    pub fn models_operation(self) -> &'static str {
+        match self {
+            Self::Openai => "provider.openai.models",
+            Self::Anthropic => "provider.anthropic.models",
+            Self::Deepseek => "provider.deepseek.models",
+            Self::Gemini => "provider.gemini.models",
+            Self::Nvidia => "provider.nvidia.models",
+            Self::Grok => "provider.grok.models",
+            Self::Kimi => "provider.kimi.models",
+        }
+    }
+    pub fn chat_operation(self) -> &'static str {
+        match self {
+            Self::Openai => "provider.openai.chat",
+            Self::Anthropic => "provider.anthropic.chat",
+            Self::Deepseek => "provider.deepseek.chat",
+            Self::Gemini => "provider.gemini.chat",
+            Self::Nvidia => "provider.nvidia.chat",
+            Self::Grok => "provider.grok.chat",
+            Self::Kimi => "provider.kimi.chat",
+        }
+    }
+}
 #[derive(Serialize, Deserialize)]
 pub enum VaultAction {
+    Voice {
+        provider: VoiceProvider,
+        endpoint: String,
+        handle: Option<VoiceHandle>,
+        command: VoiceCommand,
+    },
+    OpenAiHosted {
+        kind: HostedOperation,
+        endpoint: String,
+        arguments: serde_json::Value,
+    },
+    OAuth {
+        provider: RenewalProtocol,
+        kind: OAuthOperation,
+        endpoint: String,
+        input: serde_json::Value,
+    },
+    ProviderModels {
+        provider: ApiKeyProvider,
+        endpoint: String,
+        cursor: Option<String>,
+    },
+    ProviderChat {
+        provider: ApiKeyProvider,
+        endpoint: String,
+        payload: serde_json::Value,
+    },
     DeepSeekChat {
         endpoint: String,
         payload: serde_json::Value,
@@ -174,12 +325,25 @@ pub enum VaultAction {
 impl VaultAction {
     pub fn operation(&self) -> &'static str {
         match self {
-            Self::DeepSeekChat { .. } => "provider.deepseek.chat",
+            Self::Voice { provider, .. } => match provider {
+                VoiceProvider::OpenAi => "provider.openai.voice",
+                VoiceProvider::Codex => "provider.codex.voice",
+            },
+            Self::OpenAiHosted { kind, .. } => kind.operation(),
+            Self::OAuth { provider, kind, .. } => provider.operation(*kind),
+            Self::ProviderModels { provider, .. } => provider.models_operation(),
+            Self::DeepSeekChat { .. } => ApiKeyProvider::Deepseek.chat_operation(),
+            Self::ProviderChat { provider, .. } => provider.chat_operation(),
         }
     }
     pub fn destination(&self) -> &str {
         match self {
-            Self::DeepSeekChat { endpoint, .. } => endpoint,
+            Self::Voice { endpoint, .. } => endpoint,
+            Self::OpenAiHosted { endpoint, .. } => endpoint,
+            Self::OAuth { endpoint, .. } => endpoint,
+            Self::ProviderModels { endpoint, .. }
+            | Self::DeepSeekChat { endpoint, .. }
+            | Self::ProviderChat { endpoint, .. } => endpoint,
         }
     }
 }
@@ -263,4 +427,205 @@ pub enum ReplicaState {
     Pending,
     Locked,
     Unavailable,
+}
+
+/// Nonsecret identity of a retained source. The vault pins a private, keyed
+/// fingerprint of its value before publishing an item reference.
+#[derive(Serialize, Deserialize)]
+pub struct ProviderImportSource {
+    pub provider: String,
+    pub account: String,
+    pub location: ProviderImportLocation,
+}
+#[derive(Serialize, Deserialize)]
+pub enum ProviderImportLocation {
+    ClusterAccount,
+    LocalAccount,
+    LegacyLocalAccount,
+    CredentialFile,
+    LegacyCredentialFile,
+    Environment,
+}
+
+/// Only typed outcomes return from an executor. Upstream errors can contain echoed headers.
+#[derive(Debug, Serialize, Deserialize)]
+pub enum CredentialEffectError {
+    Invalid,
+    RefreshRequired,
+    ReauthenticationRequired,
+    Unavailable,
+    Uncertain,
+    Upstream(u16),
+}
+pub type CredentialEffectFuture<'a> = std::pin::Pin<
+    Box<
+        dyn std::future::Future<Output = Result<serde_json::Value, CredentialEffectError>>
+            + Send
+            + 'a,
+    >,
+>;
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderBinding {
+    pub provider: String,
+    pub account: String,
+    pub holder: Id,
+    pub reference: ItemRef,
+}
+#[derive(Clone, Serialize, Deserialize)]
+pub struct VerifyProviderBinding {
+    pub cluster: Id,
+    pub source_revision: u64,
+    pub binding: ProviderBinding,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum RenewalProtocol {
+    Codex,
+    Claude,
+    GitHubCopilot,
+    GoogleCloud,
+}
+
+pub type CredentialRefreshFuture<'a> = std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<SecretValue, CredentialEffectError>> + Send + 'a>,
+>;
+pub const FETCH_RENEWAL: &str = "/vault/v1/renewal/fetch";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum OAuthOperation {
+    Chat,
+    Models,
+    Usage,
+    Image,
+    ImageEdit,
+    Search,
+}
+impl RenewalProtocol {
+    pub fn from_provider(provider: &str) -> Option<Self> {
+        Some(match provider {
+            "codex" => Self::Codex,
+            "claude" => Self::Claude,
+            "github-copilot" => Self::GitHubCopilot,
+            _ => return None,
+        })
+    }
+    pub fn provider(self) -> &'static str {
+        match self {
+            Self::Codex => "codex",
+            Self::Claude => "claude",
+            Self::GitHubCopilot => "github-copilot",
+            Self::GoogleCloud => "google-cloud",
+        }
+    }
+    pub fn operation(self, op: OAuthOperation) -> &'static str {
+        match (self, op) {
+            (Self::Codex, OAuthOperation::Chat) => "provider.codex.chat",
+            (Self::Claude, OAuthOperation::Chat) => "provider.claude.chat",
+            (Self::GitHubCopilot, OAuthOperation::Chat) => "provider.github-copilot.chat",
+            (Self::Codex, OAuthOperation::Models) => "provider.codex.models",
+            (Self::Claude, OAuthOperation::Models) => "provider.claude.models",
+            (Self::GitHubCopilot, OAuthOperation::Models) => "provider.github-copilot.models",
+            (Self::Claude, OAuthOperation::Usage) => "provider.claude.usage",
+            (Self::Codex, OAuthOperation::Usage) => "provider.codex.usage",
+            (Self::GitHubCopilot, OAuthOperation::Usage) => "provider.github-copilot.usage",
+            (Self::Codex, OAuthOperation::Image) => "provider.codex.image",
+            (Self::Codex, OAuthOperation::ImageEdit) => "provider.codex.image-edit",
+            (Self::Codex, OAuthOperation::Search) => "provider.codex.search",
+            _ => "unsupported.oauth.operation",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HostedOperation {
+    Image,
+    ImageEdit,
+    Search,
+}
+impl HostedOperation {
+    pub fn operation(self) -> &'static str {
+        match self {
+            Self::Image => "provider.openai.image",
+            Self::ImageEdit => "provider.openai.image-edit",
+            Self::Search => "provider.openai.search",
+        }
+    }
+}
+
+pub const FOREGROUND: &str = "/vault/v1/foreground/use";
+pub const FOREGROUND_HOST: &str = "sinomo-foreground-provider";
+/// Only delivered within the authenticated operator reply. A foreground ticket
+/// can submit provider operations under the foreground workload's own grants.
+#[derive(Serialize, Deserialize)]
+pub struct ForegroundTicket {
+    pub id: Id,
+    pub key: SecretValue,
+}
+#[derive(Serialize, Deserialize)]
+pub struct ForegroundCall {
+    pub ticket: Id,
+    pub sequence: u64,
+    #[serde(with = "serde_bytes")]
+    pub sealed: Vec<u8>,
+}
+
+pub mod channel;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VoiceProvider {
+    OpenAi,
+    Codex,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VoiceHandle {
+    pub node: Id,
+    pub session: Id,
+}
+#[derive(Serialize, Deserialize, Clone)]
+pub enum VoiceCommand {
+    Open {
+        config: serde_json::Value,
+    },
+    Audio {
+        #[serde(with = "serde_bytes")]
+        data: Vec<u8>,
+        force_listen: bool,
+    },
+    Video {
+        #[serde(with = "serde_bytes")]
+        data: Vec<u8>,
+        metadata: serde_json::Value,
+    },
+    Tool {
+        call_id: String,
+        output: String,
+        respond: bool,
+    },
+    Flush,
+    Respond,
+    Receive {
+        timeout_ms: u64,
+    },
+    Close,
+}
+
+/// Established by the credential holder after quorum and workload checks.
+#[derive(Clone, PartialEq, Eq)]
+pub struct EffectIdentity {
+    pub node: Id,
+    pub source: Id,
+    pub workload: String,
+    pub item: ItemRef,
+    pub policy_revision: u64,
+}
+pub trait CredentialEffects: Send + Sync {
+    fn execute<'a>(
+        &'a self,
+        identity: &'a EffectIdentity,
+        action: &'a VaultAction,
+        value: &'a SecretValue,
+    ) -> CredentialEffectFuture<'a>;
+    fn invalidate(&self, item: Option<&ItemRef>, keep_revision: Option<u64>);
 }

@@ -42,7 +42,8 @@ pub enum ClusterKvRaftPreparedProposal {
 }
 
 pub fn cluster_kv_raft_request_can_group(request: &KvCommandRequest) -> bool {
-    !matches!(request.command, KvCommand::Barrier)
+    !crate::writer_protocol::requests_writer_floor(&request.command)
+        && !matches!(request.command, KvCommand::Barrier)
         && !command_may_mutate_cluster_raft_config(&request.command)
 }
 

@@ -1,8 +1,8 @@
 use sinomo_runtime::{
     api::vault::{Item, ItemRef, OperatorCommand, Recipient, SecretValue},
     cli_registry::{
-        CliCommandError, CliCommandHandler, CliCommandMatches, CliCommandPolicy, CliCommandSpec,
-        CliParseError, CliPositionalSpec, CliValueSpec, DeclarativeCommandHandler,
+        CliCommandError, CliCommandHandler, CliOptionSpec, CliCommandMatches, CliCommandPolicy,
+        CliCommandSpec, CliParseError, CliPositionalSpec, CliValueSpec, DeclarativeCommandHandler,
     },
     core::Id,
     local::SinomoDataDir,
@@ -10,6 +10,19 @@ use sinomo_runtime::{
 use std::collections::{BTreeMap, BTreeSet};
 
 enum Command {
+    CutoverLocal(bool, Vec<sinomo_runtime::api::vault::ProviderBinding>),
+    Cutover(Vec<sinomo_runtime::api::vault::ProviderBinding>),
+    PrepareProvider {
+        provider: String,
+        account: String,
+        source: String,
+    },
+    RetireFile {
+        provider: String,
+        account: String,
+        legacy: bool,
+        reference: ItemRef,
+    },
     Init,
     Enroll,
     Unlock,
@@ -36,6 +49,21 @@ fn spec() -> CliCommandSpec {
     CliCommandSpec::new("vault", "manage encrypted cluster credentials on this node")
         .help_on_empty()
         .with_children([
+            CliCommandSpec::new("bind-provider-file","verify and bind a prepared file credential, then retire its unchanged source once every dependent account is bound")
+                .with_positionals([positional("provider"),positional("account"),positional("file-or-legacy-file"),positional("reference")]),
+            CliCommandSpec::new("cutover-local-providers","publish verified local bindings and retire the selected original document")
+                .with_positionals([positional("current-or-legacy"),CliPositionalSpec::optional(CliValueSpec::new("binding","PROVIDER/ACCOUNT=HOLDER/VAULT_REFERENCE")).repeatable()]),
+            CliCommandSpec::new("cutover-providers","publish verified account bindings and require vault-aware Raft writers permanently")
+                .with_positionals([CliPositionalSpec::optional(CliValueSpec::new("binding","PROVIDER/ACCOUNT=HOLDER/VAULT_REFERENCE")).repeatable()]),
+            CliCommandSpec::new(
+                "prepare-provider",
+                "import the selected retained credential and verify its vault copy",
+            )
+            .with_positionals([
+                positional("provider"),
+                positional("account"),
+                positional("source"),
+            ]),
             CliCommandSpec::new("init", "protect this node's vault with a local passphrase"),
             CliCommandSpec::new(
                 "enroll",
@@ -79,17 +107,28 @@ fn spec() -> CliCommandSpec {
                 .with_positionals([positional("reference"), positional("label")]),
             CliCommandSpec::new("rotate", "replace the value from a protected terminal")
                 .with_positionals([positional("reference")]),
-            CliCommandSpec::new("revoke", "revoke an existing use grant").with_positionals([
-                positional("reference"),
-                positional("source-node"),
-                positional("member-key"),
-                positional("workload"),
-                positional("endpoint"),
-            ]),
+            CliCommandSpec::new("revoke", "revoke an existing use grant")
+                .with_options([CliOptionSpec::value(
+                    "--operation",
+                    "operation to authorize",
+                    CliValueSpec::new("operation", "e.g. provider.openai.chat"),
+                )])
+                .with_positionals([
+                    positional("reference"),
+                    positional("source-node"),
+                    positional("member-key"),
+                    positional("workload"),
+                    positional("endpoint"),
+                ]),
             CliCommandSpec::new(
                 "grant",
                 "approve an ongoing DeepSeek completion for a workload at the exact HTTPS endpoint",
             )
+            .with_options([CliOptionSpec::value(
+                "--operation",
+                "operation to authorize",
+                CliValueSpec::new("operation", "e.g. provider.openai.chat"),
+            )])
             .with_positionals([
                 positional("reference"),
                 positional("source-node"),
@@ -110,6 +149,57 @@ fn parse(m: &CliCommandMatches) -> Result<Command, CliParseError> {
     let args = m.positionals();
     let reference = || ItemRef::parse(args.first().ok_or_else(invalid)?).ok_or_else(invalid);
     Ok(match m.command_name() {
+        "cutover-providers" | "cutover-local-providers" => {
+            let (local, values) = if m.command_name() == "cutover-local-providers" {
+                (
+                    Some(match args.first().map(String::as_str) {
+                        Some("current") => false,
+                        Some("legacy") => true,
+                        _ => return Err(invalid()),
+                    }),
+                    &args[1..],
+                )
+            } else {
+                (None, &args[..])
+            };
+            let bindings = values
+                .iter()
+                .map(|arg| {
+                    let (account, target) = arg.split_once('=').ok_or_else(invalid)?;
+                    let (provider, account) = account.split_once('/').ok_or_else(invalid)?;
+                    let (holder, reference) = target.split_once('/').ok_or_else(invalid)?;
+                    Ok(sinomo_runtime::api::vault::ProviderBinding {
+                        provider: provider.into(),
+                        account: account.into(),
+                        holder: holder.parse().map_err(|_| invalid())?,
+                        reference: ItemRef::parse(reference).ok_or_else(invalid)?,
+                    })
+                })
+                .collect::<Result<_, CliParseError>>()?;
+            match local {
+                Some(legacy) => Command::CutoverLocal(legacy, bindings),
+                None => Command::Cutover(bindings),
+            }
+        }
+        "prepare-provider" => Command::PrepareProvider {
+            provider: if sinomo_runtime::api::vault::ApiKeyProvider::from_id(&args[0]).is_some()
+                || sinomo_runtime::api::vault::RenewalProtocol::from_provider(&args[0]).is_some()
+            {
+                args[0].clone()
+            } else {
+                return Err(invalid());
+            },
+            account: args[1].clone(),
+            source: match args[2].as_str() {
+                "account" | "local-account" | "legacy-account" | "file" | "legacy-file"
+                | "environment" => args[2].clone(),
+                _ => {
+                    return Err(CliParseError::Parse {
+                        detail: "select account, file, legacy-file, or environment".into(),
+                    });
+                }
+            },
+        },
         "init" => Command::Init,
         "enroll" => Command::Enroll,
         "unlock" => Command::Unlock,
@@ -145,7 +235,10 @@ fn parse(m: &CliCommandMatches) -> Result<Command, CliParseError> {
                 source_member_key: args[2].clone(),
                 workload: args[3].clone(),
                 destination: args[4].clone(),
-                operation: "provider.deepseek.chat".into(),
+                operation: m
+                    .value("--operation")
+                    .unwrap_or("provider.deepseek.chat")
+                    .into(),
             };
             if m.command_name() == "grant" {
                 Command::Grant(reference()?, grant)
@@ -195,6 +288,52 @@ fn run(command: Command) -> Result<(), CliCommandError> {
         return Ok(());
     }
     let action = match command {
+        Command::RetireFile {
+            provider,
+            account,
+            legacy,
+            reference,
+        } => {
+            let retired = sinomo_lm::vault::files::bind_and_retire(
+                &data,
+                &provider,
+                legacy,
+                &reference,
+                |expected| {
+                    sinomo_client::vault::manage(
+                        &data,
+                        passphrase,
+                        OperatorCommand::BindRetainedProvider {
+                            provider: provider.clone(),
+                            account,
+                            reference: reference.clone(),
+                            legacy,
+                            expected,
+                        },
+                    )
+                    .map(|r| r.may_retire_source)
+                },
+            )
+            .map_err(CliCommandError::new)?;
+            println!(
+                "{}",
+                if retired {
+                    "Provider binding published and selected source retired."
+                } else {
+                    "Binding published. Other accounts still require the retained source."
+                }
+            );
+            return Ok(());
+        }
+        Command::PrepareProvider {
+            provider,
+            account,
+            source,
+        } => prepare_provider(&data, &passphrase, provider, &account, &source)?,
+        Command::CutoverLocal(legacy, bindings) => {
+            OperatorCommand::CutoverLocalProviders { legacy, bindings }
+        }
+        Command::Cutover(bindings) => OperatorCommand::CutoverProviders { bindings },
         Command::Init => unreachable!(),
         Command::Enroll => OperatorCommand::Enroll,
         Command::Unlock => OperatorCommand::Unlock,
@@ -224,6 +363,7 @@ fn run(command: Command) -> Result<(), CliCommandError> {
             let value = prompt("Private value: ")?;
             OperatorCommand::Create {
                 item: Item {
+                    renewal: None,
                     label,
                     value,
                     grants: BTreeSet::new(),
@@ -263,4 +403,143 @@ fn run(command: Command) -> Result<(), CliCommandError> {
         );
     }
     Ok(())
+}
+
+fn prepare_provider(
+    data: &SinomoDataDir,
+    passphrase: &SecretValue,
+    provider: String,
+    account: &str,
+    source: &str,
+) -> Result<OperatorCommand, CliCommandError> {
+    use sinomo_runtime::api::vault::{ProviderImportLocation, ProviderImportSource};
+    let fail = |e: super::CliError| CliCommandError::new(e.to_string());
+    let config = if matches!(source, "local-account" | "legacy-account") {
+        let path = if source == "legacy-account" {
+            data.root().join("config/models.json")
+        } else {
+            sinomo_lm::model_config_definition()
+                .map_err(|e| CliCommandError::new(e.to_string()))?
+                .local_path(data)
+        };
+        let raw = sinomo_runtime::core::storage::durable_file::read_optional_object_file_bytes(
+            &path,
+            16 * 1024 * 1024,
+        )
+        .map_err(|_| CliCommandError::new("Cannot inspect retained account settings."))?
+        .ok_or_else(|| CliCommandError::new("No retained account settings."))?;
+        let v: serde_json::Value = serde_json::from_slice(&raw)
+            .map_err(|_| CliCommandError::new("Invalid retained account settings."))?;
+        serde_json::from_value(if v.get("key").is_some() {
+            v.get("value")
+                .cloned()
+                .ok_or_else(|| CliCommandError::new("Invalid retained configuration"))?
+        } else {
+            v
+        })
+        .map_err(|_| CliCommandError::new("Invalid retained accounts."))?
+    } else {
+        super::load_model_config_for_node(data).map_err(fail)?.0
+    };
+    let account_name = sinomo_lm::normalize_provider_account_name(Some(account));
+    let existing = config
+        .accounts
+        .iter()
+        .find(|a| a.provider == provider.as_str() && a.account == account_name);
+    if existing.is_some_and(|a| a.credential_ref.is_some()) {
+        return Err(CliCommandError::new("account already has a vault binding"));
+    }
+    let (value, location) = match source {
+        "account" | "local-account" | "legacy-account" => {
+            let key = existing
+                .and_then(|a| a.api_key.as_ref())
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| CliCommandError::new("account has no retained inline credential"))?;
+            let location = if source == "account" && super::model_config_uses_cluster(data) {
+                ProviderImportLocation::ClusterAccount
+            } else if source == "legacy-account" {
+                ProviderImportLocation::LegacyLocalAccount
+            } else {
+                ProviderImportLocation::LocalAccount
+            };
+            (SecretValue::new(key.clone()), location)
+        }
+        "environment" => {
+            let (key, _) =
+                sinomo_lm::provider_api_key_from_env(provider.as_str()).ok_or_else(|| {
+                    CliCommandError::new(
+                        "No credential is set in this provider's supported environment variables.",
+                    )
+                })?;
+            (SecretValue::new(key), ProviderImportLocation::Environment)
+        }
+        "file" | "legacy-file" => {
+            let legacy = source == "legacy-file";
+            let key =
+                sinomo_lm::vault::files::read_selected(data, &provider, legacy).map_err(|_| {
+                    CliCommandError::new("selected provider file has no readable credential")
+                })?;
+            (
+                key,
+                if legacy {
+                    ProviderImportLocation::LegacyCredentialFile
+                } else {
+                    ProviderImportLocation::CredentialFile
+                },
+            )
+        }
+        _ => return Err(CliCommandError::new("invalid import source")),
+    };
+    let identity = sinomo_client::vault::manage(
+        data,
+        SecretValue::new(passphrase.expose_secret().to_owned()),
+        OperatorCommand::Identity,
+    )
+    .map_err(CliCommandError::new)?;
+    let node = identity
+        .node
+        .ok_or_else(|| CliCommandError::new("enroll the local vault first"))?;
+    let recipient = identity
+        .recipient
+        .ok_or_else(|| CliCommandError::new("missing enrolled key"))?;
+    let model = sinomo_lm::effective_model_name(
+        &provider,
+        existing
+            .and_then(|a| a.default_model.as_deref())
+            .unwrap_or(sinomo_lm::PROVIDER_DEFAULT_MODEL),
+    );
+    let renewal = sinomo_runtime::api::vault::RenewalProtocol::from_provider(&provider);
+    let grants = if let Some(p) = renewal {
+        let base = existing
+            .and_then(|a| a.api_base_url.clone())
+            .map(Ok)
+            .unwrap_or_else(|| sinomo_lm::vault::oauth_base(p))
+            .map_err(|_| CliCommandError::new("Unsupported OAuth issuer."))?;
+        sinomo_runtime::api::vault::provider_use_grants(
+            &node,
+            &recipient.member_key,
+            sinomo_lm::vault::oauth_grants(p, &base, &model),
+        )
+    } else {
+        let p = sinomo_runtime::api::vault::ApiKeyProvider::from_id(&provider)
+            .ok_or_else(|| CliCommandError::new("Unsupported provider."))?;
+        let base = existing
+            .and_then(|a| a.api_base_url.clone())
+            .unwrap_or_else(|| sinomo_lm::vault::api_key_provider_base(p));
+        sinomo_lm::vault::account_grants(p, &base, &model, &node, &recipient.member_key)
+    };
+    Ok(OperatorCommand::ImportProvider {
+        source: ProviderImportSource {
+            provider: provider.as_str().into(),
+            account: account_name.clone(),
+            location,
+        },
+        item: Item {
+            renewal,
+            label: format!("{} {account_name}", provider.as_str()),
+            value,
+            grants,
+        },
+        recipients: [(node, recipient)].into(),
+    })
 }

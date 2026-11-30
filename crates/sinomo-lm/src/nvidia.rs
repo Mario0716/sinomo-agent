@@ -246,7 +246,7 @@ impl LanguageModelProvider for NvidiaProvider {
 
 pub use sinomo_runtime::api::lm::normalize_nvidia_model_id;
 
-fn nvidia_chat_completions_url(api_base_url: &str) -> String {
+pub(crate) fn nvidia_chat_completions_url(api_base_url: &str) -> String {
     let base = api_base_url.trim().trim_end_matches('/');
     if base.ends_with("/chat/completions") {
         base.to_string()

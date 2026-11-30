@@ -936,7 +936,7 @@ impl InProcessKvStore {
                 responses.push(response);
                 continue;
             }
-            let response = self.apply_op(op)?;
+            let response = self.apply_validated_op(op)?;
             revision = self.revision;
             responses.push(response);
         }
@@ -1442,6 +1442,14 @@ impl InProcessKvStore {
     }
 
     pub(crate) fn apply_op(&mut self, op: KvOp) -> Result<KvOpResponse, KvError> {
+        crate::writer_protocol::validate_writer_op(
+            &op,
+            self.entries.contains_key(crate::VAULT_WRITER_FLOOR_KEY),
+        )?;
+        self.apply_validated_op(op)
+    }
+
+    fn apply_validated_op(&mut self, op: KvOp) -> Result<KvOpResponse, KvError> {
         match op {
             KvOp::Put {
                 key,
@@ -1489,6 +1497,10 @@ impl InProcessKvStore {
     }
 
     fn validate_txn_shape(&self, txn: &KvTxn) -> Result<(), KvError> {
+        crate::writer_protocol::validate_writer_txn(
+            txn,
+            self.entries.contains_key(crate::VAULT_WRITER_FLOOR_KEY),
+        )?;
         if txn.compares.len() > MAX_KV_TXN_COMPARES
             || txn.success.len() > MAX_KV_TXN_OPS_PER_BRANCH
             || txn.failure.len() > MAX_KV_TXN_OPS_PER_BRANCH
@@ -2100,15 +2112,7 @@ impl InProcessKvStore {
     }
 
     fn compare_with_overlay(&self, compare: &KvCompare, overlay: &KvPreflightOverlay) -> bool {
-        let key = match compare {
-            KvCompare::Exists { key }
-            | KvCompare::Missing { key }
-            | KvCompare::ValueEquals { key, .. }
-            | KvCompare::VersionEquals { key, .. }
-            | KvCompare::CreateRevisionEquals { key, .. }
-            | KvCompare::ModifyRevisionEquals { key, .. }
-            | KvCompare::LeaseEquals { key, .. } => key,
-        };
+        let key = compare.key();
         let state = self.simulated_key_state(
             key,
             &overlay.touched_keys,
@@ -2116,6 +2120,7 @@ impl InProcessKvStore {
             &overlay.revoked_leases,
         );
         match compare {
+            KvCompare::VaultWriterFloorMissing {} => !state.present,
             KvCompare::Exists { .. } => state.present,
             KvCompare::Missing { .. } => !state.present,
             KvCompare::ValueEquals { value, .. } => self.simulated_value_equals(
@@ -2164,6 +2169,9 @@ impl InProcessKvStore {
 
     fn compare(&self, compare: &KvCompare) -> bool {
         match compare {
+            KvCompare::VaultWriterFloorMissing {} => {
+                !self.entries.contains_key(crate::VAULT_WRITER_FLOOR_KEY)
+            }
             KvCompare::Exists { key } => self.entries.contains_key(key),
             KvCompare::Missing { key } => !self.entries.contains_key(key),
             KvCompare::ValueEquals { key, value } => self
@@ -2344,6 +2352,7 @@ fn try_clone_raft_vote_request(
     operation: &str,
 ) -> Result<RaftRequestVoteRequest, KvError> {
     Ok(RaftRequestVoteRequest {
+        writer_protocol: request.writer_protocol,
         term: request.term,
         candidate_id: try_clone_kv_node_id(&request.candidate_id, operation)?,
         last_log_index: request.last_log_index,
@@ -2617,6 +2626,7 @@ impl InProcessRaftKvCluster {
             .and_then(|node| node.term_at(prev_log_index))
             .unwrap_or(0);
         let request = RaftAppendEntriesRequest {
+            writer_protocol: Default::default(),
             term: self.term,
             leader_id: try_clone_kv_node_id(&self.leader_id, "build raft append request")?,
             prev_log_index,
@@ -2768,6 +2778,7 @@ impl InProcessRaftKvCluster {
         };
         let election_term = self.term.saturating_add(1);
         let request = RaftRequestVoteRequest {
+            writer_protocol: Default::default(),
             term: election_term,
             candidate_id: try_clone_kv_node_id(&candidate_id, "build raft vote request")?,
             last_log_index,
@@ -2964,6 +2975,7 @@ impl ReplicatedKvNode {
             store: InProcessKvStore::restore(snapshot)?,
             log: Vec::new(),
             hard_state: RaftHardState {
+                vault_writer_required: false,
                 current_term: term,
                 voted_for: None,
                 leader_id: Some(try_clone_kv_node_id(
@@ -3029,7 +3041,12 @@ impl ReplicatedKvNode {
         &self,
         request: &RaftAppendEntriesRequest,
     ) -> Option<RaftAppendEntriesResponse> {
-        if request.term < self.hard_state.current_term {
+        if self
+            .hard_state
+            .check_writer_protocol(request.writer_protocol)
+            .is_err()
+            || request.term < self.hard_state.current_term
+        {
             return Some(RaftAppendEntriesResponse {
                 term: self.hard_state.current_term,
                 success: false,
@@ -3278,6 +3295,7 @@ impl ReplicatedKvNode {
         request: RaftAppendEntriesRequest,
     ) -> Result<RaftAppendEntriesPreparation, KvError> {
         let RaftAppendEntriesRequest {
+            writer_protocol,
             term,
             leader_id,
             prev_log_index,
@@ -3285,6 +3303,7 @@ impl ReplicatedKvNode {
             entries,
             leader_commit,
         } = request;
+        self.hard_state.check_writer_protocol(writer_protocol)?;
         if term < self.hard_state.current_term {
             return Ok(RaftAppendEntriesPreparation {
                 response: RaftAppendEntriesResponse {
@@ -3370,6 +3389,8 @@ impl ReplicatedKvNode {
         &mut self,
         request: RaftRequestVoteRequest,
     ) -> Result<RaftRequestVoteResponse, KvError> {
+        self.hard_state
+            .check_writer_protocol(request.writer_protocol)?;
         if request.term < self.hard_state.current_term {
             return Ok(RaftRequestVoteResponse {
                 term: self.hard_state.current_term,
@@ -3587,6 +3608,10 @@ impl ReplicatedKvNode {
         _term: u64,
         request: &KvCommandRequest,
     ) -> Result<(), KvError> {
+        crate::writer_protocol::validate_writer_command(
+            &request.command,
+            self.hard_state.vault_writer_required,
+        )?;
         let last_log_index = self.last_log_index();
         if last_log_index <= self.applied_index {
             if self.store.request_id_expired(&request.request_id) {
@@ -3806,6 +3831,13 @@ impl ReplicatedKvNode {
     }
 
     pub(crate) fn install_snapshot(&mut self, snapshot: RaftSnapshot) -> Result<(), KvError> {
+        let incoming_floor = crate::writer_protocol::validate_writer_snapshot(&snapshot.kv)?;
+        if !incoming_floor && self.store.get(crate::VAULT_WRITER_FLOOR_KEY).is_some() {
+            return Err(crate::writer_protocol::invalid_writer_request(
+                "snapshot would remove the vault writer floor",
+            ));
+        }
+        self.hard_state.vault_writer_required |= incoming_floor;
         let retain_suffix =
             self.term_at(snapshot.last_included_index) == Some(snapshot.last_included_term);
         self.store = InProcessKvStore::restore(Arc::unwrap_or_clone(snapshot.kv))?;

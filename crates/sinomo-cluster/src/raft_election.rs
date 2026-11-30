@@ -1978,6 +1978,7 @@ mod tests {
                     .locked_apply_vote_before(
                         &self.local_node_id,
                         RaftRequestVoteRequest {
+                            writer_protocol: Default::default(),
                             term: competing_term,
                             candidate_id: self.competing_node_id.clone(),
                             last_log_index: request.vote.last_log_index,

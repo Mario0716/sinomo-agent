@@ -1,8 +1,8 @@
 use crate::service::VaultService;
 use crate::{Error, Result, UseGrant, authority};
-use futures_util::StreamExt;
+
 use serde::{Serialize, de::DeserializeOwned};
-use sinomo_api::vault::{self, ConfirmUse, ForwardUse, UseRequest, VaultAction};
+use sinomo_api::vault::{self, ConfirmUse, ForwardUse, UseRequest};
 use sinomo_core::{
     Id,
     network::{
@@ -11,7 +11,6 @@ use sinomo_core::{
     service::ClusterAccess,
 };
 use std::time::{Duration, Instant};
-use zeroize::Zeroizing;
 
 const MAX_RESPONSE: usize = 8 * 1024 * 1024;
 const USE_TIMEOUT: Duration = Duration::from_secs(90);
@@ -88,7 +87,15 @@ impl VaultService {
         };
         let (cluster_id, local) = self.local_ids()?;
         let revision = authority::current(cluster, &cluster_id, &request.reference).await?;
-        if let Some(holder) = revision.placement.recipients.get(&local) {
+        let pinned = match &request.action {
+            vault::VaultAction::Voice {
+                handle: Some(h), ..
+            } => Some(h.node.clone()),
+            _ => None,
+        };
+        if pinned.as_ref().is_none_or(|n| n == &local)
+            && let Some(holder) = revision.placement.recipients.get(&local)
+        {
             // A locked or unsynchronized local copy can defer to a ready replica.
             if self.ready(cluster, &request.reference, None).await.is_ok() {
                 return self
@@ -97,7 +104,7 @@ impl VaultService {
             }
         }
         for (target, holder) in &revision.placement.recipients {
-            if target == &local {
+            if target == &local || pinned.as_ref().is_some_and(|node| node != target) {
                 continue;
             }
             let ready: Result<vault::ReplicaState> = self
@@ -217,7 +224,7 @@ impl VaultService {
         input: &UseRequest,
     ) -> Result<serde_json::Value> {
         let (cluster_id, local) = self.local_ids()?;
-        let (_, revision) = authority::resolve(
+        let (head, revision) = authority::resolve(
             cluster,
             &cluster_id,
             &input.reference,
@@ -245,85 +252,101 @@ impl VaultService {
             replica.last_use = Instant::now();
             item
         };
-        match &input.action {
-            VaultAction::DeepSeekChat { endpoint, payload } => {
-                let url = reqwest::Url::parse(endpoint).map_err(|_| Error::Invalid)?;
-                let messages = url.path().ends_with("/v1/messages");
-                if url.scheme() != "https"
-                    || !url.username().is_empty()
-                    || url.password().is_some()
-                    || url.query().is_some()
-                    || url.fragment().is_some()
-                    || !(messages || url.path().ends_with("/chat/completions"))
-                    || !payload["messages"].is_array()
-                    || payload["stream"] == true
-                {
-                    return Err(Error::Invalid);
-                }
-                let client = reqwest::Client::builder()
-                    .no_proxy()
-                    .redirect(reqwest::redirect::Policy::none())
-                    .timeout(USE_TIMEOUT - Duration::from_secs(5))
-                    .build()
-                    .map_err(|_| Error::Unavailable)?;
-                let request = client.post(url);
-                let authenticated = if messages {
-                    request
-                        .header("x-api-key", item.value.expose_secret())
-                        .header("anthropic-version", "2023-06-01")
-                } else {
-                    request.bearer_auth(item.value.expose_secret())
-                };
-                let response = authenticated
-                    .json(payload)
-                    .send()
-                    .await
-                    .map_err(|_| Error::UnknownOutcome)?;
-                if !response.status().is_success() {
-                    return Err(Error::Upstream(response.status().as_u16()));
-                }
-                let mut chunks = response.bytes_stream();
-                let mut bytes = Zeroizing::new(Vec::new());
-                while let Some(chunk) = chunks.next().await {
-                    let chunk = chunk.map_err(|_| Error::UnknownOutcome)?;
-                    if chunk.len() > MAX_RESPONSE.saturating_sub(bytes.len()) {
-                        return Err(Error::Invalid);
-                    }
-                    bytes.extend_from_slice(&chunk);
-                }
-                let parsed: serde_json::Value =
-                    serde_json::from_slice(&bytes).map_err(|_| Error::Invalid)?;
-                let secret = item.value.expose_secret();
-                if secret.is_empty() || contains_secret(&parsed, secret) {
-                    return Err(Error::Invalid);
-                }
-                if messages {
-                    if !parsed["content"].is_array() {
-                        return Err(Error::Invalid);
-                    }
-                    Ok(
-                        serde_json::json!({"content":parsed["content"],"usage":parsed["usage"],"model":parsed["model"],"stop_reason":parsed["stop_reason"]}),
-                    )
-                } else {
-                    if !parsed["choices"].is_array() {
-                        return Err(Error::Invalid);
-                    }
-                    Ok(
-                        serde_json::json!({"choices":parsed["choices"], "usage":parsed["usage"], "model":parsed["model"]}),
-                    )
-                }
-            }
+        let identity = vault::EffectIdentity {
+            node: local.clone(),
+            source: origin.clone(),
+            workload: workload.into(),
+            item: input.reference.clone(),
+            policy_revision: revision.placement.revision,
+        };
+        let requested = match &input.action {
+            vault::VaultAction::OAuth { provider, .. } => Some(*provider),
+            vault::VaultAction::Voice {
+                provider: vault::VoiceProvider::Codex,
+                ..
+            } => Some(vault::RenewalProtocol::Codex),
+            _ => None,
+        };
+        if revision.renewal != requested {
+            return Err(Error::Denied);
         }
-    }
-}
-
-fn contains_secret(value: &serde_json::Value, secret: &str) -> bool {
-    match value {
-        serde_json::Value::String(text) => text.contains(secret),
-        serde_json::Value::Object(map) => map
-            .iter()
-            .any(|(k, v)| k.contains(secret) || contains_secret(v, secret)),
-        serde_json::Value::Array(values) => values.iter().any(|v| contains_secret(v, secret)),
-        _ => false,
+        if revision.renewal.is_none() {
+            return self
+                .executor
+                .execute(&identity, &input.action, &item.value)
+                .await
+                .map_err(crate::renewal::effect_error);
+        }
+        let (slot, token) = self
+            .wait_token(cluster, &input.reference, &local, &head, &revision)
+            .await?;
+        let (confirmed, _) = authority::resolve(
+            cluster,
+            &cluster_id,
+            &input.reference,
+            &local,
+            Some((origin, origin_key)),
+        )
+        .await?;
+        if confirmed != head {
+            return Err(Error::Denied);
+        }
+        self.live
+            .lock()
+            .map_err(|_| Error::Storage)?
+            .store
+            .check_enrollment(
+                &cluster_id,
+                &local,
+                &revision.placement.recipients[&local].member_key,
+            )?;
+        match self
+            .executor
+            .execute(&identity, &input.action, &token)
+            .await
+        {
+            Err(vault::CredentialEffectError::RefreshRequired) => {
+                // A competing holder may already have published a newer access token.
+                match self
+                    .renew(
+                        cluster,
+                        &input.reference,
+                        &head,
+                        &revision,
+                        &slot,
+                        &token,
+                        origin,
+                        origin_key,
+                        &local,
+                    )
+                    .await
+                {
+                    Ok(()) | Err(Error::Stale) => (),
+                    Err(e) => return Err(e),
+                }
+                let (current, _) = authority::resolve(
+                    cluster,
+                    &cluster_id,
+                    &input.reference,
+                    &local,
+                    Some((origin, origin_key)),
+                )
+                .await?;
+                if current != head {
+                    return Err(Error::Denied);
+                }
+                let (latest, actual) = self
+                    .wait_token(cluster, &input.reference, &local, &head, &revision)
+                    .await?;
+                if latest.modify_revision == slot.modify_revision {
+                    return Err(Error::Reauthenticate);
+                }
+                self.executor
+                    .execute(&identity, &input.action, &actual)
+                    .await
+                    .map_err(crate::renewal::effect_error)
+            }
+            other => other.map_err(crate::renewal::effect_error),
+        }
     }
 }

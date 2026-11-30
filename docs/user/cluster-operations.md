@@ -176,6 +176,47 @@ Example:
 Only advertise addresses that route to this installation. A malformed endpoint
 file is reported as a configuration error rather than ignored.
 
+## Provider credential cutover
+
+Choose which node will hold each account. On that node, `sinomo vault
+prepare-provider PROVIDER ACCOUNT account` imports the retained account key
+and returns a vault reference. Use `file` or `legacy-file` to select the
+corresponding Sinomo-owned credential file explicitly. Preparation preserves
+the source and can resume after a restart.
+
+Before publishing, upgrade every Raft voter to a vault-aware build. Keep that
+build available for recovery. The cutover changes the minimum writer protocol
+for the entire cluster, including unrelated settings. A node that accepts the
+cutover log entry durably upgrades its Raft file format before acknowledging
+it. An interrupted attempt can therefore leave individual nodes upgraded while
+the cluster still needs to finish publication.
+
+Run the command from an enrolled operator node. Supply one binding for each
+retained inline key. The holder must be reachable and able to verify its
+encrypted copy. A cluster with no inline keys can activate the floor without
+supplying bindings.
+
+```sh
+sinomo vault cutover-providers "openai/work=$HOLDER_NODE/$VAULT_REFERENCE"
+```
+
+Publication checks the configuration revision, voter set, holder membership
+and vault item revisions. For a retained Sinomo-owned provider file, run
+`sinomo vault bind-provider-file PROVIDER ACCOUNT file REFERENCE` on its
+holder after publication. Select `legacy-file` for the older location.
+A shared file stays in place until every configured account for that provider
+has a vault binding.
+
+For node-local provider settings, use `local-account` or `legacy-account`
+with `prepare-provider`. Run `cutover-local-providers current` or
+`cutover-local-providers legacy` with the same binding syntax on that node.
+The local publisher verifies the original document, adds the selected accounts to cluster settings and preserves existing cluster options. It leaves the source intact if a cluster account already points to a different item.
+
+After cutover, use a vault-aware daemon for recovery.
+An older binary cannot write the migrated Raft state. Historical logs and
+backups may still contain old credentials. Rotate or revoke those credentials
+at the upstream provider.
+
 ## Recovery
 
 Start with observation rather than deleting local state:

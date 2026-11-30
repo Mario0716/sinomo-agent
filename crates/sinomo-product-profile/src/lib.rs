@@ -174,7 +174,11 @@ pub fn base_component_catalog(
         ComponentHostRole::Main | ComponentHostRole::Embedded
     ) {
         builder = builder.register_factory(Arc::new(
-            sinomo_runtime::vault::component_factory().expect("valid credential vault descriptor"),
+            sinomo_runtime::vault::component_factory(
+                sinomo_lm::vault::new_effect_host,
+                Arc::new(sinomo_lm::vault::refresh_credential),
+            )
+            .expect("valid credential vault descriptor"),
         ))?;
         builder = builder.register_factory(Arc::new(
             model_credentials::factory().expect("valid model credential component"),

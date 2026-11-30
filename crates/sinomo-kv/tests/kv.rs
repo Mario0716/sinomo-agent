@@ -1762,6 +1762,7 @@ mod tests {
         let append_request = ClusterRaftAppendRequest {
             state: state.clone(),
             append: RaftAppendEntriesRequest {
+                writer_protocol: Default::default(),
                 term: 2,
                 leader_id: node_id.clone(),
                 prev_log_index: 1,
@@ -1927,6 +1928,7 @@ mod tests {
         let vote_request = ClusterRaftVoteRequest {
             state: state.clone(),
             vote: RaftRequestVoteRequest {
+                writer_protocol: Default::default(),
                 term: 3,
                 candidate_id: node_id,
                 last_log_index: 1,
@@ -2863,6 +2865,7 @@ mod tests {
         let first = test_kv_put_event(1, "/kv/watch/fanout/first", b"first");
         let second = test_kv_put_event(2, "/kv/watch/fanout/second", b"second");
         let append = RaftAppendEntriesRequest {
+            writer_protocol: Default::default(),
             term: 1,
             leader_id,
             prev_log_index: 0,
@@ -7279,6 +7282,7 @@ mod tests {
 
         let response = follower
             .append_entries(RaftAppendEntriesRequest {
+                writer_protocol: Default::default(),
                 term: 1,
                 leader_id,
                 prev_log_index: 0,
@@ -10417,6 +10421,7 @@ mod tests {
                 state: state.clone(),
                 read_index_probe: false,
                 append: RaftAppendEntriesRequest {
+                    writer_protocol: Default::default(),
                     term: 1,
                     leader_id: state.local_node_id.clone(),
                     prev_log_index: next_index.saturating_sub(1),
@@ -10755,6 +10760,7 @@ mod tests {
         assert!(leader_snapshot.kv.revision < follower.store().revision());
         let authority_heartbeat = follower
             .append_entries(RaftAppendEntriesRequest {
+                writer_protocol: Default::default(),
                 term: 3,
                 leader_id: leader_id.clone(),
                 prev_log_index: follower.applied_index(),
@@ -12310,6 +12316,7 @@ mod tests {
 
         fn local_metadata(&self) -> ClusterKvRaftLocalVoteMetadata {
             ClusterKvRaftLocalVoteMetadata {
+                writer_protocol: Default::default(),
                 current_term: self.current_term,
                 last_log_index: 0,
                 last_log_term: 0,
@@ -12572,6 +12579,7 @@ mod tests {
                 &mut self,
             ) -> Result<ClusterKvRaftLocalVoteMetadata, Self::Error> {
                 Ok(ClusterKvRaftLocalVoteMetadata {
+                    writer_protocol: Default::default(),
                     current_term: 1,
                     last_log_index: 7,
                     last_log_term: 1,
@@ -12665,6 +12673,7 @@ mod tests {
                 &mut self,
             ) -> Result<ClusterKvRaftLocalVoteMetadata, Self::Error> {
                 Ok(ClusterKvRaftLocalVoteMetadata {
+                    writer_protocol: Default::default(),
                     current_term: 1,
                     last_log_index: 0,
                     last_log_term: 0,
@@ -12757,6 +12766,7 @@ mod tests {
             .request_vote(
                 &voter,
                 RaftRequestVoteRequest {
+                    writer_protocol: Default::default(),
                     term: 2,
                     candidate_id: stale,
                     last_log_index: 0,
@@ -12770,6 +12780,7 @@ mod tests {
             .request_vote(
                 &voter,
                 RaftRequestVoteRequest {
+                    writer_protocol: Default::default(),
                     term: 3,
                     candidate_id: current,
                     last_log_index: 1,
@@ -13710,6 +13721,7 @@ mod tests {
         resume_open.wait();
         handoff_observed.wait();
         let probe = RaftAppendEntriesRequest {
+            writer_protocol: Default::default(),
             term: 3,
             leader_id: node_id.clone(),
             prev_log_index: anchor_index,
@@ -13980,6 +13992,7 @@ mod tests {
             .expect("seed local leadership");
         let seeded = store.open_node(&node_id).expect("inspect probe anchor");
         let probe = RaftAppendEntriesRequest {
+            writer_protocol: Default::default(),
             term: seeded.hard_state().current_term,
             leader_id: node_id.clone(),
             prev_log_index: seeded.hard_state().commit_index,
@@ -14496,6 +14509,7 @@ mod tests {
             node.apply_append_entries_with_optional_snapshot(
                 Some(raft_snapshot),
                 RaftAppendEntriesRequest {
+                    writer_protocol: Default::default(),
                     term: 1,
                     leader_id: node_id.clone(),
                     prev_log_index: 1,
@@ -15113,6 +15127,7 @@ mod tests {
         assert_eq!(
             metadata,
             ClusterKvRaftLocalVoteMetadata {
+                writer_protocol: Default::default(),
                 current_term: 1,
                 last_log_index: 0,
                 last_log_term: 0,
@@ -15124,6 +15139,7 @@ mod tests {
             .apply_vote(
                 &node_id,
                 RaftRequestVoteRequest {
+                    writer_protocol: Default::default(),
                     term: 2,
                     candidate_id: candidate_id.clone(),
                     last_log_index: 0,
@@ -15203,6 +15219,7 @@ mod tests {
                 &follower_id,
                 None,
                 RaftAppendEntriesRequest {
+                    writer_protocol: Default::default(),
                     term: 2,
                     leader_id: leader_id.clone(),
                     prev_log_index: 0,
@@ -15303,6 +15320,7 @@ mod tests {
             .apply_vote_response(
                 &state,
                 RaftRequestVoteRequest {
+                    writer_protocol: Default::default(),
                     term: 1,
                     candidate_id: candidate_id.clone(),
                     last_log_index: 0,
@@ -15389,6 +15407,7 @@ mod tests {
                 &operation_guard,
                 &local_id,
                 RaftRequestVoteRequest {
+                    writer_protocol: Default::default(),
                     term: 2,
                     candidate_id,
                     last_log_index: entry.index,
@@ -15678,6 +15697,7 @@ mod tests {
                 &follower_id,
                 Some(installed),
                 RaftAppendEntriesRequest {
+                    writer_protocol: Default::default(),
                     term: 1,
                     leader_id: donor_id,
                     prev_log_index: 1,
@@ -15767,6 +15787,7 @@ mod tests {
                 .push((tag, event.revision, event.applied_index));
         });
         let append = RaftAppendEntriesRequest {
+            writer_protocol: Default::default(),
             term: 1,
             leader_id: donor_id,
             prev_log_index: 1,
@@ -15873,6 +15894,7 @@ mod tests {
                     &follower,
                     None,
                     RaftAppendEntriesRequest {
+                        writer_protocol: Default::default(),
                         term: 1,
                         leader_id: leader.clone(),
                         prev_log_index,
@@ -16536,6 +16558,7 @@ mod tests {
                     &node_id,
                     None,
                     RaftAppendEntriesRequest {
+                        writer_protocol: Default::default(),
                         term: replacement.term,
                         leader_id: replacement_leader.clone(),
                         prev_log_index: pending.index.saturating_sub(1),
@@ -16956,6 +16979,7 @@ mod tests {
         let mut follower = ReplicatedKvNode::empty();
         assert!(matches!(
             follower.prepare_append_entries(RaftAppendEntriesRequest {
+                writer_protocol: Default::default(),
                 term: 7,
                 leader_id: leader_id.clone(),
                 prev_log_index: 0,
@@ -16971,6 +16995,7 @@ mod tests {
         let mut catch_up = ReplicatedKvNode::empty();
         let response = catch_up
             .handle_append_entries(RaftAppendEntriesRequest {
+                writer_protocol: Default::default(),
                 term: 7,
                 leader_id,
                 prev_log_index: 0,
@@ -17709,6 +17734,7 @@ mod tests {
 
         let error = follower
             .append_entries(RaftAppendEntriesRequest {
+                writer_protocol: Default::default(),
                 term: 1,
                 leader_id,
                 prev_log_index: 0,
@@ -17764,6 +17790,7 @@ mod tests {
 
         let error = follower
             .append_entries(RaftAppendEntriesRequest {
+                writer_protocol: Default::default(),
                 term: 1,
                 leader_id,
                 prev_log_index: 0,
@@ -17927,6 +17954,7 @@ mod tests {
 
         let error = follower
             .append_entries(RaftAppendEntriesRequest {
+                writer_protocol: Default::default(),
                 term: 1,
                 leader_id,
                 prev_log_index: 0,
@@ -17940,6 +17968,7 @@ mod tests {
         assert_eq!(
             follower
                 .request_vote(RaftRequestVoteRequest {
+                    writer_protocol: Default::default(),
                     term: 2,
                     candidate_id: follower_id.clone(),
                     last_log_index: 2,
@@ -18053,6 +18082,7 @@ mod tests {
 
         let first_leader = NodeId::from_legacy_named("hard_state_cache_first").expect("leader");
         let first = RaftHardState {
+            vault_writer_required: false,
             current_term: 3,
             voted_for: Some(first_leader.clone()),
             leader_id: Some(first_leader),
@@ -18076,6 +18106,7 @@ mod tests {
 
         let second_leader = NodeId::from_legacy_named("hard_state_cache_second").expect("leader");
         let second = RaftHardState {
+            vault_writer_required: false,
             current_term: 4,
             voted_for: Some(second_leader.clone()),
             leader_id: Some(second_leader),
@@ -18267,6 +18298,7 @@ mod tests {
 
         let accepted = node
             .handle_append_entries(RaftAppendEntriesRequest {
+                writer_protocol: Default::default(),
                 term: 7,
                 leader_id: leader_a.clone(),
                 prev_log_index: 0,
@@ -18279,6 +18311,7 @@ mod tests {
 
         let rejected = node
             .handle_append_entries(RaftAppendEntriesRequest {
+                writer_protocol: Default::default(),
                 term: 7,
                 leader_id: leader_b,
                 prev_log_index: 0,
@@ -18382,6 +18415,7 @@ mod tests {
         {
             let mut node = DurableRaftKvNode::open(node_id.clone(), paths.clone()).expect("open");
             node.request_vote(RaftRequestVoteRequest {
+                writer_protocol: Default::default(),
                 term: 2,
                 candidate_id: leader_id.clone(),
                 last_log_index: 0,
@@ -18390,6 +18424,7 @@ mod tests {
             .expect("vote");
             let append = node
                 .append_entries(RaftAppendEntriesRequest {
+                    writer_protocol: Default::default(),
                     term: 2,
                     leader_id,
                     prev_log_index: 0,
@@ -18469,6 +18504,7 @@ mod tests {
 
             let response = follower
                 .append_entries(RaftAppendEntriesRequest {
+                    writer_protocol: Default::default(),
                     term: 2,
                     leader_id: leader_id.clone(),
                     prev_log_index: 99,
@@ -18505,6 +18541,7 @@ mod tests {
         let leader_id = NodeId::from_legacy_named("node_unchanged_heartbeat_leader").expect("node");
         let paths = KvWalPaths::new(&root);
         let heartbeat = RaftAppendEntriesRequest {
+            writer_protocol: Default::default(),
             term: 2,
             leader_id,
             prev_log_index: 0,
@@ -18566,6 +18603,7 @@ mod tests {
                 DurableRaftKvNode::open(follower_id.clone(), paths.clone()).expect("open");
             let response = follower
                 .append_entries(RaftAppendEntriesRequest {
+                    writer_protocol: Default::default(),
                     term: 2,
                     leader_id: leader_id.clone(),
                     prev_log_index: 0,
@@ -18577,6 +18615,7 @@ mod tests {
             assert!(response.success);
             let response = follower
                 .append_entries(RaftAppendEntriesRequest {
+                    writer_protocol: Default::default(),
                     term: 2,
                     leader_id: leader_id.clone(),
                     prev_log_index: 1,
@@ -18602,6 +18641,7 @@ mod tests {
             let mut follower = DurableRaftKvNode::open(follower_id, paths.clone()).expect("reopen");
             let response = follower
                 .append_entries(RaftAppendEntriesRequest {
+                    writer_protocol: Default::default(),
                     term: 2,
                     leader_id,
                     prev_log_index: 1,
@@ -18638,6 +18678,7 @@ mod tests {
             let mut node = DurableRaftKvNode::open(node_id.clone(), paths.clone()).expect("open");
             let vote = node
                 .request_vote(RaftRequestVoteRequest {
+                    writer_protocol: Default::default(),
                     term: 0,
                     candidate_id,
                     last_log_index: 0,
@@ -18647,6 +18688,7 @@ mod tests {
             assert!(!vote.vote_granted);
             let append = node
                 .append_entries(RaftAppendEntriesRequest {
+                    writer_protocol: Default::default(),
                     term: 0,
                     leader_id,
                     prev_log_index: 0,
@@ -18698,6 +18740,7 @@ mod tests {
             entry
         };
         let request = RaftAppendEntriesRequest {
+            writer_protocol: Default::default(),
             term: 1,
             leader_id,
             prev_log_index: 0,
@@ -18761,6 +18804,7 @@ mod tests {
             .expect("append first");
         leader.commit_to(first.index).expect("commit first");
         let stale_append = RaftAppendEntriesRequest {
+            writer_protocol: Default::default(),
             term: 1,
             leader_id: leader_id.clone(),
             prev_log_index: 0,
@@ -18780,6 +18824,7 @@ mod tests {
             .expect("append second");
         leader.commit_to(second.index).expect("commit second");
         let current_append = RaftAppendEntriesRequest {
+            writer_protocol: Default::default(),
             term: 1,
             leader_id,
             prev_log_index: 0,
@@ -18859,6 +18904,7 @@ mod tests {
             .apply_append_entries_with_optional_snapshot(
                 Some(snapshot.clone()),
                 RaftAppendEntriesRequest {
+                    writer_protocol: Default::default(),
                     term: 1,
                     leader_id,
                     prev_log_index: snapshot.last_included_index,
@@ -18944,6 +18990,7 @@ mod tests {
 
             let authority_heartbeat = follower
                 .append_entries(RaftAppendEntriesRequest {
+                    writer_protocol: Default::default(),
                     term: 3,
                     leader_id: leader_id.clone(),
                     prev_log_index: follower.applied_index(),
@@ -18960,6 +19007,7 @@ mod tests {
                 .apply_append_entries_with_optional_snapshot(
                     Some(leader_snapshot.clone()),
                     RaftAppendEntriesRequest {
+                        writer_protocol: Default::default(),
                         term: 3,
                         leader_id: leader_id.clone(),
                         prev_log_index: leader_snapshot.last_included_index,

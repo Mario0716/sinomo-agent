@@ -31,7 +31,11 @@ pub(super) fn run_provider_command(command: ProviderCliCommand) -> Result<(), Cl
         ProviderCliCommand::Auth(options) => match options.provider {
             ProviderName::GitHubCopilot => auth_github_copilot_account(&options.account),
             ProviderName::Codex => auth_codex_account(&options.account),
-            ProviderName::Claude => auth_claude(),
+            ProviderName::Claude => auth_oauth_account(
+                sinomo_runtime::api::vault::RenewalProtocol::Claude,
+                &options.account,
+                print_device_prompt,
+            ),
             ProviderName::Agy => {
                 let data = SinomoDataDir::from_env_or_home()?;
                 sinomo_lm::authenticate_agy_account(&data, &options.account)?;
@@ -70,9 +74,18 @@ pub(super) fn run_provider_command(command: ProviderCliCommand) -> Result<(), Cl
             }
         },
         ProviderCliCommand::Test(options) => match options.provider {
-            ProviderName::GitHubCopilot => test_github_copilot(),
-            ProviderName::Codex => test_codex(),
-            ProviderName::Claude => test_claude(),
+            ProviderName::GitHubCopilot => test_oauth_account(
+                sinomo_runtime::api::vault::RenewalProtocol::GitHubCopilot,
+                &options.account,
+            ),
+            ProviderName::Codex => test_oauth_account(
+                sinomo_runtime::api::vault::RenewalProtocol::Codex,
+                &options.account,
+            ),
+            ProviderName::Claude => test_oauth_account(
+                sinomo_runtime::api::vault::RenewalProtocol::Claude,
+                &options.account,
+            ),
             ProviderName::Agy => {
                 let data = SinomoDataDir::from_env_or_home()?;
                 let (config, _) = load_model_config_for_node(&data)?;
@@ -161,80 +174,133 @@ pub fn run_device_login(
     provider: &str,
     on_prompt: impl FnOnce(DeviceLoginPrompt),
 ) -> Result<(), CliError> {
-    match provider {
-        "codex" => run_codex_device_login(on_prompt),
-        "github-copilot" => run_github_copilot_device_login(on_prompt),
-        other => Err(CliError::AuthProvider {
-            detail: format!("provider `{other}` does not use device login"),
-        }),
-    }
+    let protocol = sinomo_runtime::api::vault::RenewalProtocol::from_provider(provider)
+        .ok_or_else(|| CliError::AuthProvider {
+            detail: "Unsupported provider sign-in.".into(),
+        })?;
+    auth_oauth_account(protocol, DEFAULT_PROVIDER_ACCOUNT, on_prompt)
 }
 
-fn run_codex_device_login(on_prompt: impl FnOnce(DeviceLoginPrompt)) -> Result<(), CliError> {
-    let (provider, _auth_path) = codex_provider()?;
-    let device = provider.device_login_start()?;
-    on_prompt(DeviceLoginPrompt {
-        verification_uri: device.verification_uri.clone(),
-        user_code: device.user_code.clone(),
-    });
-
-    let started = Instant::now();
-    let expires_in = Duration::from_secs(device.expires_in);
-    let interval = Duration::from_secs(device.interval.max(5));
-    loop {
-        if started.elapsed() >= expires_in {
-            return Err(CliError::AuthExpired);
-        }
-        thread::sleep(interval);
-        let poll = provider.device_login_poll(&device)?;
-        if poll.tokens.is_some() {
-            test_provider_credentials(CODEX_PROVIDER_ID)?;
-            return Ok(());
-        }
-    }
-}
-
-fn run_github_copilot_device_login(
+fn auth_oauth_account(
+    protocol: sinomo_runtime::api::vault::RenewalProtocol,
+    account: &str,
     on_prompt: impl FnOnce(DeviceLoginPrompt),
 ) -> Result<(), CliError> {
-    let (provider, _credentials_path) = github_copilot_provider()?;
-    let device = provider.device_login_start()?;
-    on_prompt(DeviceLoginPrompt {
-        verification_uri: device.verification_uri.clone(),
-        user_code: device.user_code.clone(),
-    });
-
-    let started = Instant::now();
-    let expires_in = if device.expires_in == 0 {
-        Duration::from_secs(900)
-    } else {
-        Duration::from_secs(device.expires_in)
-    };
-    let mut interval = Duration::from_secs(device.interval.max(5));
-    loop {
-        if started.elapsed() >= expires_in {
-            return Err(CliError::AuthExpired);
-        }
-        thread::sleep(interval);
-        let poll = provider.device_login_poll(&device.device_code)?;
-        if poll.access_token.is_some() {
-            test_provider_credentials(GitHubCopilotProvider::PROVIDER_ID)?;
-            return Ok(());
-        }
-        match poll.error.as_deref() {
-            Some("authorization_pending") | None => {}
-            Some("slow_down") => {
-                interval += Duration::from_secs(poll.interval.unwrap_or(5));
-            }
-            Some("expired_token") => return Err(CliError::AuthExpired),
-            Some("access_denied") => return Err(CliError::AuthDenied),
-            Some(error) => {
-                return Err(CliError::AuthProvider {
-                    detail: poll.error_description.unwrap_or_else(|| error.to_string()),
-                });
-            }
-        }
+    use sinomo_runtime::api::vault::{RenewalProtocol, OperatorCommand, SecretValue};
+    let err = |detail: String| CliError::AuthProvider { detail };
+    let data = SinomoDataDir::from_env_or_home()?;
+    if !sinomo_client::vault::private_entry_available(&data) {
+        return Err(err("Use an enrolled private node for sign-in.".into()));
     }
+    let (mut config, _) = load_model_config_for_node(&data)?;
+    if config.accounts.iter().any(|a| a.api_key.is_some()) {
+        return Err(err(
+            "Complete the provider configuration cutover before sign-in.".into(),
+        ));
+    }
+    let passphrase = vault::prompt("Vault passphrase: ").map_err(|e| err(e.to_string()))?;
+    sinomo_client::vault::manage(
+        &data,
+        SecretValue::new(passphrase.expose_secret().into()),
+        OperatorCommand::Identity,
+    )
+    .map_err(err)?;
+    let value = if protocol == RenewalProtocol::Claude {
+        let provider = sinomo_lm::ClaudeProvider::new(sinomo_lm::ClaudeConfig {
+            credentials_path: None,
+            ..Default::default()
+        });
+        let login = provider.begin_pkce_login()?;
+        println!(
+            "Open {} and return the authorization code with its state suffix.",
+            login.authorization_url
+        );
+        let code = vault::prompt("Authorization code: ").map_err(|e| err(e.to_string()))?;
+        let tokens = provider
+            .exchange_pkce_login(&login, code.expose_secret())
+            .map_err(|_| err("Provider authorization failed.".into()))?;
+        SecretValue::new(
+            serde_json::to_string(&tokens)
+                .map_err(|_| err("Invalid provider authorization.".into()))?,
+        )
+    } else {
+        sinomo_lm::vault::acquire_device_credential(protocol, |verification_uri, user_code| {
+            on_prompt(DeviceLoginPrompt {
+                verification_uri,
+                user_code,
+            })
+        })
+        .map_err(err)?
+    };
+    let existing = provider_account_config(&config, protocol.provider(), Some(account));
+    let model = sinomo_lm::effective_model_name(
+        protocol.provider(),
+        existing
+            .and_then(|a| a.default_model.as_deref())
+            .unwrap_or(sinomo_lm::PROVIDER_DEFAULT_MODEL),
+    );
+    let base = existing
+        .and_then(|a| a.api_base_url.clone())
+        .map(Ok)
+        .unwrap_or_else(|| sinomo_lm::vault::oauth_base(protocol))
+        .map_err(|_| err("Unsupported OAuth provider.".into()))?;
+    let reference = sinomo_client::vault::store_oauth_account(
+        &data,
+        passphrase,
+        existing.and_then(|a| a.credential_ref.as_deref()),
+        format!("{} {account}", protocol.provider()),
+        protocol,
+        sinomo_lm::vault::oauth_grants(protocol, &base, &model),
+        value,
+    )
+    .map_err(err)?;
+    sinomo_lm::bind_vault_provider_account(
+        &mut config,
+        protocol.provider(),
+        Some(account),
+        &reference,
+    )?;
+    write_model_config_for_node(&data, &config)?;
+    println!("Account connected. Vault reference {}", reference.encode());
+    Ok(())
+}
+fn test_oauth_account(
+    protocol: sinomo_runtime::api::vault::RenewalProtocol,
+    account: &str,
+) -> Result<(), CliError> {
+    use sinomo_runtime::api::vault::{ItemRef, OAuthOperation, OperatorCommand};
+    let data = SinomoDataDir::from_env_or_home()?;
+    let (config, _) = load_model_config_for_node(&data)?;
+    let Some(a) = provider_account_config(&config, protocol.provider(), Some(account)) else {
+        return Err(CliError::AuthProvider {
+            detail: "Provider account is not configured.".into(),
+        });
+    };
+    if let Some(reference) = a.credential_ref.as_deref() {
+        let reference = ItemRef::parse(reference).ok_or_else(|| CliError::AuthProvider {
+            detail: "Invalid vault reference.".into(),
+        })?;
+        let pass = vault::prompt("Vault passphrase: ").map_err(|e| CliError::AuthProvider {
+            detail: e.to_string(),
+        })?;
+        let action = sinomo_lm::vault::oauth_action(
+            a,
+            protocol,
+            OAuthOperation::Models,
+            sinomo_lm::PROVIDER_DEFAULT_MODEL,
+            serde_json::Value::Null,
+        )?;
+        sinomo_client::vault::manage(
+            &data,
+            pass,
+            OperatorCommand::InspectProvider { reference, action },
+        )
+        .map_err(|detail| CliError::AuthProvider { detail })?;
+    } else {
+        sinomo_lm::test_provider_account_credentials(protocol.provider(), Some(a))?;
+    }
+    println!("{} account {} authenticated.", protocol.provider(), account);
+    Ok(())
 }
 
 fn print_device_prompt(prompt: DeviceLoginPrompt) {
@@ -252,26 +318,18 @@ pub fn auth_github_copilot() -> Result<(), CliError> {
 }
 
 fn auth_github_copilot_account(account: &str) -> Result<(), CliError> {
-    run_github_copilot_device_login(print_device_prompt)?;
-    let config_path =
-        register_device_login_provider_account(GitHubCopilotProvider::PROVIDER_ID, account)?;
-    println!(
-        "GitHub Copilot credentials saved; account `{account}` registered in {}.",
-        config_path.display()
-    );
-    Ok(())
+    auth_oauth_account(
+        sinomo_runtime::api::vault::RenewalProtocol::GitHubCopilot,
+        account,
+        print_device_prompt,
+    )
 }
 
 pub fn test_github_copilot() -> Result<(), CliError> {
-    let result = test_provider_credentials(GitHubCopilotProvider::PROVIDER_ID)?;
-    println!(
-        "Testing GitHub Copilot credentials at {}",
-        result.credentials_path.display()
-    );
-    println!("GitHub token: ok");
-    println!("Copilot API models endpoint: ok");
-    println!("GitHub Copilot provider connection: ok");
-    Ok(())
+    test_oauth_account(
+        sinomo_runtime::api::vault::RenewalProtocol::GitHubCopilot,
+        DEFAULT_PROVIDER_ACCOUNT,
+    )
 }
 
 pub fn auth_anthropic() -> Result<(), CliError> {
@@ -311,13 +369,11 @@ pub fn auth_codex() -> Result<(), CliError> {
 }
 
 fn auth_codex_account(account: &str) -> Result<(), CliError> {
-    run_codex_device_login(print_device_prompt)?;
-    let config_path = register_device_login_provider_account(CODEX_PROVIDER_ID, account)?;
-    println!(
-        "Codex credentials saved; account `{account}` registered in {}.",
-        config_path.display()
-    );
-    Ok(())
+    auth_oauth_account(
+        sinomo_runtime::api::vault::RenewalProtocol::Codex,
+        account,
+        print_device_prompt,
+    )
 }
 
 fn register_device_login_provider_account(
@@ -352,48 +408,25 @@ fn register_device_login_provider_account(
 }
 
 pub fn auth_claude() -> Result<(), CliError> {
-    let (provider, _credentials_path) = claude_provider()?;
-    let login = provider.begin_pkce_login()?;
-    println!("Open this URL in your browser:");
-    println!("{}", login.authorization_url);
-    println!();
-    println!("After authorizing, paste the returned code here.");
-    println!("The code should include the state suffix after `#`.");
-    print!("Authorization code: ");
-    std::io::Write::flush(&mut std::io::stdout()).ok();
-
-    let mut authorization_code = String::new();
-    std::io::stdin()
-        .read_line(&mut authorization_code)
-        .map_err(|source| CliError::AuthProvider {
-            detail: source.to_string(),
-        })?;
-    provider.complete_pkce_login(&login, &authorization_code)?;
-    test_provider_credentials(ClaudeProvider::PROVIDER_ID)?;
-    println!("Claude credentials saved.");
-    Ok(())
+    auth_oauth_account(
+        sinomo_runtime::api::vault::RenewalProtocol::Claude,
+        DEFAULT_PROVIDER_ACCOUNT,
+        print_device_prompt,
+    )
 }
 
 pub fn test_codex() -> Result<(), CliError> {
-    let result = test_provider_credentials(CODEX_PROVIDER_ID)?;
-    println!(
-        "Testing Codex credentials at {}",
-        result.credentials_path.display()
-    );
-    println!("Codex ChatGPT auth: ok");
-    println!("Codex provider connection: ok");
-    Ok(())
+    test_oauth_account(
+        sinomo_runtime::api::vault::RenewalProtocol::Codex,
+        DEFAULT_PROVIDER_ACCOUNT,
+    )
 }
 
 pub fn test_claude() -> Result<(), CliError> {
-    let result = test_provider_credentials(ClaudeProvider::PROVIDER_ID)?;
-    println!(
-        "Testing Claude credentials at {}",
-        result.credentials_path.display()
-    );
-    println!("Claude subscription auth: ok");
-    println!("Claude provider connection: ok");
-    Ok(())
+    test_oauth_account(
+        sinomo_runtime::api::vault::RenewalProtocol::Claude,
+        DEFAULT_PROVIDER_ACCOUNT,
+    )
 }
 
 pub fn auth_gemini() -> Result<(), CliError> {
@@ -433,99 +466,92 @@ fn auth_api_key_provider(
     provider_id: &str,
     account: &str,
 ) -> Result<(), CliError> {
-    let data_dir = SinomoDataDir::from_env_or_home()?;
-    if provider_id == DeepSeekProvider::PROVIDER_ID {
-        return auth_vault_deepseek(&data_dir, account);
-    }
-    let (api_key, source) = api_key_from_env_or_stored_or_prompt(provider_name, provider_id, true)?;
-    let (mut config, _) = load_model_config_for_node(&data_dir)?;
-    let account_info =
-        save_provider_api_key_in_model_config(&mut config, provider_id, Some(account), &api_key)?;
-    println!("Testing {provider_name} provider connection...");
-    let account_config = provider_account_config(&config, provider_id, Some(account));
-    test_provider_account_credentials(provider_id, account_config)?;
-    let config_path = write_model_config_for_node(&data_dir, &config)?;
-    let source_label = if model_config_uses_cluster(&data_dir) {
-        LM_PROVIDER_CONFIG_KV_KEY
-    } else {
-        LM_PROVIDER_CONFIG_KEY
+    use sinomo_runtime::api::vault::{
+        ApiKeyProvider, Item, ItemEdit, ItemRef, OperatorCommand, SecretValue,
     };
-    println!(
-        "{provider_name} account `{}` saved to {} ({source_label}; credential source: {source})",
-        account_info.account,
-        config_path.display(),
-    );
-    Ok(())
-}
-
-fn auth_vault_deepseek(data: &SinomoDataDir, account_name: &str) -> Result<(), CliError> {
-    use sinomo_runtime::api::vault::{Item, OperatorCommand, UseGrant};
     let error = |detail: String| CliError::AuthProvider { detail };
-    let passphrase = vault::prompt("Vault passphrase: ").map_err(|e| error(e.to_string()))?;
-    let local = sinomo_client::vault::manage(
-        data,
-        sinomo_runtime::api::vault::SecretValue::new(passphrase.expose_secret().into()),
-        OperatorCommand::Identity,
-    )
-    .map_err(error)?;
-    let node = local
-        .node
-        .ok_or_else(|| error("node is not enrolled".into()))?;
-    let recipient = local
-        .recipient
-        .ok_or_else(|| error("node is not enrolled".into()))?;
-    let (mut config, _) = load_model_config_for_node(data)?;
-    let mut account = provider_account_config(&config, "deepseek", Some(account_name))
-        .cloned()
-        .unwrap_or_else(|| ProviderAccountConfig {
-            provider: "deepseek".into(),
-            account: normalize_provider_account_name(Some(account_name)),
-            default_model: None,
-            api_base_url: None,
-            credential_ref: None,
-            api_key: None,
-            enabled: true,
-            options: Default::default(),
-            model_options: vec![],
-        });
-    let base = account
-        .api_base_url
-        .clone()
-        .unwrap_or_else(|| sinomo_lm::DeepSeekConfig::default().api_base_url);
-    let destination = sinomo_lm::deepseek_completion_endpoint(&base);
-    let value = vault::prompt("DeepSeek API key: ").map_err(|e| error(e.to_string()))?;
-    if value.expose_secret().is_empty() {
-        return Err(error("empty API key".into()));
+    let provider = ApiKeyProvider::from_id(provider_id)
+        .ok_or_else(|| error("This provider does not use an API key.".into()))?;
+    let data = SinomoDataDir::from_env_or_home()?;
+    if !sinomo_client::vault::private_entry_available(&data) {
+        return Err(error("Use a trusted node for provider setup.".into()));
     }
-    let grant = UseGrant {
-        source_node: node.clone(),
-        source_member_key: recipient.member_key.clone(),
-        workload: format!("component/{}", sinomo_runtime::api::vault::MODEL_HOST),
-        operation: "provider.deepseek.chat".into(),
-        destination,
-    };
-    let reply = sinomo_client::vault::manage(
-        data,
-        passphrase,
+    let (mut config, _) = load_model_config_for_node(&data)?;
+    if config.accounts.iter().any(|a| a.api_key.is_some()) {
+        return Err(error(
+            "Existing inline account keys require migration before updating this configuration."
+                .into(),
+        ));
+    }
+    let existing = provider_account_config(&config, provider_id, Some(account)).cloned();
+    let record = existing.unwrap_or_else(|| ProviderAccountConfig {
+        provider: provider_id.into(),
+        account: normalize_provider_account_name(Some(account)),
+        default_model: None,
+        api_base_url: None,
+        credential_ref: None,
+        api_key: None,
+        enabled: true,
+        options: Default::default(),
+        model_options: vec![],
+    });
+    let passphrase = vault::prompt("Vault passphrase: ").map_err(|e| error(e.to_string()))?;
+    let value =
+        vault::prompt(&format!("{provider_name} API key: ")).map_err(|e| error(e.to_string()))?;
+    if value.expose_secret().is_empty() {
+        return Err(error("Empty API key.".into()));
+    }
+    let command = if let Some(encoded) = &record.credential_ref {
+        let reference = ItemRef::parse(encoded)
+            .ok_or_else(|| error("Invalid existing vault reference.".into()))?;
+        OperatorCommand::Edit {
+            reference,
+            change: ItemEdit::Rotate(value),
+        }
+    } else {
+        let identity = sinomo_client::vault::manage(
+            &data,
+            SecretValue::new(passphrase.expose_secret().into()),
+            OperatorCommand::Identity,
+        )
+        .map_err(error)?;
+        let node = identity
+            .node
+            .ok_or_else(|| error("This node is not enrolled.".into()))?;
+        let recipient = identity
+            .recipient
+            .ok_or_else(|| error("This node is not enrolled.".into()))?;
+        let base = record
+            .api_base_url
+            .clone()
+            .unwrap_or_else(|| sinomo_lm::vault::api_key_provider_base(provider));
+        let model = sinomo_lm::effective_model_name(
+            provider_id,
+            record
+                .default_model
+                .as_deref()
+                .unwrap_or(sinomo_lm::PROVIDER_DEFAULT_MODEL),
+        );
+        let grants =
+            sinomo_lm::vault::account_grants(provider, &base, &model, &node, &recipient.member_key);
         OperatorCommand::Create {
             item: Item {
-                label: format!("DeepSeek {}", account.account),
+                renewal: None,
+                label: format!("{provider_name} {}", record.account),
                 value,
-                grants: [grant].into(),
+                grants,
             },
             recipients: [(node, recipient)].into(),
-        },
-    )
-    .map_err(error)?;
+        }
+    };
+    let reply = sinomo_client::vault::manage(&data, passphrase, command).map_err(error)?;
     let reference = reply
         .reference
-        .ok_or_else(|| error("vault returned no item reference".into()))?;
-    account.api_key = None;
-    account.credential_ref = Some(reference.encode());
-    upsert_provider_account_config(&mut config, account)?;
-    write_model_config_for_node(data, &config)?;
+        .ok_or_else(|| error("Vault returned no item reference.".into()))?;
+    sinomo_lm::bind_vault_provider_account(&mut config, provider_id, Some(account), &reference)?;
+    write_model_config_for_node(&data, &config)?;
     println!(
-        "DeepSeek account saved. Vault reference {}",
+        "{provider_name} account saved. Vault reference {}",
         reference.encode()
     );
     Ok(())
@@ -547,33 +573,36 @@ fn test_api_key_provider(
             }
         })?;
     if let Some(encoded) = &account_config.credential_ref {
-        use sinomo_runtime::api::vault::{ItemRef, OperatorCommand};
-        let reference = ItemRef::parse(encoded).ok_or_else(|| CliError::AuthProvider {
-            detail: "invalid vault reference".into(),
-        })?;
-        let passphrase =
-            vault::prompt("Vault passphrase: ").map_err(|e| CliError::AuthProvider {
-                detail: e.to_string(),
-            })?;
-        let endpoint = sinomo_lm::deepseek_completion_endpoint(
-            &account_config
-                .api_base_url
-                .clone()
-                .unwrap_or_else(|| sinomo_lm::DeepSeekConfig::default().api_base_url),
+        use sinomo_runtime::api::vault::{ApiKeyProvider, ItemRef, OperatorCommand};
+        let error = |detail: String| CliError::AuthProvider { detail };
+        let reference =
+            ItemRef::parse(encoded).ok_or_else(|| error("Invalid vault reference.".into()))?;
+        let provider = ApiKeyProvider::from_id(provider_id)
+            .ok_or_else(|| error("Unsupported vault verification.".into()))?;
+        let passphrase = vault::prompt("Vault passphrase: ").map_err(|e| error(e.to_string()))?;
+        let base = account_config
+            .api_base_url
+            .clone()
+            .unwrap_or_else(|| sinomo_lm::vault::api_key_provider_base(provider));
+        let model = sinomo_lm::effective_model_name(
+            provider_id,
+            account_config
+                .default_model
+                .as_deref()
+                .unwrap_or(sinomo_lm::PROVIDER_DEFAULT_MODEL),
         );
+        let endpoint = sinomo_lm::vault::completion_endpoint(provider, &base, &model);
         sinomo_client::vault::manage(
             &data_dir,
             passphrase,
-            OperatorCommand::Probe {
+            OperatorCommand::ProbeProvider {
                 reference,
+                provider,
                 endpoint,
-                model: account_config
-                    .default_model
-                    .clone()
-                    .unwrap_or_else(|| sinomo_lm::DEEPSEEK_DEFAULT_MODEL.into()),
+                model,
             },
         )
-        .map_err(|detail| CliError::AuthProvider { detail })?;
+        .map_err(error)?;
         println!("{provider_name} provider connection: ok");
         return Ok(());
     }
@@ -590,33 +619,4 @@ fn test_api_key_provider(
     println!("{provider_name} API key: ok");
     println!("{provider_name} provider connection: ok");
     Ok(())
-}
-
-fn api_key_from_env_or_stored_or_prompt(
-    provider_name: &str,
-    provider_id: &str,
-    allow_stored: bool,
-) -> Result<(String, String), CliError> {
-    if let Some(api_key) = provider_api_key_from_env(provider_id) {
-        return Ok(api_key);
-    }
-    if allow_stored && let Some(api_key) = stored_provider_api_key(provider_id)? {
-        return Ok((api_key, "stored-local-credential".to_string()));
-    }
-
-    println!("No {provider_name} API key found in environment. Paste an API key to store locally.");
-    println!("Input will be visible in this terminal.");
-    let mut line = String::new();
-    io::stdin()
-        .read_line(&mut line)
-        .map_err(|source| CliError::AuthProvider {
-            detail: format!("failed to read API key: {source}"),
-        })?;
-    let api_key = line.trim();
-    if api_key.is_empty() {
-        return Err(CliError::AuthProvider {
-            detail: format!("{provider_name} API key was empty"),
-        });
-    }
-    Ok((api_key.to_string(), "prompt".to_string()))
 }

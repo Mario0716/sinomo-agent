@@ -1564,6 +1564,7 @@ impl ClusterKvRaftResidentReadProjection<'_> {
             state: state.clone(),
             snapshot: None,
             append: RaftAppendEntriesRequest {
+                writer_protocol: self.node.hard_state.writer_protocol(),
                 term: self.node.hard_state.current_term,
                 leader_id: node_id.clone(),
                 prev_log_index: commit_index,
@@ -1774,6 +1775,11 @@ fn read_resident_raft_read_index_probe(
     node_id: &NodeId,
     request: &RaftAppendEntriesRequest,
 ) -> Result<ClusterKvRaftReadIndexProbeOutcome, KvError> {
+    if request.writer_protocol == crate::RaftWriterProtocol::Legacy {
+        paths
+            .read_persisted_hard_state()?
+            .check_writer_protocol(request.writer_protocol)?;
+    }
     if !request.entries.is_empty() {
         return Ok(ClusterKvRaftReadIndexProbeOutcome::NeedsDurable);
     }
@@ -3012,6 +3018,7 @@ mod operation_lock_tests {
             queued_store.locked_apply_vote_before(
                 &queued_node_id,
                 RaftRequestVoteRequest {
+                    writer_protocol: Default::default(),
                     term: vote_term,
                     candidate_id: queued_node_id.clone(),
                     last_log_index: 0,
@@ -3073,6 +3080,7 @@ mod operation_lock_tests {
             queued_store.locked_apply_vote_before(
                 &queued_node_id,
                 RaftRequestVoteRequest {
+                    writer_protocol: Default::default(),
                     term: vote_term,
                     candidate_id: queued_node_id.clone(),
                     last_log_index: 0,
@@ -3383,6 +3391,7 @@ mod operation_lock_tests {
             .collect::<Vec<_>>();
         let response = node
             .append_entries(RaftAppendEntriesRequest {
+                writer_protocol: Default::default(),
                 term: state.term,
                 leader_id: node_id.clone(),
                 prev_log_index: 0,
@@ -3489,6 +3498,9 @@ pub struct KvLogEntry {
 
 #[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
 pub struct RaftHardState {
+    /// Node-local irreversible compatibility boundary, encoded by the hard-state store.
+    #[serde(skip)]
+    pub vault_writer_required: bool,
     pub current_term: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub voted_for: Option<NodeId>,
@@ -3497,9 +3509,32 @@ pub struct RaftHardState {
     pub commit_index: u64,
 }
 
+impl RaftHardState {
+    pub fn writer_protocol(&self) -> crate::RaftWriterProtocol {
+        if self.vault_writer_required {
+            crate::RaftWriterProtocol::VaultV1Required
+        } else {
+            crate::RaftWriterProtocol::VaultV1
+        }
+    }
+
+    pub fn check_writer_protocol(
+        &self,
+        protocol: crate::RaftWriterProtocol,
+    ) -> Result<(), KvError> {
+        if self.vault_writer_required && protocol == crate::RaftWriterProtocol::Legacy {
+            return Err(crate::writer_protocol::invalid_writer_request(
+                "vault-aware Raft writer required",
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl Default for RaftHardState {
     fn default() -> Self {
         Self {
+            vault_writer_required: false,
             current_term: 1,
             voted_for: None,
             leader_id: None,
@@ -3508,15 +3543,19 @@ impl Default for RaftHardState {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 pub struct RaftSnapshot {
     pub last_included_index: u64,
     pub last_included_term: u64,
+    #[serde(alias = "vault_writer_v1_kv")]
     pub kv: Arc<KvSnapshot>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 pub struct RaftAppendEntriesRequest {
+    #[serde(default = "crate::RaftWriterProtocol::legacy")]
+    pub writer_protocol: crate::RaftWriterProtocol,
+    #[serde(alias = "vault_writer_v1_term")]
     pub term: u64,
     pub leader_id: NodeId,
     pub prev_log_index: u64,
@@ -3587,8 +3626,11 @@ pub enum ClusterKvRaftReadIndexProbeOutcome {
     NeedsAppend,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 pub struct RaftRequestVoteRequest {
+    #[serde(default = "crate::RaftWriterProtocol::legacy")]
+    pub writer_protocol: crate::RaftWriterProtocol,
+    #[serde(alias = "vault_writer_v1_term")]
     pub term: u64,
     pub candidate_id: NodeId,
     pub last_log_index: u64,
@@ -3651,6 +3693,7 @@ pub struct ClusterKvRaftAppendRequest {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ClusterKvRaftLocalVoteMetadata {
+    pub writer_protocol: crate::RaftWriterProtocol,
     pub current_term: u64,
     pub last_log_index: u64,
     pub last_log_term: u64,
@@ -4170,6 +4213,7 @@ where
             .current_term
             .saturating_add(CLUSTER_KV_RAFT_LEADER_ELECTION_TERM_BUMP);
         let vote_request = RaftRequestVoteRequest {
+            writer_protocol: metadata.writer_protocol,
             term: election_term,
             candidate_id: try_clone_kv_node_id(local_node_id, "build raft election vote request")
                 .map_err(<H as ClusterKvRaftLeaderElectionHost>::kv_error)?,
@@ -4177,6 +4221,7 @@ where
             last_log_term: metadata.last_log_term,
         };
         let local_vote = host.apply_local_vote(RaftRequestVoteRequest {
+            writer_protocol: vote_request.writer_protocol,
             term: vote_request.term,
             candidate_id: try_clone_kv_node_id(&vote_request.candidate_id, "apply local raft vote")
                 .map_err(<H as ClusterKvRaftLeaderElectionHost>::kv_error)?,
@@ -4321,6 +4366,7 @@ where
             .current_term
             .saturating_add(CLUSTER_KV_RAFT_LEADER_ELECTION_TERM_BUMP);
         let vote_request = RaftRequestVoteRequest {
+            writer_protocol: metadata.writer_protocol,
             term: election_term,
             candidate_id: try_clone_kv_node_id(
                 local_node_id,
@@ -4332,6 +4378,7 @@ where
         };
         let local_vote = host
             .apply_local_vote_async(RaftRequestVoteRequest {
+                writer_protocol: vote_request.writer_protocol,
                 term: vote_request.term,
                 candidate_id: try_clone_kv_node_id(
                     &vote_request.candidate_id,
@@ -7820,6 +7867,7 @@ fn build_append_entries_request_from_open_node(
     Ok(ClusterKvRaftAppendRequest {
         snapshot,
         append: RaftAppendEntriesRequest {
+            writer_protocol: node.hard_state().writer_protocol(),
             term: node.hard_state().current_term,
             leader_id: leader_id.clone(),
             prev_log_index,
@@ -7873,6 +7921,7 @@ fn build_cluster_raft_read_index_heartbeat_from_open_node(
         state: state.clone(),
         snapshot: None,
         append: RaftAppendEntriesRequest {
+            writer_protocol: node.hard_state().writer_protocol(),
             term: node.hard_state().current_term,
             leader_id: state.local_node_id.clone(),
             prev_log_index: commit_index,
@@ -8514,6 +8563,7 @@ impl ClusterKvRaftStore {
             "inspect local election state",
         )?;
         Ok(ClusterKvRaftLocalVoteMetadata {
+            writer_protocol: node.hard_state().writer_protocol(),
             current_term: node.hard_state().current_term,
             last_log_index: node.last_log_index(),
             last_log_term: node.last_log_term(),
@@ -8560,6 +8610,7 @@ impl ClusterKvRaftStore {
             "inspect local election state",
         )?;
         Ok(ClusterKvRaftLocalVoteMetadata {
+            writer_protocol: node.hard_state().writer_protocol(),
             current_term: node.hard_state().current_term,
             last_log_index: node.last_log_index(),
             last_log_term: node.last_log_term(),
@@ -9158,6 +9209,7 @@ impl ClusterKvRaftStore {
         )?;
         let leader_id = node.hard_state().leader_id.clone();
         let metadata = ClusterKvRaftLocalVoteMetadata {
+            writer_protocol: node.hard_state().writer_protocol(),
             current_term: node.hard_state().current_term,
             last_log_index: node.last_log_index(),
             last_log_term: node.last_log_term(),
@@ -12385,13 +12437,25 @@ impl DurableRaftKvNode {
         request: RaftAppendEntriesRequest,
     ) -> Result<RaftAppendEntriesResponse, KvError> {
         self.ensure_healthy()?;
+        self.node
+            .hard_state
+            .check_writer_protocol(request.writer_protocol)?;
+        let mut protected = self.node.store.get(crate::VAULT_WRITER_FLOOR_KEY).is_some();
+        for entry in request
+            .entries
+            .iter()
+            .filter(|e| e.index > self.node.applied_index)
+        {
+            crate::writer_protocol::validate_writer_command(&entry.command, protected)?;
+            protected |= crate::writer_protocol::requests_writer_floor(&entry.command);
+        }
         let retain_resident = self.begin_resident_mutation();
         if let Some(response) = self.node.read_only_append_entries_response(&request) {
             self.finish_resident_mutation(retain_resident);
             return Ok(response);
         }
 
-        let hard_state_before = self.node.hard_state.clone();
+        let mut hard_state_before = self.node.hard_state.clone();
         let log_before = self.node.log.clone();
         let txn_responses_before = self.node.txn_responses.clone();
         let applied_index_before = self.node.applied_index;
@@ -12408,6 +12472,17 @@ impl DurableRaftKvNode {
                 return Err(error);
             }
         };
+
+        if preparation.response.success
+            && preparation
+                .appended_entries
+                .iter()
+                .any(|e| crate::writer_protocol::requests_writer_floor(&e.command))
+        {
+            self.require_vault_writer()?;
+            // Failure recovery may restore term and log, never a pre-upgrade disk format.
+            hard_state_before.vault_writer_required = true;
+        }
 
         let entries_to_apply = match preparation.commit_index {
             Some(commit_index) if commit_index > self.node.applied_index => {
@@ -12516,6 +12591,9 @@ impl DurableRaftKvNode {
         append: RaftAppendEntriesRequest,
     ) -> Result<(RaftAppendEntriesResponse, bool, KvRevision), KvError> {
         self.ensure_healthy()?;
+        self.node
+            .hard_state
+            .check_writer_protocol(append.writer_protocol)?;
         let before_revision = self.store().revision();
         let mut snapshot_restored = false;
         if let Some(snapshot) = snapshot {
@@ -12633,8 +12711,12 @@ impl DurableRaftKvNode {
         request: KvCommandRequest,
     ) -> Result<KvLogEntry, KvError> {
         self.ensure_healthy()?;
+        crate::writer_protocol::validate_writer_command(
+            &request.command,
+            self.node.hard_state.vault_writer_required,
+        )?;
         let retain_resident = self.begin_resident_mutation();
-        let hard_state_before = self.node.hard_state.clone();
+        let mut hard_state_before = self.node.hard_state.clone();
         let log_before = self.node.log.clone();
         let entry = KvLogEntry {
             index: self.node.last_log_index().saturating_add(1),
@@ -12649,6 +12731,10 @@ impl DurableRaftKvNode {
             self.node.hard_state = hard_state_before;
             self.node.log = log_before;
             return Err(error);
+        }
+        if crate::writer_protocol::requests_writer_floor(&entry.command) {
+            self.require_vault_writer()?;
+            hard_state_before.vault_writer_required = true;
         }
         if let Err(error) = append_wal_entries(&self.paths.wal, std::slice::from_ref(&entry)) {
             self.node.hard_state = hard_state_before;
@@ -12772,6 +12858,11 @@ impl DurableRaftKvNode {
                 .map_err(kv_object_error)?;
         let mut restored = self.node.clone();
         restored.install_snapshot(snapshot)?;
+        // A learner can cross the floor through a snapshot alone. Seal its previous
+        // hard state before replacing the log so a crash cannot reopen it for old writers.
+        if restored.hard_state.vault_writer_required {
+            self.require_vault_writer()?;
+        }
         let retain_resident = self.begin_resident_mutation();
         self.begin_observation_effect(KvCommittedObservationKind::Replacement)?;
         let persisted = (|| {
@@ -12821,6 +12912,18 @@ impl DurableRaftKvNode {
         self.observation
             .as_ref()
             .and_then(|context| context.receipt.clone())
+    }
+
+    fn require_vault_writer(&mut self) -> Result<(), KvError> {
+        if !self.node.hard_state.vault_writer_required {
+            self.node.hard_state.vault_writer_required = true;
+            if let Err(e) = self.persist_hard_state() {
+                self.poisoned = true;
+                self.cache_on_drop = false;
+                return Err(e);
+            }
+        }
+        Ok(())
     }
 
     fn persist_hard_state(&self) -> Result<(), KvError> {

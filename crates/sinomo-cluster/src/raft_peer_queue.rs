@@ -350,6 +350,7 @@ mod tests {
         let request = ClusterRaftAppendRequest {
             state,
             append: RaftAppendEntriesRequest {
+                writer_protocol: Default::default(),
                 term: 7,
                 leader_id: local,
                 prev_log_index: 0,

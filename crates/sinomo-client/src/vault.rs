@@ -65,6 +65,7 @@ pub fn manage(
         .map_err(|_| "invalid vault recipient")?;
     let reply_key = x25519::Identity::generate();
     let reply_nonce = Id::generate();
+    let locking = matches!(&command, OperatorCommand::Lock);
     let request = OperatorRequest {
         nonce: nonce.clone(),
         reply_key: reply_key.to_public().to_string(),
@@ -88,5 +89,131 @@ pub fn manage(
     if bound != reply_nonce {
         return Err("unbound vault reply".into());
     }
-    reply
+    let mut reply = reply?;
+    if let Some(ticket) = reply.foreground.take() {
+        let key = vault::channel::SessionKey::decode(&ticket.key)?;
+        cache()
+            .lock()
+            .map_err(|_| "Local client lock failed")?
+            .insert(
+                data.root(),
+                std::sync::Arc::new(ForegroundClient {
+                    id: ticket.id,
+                    key,
+                    sequence: std::sync::atomic::AtomicU64::new(1),
+                }),
+            );
+    } else if locking {
+        cache()
+            .lock()
+            .map_err(|_| "Local client lock failed")?
+            .remove(&data.root());
+    }
+    Ok(reply)
+}
+
+/// Connect a returned OAuth bundle without publishing credentials to ordinary settings.
+pub fn store_oauth_account(
+    data: &SinomoDataDir,
+    passphrase: SecretValue,
+    existing: Option<&str>,
+    label: String,
+    provider: sinomo_runtime::api::vault::RenewalProtocol,
+    scopes: Vec<(String, String)>,
+    value: SecretValue,
+) -> Result<sinomo_runtime::api::vault::ItemRef, String> {
+    use sinomo_runtime::api::vault::{Item, ItemRef, ItemEdit};
+    let command = if let Some(encoded) = existing {
+        OperatorCommand::Edit {
+            reference: ItemRef::parse(encoded).ok_or("Invalid existing vault binding")?,
+            change: ItemEdit::Rotate(value),
+        }
+    } else {
+        let identity = manage(
+            data,
+            SecretValue::new(passphrase.expose_secret().to_owned()),
+            OperatorCommand::Identity,
+        )?;
+        let node = identity.node.ok_or("Enroll this node in the vault.")?;
+        let recipient = identity
+            .recipient
+            .ok_or("The enrolled node is unavailable.")?;
+        let grants = vault::provider_use_grants(&node, &recipient.member_key, scopes);
+        OperatorCommand::Create {
+            item: Item {
+                renewal: Some(provider),
+                label,
+                value,
+                grants,
+            },
+            recipients: [(node, recipient)].into(),
+        }
+    };
+    manage(data, passphrase, command)?
+        .reference
+        .ok_or("The vault returned no binding.".into())
+}
+
+struct ForegroundClient {
+    id: Id,
+    key: vault::channel::SessionKey,
+    sequence: std::sync::atomic::AtomicU64,
+}
+type ClientCache = std::sync::Mutex<
+    std::collections::BTreeMap<std::path::PathBuf, std::sync::Arc<ForegroundClient>>,
+>;
+fn cache() -> &'static ClientCache {
+    static CLIENTS: std::sync::OnceLock<ClientCache> = std::sync::OnceLock::new();
+    CLIENTS.get_or_init(Default::default)
+}
+pub fn foreground_available(data: &SinomoDataDir) -> bool {
+    cache().lock().is_ok_and(|c| c.contains_key(&data.root()))
+}
+pub fn use_foreground(
+    data: &SinomoDataDir,
+    reference: vault::ItemRef,
+    action: vault::VaultAction,
+) -> Result<serde_json::Value, String> {
+    if !private_entry_available(data) {
+        return Err("Foreground authorization is unavailable on this node.".into());
+    }
+    let channel = cache()
+        .lock()
+        .map_err(|_| "Local client lock failed")?
+        .get(&data.root())
+        .cloned()
+        .ok_or("Unlock Credentials on this device to use the protected provider.")?;
+    let sequence = channel
+        .sequence
+        .fetch_update(
+            std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Relaxed,
+            |v| v.checked_add(1),
+        )
+        .map_err(|_| "Renew foreground authorization.")?;
+    let bytes = zeroize::Zeroizing::new(
+        serde_json::to_vec(&vault::UseRequest {
+            reference,
+            agent: None,
+            action,
+        })
+        .map_err(|_| "Invalid provider operation.")?,
+    );
+    let call = vault::ForegroundCall {
+        ticket: channel.id.clone(),
+        sequence,
+        sealed: channel.key.seal(&channel.id, sequence, false, &bytes)?,
+    };
+    let daemon = api::DaemonApiClient::connect_for_paths(&api::DaemonPaths::new(data))
+        .map_err(|_| "Local daemon unavailable.")?;
+    let request = ObjectRpcRequest::encode_body(vault::FOREGROUND, "vault", &call)
+        .map_err(|_| "Invalid foreground request.")?;
+    let response = api::send_daemon_rpc(daemon.address(), &request, Duration::from_secs(100))
+        .map_err(|_| "Foreground authorization expired or the operation outcome is unknown.")?;
+    let ciphertext: serde_bytes::ByteBuf = response
+        .decode_body()
+        .map_err(|_| "Invalid foreground reply.")?;
+    let plain = channel.key.open(&channel.id, sequence, true, &ciphertext)?;
+    serde_json::from_slice::<Result<serde_json::Value, String>>(&plain)
+        .map_err(|_| "Invalid foreground result.")?
 }

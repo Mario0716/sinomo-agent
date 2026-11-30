@@ -8333,6 +8333,7 @@ fn raft_heartbeat_does_not_rewrite_materialized_snapshot() {
     let heartbeat = {
         let node = open_cluster_raft_kv_node(&paths, &node_id).expect("open raft");
         RaftAppendEntriesRequest {
+            writer_protocol: Default::default(),
             term: node.hard_state().current_term,
             leader_id: node_id.clone(),
             prev_log_index: node.last_log_index(),
@@ -8427,6 +8428,7 @@ fn seed_marked_read_index_receiver(
         snapshot: None,
         read_index_probe: false,
         append: RaftAppendEntriesRequest {
+            writer_protocol: Default::default(),
             term: 1,
             leader_id: peer_node_id.clone(),
             prev_log_index: 0,
@@ -8443,6 +8445,7 @@ fn seed_marked_read_index_receiver(
         snapshot: None,
         read_index_probe: true,
         append: RaftAppendEntriesRequest {
+            writer_protocol: Default::default(),
             term: 1,
             leader_id: peer_node_id.clone(),
             prev_log_index: 0,
@@ -8483,6 +8486,7 @@ fn cluster_raft_append_handler_applies_authorized_heartbeat() {
             snapshot: None,
             read_index_probe: false,
             append: RaftAppendEntriesRequest {
+                writer_protocol: Default::default(),
                 term: 1,
                 leader_id: leader_node_id.clone(),
                 prev_log_index: 0,
@@ -8920,6 +8924,7 @@ fn marked_probe_authorization_uses_exact_committed_raft_config() {
                 kv: (store.snapshot().expect("config snapshot")).into(),
             }),
             RaftAppendEntriesRequest {
+                writer_protocol: Default::default(),
                 term: 1,
                 leader_id: peer_node_id.clone(),
                 prev_log_index: 1,
@@ -8939,6 +8944,7 @@ fn marked_probe_authorization_uses_exact_committed_raft_config() {
             snapshot: None,
             read_index_probe: true,
             append: RaftAppendEntriesRequest {
+                writer_protocol: Default::default(),
                 term: 1,
                 leader_id: peer_node_id.clone(),
                 prev_log_index: 1,
@@ -9097,6 +9103,7 @@ fn cluster_raft_append_handler_rejects_unauthorized_leader() {
             }),
             read_index_probe: false,
             append: RaftAppendEntriesRequest {
+                writer_protocol: Default::default(),
                 term: 1,
                 leader_id: leader_node_id.clone(),
                 prev_log_index: 1,
@@ -9148,6 +9155,7 @@ fn cluster_raft_rpc_dispatch_decodes_and_encodes_append_and_vote() {
             snapshot: None,
             read_index_probe: false,
             append: RaftAppendEntriesRequest {
+                writer_protocol: Default::default(),
                 term: 1,
                 leader_id: peer_node_id.clone(),
                 prev_log_index: 0,
@@ -9174,6 +9182,7 @@ fn cluster_raft_rpc_dispatch_decodes_and_encodes_append_and_vote() {
         sinomo_kv::cluster_raft_vote_rpc_payload(&ClusterRaftVoteRequest {
             state: peer_state,
             vote: RaftRequestVoteRequest {
+                writer_protocol: Default::default(),
                 term: 2,
                 candidate_id: peer_node_id.clone(),
                 last_log_index: 0,
@@ -9228,6 +9237,7 @@ fn cluster_raft_vote_handler_grants_authorized_candidate() {
             ClusterRaftVoteRequest {
                 state: candidate_state,
                 vote: RaftRequestVoteRequest {
+                    writer_protocol: Default::default(),
                     term: 1,
                     candidate_id: candidate_node_id.clone(),
                     last_log_index: 0,
@@ -9278,6 +9288,7 @@ fn cluster_raft_vote_handler_rejects_stale_local_voter_from_exact_resident_confi
                 kv: (store.snapshot().expect("config snapshot")).into(),
             }),
             RaftAppendEntriesRequest {
+                writer_protocol: Default::default(),
                 term: 1,
                 leader_id: candidate_node_id.clone(),
                 prev_log_index: 1,
@@ -9302,6 +9313,7 @@ fn cluster_raft_vote_handler_rejects_stale_local_voter_from_exact_resident_confi
             ClusterRaftVoteRequest {
                 state: candidate_state,
                 vote: RaftRequestVoteRequest {
+                    writer_protocol: Default::default(),
                     term: 2,
                     candidate_id: candidate_node_id.clone(),
                     last_log_index: 1,
@@ -9346,6 +9358,7 @@ fn cancelled_admitted_vote_finishes_durability_before_a_subsequent_vote() {
     let request = ClusterRaftVoteRequest {
         state: candidate_state,
         vote: RaftRequestVoteRequest {
+            writer_protocol: Default::default(),
             term: 2,
             candidate_id: candidate_node_id.clone(),
             last_log_index: 0,
@@ -12896,6 +12909,7 @@ fn cluster_raft_leader_election_preserves_remote_leader_without_offline_evidence
         .push(peer_endpoint.clone());
     write_cluster_state(&paths, &state).expect("write state");
     let heartbeat = RaftAppendEntriesRequest {
+        writer_protocol: Default::default(),
         term: 1,
         leader_id: peer_node_id.clone(),
         prev_log_index: 0,
@@ -12989,6 +13003,7 @@ fn cluster_raft_leader_election_replaces_unchanged_remote_leader() {
         .extend([peer_endpoint.clone(), unobserved_peer_endpoint]);
     write_cluster_state(&paths, &state).expect("write state");
     let heartbeat = RaftAppendEntriesRequest {
+        writer_protocol: Default::default(),
         term: 1,
         leader_id: peer_node_id.clone(),
         prev_log_index: 0,
@@ -13422,6 +13437,7 @@ fn simultaneous_reachable_candidates_with_third_voter_unavailable_stabilize_one_
             loser_id,
             None,
             RaftAppendEntriesRequest {
+                writer_protocol: Default::default(),
                 term: hard_state_a.current_term,
                 leader_id: winner.clone(),
                 prev_log_index: 0,
@@ -13985,6 +14001,7 @@ fn cluster_raft_append_request_only_fans_out_watch_events_missing_from_snapshot(
         },
     };
     let append = RaftAppendEntriesRequest {
+        writer_protocol: Default::default(),
         term: 1,
         leader_id: leader_id.clone(),
         prev_log_index: 0,
@@ -15968,6 +15985,7 @@ fn introducer_keeps_the_member_it_introduced_across_raft_appends() {
         snapshot: None,
         read_index_probe: false,
         append: RaftAppendEntriesRequest {
+            writer_protocol: Default::default(),
             term: before.last_included_term,
             leader_id: authority_id.clone(),
             prev_log_index: 0,
@@ -22556,6 +22574,7 @@ fn async_cluster_raft_append_replication_retries_from_rejected_match_index() {
                     snapshot,
                     read_index_probe: false,
                     append: RaftAppendEntriesRequest {
+                        writer_protocol: Default::default(),
                         term: 1,
                         leader_id,
                         prev_log_index: next_index.saturating_sub(1),

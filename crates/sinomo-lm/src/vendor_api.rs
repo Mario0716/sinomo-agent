@@ -264,6 +264,51 @@ impl VendorApiProvider {
         }
         Ok(payload)
     }
+    pub(crate) fn vault_payload(
+        &self,
+        request: &LanguageModelRequest,
+        model: &str,
+    ) -> Result<Value, LanguageModelError> {
+        self.payload(&request_with_wire_names(request), model)
+    }
+    pub(crate) fn decode_response(
+        &self,
+        request: &LanguageModelRequest,
+        model: &str,
+        value: &Value,
+    ) -> Result<LanguageModelResponse, LanguageModelError> {
+        if let Some(error) = value.get("error").filter(|e| !e.is_null()) {
+            return Err(self.error(model, error));
+        }
+        let provider = self.config.api.provider();
+        if self.config.api == VendorApi::Kimi {
+            if !value
+                .pointer("/choices/0/message")
+                .is_some_and(Value::is_object)
+            {
+                return Err(self.error(model, "Kimi response is missing its assistant message"));
+            }
+            return Ok(restore_tool_names(
+                chat_completions::response(value, provider, model),
+                request,
+            ));
+        }
+        if !value.get("output").is_some_and(Value::is_array) {
+            return Err(self.error(model, "Grok response is missing its output items"));
+        }
+        let tool_calls = openai::extract_openai_tool_calls(value);
+        Ok(restore_tool_names(
+            LanguageModelResponse {
+                provider: provider.into(),
+                content: openai::extract_openai_response_text(value),
+                items: openai::openai_response_items(value, provider, model, &tool_calls),
+                tool_calls,
+                usage: openai::extract_openai_usage(value),
+                model: model.into(),
+            },
+            request,
+        ))
+    }
     fn send(
         &self,
         request: &LanguageModelRequest,
@@ -323,38 +368,9 @@ impl LanguageModelProvider for VendorApiProvider {
     ) -> Result<LanguageModelResponse, LanguageModelError> {
         let (response, model) = self.send(request, false)?;
         let value: Value = response.json().map_err(|e| self.error(&model, e))?;
-        if let Some(error) = value.get("error").filter(|e| !e.is_null()) {
-            return Err(self.error(&model, error));
-        }
-        let provider = self.config.api.provider();
-        if self.config.api == VendorApi::Kimi {
-            if !value
-                .pointer("/choices/0/message")
-                .is_some_and(Value::is_object)
-            {
-                return Err(self.error(&model, "Kimi response is missing its assistant message"));
-            }
-            return Ok(restore_tool_names(
-                chat_completions::response(&value, provider, &model),
-                request,
-            ));
-        }
-        if !value.get("output").is_some_and(Value::is_array) {
-            return Err(self.error(&model, "Grok response is missing its output items"));
-        }
-        let tool_calls = openai::extract_openai_tool_calls(&value);
-        Ok(restore_tool_names(
-            LanguageModelResponse {
-                provider: provider.into(),
-                content: openai::extract_openai_response_text(&value),
-                items: openai::openai_response_items(&value, provider, &model, &tool_calls),
-                tool_calls,
-                usage: openai::extract_openai_usage(&value),
-                model,
-            },
-            request,
-        ))
+        self.decode_response(request, &model, &value)
     }
+
     fn complete_streaming_events(
         &self,
         request: &LanguageModelRequest,

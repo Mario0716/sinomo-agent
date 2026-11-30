@@ -629,15 +629,7 @@ fn prepare_authoritative_cluster_join_registration(
     ];
     let mut compared_keys = compares
         .iter()
-        .map(|compare| match compare {
-            KvCompare::Exists { key }
-            | KvCompare::Missing { key }
-            | KvCompare::ValueEquals { key, .. }
-            | KvCompare::VersionEquals { key, .. }
-            | KvCompare::CreateRevisionEquals { key, .. }
-            | KvCompare::ModifyRevisionEquals { key, .. }
-            | KvCompare::LeaseEquals { key, .. } => key.clone(),
-        })
+        .map(|compare| compare.key().to_owned())
         .collect::<BTreeSet<_>>();
     let mut success = Vec::new();
     let mut learner_node_ids = Vec::new();
@@ -710,7 +702,7 @@ fn prepare_authoritative_cluster_join_registration(
                     });
                 }
             };
-            if compared_keys.insert(key.clone()) {
+            if compared_keys.insert(key.to_owned()) {
                 match snapshot.get(&key) {
                     Some(entry) => compares.push(KvCompare::ValueEquals {
                         key,
@@ -742,7 +734,7 @@ fn prepare_authoritative_cluster_join_registration(
                     .to_string(),
             });
         };
-        if compared_keys.insert(key.clone()) {
+        if compared_keys.insert(key.to_owned()) {
             match snapshot.get(&key) {
                 Some(entry) => compares.push(KvCompare::ValueEquals {
                     key,
@@ -778,15 +770,7 @@ fn cluster_join_registration_op_key(op: &KvOp) -> Option<&str> {
 }
 
 fn cluster_join_registration_compare_key(compare: &KvCompare) -> &str {
-    match compare {
-        KvCompare::Exists { key }
-        | KvCompare::Missing { key }
-        | KvCompare::ValueEquals { key, .. }
-        | KvCompare::VersionEquals { key, .. }
-        | KvCompare::CreateRevisionEquals { key, .. }
-        | KvCompare::ModifyRevisionEquals { key, .. }
-        | KvCompare::LeaseEquals { key, .. } => key,
-    }
+    compare.key()
 }
 
 /// Combine member seeding and Raft learner admission into one authoritative
@@ -906,27 +890,11 @@ fn cluster_join_seed_and_learner_admission_txn(
     let mut compares = seed_txn.compares.clone();
     let mut compared_keys = compares
         .iter()
-        .map(|compare| match compare {
-            KvCompare::Exists { key }
-            | KvCompare::Missing { key }
-            | KvCompare::ValueEquals { key, .. }
-            | KvCompare::VersionEquals { key, .. }
-            | KvCompare::CreateRevisionEquals { key, .. }
-            | KvCompare::ModifyRevisionEquals { key, .. }
-            | KvCompare::LeaseEquals { key, .. } => key.clone(),
-        })
+        .map(|compare| compare.key().to_owned())
         .collect::<BTreeSet<_>>();
     for compare in apply_txn.compares {
-        let key = match &compare {
-            KvCompare::Exists { key }
-            | KvCompare::Missing { key }
-            | KvCompare::ValueEquals { key, .. }
-            | KvCompare::VersionEquals { key, .. }
-            | KvCompare::CreateRevisionEquals { key, .. }
-            | KvCompare::ModifyRevisionEquals { key, .. }
-            | KvCompare::LeaseEquals { key, .. } => key,
-        };
-        if compared_keys.insert(key.clone()) {
+        let key = compare.key();
+        if compared_keys.insert(key.to_owned()) {
             compares.push(compare);
         }
     }

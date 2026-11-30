@@ -48,7 +48,7 @@ pub const CODEX_MODELS_CLIENT_VERSION: &str = "0.155.0";
 /// The image model the Codex backend serves to ChatGPT subscription sign-ins.
 pub const CODEX_DEFAULT_IMAGE_MODEL: &str = crate::openai::OPENAI_DEFAULT_IMAGE_MODEL;
 /// The Codex backend's standalone web search endpoint, relative to the API base URL.
-const CODEX_SEARCH_PATH: &str = "alpha/search";
+pub(crate) const CODEX_SEARCH_PATH: &str = "alpha/search";
 const CODEX_STREAM_MAX_TRANSPORT_RETRIES: usize = 2;
 const CODEX_STREAM_RETRY_BASE_DELAY: Duration = Duration::from_millis(50);
 const CODEX_STREAM_CANCELLATION_POLL_INTERVAL: Duration = Duration::from_millis(10);
@@ -230,6 +230,12 @@ fn read_codex_chatgpt_tokens(
     else {
         return Ok(None);
     };
+    decode_retained_tokens(value, credentials_path)
+}
+pub(crate) fn decode_retained_tokens(
+    value: serde_json::Value,
+    credentials_path: &Path,
+) -> Result<Option<CodexChatGptTokens>, LanguageModelError> {
     let auth = serde_json::from_value::<CodexAuthDotJson>(value).map_err(|source| {
         LanguageModelError::TokenStore {
             path: credentials_path.display().to_string(),
@@ -371,7 +377,7 @@ fn json_string(value: &serde_json::Value, key: &str) -> Result<String, LanguageM
         })
 }
 
-fn tokens_from_response(
+pub(crate) fn tokens_from_response(
     id_token: String,
     access_token: String,
     refresh_token: String,
@@ -409,7 +415,7 @@ const REALTIME_TOKEN_MIN_REMAINING_SECS: i64 = 30 * 60;
 ///
 /// A token whose expiry cannot be read is treated as spent, so an unreadable credential is renewed
 /// rather than presented to the provider and refused.
-fn realtime_token_outlives_a_session(access_token: &str) -> bool {
+pub(crate) fn realtime_token_outlives_a_session(access_token: &str) -> bool {
     if access_token.trim().is_empty() {
         return false;
     }
@@ -435,18 +441,38 @@ fn jwt_auth_claims(jwt: &str) -> serde_json::Value {
 
 #[derive(Clone, Debug)]
 pub struct OpenAiResponsesCodexClient {
+    #[cfg(feature = "vault-executor")]
+    vault_credential: Option<crate::vault::BoundCredential>,
     config: OpenAiResponsesCodexConfig,
     http: Client,
     models: std::sync::Arc<std::sync::RwLock<Vec<CodexModelInfo>>>,
 }
 
 impl OpenAiResponsesCodexClient {
+    #[cfg(feature = "vault-executor")]
+    pub(crate) fn with_bound_credential(
+        mut self,
+        secret: &str,
+    ) -> Result<Self, sinomo_runtime::api::vault::CredentialEffectError> {
+        self.http = Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .timeout(std::time::Duration::from_secs(80))
+            .build()
+            .map_err(|_| sinomo_runtime::api::vault::CredentialEffectError::Unavailable)?;
+        self.vault_credential = Some(crate::vault::BoundCredential::new(secret));
+        Ok(self)
+    }
+
     pub fn new(config: OpenAiResponsesCodexConfig) -> Self {
         let http = Client::builder()
             .connect_timeout(config.transport_health_timeout)
             .build()
             .expect("Codex HTTP client configuration is valid");
         Self {
+            #[cfg(feature = "vault-executor")]
+            vault_credential: None,
             config,
             http,
             models: Default::default(),
@@ -454,6 +480,19 @@ impl OpenAiResponsesCodexClient {
     }
 
     pub fn chatgpt_tokens(&self) -> Result<CodexChatGptTokens, LanguageModelError> {
+        #[cfg(feature = "vault-executor")]
+        if let Some(bound) = &self.vault_credential {
+            let token: CodexChatGptTokens = bound.get()?;
+            if !token.has_access_token()
+                || jwt_auth_claims(&token.access_token)
+                    .get("exp")
+                    .and_then(|e| e.as_i64())
+                    .is_some_and(|exp| exp <= unix_timestamp() as i64 + 30)
+            {
+                return Err(missing_codex_chatgpt_auth());
+            }
+            return Ok(token);
+        }
         let Some(credentials_path) = &self.config.credentials_path else {
             return Err(missing_codex_chatgpt_auth());
         };
@@ -779,6 +818,17 @@ impl OpenAiResponsesCodexClient {
         &self,
         device: &CodexDeviceCode,
     ) -> Result<CodexDevicePoll, LanguageModelError> {
+        let poll = self.poll_device_credential(device)?;
+        if let Some(tokens) = poll.tokens.as_ref() {
+            self.save_chatgpt_tokens(tokens.clone())?;
+        }
+        Ok(poll)
+    }
+
+    pub fn poll_device_credential(
+        &self,
+        device: &CodexDeviceCode,
+    ) -> Result<CodexDevicePoll, LanguageModelError> {
         let issuer = self.config.auth_issuer.trim_end_matches('/');
         let response = self
             .http
@@ -810,7 +860,6 @@ impl OpenAiResponsesCodexClient {
         let code_verifier = json_string(&value, "code_verifier")?;
         let tokens =
             self.exchange_device_authorization_code(&authorization_code, &code_verifier)?;
-        self.save_chatgpt_tokens(tokens.clone())?;
         Ok(CodexDevicePoll {
             tokens: Some(tokens),
             pending: false,
@@ -1055,7 +1104,17 @@ impl OpenAiResponsesCodexClient {
             })?;
         let async_http = {
             let _runtime = runtime.enter();
-            reqwest::Client::builder()
+            let builder = reqwest::Client::builder();
+            #[cfg(feature = "vault-executor")]
+            let builder = if self.vault_credential.is_some() {
+                builder
+                    .no_proxy()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .retry(reqwest::retry::never())
+            } else {
+                builder
+            };
+            builder
                 .connect_timeout(self.config.transport_health_timeout)
                 .read_timeout(self.config.transport_health_timeout)
                 .build()

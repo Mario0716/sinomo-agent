@@ -32,7 +32,7 @@ pub const CLAUDE_OAUTH_SCOPE: &str = "org:create_api_key user:profile user:infer
 // would turn ordinary request/header construction into unrestricted host code
 // execution and invalidate its `NetworkOnly` host-access classification.
 const CLAUDE_CODE_VERSION_FALLBACK: &str = "2.1.74";
-const CLAUDE_OAUTH_TOKEN_URLS: &[&str] = &[
+pub(crate) const CLAUDE_OAUTH_TOKEN_URLS: &[&str] = &[
     "https://platform.claude.com/v1/oauth/token",
     "https://console.anthropic.com/v1/oauth/token",
 ];
@@ -136,15 +136,35 @@ pub struct ClaudePkceLogin {
 
 #[derive(Clone, Debug)]
 pub struct ClaudeProvider {
+    #[cfg(feature = "vault-executor")]
+    vault_credential: Option<crate::vault::BoundCredential>,
     config: ClaudeConfig,
     http: Client,
 }
 
 impl ClaudeProvider {
+    #[cfg(feature = "vault-executor")]
+    pub(crate) fn with_bound_credential(
+        mut self,
+        secret: &str,
+    ) -> Result<Self, sinomo_runtime::api::vault::CredentialEffectError> {
+        self.http = Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .timeout(std::time::Duration::from_secs(80))
+            .build()
+            .map_err(|_| sinomo_runtime::api::vault::CredentialEffectError::Unavailable)?;
+        self.vault_credential = Some(crate::vault::BoundCredential::new(secret));
+        Ok(self)
+    }
+
     pub const PROVIDER_ID: &'static str = sinomo_runtime::api::lm::CLAUDE_PROVIDER_ID;
 
     pub fn new(config: ClaudeConfig) -> Self {
         Self {
+            #[cfg(feature = "vault-executor")]
+            vault_credential: None,
             config,
             http: Client::new(),
         }
@@ -181,6 +201,16 @@ impl ClaudeProvider {
         login: &ClaudePkceLogin,
         authorization_code: &str,
     ) -> Result<ClaudeOAuthTokens, LanguageModelError> {
+        let tokens = self.exchange_pkce_login(login, authorization_code)?;
+        self.save_oauth_tokens(tokens.clone())?;
+        Ok(tokens)
+    }
+
+    pub fn exchange_pkce_login(
+        &self,
+        login: &ClaudePkceLogin,
+        authorization_code: &str,
+    ) -> Result<ClaudeOAuthTokens, LanguageModelError> {
         let (code, state) = split_authorization_code(authorization_code);
         if code.trim().is_empty() {
             return Err(LanguageModelError::AuthenticationRequired {
@@ -196,11 +226,18 @@ impl ClaudeProvider {
             });
         }
         let tokens = self.exchange_authorization_code(&code, &login.code_verifier, &login.state)?;
-        self.save_oauth_tokens(tokens.clone())?;
         Ok(tokens)
     }
 
     pub fn oauth_tokens(&self) -> Result<ClaudeOAuthTokens, LanguageModelError> {
+        #[cfg(feature = "vault-executor")]
+        if let Some(bound) = &self.vault_credential {
+            let token: ClaudeOAuthTokens = bound.get()?;
+            if !token.has_access_token() || token.expires_soon() {
+                return Err(missing_claude_auth());
+            }
+            return Ok(token);
+        }
         let mut tokens = self
             .stored_oauth_tokens()?
             .ok_or_else(missing_claude_auth)?;
@@ -346,6 +383,10 @@ impl ClaudeProvider {
                 provider: Self::PROVIDER_ID.to_string(),
                 detail: "Claude auth is missing a refresh token; run `sinomo providers auth claude` again".to_string(),
             });
+        }
+        #[cfg(feature = "vault-executor")]
+        if self.vault_credential.is_some() {
+            return Err(missing_claude_auth());
         }
         let mut last_error = None;
         for endpoint in CLAUDE_OAUTH_TOKEN_URLS {
@@ -661,7 +702,7 @@ fn split_authorization_code(input: &str) -> (String, Option<String>) {
     (code, state)
 }
 
-fn tokens_from_oauth_response(
+pub(crate) fn tokens_from_oauth_response(
     value: &serde_json::Value,
     previous_refresh_token: Option<String>,
 ) -> Result<ClaudeOAuthTokens, LanguageModelError> {
@@ -717,7 +758,7 @@ fn tokens_from_oauth_response(
     })
 }
 
-fn parse_claude_tokens_value(
+pub(crate) fn parse_claude_tokens_value(
     value: &serde_json::Value,
 ) -> Result<Option<ClaudeOAuthTokens>, String> {
     if value.get("tokens").is_some() {

@@ -1,8 +1,9 @@
 //! Host-bound model invocation. Only a mounted model component can dispatch a
 //! credential-bearing operation. Request metadata never supplies caller identity.
+pub mod files;
 use crate::{
-    DeepSeekConfig, DeepSeekProvider, LanguageModelError, LanguageModelProvider,
-    LanguageModelProviderInfo, LanguageModelRequest, LanguageModelResponse, ProviderAccountConfig,
+    DeepSeekConfig, LanguageModelError, LanguageModelProvider, LanguageModelProviderInfo,
+    LanguageModelRequest, LanguageModelResponse, ProviderAccountConfig,
 };
 use sinomo_runtime::{
     api::vault::{ItemRef, UseRequest, VaultAction},
@@ -69,11 +70,162 @@ impl Drop for ModelVaultHost {
     }
 }
 
+use crate::{LanguageModelProviderOptions, VendorApi, VendorApiConfig, VendorApiProvider};
+use sinomo_runtime::api::vault::ApiKeyProvider;
+
+pub fn api_key_provider_base(provider: ApiKeyProvider) -> String {
+    match provider {
+        ApiKeyProvider::Deepseek => DeepSeekConfig::default().api_base_url,
+        ApiKeyProvider::Openai => crate::OpenAiConfig::default().api_base_url,
+        ApiKeyProvider::Anthropic => crate::AnthropicConfig::default().api_base_url,
+        ApiKeyProvider::Nvidia => crate::NvidiaConfig::default().api_base_url,
+        ApiKeyProvider::Gemini => crate::GeminiConfig::default().api_base_url,
+        ApiKeyProvider::Grok => VendorApiConfig::new(VendorApi::Grok).api_base_url,
+        ApiKeyProvider::Kimi => VendorApiConfig::new(VendorApi::Kimi).api_base_url,
+    }
+}
+
+pub fn completion_endpoint(provider: ApiKeyProvider, base: &str, model: &str) -> String {
+    match provider {
+        ApiKeyProvider::Deepseek => crate::deepseek_completion_endpoint(base),
+        ApiKeyProvider::Openai | ApiKeyProvider::Grok => {
+            crate::catalog::endpoint(base, "responses")
+        }
+        ApiKeyProvider::Anthropic => crate::catalog::endpoint(base, "v1/messages"),
+        ApiKeyProvider::Nvidia => crate::nvidia::nvidia_chat_completions_url(base),
+        ApiKeyProvider::Kimi => crate::catalog::endpoint(base, "chat/completions"),
+        ApiKeyProvider::Gemini => format!(
+            "{}/{}:generateContent",
+            base.trim_end_matches('/'),
+            crate::gemini::gemini_model_path(model)
+        ),
+    }
+}
+
+pub fn catalog_endpoint(provider: ApiKeyProvider, base: &str) -> String {
+    match provider {
+        ApiKeyProvider::Anthropic => crate::catalog::endpoint(base, "v1/models"),
+        ApiKeyProvider::Deepseek => crate::deepseek::catalog_endpoint(base),
+        ApiKeyProvider::Nvidia => format!(
+            "{}models",
+            crate::nvidia::nvidia_chat_completions_url(base).trim_end_matches("chat/completions")
+        ),
+        ApiKeyProvider::Grok | ApiKeyProvider::Kimi => crate::catalog::endpoint(
+            base.trim_end_matches('/')
+                .trim_end_matches("/chat/completions")
+                .trim_end_matches("/responses"),
+            "models",
+        ),
+        _ => crate::catalog::endpoint(base, "models"),
+    }
+}
+pub fn account_grants(
+    provider: ApiKeyProvider,
+    base: &str,
+    model: &str,
+    node: &Id,
+    member_key: &str,
+) -> std::collections::BTreeSet<sinomo_runtime::api::vault::UseGrant> {
+    use sinomo_runtime::api::vault::{provider_use_grants, HostedOperation, VoiceProvider};
+    let mut scopes = vec![
+        (
+            provider.chat_operation(),
+            completion_endpoint(provider, base, model),
+        ),
+        (
+            provider.models_operation(),
+            catalog_endpoint(provider, base),
+        ),
+    ];
+    if provider == ApiKeyProvider::Openai {
+        for kind in [
+            HostedOperation::Image,
+            HostedOperation::ImageEdit,
+            HostedOperation::Search,
+        ] {
+            scopes.push((kind.operation(), openai_hosted_endpoint(base, kind)));
+        }
+    }
+    if provider == ApiKeyProvider::Openai {
+        for endpoint in voice::default_endpoints(VoiceProvider::OpenAi, Some(base)) {
+            scopes.push(("provider.openai.voice", endpoint));
+        }
+    }
+    provider_use_grants(
+        node,
+        member_key,
+        scopes.into_iter().map(|(op, url)| (op.to_owned(), url)),
+    )
+}
+
+pub(crate) fn list_models(
+    data: &SinomoDataDir,
+    provider: &str,
+    account: &ProviderAccountConfig,
+    encoded: &str,
+) -> Result<Vec<String>, LanguageModelError> {
+    let error = |detail: String| LanguageModelError::ProviderInvocationFailed {
+        provider: provider.into(),
+        model: crate::PROVIDER_DEFAULT_MODEL.into(),
+        detail,
+    };
+    let reference =
+        ItemRef::parse(encoded).ok_or_else(|| error("invalid vault reference".into()))?;
+    if let Some(p) = RenewalProtocol::from_provider(provider) {
+        return oauth_call(
+            data,
+            account,
+            p,
+            OAuthOperation::Models,
+            account
+                .default_model
+                .as_deref()
+                .unwrap_or(crate::PROVIDER_DEFAULT_MODEL),
+            serde_json::Value::Null,
+        );
+    }
+    let provider = ApiKeyProvider::from_id(provider)
+        .ok_or_else(|| error("unsupported vault catalog operation".into()))?;
+    let base = account
+        .api_base_url
+        .clone()
+        .unwrap_or_else(|| api_key_provider_base(provider));
+    let endpoint = catalog_endpoint(provider, &base);
+    let protocol = match provider {
+        ApiKeyProvider::Gemini => crate::catalog::CatalogProtocol::Gemini,
+        ApiKeyProvider::Anthropic => crate::catalog::CatalogProtocol::Anthropic,
+        _ => crate::catalog::CatalogProtocol::OpenAi,
+    };
+    let mut models = crate::catalog::collect_models(protocol, provider.id(), |cursor| {
+        dispatch(
+            data,
+            reference.clone(),
+            VaultAction::ProviderModels {
+                provider,
+                endpoint: endpoint.clone(),
+                cursor: cursor.map(str::to_owned),
+            },
+        )
+        .map_err(&error)
+    })?;
+    if let Some(model) = &account.default_model {
+        models.push(model.clone());
+        models.sort();
+        models.dedup();
+    }
+    Ok(models)
+}
+
 pub(crate) struct VaultProvider {
     data: SinomoDataDir,
     reference: ItemRef,
-    config: DeepSeekConfig,
+    provider: ApiKeyProvider,
+    base: String,
+    model: String,
+    options: LanguageModelProviderOptions,
+    info: LanguageModelProviderInfo,
 }
+
 impl VaultProvider {
     pub(crate) fn new(
         data: &SinomoDataDir,
@@ -87,57 +239,867 @@ impl VaultProvider {
             model: model.into(),
             detail: detail.into(),
         };
-        if provider != DeepSeekProvider::PROVIDER_ID {
-            return Err(fail("unsupported vault provider operation"));
-        }
         let reference =
             ItemRef::parse(encoded).ok_or_else(|| fail("invalid credential reference"))?;
-        let mut config = DeepSeekConfig {
-            default_model: model.into(),
-            options: crate::provider_options_for_model(Some(account), model),
-            ..Default::default()
-        };
-        if let Some(url) = &account.api_base_url {
-            config.api_base_url = url.clone();
-        }
+        let provider = ApiKeyProvider::from_id(provider)
+            .ok_or_else(|| fail("unsupported vault provider operation"))?;
+        let base = account
+            .api_base_url
+            .clone()
+            .unwrap_or_else(|| api_key_provider_base(provider));
+        let info = crate::configured_protocol_provider(data, provider.id(), model, None)?.info();
         Ok(Self {
             data: data.clone(),
             reference,
-            config,
+            provider,
+            base,
+            model: model.into(),
+            options: crate::provider_options_for_model(Some(account), model),
+            info,
+        })
+    }
+    fn deepseek(&self) -> DeepSeekConfig {
+        DeepSeekConfig {
+            api_base_url: self.base.clone(),
+            default_model: self.model.clone(),
+            options: self.options.clone(),
+            api_key: None,
+            credentials_path: None,
+        }
+    }
+    fn vendor(&self, api: VendorApi) -> VendorApiProvider {
+        VendorApiProvider::new(VendorApiConfig {
+            api,
+            api_base_url: self.base.clone(),
+            default_model: self.model.clone(),
+            options: self.options.clone(),
+            api_key: None,
+            credentials_path: None,
+        })
+    }
+    fn payload(
+        &self,
+        request: &LanguageModelRequest,
+        model: &str,
+    ) -> Result<serde_json::Value, LanguageModelError> {
+        Ok(match self.provider {
+            ApiKeyProvider::Deepseek => {
+                crate::deepseek::vault_payload(&self.deepseek(), request, model)?
+            }
+            ApiKeyProvider::Openai => {
+                crate::openai::openai_responses_payload(request, model, &self.options)
+            }
+            ApiKeyProvider::Anthropic => {
+                let p = crate::anthropic::anthropic_messages_payload(request, model, &self.options);
+                crate::anthropic::validate_anthropic_payload(&p, self.provider.id(), model)?;
+                p
+            }
+            ApiKeyProvider::Nvidia => {
+                crate::chat_completions::payload(request, model, self.provider.id())
+            }
+            ApiKeyProvider::Gemini => {
+                crate::gemini::gemini_payload_with_options(request, model, &self.options)?
+            }
+            ApiKeyProvider::Grok => self.vendor(VendorApi::Grok).vault_payload(request, model)?,
+            ApiKeyProvider::Kimi => self.vendor(VendorApi::Kimi).vault_payload(request, model)?,
         })
     }
 }
+pub(crate) fn dispatch(
+    data: &SinomoDataDir,
+    reference: ItemRef,
+    action: VaultAction,
+) -> Result<serde_json::Value, String> {
+    let host = HOSTS
+        .get()
+        .and_then(|hosts| hosts.lock().ok()?.get(&data.root())?.upgrade());
+    let agent = SESSION.with_borrow(Clone::clone);
+    if let Some(host) = host {
+        return host(UseRequest {
+            reference,
+            agent,
+            action,
+        });
+    }
+    if agent.is_some() {
+        return Err("Run this agent session on a node with a trusted model host.".into());
+    }
+    sinomo_client::vault::use_foreground(data, reference, action)
+}
 impl LanguageModelProvider for VaultProvider {
     fn info(&self) -> LanguageModelProviderInfo {
-        DeepSeekProvider::default().info()
+        self.info.clone()
     }
-
     fn complete(
         &self,
         request: &LanguageModelRequest,
     ) -> Result<LanguageModelResponse, LanguageModelError> {
-        let model = crate::selected_model(&self.config.default_model, request);
-        let fail = |detail: String| LanguageModelError::ProviderInvocationFailed {
-            provider: DeepSeekProvider::PROVIDER_ID.into(),
-            model: model.clone(),
-            detail,
+        let model = crate::selected_model(&self.model, request);
+        let endpoint = completion_endpoint(self.provider, &self.base, &model);
+        let payload = self.payload(request, &model)?;
+        let action = if self.provider == ApiKeyProvider::Deepseek {
+            VaultAction::DeepSeekChat { endpoint, payload }
+        } else {
+            VaultAction::ProviderChat {
+                provider: self.provider,
+                endpoint,
+                payload,
+            }
         };
-        let host = HOSTS
-            .get()
-            .and_then(|hosts| hosts.lock().ok()?.get(&self.data.root())?.upgrade())
-            .ok_or_else(|| fail("protected model host is unavailable".into()))?;
-        let payload = crate::deepseek::vault_payload(&self.config, request, &model)?;
-        let endpoint = crate::deepseek::deepseek_completion_endpoint(&self.config.api_base_url);
-        let reply = host(UseRequest {
-            reference: self.reference.clone(),
-            agent: SESSION.with_borrow(Clone::clone),
-            action: VaultAction::DeepSeekChat { endpoint, payload },
+        let reply = dispatch(&self.data, self.reference.clone(), action).map_err(|detail| {
+            LanguageModelError::ProviderInvocationFailed {
+                provider: self.provider.id().into(),
+                model: model.clone(),
+                detail,
+            }
+        })?;
+        Ok(match self.provider {
+            ApiKeyProvider::Deepseek => {
+                crate::deepseek::vault_response(&self.deepseek(), &reply, &model)
+            }
+            ApiKeyProvider::Openai => {
+                crate::openai::response_from_value(&reply, self.provider.id(), &model)
+            }
+            ApiKeyProvider::Anthropic => {
+                crate::anthropic::messages_response(&reply, self.provider.id(), &model)
+            }
+            ApiKeyProvider::Nvidia => {
+                crate::chat_completions::response(&reply, self.provider.id(), &model)
+            }
+            ApiKeyProvider::Gemini => crate::gemini::vault_response(&reply, &model)?,
+            ApiKeyProvider::Grok => self
+                .vendor(VendorApi::Grok)
+                .decode_response(request, &model, &reply)?,
+            ApiKeyProvider::Kimi => self
+                .vendor(VendorApi::Kimi)
+                .decode_response(request, &model, &reply)?,
         })
-        .map_err(fail)?;
-        Ok(crate::deepseek::vault_response(
-            &self.config,
-            &reply,
-            &model,
+    }
+}
+
+#[cfg(feature = "vault-executor")]
+mod executor;
+#[cfg(feature = "vault-executor")]
+pub(crate) use executor::execute_credential_effect;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{LanguageModelMessage, LanguageModelResponseFormat, LanguageModelRole};
+    use serde_json::json;
+    #[test]
+    fn vaulted_api_providers_keep_their_wire_protocols_and_never_fall_back() {
+        let tmp = sinomo_testdir::TestDir::new("vault-api-provider-protocols");
+        let data = SinomoDataDir::new(&tmp);
+        let key = ItemRef {
+            item: Id::generate(),
+            owner_key: [7; 32],
+        };
+        let reference = key.encode();
+        let session = Id::generate();
+        let expected = session.clone();
+        let host=ModelVaultHost::bind(&data,Arc::new(move|call|{
+            assert_eq!(call.reference,key);
+            assert_eq!(call.agent.as_ref(),Some(&expected));
+            let (provider,endpoint,payload)=match call.action {
+                VaultAction::Voice{..}|VaultAction::OAuth{..}|VaultAction::OpenAiHosted{..}=>return Err("unexpected hosted request".into()),
+                VaultAction::ProviderChat{provider,endpoint,payload}=>(provider,endpoint,payload),
+                VaultAction::DeepSeekChat{endpoint,payload}=>(ApiKeyProvider::Deepseek,endpoint,payload),
+                VaultAction::ProviderModels{provider,cursor,..}=>{
+                    assert!(cursor.is_none());
+                    return Ok(if provider==ApiKeyProvider::Gemini {json!({"models":[{"name":"models/test-model","supportedGenerationMethods":["generateContent"]}]})}
+                        else{json!({"data":[{"id":"test-model"}]})});
+                }
+            };
+            assert!(endpoint.starts_with("https://"));
+            assert_ne!(payload["stream"],true);
+            Ok(match provider {
+                ApiKeyProvider::Openai|ApiKeyProvider::Grok=>{
+                    assert!(endpoint.ends_with("/responses"));assert!(payload.get("input").is_some());
+                    json!({"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]}]})
+                }
+                ApiKeyProvider::Deepseek|ApiKeyProvider::Anthropic=>{
+                    assert!(endpoint.ends_with("/v1/messages"));assert!(payload["messages"].is_array());
+                    json!({"content":[{"type":"text","text":"done"}]})
+                }
+                ApiKeyProvider::Gemini=>{
+                    assert!(endpoint.ends_with(":generateContent"));assert!(payload["contents"].is_array());
+                    json!({"candidates":[{"content":{"parts":[{"text":"done"}]},"finishReason":"STOP"}]})
+                }
+                ApiKeyProvider::Nvidia|ApiKeyProvider::Kimi=>{
+                    assert!(endpoint.ends_with("/chat/completions"));assert!(payload["messages"].is_array());
+                    json!({"choices":[{"message":{"role":"assistant","content":"done"},"finish_reason":"stop"}]})
+                }
+            })
+        })).unwrap();
+        let _session = ModelVaultSession::enter(&session);
+        for provider in [
+            ApiKeyProvider::Openai,
+            ApiKeyProvider::Anthropic,
+            ApiKeyProvider::Deepseek,
+            ApiKeyProvider::Gemini,
+            ApiKeyProvider::Nvidia,
+            ApiKeyProvider::Grok,
+            ApiKeyProvider::Kimi,
+        ] {
+            let id = provider.id();
+            let model = crate::effective_model_name(id, crate::PROVIDER_DEFAULT_MODEL);
+            let account = ProviderAccountConfig {
+                provider: id.into(),
+                account: "work".into(),
+                default_model: None,
+                api_base_url: None,
+                credential_ref: Some(reference.clone()),
+                api_key: None,
+                enabled: true,
+                options: Default::default(),
+                model_options: vec![],
+            };
+            let provider =
+                crate::configured_model_provider(&data, id, &model, Some(&account)).unwrap();
+            let request = LanguageModelRequest {
+                provider: id.into(),
+                model: model.clone(),
+                messages: vec![LanguageModelMessage {
+                    role: LanguageModelRole::User,
+                    content: "hello".into(),
+                }],
+                items: vec![],
+                tools: vec![],
+                tool_choice: None,
+                parallel_tool_calls: None,
+                temperature: None,
+                max_output_tokens: Some(100),
+                response_format: LanguageModelResponseFormat::Text,
+                metadata: json!({}),
+            };
+            assert_eq!(provider.complete(&request).unwrap().content, "done", "{id}");
+            assert!(
+                crate::provider_available_model_ids_for_account_in_data_dir(
+                    &data,
+                    id,
+                    Some(&account)
+                )
+                .unwrap()
+                .iter()
+                .any(|m| m == "test-model")
+            );
+        }
+        drop(host);
+        assert!(
+            dispatch(
+                &data,
+                ItemRef::parse(&reference).unwrap(),
+                VaultAction::ProviderModels {
+                    provider: ApiKeyProvider::Openai,
+                    endpoint: "https://fixture.test/v1/models".into(),
+                    cursor: None
+                }
+            )
+            .is_err()
+        );
+    }
+}
+
+#[cfg(test)]
+mod migration_tests {
+    use super::*;
+    use serde_json::json;
+    use sinomo_runtime::config::ConfigWriteTarget;
+    #[test]
+    fn reading_retained_settings_preserves_the_source_and_new_writes_reject_plaintext() {
+        let tmp = sinomo_testdir::TestDir::new("vault-retained-settings");
+        let data = SinomoDataDir::new(&tmp);
+        let retained = json!({"accounts":[{"provider":"openai","account":"work","api_key":"test-only-legacy-key"}]});
+        let path = data.root().join("config/models.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let bytes = serde_json::to_vec(&retained).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        let store = crate::model_config_store().unwrap();
+        let model: crate::ModelConfig = store
+            .get_typed(&data, None, crate::LM_PROVIDER_CONFIG_KEY)
+            .unwrap();
+        assert_eq!(model.accounts[0].account, "work");
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        let current_path = crate::model_config_definition().unwrap().local_path(&data);
+        assert!(!current_path.exists());
+        let error = store
+            .set(
+                &data,
+                None,
+                crate::LM_PROVIDER_CONFIG_KEY,
+                retained,
+                ConfigWriteTarget::Local,
+            )
+            .unwrap_err();
+        assert!(!error.to_string().contains("test-only-legacy-key"));
+        assert!(crate::model_config_cluster_kv_txn(&model).is_err());
+        assert!(crate::save_model_config(&current_path, &model).is_err());
+        assert!(!current_path.exists());
+    }
+    #[test]
+    fn file_import_does_not_copy_credentials_or_choose_between_sources() {
+        let tmp = sinomo_testdir::TestDir::new("vault-explicit-source");
+        let data = SinomoDataDir::new(&tmp);
+        let old = data.legacy_provider_credentials_file("openai");
+        std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+        let bytes = br#"{"api_key":"synthetic-old-key"}"#;
+        std::fs::write(&old, bytes).unwrap();
+        assert!(crate::retained_api_key_for_import(&data, ApiKeyProvider::Openai, false).is_err());
+        let secret =
+            crate::retained_api_key_for_import(&data, ApiKeyProvider::Openai, true).unwrap();
+        assert_eq!(secret.expose_secret(), "synthetic-old-key");
+        assert!(!data.provider_credentials_file("openai").exists());
+        assert_eq!(std::fs::read(&old).unwrap(), bytes);
+    }
+}
+
+#[cfg(feature = "vault-executor")]
+mod oauth;
+#[cfg(feature = "vault-executor")]
+pub use oauth::refresh_credential;
+#[cfg(feature = "vault-executor")]
+#[derive(Clone)]
+pub(crate) struct BoundCredential(std::sync::Arc<sinomo_runtime::api::vault::SecretValue>);
+#[cfg(feature = "vault-executor")]
+impl std::fmt::Debug for BoundCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BoundCredential")
+    }
+}
+#[cfg(feature = "vault-executor")]
+impl BoundCredential {
+    pub(crate) fn new(secret: &str) -> Self {
+        Self(std::sync::Arc::new(
+            sinomo_runtime::api::vault::SecretValue::new(secret.into()),
         ))
+    }
+    pub(crate) fn get<T: serde::de::DeserializeOwned>(&self) -> Result<T, LanguageModelError> {
+        serde_json::from_str(self.0.expose_secret()).map_err(|_| {
+            LanguageModelError::AuthenticationRequired {
+                provider: "vault".into(),
+                detail: "Reconnect the selected provider account.".into(),
+            }
+        })
+    }
+}
+
+use sinomo_runtime::api::vault::{RenewalProtocol, OAuthOperation, CredentialEffectError};
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OAuthInput {
+    base: String,
+    model: String,
+    options: LanguageModelProviderOptions,
+    arguments: serde_json::Value,
+}
+
+pub fn oauth_base(p: RenewalProtocol) -> Result<String, CredentialEffectError> {
+    match p {
+        RenewalProtocol::Claude => Ok(crate::ClaudeConfig::default().api_base_url),
+        RenewalProtocol::Codex => Ok(crate::CODEX_CHATGPT_API_BASE_URL.into()),
+        RenewalProtocol::GitHubCopilot => Ok(crate::GitHubCopilotConfig::default().api_base_url),
+        RenewalProtocol::GoogleCloud => Err(CredentialEffectError::Invalid),
+    }
+}
+pub fn oauth_endpoint(
+    p: RenewalProtocol,
+    kind: OAuthOperation,
+    base: &str,
+    model: &str,
+) -> Result<String, CredentialEffectError> {
+    let base = base.trim_end_matches('/');
+    Ok(match (p, kind) {
+        (RenewalProtocol::Claude, OAuthOperation::Chat) => {
+            crate::catalog::endpoint(base, "v1/messages")
+        }
+        (RenewalProtocol::Claude, OAuthOperation::Models) => {
+            crate::catalog::endpoint(base, "v1/models")
+        }
+        (RenewalProtocol::Codex, OAuthOperation::Chat) => format!("{base}/responses"),
+        (RenewalProtocol::Codex, OAuthOperation::Search) => {
+            format!("{base}/{}", crate::codex::CODEX_SEARCH_PATH)
+        }
+        (RenewalProtocol::Codex, OAuthOperation::Image) => format!("{base}/images/generations"),
+        (RenewalProtocol::Codex, OAuthOperation::ImageEdit) => format!("{base}/images/edits"),
+        (RenewalProtocol::Codex | RenewalProtocol::GitHubCopilot, OAuthOperation::Models) => {
+            format!("{base}/models")
+        }
+        (RenewalProtocol::Claude, OAuthOperation::Usage) => {
+            "https://api.anthropic.com/api/oauth/usage".into()
+        }
+        (RenewalProtocol::Codex, OAuthOperation::Usage) => {
+            format!("{}/wham/usage", base.strip_suffix("/codex").unwrap_or(base))
+        }
+        (RenewalProtocol::GitHubCopilot, OAuthOperation::Chat) => format!(
+            "{base}/{}",
+            if crate::github_copilot::copilot_model_uses_responses_api(model) {
+                "responses"
+            } else {
+                "chat/completions"
+            }
+        ),
+        (RenewalProtocol::GitHubCopilot, OAuthOperation::Usage) => {
+            "https://api.github.com/copilot_internal/user".into()
+        }
+        _ => return Err(CredentialEffectError::Invalid),
+    })
+}
+pub fn oauth_action(
+    account: &ProviderAccountConfig,
+    p: RenewalProtocol,
+    kind: OAuthOperation,
+    model: &str,
+    args: serde_json::Value,
+) -> Result<VaultAction, LanguageModelError> {
+    let fail = |detail: String| LanguageModelError::ProviderInvocationFailed {
+        provider: p.provider().into(),
+        model: model.into(),
+        detail,
+    };
+    let base = account
+        .api_base_url
+        .clone()
+        .map(Ok)
+        .unwrap_or_else(|| oauth_base(p))
+        .map_err(|_| fail("unsupported provider".into()))?;
+    let endpoint = oauth_endpoint(p, kind, &base, model)
+        .map_err(|_| fail("unsupported provider operation".into()))?;
+    let input = serde_json::to_value(OAuthInput {
+        base,
+        model: model.into(),
+        options: crate::provider_options_for_model(Some(account), model),
+        arguments: args,
+    })
+    .map_err(|_| fail("invalid provider request".into()))?;
+    Ok(VaultAction::OAuth {
+        provider: p,
+        kind,
+        endpoint,
+        input,
+    })
+}
+pub(crate) fn oauth_call<T: serde::de::DeserializeOwned>(
+    data: &SinomoDataDir,
+    account: &ProviderAccountConfig,
+    p: RenewalProtocol,
+    kind: OAuthOperation,
+    model: &str,
+    args: serde_json::Value,
+) -> Result<T, LanguageModelError> {
+    let fail = |detail: String| LanguageModelError::ProviderInvocationFailed {
+        provider: p.provider().into(),
+        model: model.into(),
+        detail,
+    };
+    let reference = account
+        .credential_ref
+        .as_deref()
+        .and_then(ItemRef::parse)
+        .ok_or_else(|| fail("invalid vault reference".into()))?;
+    let result = dispatch(
+        data,
+        reference,
+        oauth_action(account, p, kind, model, args)?,
+    )
+    .map_err(fail)?;
+    serde_json::from_value(result).map_err(|_| fail("invalid protected provider reply".into()))
+}
+pub(crate) struct VaultOAuthProvider {
+    data: SinomoDataDir,
+    account: ProviderAccountConfig,
+    provider: RenewalProtocol,
+    model: String,
+    info: LanguageModelProviderInfo,
+}
+impl VaultOAuthProvider {
+    pub(crate) fn new(
+        data: &SinomoDataDir,
+        account: &ProviderAccountConfig,
+        provider: RenewalProtocol,
+        model: &str,
+    ) -> Result<Self, LanguageModelError> {
+        Ok(Self {
+            data: data.clone(),
+            account: account.clone(),
+            provider,
+            model: model.into(),
+            info: crate::configured_protocol_provider(data, provider.provider(), model, None)?
+                .info(),
+        })
+    }
+}
+impl LanguageModelProvider for VaultOAuthProvider {
+    fn info(&self) -> LanguageModelProviderInfo {
+        self.info.clone()
+    }
+    fn available_models(&self) -> Result<Vec<String>, LanguageModelError> {
+        oauth_call(
+            &self.data,
+            &self.account,
+            self.provider,
+            OAuthOperation::Models,
+            &self.model,
+            serde_json::Value::Null,
+        )
+    }
+    fn complete(
+        &self,
+        request: &LanguageModelRequest,
+    ) -> Result<LanguageModelResponse, LanguageModelError> {
+        let model = crate::selected_model(&self.model, request);
+        oauth_call(
+            &self.data,
+            &self.account,
+            self.provider,
+            OAuthOperation::Chat,
+            &model,
+            serde_json::to_value(request).map_err(|e| {
+                LanguageModelError::RequestSerialization {
+                    detail: e.to_string(),
+                }
+            })?,
+        )
+    }
+}
+
+/// Device-code credentials are delivered only to the trusted local operator flow.
+pub fn acquire_device_credential(
+    provider: RenewalProtocol,
+    on_prompt: impl FnOnce(String, String),
+) -> Result<sinomo_runtime::api::vault::SecretValue, String> {
+    use sinomo_runtime::api::vault::SecretValue;
+    use std::time::{Duration, Instant};
+    let failure =
+        |_: LanguageModelError| "Provider authorization failed. Reconnect the account.".to_string();
+    match provider {
+        RenewalProtocol::Codex => {
+            let client =
+                crate::OpenAiResponsesCodexClient::new(crate::OpenAiResponsesCodexConfig {
+                    credentials_path: None,
+                    ..Default::default()
+                });
+            let device = client.device_login_start().map_err(failure)?;
+            on_prompt(device.verification_uri.clone(), device.user_code.clone());
+            let deadline = Instant::now() + Duration::from_secs(device.expires_in);
+            while Instant::now() < deadline {
+                std::thread::sleep(Duration::from_secs(device.interval.max(5)));
+                if let Some(token) = client
+                    .poll_device_credential(&device)
+                    .map_err(failure)?
+                    .tokens
+                {
+                    return Ok(SecretValue::new(
+                        serde_json::to_string(&token)
+                            .map_err(|_| "Invalid authorization response")?,
+                    ));
+                }
+            }
+        }
+        RenewalProtocol::GitHubCopilot => {
+            let client = crate::GitHubCopilotProvider::new(crate::GitHubCopilotConfig {
+                token_store_path: None,
+                ..Default::default()
+            });
+            let device = client.device_login_start().map_err(failure)?;
+            on_prompt(device.verification_uri.clone(), device.user_code.clone());
+            let deadline = Instant::now()
+                + Duration::from_secs(if device.expires_in == 0 {
+                    900
+                } else {
+                    device.expires_in
+                });
+            let mut interval = Duration::from_secs(device.interval.max(5));
+            while Instant::now() < deadline {
+                std::thread::sleep(interval);
+                let result = client
+                    .poll_device_credential(&device.device_code)
+                    .map_err(failure)?;
+                if let Some(token) = result.access_token {
+                    return Ok(SecretValue::new(serde_json::json!({"github_token":token,"source":"device-login","created_at_unix":crate::unix_timestamp()}).to_string()));
+                }
+                match result.error.as_deref() {
+                    None | Some("authorization_pending") => (),
+                    Some("slow_down") => {
+                        interval += Duration::from_secs(result.interval.unwrap_or(5))
+                    }
+                    _ => return Err("The provider denied or expired authorization.".into()),
+                }
+            }
+        }
+        _ => return Err("Provider does not use device authorization.".into()),
+    }
+    Err("Device authorization expired.".into())
+}
+
+pub fn oauth_grants(provider: RenewalProtocol, base: &str, model: &str) -> Vec<(String, String)> {
+    let mut scopes: Vec<_> = [
+        OAuthOperation::Chat,
+        OAuthOperation::Models,
+        OAuthOperation::Usage,
+        OAuthOperation::Image,
+        OAuthOperation::ImageEdit,
+        OAuthOperation::Search,
+    ]
+    .into_iter()
+    .filter_map(|kind| {
+        oauth_endpoint(provider, kind, base, model)
+            .ok()
+            .map(|url| (provider.operation(kind).to_owned(), url))
+    })
+    .collect();
+    if provider == RenewalProtocol::Codex {
+        for endpoint in
+            voice::default_endpoints(sinomo_runtime::api::vault::VoiceProvider::Codex, None)
+        {
+            scopes.push(("provider.codex.voice".into(), endpoint));
+        }
+    }
+    scopes
+}
+
+/// Resolve account binding and cutover from the same confirmed control-plane revision.
+/// When authority is unavailable, a caller must not fall back to an ambient token.
+pub fn provider_configuration(
+    data: &SinomoDataDir,
+) -> Result<(crate::ModelConfig, bool), LanguageModelError> {
+    use sinomo_runtime::{
+        api,
+        network::{ClusterPaths, ObjectRpcRequest},
+        kv,
+    };
+    let fail = || LanguageModelError::ConfigStore {
+        path: "lm.providers".into(),
+        detail: "Authoritative credential binding unavailable.".into(),
+    };
+    if !ClusterPaths::new(data)
+        .state
+        .try_exists()
+        .map_err(|_| fail())?
+    {
+        return crate::model_config_store()?
+            .get_typed(data, None, crate::LM_PROVIDER_CONFIG_KEY)
+            .map(|config| (config, false))
+            .map_err(|_| fail());
+    }
+    let daemon = api::DaemonApiClient::connect_for_paths(&api::DaemonPaths::new(data))
+        .map_err(|_| fail())?;
+    let keys = vec![
+        crate::LM_PROVIDER_CONFIG_KV_KEY.into(),
+        kv::VAULT_WRITER_FLOOR_KEY.into(),
+    ];
+    let body = kv::cluster_kv_authoritative_entries_rpc_payload(&keys).map_err(|_| fail())?;
+    let req = ObjectRpcRequest::from_encoded_body(body.route, body.category, body.body);
+    let reply = api::send_daemon_rpc(daemon.address(), &req, std::time::Duration::from_secs(10))
+        .map_err(|_| fail())?;
+    reply.error_detail().map_err(|_| fail())?;
+    let read: kv::KvAuthoritativeRead<Vec<Option<kv::KvEntry>>> =
+        reply.decode_body().map_err(|_| fail())?;
+    if read.value.len() != 2
+        || read
+            .value
+            .iter()
+            .zip(&keys)
+            .any(|(r, k)| r.as_ref().is_some_and(|e| &e.key != k))
+    {
+        return Err(fail());
+    }
+    let floor = match &read.value[1] {
+        None => false,
+        Some(e)
+            if e.decode::<kv::RaftWriterProtocol>().ok()
+                == Some(kv::RaftWriterProtocol::VaultV1) =>
+        {
+            true
+        }
+        _ => return Err(fail()),
+    };
+    let config = match &read.value[0] {
+        Some(entry) => crate::decode_model_config_entry(entry)?,
+        None if floor => crate::ModelConfig::default(),
+        None => crate::model_config_store()?
+            .get_typed(data, None, crate::LM_PROVIDER_CONFIG_KEY)
+            .map_err(|_| fail())?,
+    };
+    Ok((config, floor))
+}
+pub struct VaultHostedModel {
+    data: SinomoDataDir,
+    account: ProviderAccountConfig,
+    reference: ItemRef,
+    codex: bool,
+}
+impl VaultHostedModel {
+    pub fn for_config(data: &SinomoDataDir, config: &crate::ModelConfig) -> Option<Self> {
+        let preferred = config.default_provider.as_deref();
+        let order = if preferred == Some("codex") {
+            ["codex", "openai"]
+        } else {
+            ["openai", "codex"]
+        };
+        for p in order {
+            let eligible = |a: &&ProviderAccountConfig| {
+                a.enabled && a.provider == p && a.credential_ref.is_some()
+            };
+            let mut accounts = config.accounts.iter().filter(eligible);
+            let selected = if preferred == Some(p) {
+                accounts
+                    .clone()
+                    .find(|a| Some(&a.account) == config.default_account.as_ref())
+            } else {
+                None
+            };
+            let Some(account) = selected.or_else(|| accounts.next()) else {
+                continue;
+            };
+            return Some(Self {
+                data: data.clone(),
+                reference: ItemRef::parse(account.credential_ref.as_deref()?)?,
+                account: account.clone(),
+                codex: p == "codex",
+            });
+        }
+        None
+    }
+    pub fn provider_id(&self) -> &'static str {
+        if self.codex { "codex" } else { "openai" }
+    }
+    fn hosted<T: serde::Serialize, R: serde::de::DeserializeOwned>(
+        &self,
+        kind: sinomo_runtime::api::vault::HostedOperation,
+        value: &T,
+    ) -> Result<R, String> {
+        let args = serde_json::to_value(value).map_err(|_| "Invalid hosted request")?;
+        if self.codex {
+            let op = match kind {
+                sinomo_runtime::api::vault::HostedOperation::Image => OAuthOperation::Image,
+                sinomo_runtime::api::vault::HostedOperation::ImageEdit => OAuthOperation::ImageEdit,
+                sinomo_runtime::api::vault::HostedOperation::Search => OAuthOperation::Search,
+            };
+            return oauth_call(
+                &self.data,
+                &self.account,
+                RenewalProtocol::Codex,
+                op,
+                crate::PROVIDER_DEFAULT_MODEL,
+                args,
+            )
+            .map_err(|e| e.to_string());
+        }
+        let base = self
+            .account
+            .api_base_url
+            .clone()
+            .unwrap_or_else(|| crate::OpenAiConfig::default().api_base_url);
+        let reply = dispatch(
+            &self.data,
+            self.reference.clone(),
+            VaultAction::OpenAiHosted {
+                kind,
+                endpoint: openai_hosted_endpoint(&base, kind),
+                arguments: args,
+            },
+        )?;
+        serde_json::from_value(reply).map_err(|_| "Invalid hosted reply".into())
+    }
+    pub fn search(
+        &self,
+        request: &crate::OpenAiWebSearchRequest,
+    ) -> Result<crate::OpenAiWebSearchResponse, String> {
+        self.hosted(sinomo_runtime::api::vault::HostedOperation::Search, request)
+    }
+    pub fn image(
+        &self,
+        request: &crate::OpenAiImageRequest,
+    ) -> Result<crate::OpenAiImageResponse, String> {
+        self.hosted(
+            if request.referenced_images.is_empty() {
+                sinomo_runtime::api::vault::HostedOperation::Image
+            } else {
+                sinomo_runtime::api::vault::HostedOperation::ImageEdit
+            },
+            request,
+        )
+    }
+}
+fn openai_hosted_endpoint(base: &str, kind: sinomo_runtime::api::vault::HostedOperation) -> String {
+    use sinomo_runtime::api::vault::HostedOperation::*;
+    format!(
+        "{}/{}",
+        base.trim_end_matches('/'),
+        match kind {
+            Image => "images/generations",
+            ImageEdit => "images/edits",
+            Search => "responses",
+        }
+    )
+}
+
+pub mod voice;
+#[cfg(feature = "vault-executor")]
+pub use voice::new_effect_host;
+
+pub(crate) fn effective_binding(
+    data: &SinomoDataDir,
+    provider: &str,
+    requested: Option<&ProviderAccountConfig>,
+) -> Result<Option<ProviderAccountConfig>, LanguageModelError> {
+    if let Some(account) = requested
+        && account.credential_ref.is_some()
+        && !sinomo_runtime::network::ClusterPaths::new(data)
+            .state
+            .try_exists()
+            .map_err(|_| LanguageModelError::ConfigStore {
+                path: "lm.providers".into(),
+                detail: "Cannot verify cluster membership.".into(),
+            })?
+    {
+        return Ok(Some(account.clone()));
+    }
+    if ApiKeyProvider::from_id(provider).is_none()
+        && RenewalProtocol::from_provider(provider).is_none()
+    {
+        return Ok(None);
+    }
+    let (config, cutover) = provider_configuration(data)?;
+    let name = requested.map(|a| a.account.as_str()).or_else(|| {
+        (config.default_provider.as_deref() == Some(provider))
+            .then_some(config.default_account.as_deref())
+            .flatten()
+    });
+    if let Some(a) = crate::provider_account_config(&config, provider, name)
+        && a.credential_ref.is_some()
+    {
+        return Ok(Some(a.clone()));
+    }
+    if cutover || requested.is_some_and(|a| a.credential_ref.is_some()) {
+        return Err(LanguageModelError::AuthenticationRequired {
+            provider: provider.into(),
+            detail: "Select or connect a vault account on this cluster.".into(),
+        });
+    }
+    Ok(None)
+}
+
+#[cfg(test)]
+mod effect_grant_tests {
+    use super::*;
+    #[test]
+    fn hosted_operations_are_bound_to_distinct_provider_paths() {
+        let base = "https://fixture.test/codex";
+        assert_eq!(
+            oauth_endpoint(RenewalProtocol::Codex, OAuthOperation::Image, base, "").unwrap(),
+            format!("{base}/images/generations")
+        );
+        assert_eq!(
+            oauth_endpoint(RenewalProtocol::Codex, OAuthOperation::ImageEdit, base, "").unwrap(),
+            format!("{base}/images/edits")
+        );
+        assert_eq!(
+            oauth_endpoint(RenewalProtocol::Codex, OAuthOperation::Search, base, "").unwrap(),
+            format!("{base}/alpha/search")
+        );
+        assert!(oauth_endpoint(RenewalProtocol::Claude, OAuthOperation::Image, base, "").is_err());
     }
 }

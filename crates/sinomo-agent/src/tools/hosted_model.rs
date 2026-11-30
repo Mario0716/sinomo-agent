@@ -59,6 +59,26 @@ pub trait HostedModelToolBackend: Send + Sync {
     ) -> Result<OpenAiImageResponse, String>;
 }
 
+impl HostedModelToolBackend for sinomo_lm::vault::VaultHostedModel {
+    fn provider_id(&self) -> &'static str {
+        self.provider_id()
+    }
+    fn capabilities(&self) -> LanguageModelProviderCapabilities {
+        LanguageModelProviderCapabilities::openai()
+    }
+    fn web_search(
+        &self,
+        request: &OpenAiWebSearchRequest,
+    ) -> Result<OpenAiWebSearchResponse, String> {
+        self.search(request)
+    }
+    fn generate_or_edit_image(
+        &self,
+        request: &OpenAiImageRequest,
+    ) -> Result<OpenAiImageResponse, String> {
+        self.image(request)
+    }
+}
 impl HostedModelToolBackend for OpenAiProvider {
     fn provider_id(&self) -> &'static str {
         "openai"

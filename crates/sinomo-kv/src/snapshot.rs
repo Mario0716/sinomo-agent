@@ -2682,6 +2682,7 @@ mod observed_snapshot_writer_tests {
             )
             .unwrap();
         let append = |entry: KvLogEntry| RaftAppendEntriesRequest {
+            writer_protocol: Default::default(),
             term: entry.term,
             leader_id: leader.clone(),
             prev_log_index: entry.index - 1,
@@ -2796,6 +2797,7 @@ mod observed_snapshot_writer_tests {
                     kv: Arc::clone(&installed),
                 }),
                 RaftAppendEntriesRequest {
+                    writer_protocol: Default::default(),
                     term: 1,
                     leader_id: leader,
                     prev_log_index: 7,

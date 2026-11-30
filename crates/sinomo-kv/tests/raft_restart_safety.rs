@@ -123,6 +123,7 @@ fn identical_lease_entries_and_cold_replay_have_identical_state() {
         for (_, _, node) in &mut nodes {
             assert!(
                 node.append_entries(RaftAppendEntriesRequest {
+                    writer_protocol: Default::default(),
                     term: 7,
                     leader_id: leader.clone(),
                     prev_log_index: index - 1,
@@ -261,6 +262,7 @@ fn restart_preserves_a_peer_committed_prefix() {
         peer.restore_snapshot(snapshot.clone()).unwrap();
         assert!(
             peer.append_entries(RaftAppendEntriesRequest {
+                writer_protocol: Default::default(),
                 term: pending.term,
                 leader_id: leader.clone(),
                 prev_log_index: seed.index,
@@ -299,6 +301,7 @@ fn restart_preserves_a_peer_committed_prefix() {
     for mut peer in peers {
         assert!(
             peer.append_entries(RaftAppendEntriesRequest {
+                writer_protocol: Default::default(),
                 term: next.term,
                 leader_id: leader.clone(),
                 prev_log_index: pending.index,

@@ -1815,14 +1815,11 @@ fn native_control_txn_byte_bound(
         .saturating_add(string(request_id.as_str().len()))
         .saturating_add(string(result_request_id.as_str().len()));
     for compare in &txn.compares {
-        let (key, value_len) = match compare {
-            KvCompare::Exists { key }
-            | KvCompare::Missing { key }
-            | KvCompare::VersionEquals { key, .. }
-            | KvCompare::CreateRevisionEquals { key, .. }
-            | KvCompare::ModifyRevisionEquals { key, .. }
-            | KvCompare::LeaseEquals { key, .. } => (key, 0),
-            KvCompare::ValueEquals { key, value } => (key, value.len()),
+        let key = compare.key();
+        let value_len = if let KvCompare::ValueEquals { value, .. } = compare {
+            value.len()
+        } else {
+            0
         };
         size = size
             .saturating_add(256)

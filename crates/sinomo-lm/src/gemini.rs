@@ -262,7 +262,15 @@ fn gemini_headers(
     Ok(headers)
 }
 
-fn gemini_model_path(model: &str) -> String {
+pub(crate) fn vault_response(
+    value: &serde_json::Value,
+    model: &str,
+) -> Result<LanguageModelResponse, LanguageModelError> {
+    wire::validate_response(value, model)?;
+    Ok(wire::response(value, model))
+}
+
+pub(crate) fn gemini_model_path(model: &str) -> String {
     if model.starts_with("models/") {
         model.to_string()
     } else {
@@ -374,7 +382,7 @@ fn stream_gemini_generate_content_response(
     wire::stream(response, model, on_event)
 }
 
-fn gemini_payload_with_options(
+pub(crate) fn gemini_payload_with_options(
     request: &LanguageModelRequest,
     model: &str,
     options: &crate::LanguageModelProviderOptions,

@@ -1,6 +1,9 @@
 //! Trusted custody of encrypted credential revisions.
 mod authority;
 mod crypto;
+mod cutover;
+mod migration;
+mod renewal;
 mod sync;
 mod usage;
 pub use sinomo_api::vault::{Item, ItemRef, Placement, Recipient, Revision, SecretValue, UseGrant};
@@ -14,6 +17,12 @@ use std::collections::BTreeSet;
 pub use store::ReplicaStore;
 use zeroize::Zeroizing;
 
+pub type CredentialRefresher = dyn for<'a> Fn(
+        sinomo_api::vault::RenewalProtocol,
+        &'a SecretValue,
+    ) -> sinomo_api::vault::CredentialRefreshFuture<'a>
+    + Send
+    + Sync;
 pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Debug, Serialize, Deserialize, thiserror::Error)]
@@ -46,6 +55,18 @@ pub enum Error {
     UnknownOutcome,
     #[error("credential destination returned HTTP {0}")]
     Upstream(u16),
+    #[error("the source or approved recipients changed during credential migration")]
+    SourceChanged,
+    #[error(
+        "every Raft voter must be reachable and support the vault writer protocol before cutover"
+    )]
+    LegacyWriter,
+    #[error("every retained inline provider credential needs a verified vault binding")]
+    MissingBinding,
+    #[error("provider authentication must be reconnected")]
+    Reauthenticate,
+    #[error("an OAuth refresh is in progress or awaiting reconciliation")]
+    RefreshPending,
     #[error("invalid credential vault record")]
     Invalid,
     #[error("credential vault storage is unavailable")]
@@ -103,6 +124,7 @@ impl PlacementExt for Placement {
             &encoded,
         )?;
         let revision = Revision {
+            renewal: item.renewal,
             placement: self.clone(),
             ciphertext_digest: *blake3::hash(&envelope).as_bytes(),
         };
@@ -133,7 +155,10 @@ impl RevisionExt for Revision {
         }
         let content: ProtectedItem<Item> =
             serde_json::from_slice(&plain).map_err(|_| Error::Invalid)?;
-        if content.format != 1 || content.placement != self.placement {
+        if content.format != 1
+            || content.placement != self.placement
+            || content.item.renewal != self.renewal
+        {
             return Err(Error::Stale);
         }
         Ok(content.item)
@@ -173,6 +198,7 @@ mod tests {
         };
         let secret = "synthetic-vault-test-credential";
         let item = Item {
+            renewal: None,
             label: "private account label".into(),
             value: SecretValue::new(secret.into()),
             grants: BTreeSet::new(),

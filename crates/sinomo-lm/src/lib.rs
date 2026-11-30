@@ -1109,9 +1109,10 @@ fn provider_account_schema() -> ConfigSchemaValue {
         optional_config_field(
             "api_key",
             "API key",
-            "Secret API credential for this provider account.",
+            "Legacy API credential retained for migration.",
             ConfigSchemaValue::secret_string(),
-        ),
+        )
+        .retained_only(),
         optional_config_field(
             "enabled",
             "Enabled",
@@ -1587,6 +1588,7 @@ pub(crate) fn read_provider_credentials_json_value(
     let Some(path) = credentials_path else {
         return Ok(None);
     };
+    check_retained_credential_access(provider, path)?;
     match read_provider_credentials_json_value_at(provider, path) {
         Ok(Some(value)) => return Ok(Some(value)),
         Ok(None) => {}
@@ -1601,7 +1603,6 @@ pub(crate) fn read_provider_credentials_json_value(
     let Some(value) = read_provider_credentials_json_value_at(provider, &legacy_path)? else {
         return Ok(None);
     };
-    write_provider_credentials_json_value(provider, credentials_path, value.clone())?;
     Ok(Some(value))
 }
 
@@ -1613,6 +1614,7 @@ pub(crate) fn write_provider_credentials_json_value(
     let Some(path) = credentials_path else {
         return Ok(());
     };
+    check_retained_credential_access(provider, path)?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|source| LanguageModelError::TokenStore {
             path: path.display().to_string(),
@@ -1671,6 +1673,64 @@ fn read_provider_credentials_json_value_at(
             _ => raw_value,
         };
     Ok(Some(value))
+}
+
+/// Import a specifically selected Sinomo-owned API key file without changing
+/// either file or consulting an environment or external provider credential.
+pub fn retained_api_key_for_import(
+    data_dir: &SinomoDataDir,
+    provider: sinomo_runtime::api::vault::ApiKeyProvider,
+    legacy: bool,
+) -> Result<sinomo_runtime::api::vault::SecretValue, LanguageModelError> {
+    vault::files::read_selected(data_dir, provider.id(), legacy).map_err(|detail| {
+        LanguageModelError::TokenStore {
+            path: if legacy {
+                data_dir.legacy_provider_credentials_file(provider.id())
+            } else {
+                data_dir.provider_credentials_file(provider.id())
+            }
+            .display()
+            .to_string(),
+            detail,
+        }
+    })
+}
+
+fn check_retained_credential_access(provider: &str, path: &Path) -> Result<(), LanguageModelError> {
+    let root = if credentials_path_is_config_document(provider, path) {
+        path.ancestors().nth(4)
+    } else if path.file_name().is_some_and(|p| p == "credentials.json")
+        && path
+            .parent()
+            .and_then(|p| p.file_name())
+            .is_some_and(|p| p == provider)
+        && path
+            .ancestors()
+            .nth(2)
+            .and_then(|p| p.file_name())
+            .is_some_and(|p| p == "providers")
+    {
+        path.ancestors().nth(3)
+    } else {
+        None
+    };
+    let Some(root) = root else { return Ok(()) };
+    let data = SinomoDataDir::new(root);
+    if sinomo_runtime::network::ClusterPaths::new(&data)
+        .state
+        .try_exists()
+        .map_err(|_| LanguageModelError::ConfigStore {
+            path: "cluster".into(),
+            detail: "Cannot verify credential storage mode.".into(),
+        })?
+        && vault::provider_configuration(&data)?.1
+    {
+        return Err(LanguageModelError::AuthenticationRequired {
+            provider: provider.into(),
+            detail: "This cluster requires a vault credential binding.".into(),
+        });
+    }
+    Ok(())
 }
 
 fn credentials_path_is_config_document(provider: &str, path: &Path) -> bool {
@@ -1838,12 +1898,15 @@ pub fn save_model_config(path: &Path, value: &ModelConfig) -> Result<(), Languag
             detail: source.to_string(),
         })?;
     }
-    let document = sinomo_runtime::config::ConfigDocument::new(
-        model_config_definition()?.key,
+    let definition = model_config_definition()?;
+    let value =
         serde_json::to_value(value).map_err(|source| LanguageModelError::RequestSerialization {
             detail: source.to_string(),
-        })?,
-    );
+        })?;
+    definition
+        .validate_write_value(&value)
+        .map_err(map_lm_config_error)?;
+    let document = sinomo_runtime::config::ConfigDocument::new(definition.key, value);
     let content = serde_json::to_string_pretty(&document).map_err(|source| {
         LanguageModelError::RequestSerialization {
             detail: source.to_string(),
@@ -2266,6 +2329,16 @@ pub fn provider_available_model_ids_for_account(
     provider: &str,
     account: Option<&ProviderAccountConfig>,
 ) -> Result<Vec<String>, LanguageModelError> {
+    let selected = provider_data_dir(provider)?;
+    let bound = vault::effective_binding(&selected, model_transport_id(provider), account)?;
+    let account = bound.as_ref().or(account);
+    if let Some(account) = account
+        && let Some(reference) = account.credential_ref.as_deref()
+    {
+        let data = provider_data_dir(provider)?;
+        return vault::list_models(&data, model_transport_id(provider), account, reference);
+    }
+
     let provider = model_transport_id(provider);
     let configured_model = account
         .and_then(|account| account.default_model.as_deref())
@@ -2377,6 +2450,14 @@ pub fn provider_available_model_ids_for_account_in_data_dir(
     provider: &str,
     account: Option<&ProviderAccountConfig>,
 ) -> Result<Vec<String>, LanguageModelError> {
+    let bound = vault::effective_binding(data_dir, model_transport_id(provider), account)?;
+    let account = bound.as_ref().or(account);
+    if let Some(account) = account
+        && let Some(reference) = account.credential_ref.as_deref()
+    {
+        return vault::list_models(data_dir, model_transport_id(provider), account, reference);
+    }
+
     let provider = model_transport_id(provider);
     let mut models = match provider {
         CODEX_PROVIDER_ID => {
@@ -2536,6 +2617,27 @@ pub fn provider_usage_for_account_in_data_dir(
     provider: &str,
     account: Option<&ProviderAccountConfig>,
 ) -> Result<LanguageModelProviderUsage, LanguageModelError> {
+    let bound = vault::effective_binding(data_dir, model_transport_id(provider), account)?;
+    let account = bound.as_ref().or(account);
+    if let Some(account) = account
+        && account.credential_ref.is_some()
+    {
+        let p = sinomo_runtime::api::vault::RenewalProtocol::from_provider(provider).ok_or_else(
+            || LanguageModelError::ProviderInvocationFailed {
+                provider: provider.into(),
+                model: PROVIDER_DEFAULT_MODEL.into(),
+                detail: "Provider has no protected usage endpoint.".into(),
+            },
+        )?;
+        return vault::oauth_call(
+            data_dir,
+            account,
+            p,
+            sinomo_runtime::api::vault::OAuthOperation::Usage,
+            PROVIDER_DEFAULT_MODEL,
+            serde_json::Value::Null,
+        );
+    }
     let result = match provider {
         CODEX_PROVIDER_ID => {
             let config = OpenAiResponsesCodexConfig {
@@ -2794,16 +2896,33 @@ fn configured_model_provider(
     model: &str,
     account: Option<&ProviderAccountConfig>,
 ) -> Result<Box<dyn LanguageModelProvider>, LanguageModelError> {
+    let transport = model_transport_id(provider);
+    let bound = vault::effective_binding(data_dir, transport, account)?;
+    if let Some(account) = bound.as_ref()
+        && let Some(reference) = account.credential_ref.as_deref()
+    {
+        let model = transport_model_id(transport, model);
+        if let Some(p) = sinomo_runtime::api::vault::RenewalProtocol::from_provider(transport) {
+            return Ok(Box::new(vault::VaultOAuthProvider::new(
+                data_dir, account, p, model,
+            )?));
+        }
+        return Ok(Box::new(vault::VaultProvider::new(
+            data_dir, transport, model, account, reference,
+        )?));
+    }
+    configured_protocol_provider(data_dir, provider, model, account)
+}
+
+fn configured_protocol_provider(
+    data_dir: &SinomoDataDir,
+    provider: &str,
+    model: &str,
+    account: Option<&ProviderAccountConfig>,
+) -> Result<Box<dyn LanguageModelProvider>, LanguageModelError> {
     let provider = model_transport_id(provider);
     let model = transport_model_id(provider, model);
     let provider_options = provider_options_for_model(account, model);
-    if let Some(account) = account
-        && let Some(reference) = account.credential_ref.as_deref()
-    {
-        return Ok(Box::new(vault::VaultProvider::new(
-            data_dir, provider, model, account, reference,
-        )?));
-    }
     match provider {
         #[cfg(feature = "scripted-provider")]
         SCRIPTED_PROVIDER_ID => Ok(Box::new(scripted::configured_scripted_provider()?)),
@@ -3625,11 +3744,11 @@ pub fn save_provider_api_key(
     }
 }
 
-pub fn save_provider_api_key_in_model_config(
+pub fn bind_vault_provider_account(
     config: &mut ModelConfig,
     provider: &str,
     account: Option<&str>,
-    api_key: &str,
+    reference: &sinomo_runtime::api::vault::ItemRef,
 ) -> Result<ProviderAccountInfo, LanguageModelError> {
     let provider = normalize_model_provider(provider).ok_or_else(|| {
         LanguageModelError::ProviderInvocationFailed {
@@ -3638,7 +3757,9 @@ pub fn save_provider_api_key_in_model_config(
             detail: format!("unknown provider `{provider}`"),
         }
     })?;
-    if provider_api_key_env_vars(&provider).is_none() {
+    if sinomo_runtime::api::vault::ApiKeyProvider::from_id(&provider).is_none()
+        && sinomo_runtime::api::vault::RenewalProtocol::from_provider(&provider).is_none()
+    {
         return Err(LanguageModelError::ProviderInvocationFailed {
             provider,
             model: PROVIDER_DEFAULT_MODEL.to_string(),
@@ -3660,8 +3781,8 @@ pub fn save_provider_api_key_in_model_config(
             api_base_url: existing
                 .as_ref()
                 .and_then(|existing| existing.api_base_url.clone()),
-            credential_ref: None,
-            api_key: Some(api_key.trim().to_string()),
+            credential_ref: Some(reference.encode()),
+            api_key: None,
             enabled: true,
             options: existing
                 .as_ref()
@@ -5117,7 +5238,7 @@ data: third
     }
 
     #[test]
-    fn provider_credentials_read_legacy_file_and_migrate_to_shared_config_document() {
+    fn provider_credentials_read_legacy_file_without_making_a_second_plaintext_copy() {
         let root = sinomo_testdir::TestDir::new("sinomo-lm-credentials-migrate");
         let legacy_path = root
             .join("providers")
@@ -5148,15 +5269,8 @@ data: third
                 .expect("credentials");
 
         assert_eq!(value["api_key"], "sk-legacy");
-        let document: sinomo_runtime::config::ConfigDocument = serde_json::from_str(
-            &std::fs::read_to_string(&path).expect("migrated credential document"),
-        )
-        .expect("config document");
-        assert_eq!(
-            document.key.as_str(),
-            &provider_credentials_document_key(OpenAiProvider::PROVIDER_ID).expect("key")
-        );
-        assert_eq!(document.value["api_key"], "sk-legacy");
+        assert!(!path.exists());
+        assert!(legacy_path.exists());
     }
 
     #[test]
@@ -5242,7 +5356,7 @@ data: third
     }
 
     #[test]
-    fn save_provider_api_key_preserves_provider_options() {
+    fn binding_a_vault_item_preserves_provider_options() {
         let mut config = ModelConfig::default();
         let mut account_options = LanguageModelProviderOptions {
             reasoning_effort: Some(ProviderReasoningEffort::XHigh),
@@ -5273,11 +5387,15 @@ data: third
         )
         .expect("upsert account");
 
-        save_provider_api_key_in_model_config(
+        let reference = sinomo_runtime::api::vault::ItemRef {
+            item: sinomo_runtime::core::Id::generate(),
+            owner_key: [5; 32],
+        };
+        bind_vault_provider_account(
             &mut config,
             OpenAiProvider::PROVIDER_ID,
             Some(DEFAULT_PROVIDER_ACCOUNT),
-            "sk-test",
+            &reference,
         )
         .expect("save key");
 
@@ -5287,6 +5405,11 @@ data: third
             Some(DEFAULT_PROVIDER_ACCOUNT),
         )
         .expect("provider account");
+        assert!(account.api_key.is_none());
+        assert_eq!(
+            account.credential_ref.as_deref(),
+            Some(reference.encode().as_str())
+        );
         assert_eq!(account.options, account_options);
         assert_eq!(account.model_options.len(), 1);
         assert_eq!(
@@ -5613,6 +5736,8 @@ data: third
 
     #[test]
     fn account_model_catalog_reports_discovery_failure_instead_of_inventing_models() {
+        let isolated = sinomo_testdir::TestDir::new("failed-provider-discovery");
+        let data = SinomoDataDir::new(isolated.path());
         let account = ProviderAccountConfig {
             provider: OpenAiProvider::PROVIDER_ID.to_string(),
             account: DEFAULT_PROVIDER_ACCOUNT.to_string(),
@@ -5626,7 +5751,7 @@ data: third
         };
 
         assert!(matches!(
-            provider_available_model_ids_for_account(OpenAiProvider::PROVIDER_ID, Some(&account)),
+            provider_available_model_ids_for_account_in_data_dir(&data, OpenAiProvider::PROVIDER_ID, Some(&account)),
             Err(LanguageModelError::ProviderInvocationFailed { .. })
         ));
     }

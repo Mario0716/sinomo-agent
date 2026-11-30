@@ -2443,6 +2443,7 @@ mod tests {
             &node_id,
             None,
             RaftAppendEntriesRequest {
+                writer_protocol: Default::default(),
                 term: 1,
                 leader_id: node_id.clone(),
                 prev_log_index: 0,
@@ -2511,6 +2512,7 @@ mod tests {
                 restored_snapshot.lock().unwrap().push("snapshot");
             });
         let append = RaftAppendEntriesRequest {
+            writer_protocol: Default::default(),
             term: 1,
             leader_id: restore_node.clone(),
             prev_log_index: snapshot.last_included_index,

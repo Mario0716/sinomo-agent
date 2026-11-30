@@ -39,15 +39,35 @@ impl Default for GitHubCopilotConfig {
 
 #[derive(Clone, Debug)]
 pub struct GitHubCopilotProvider {
+    #[cfg(feature = "vault-executor")]
+    vault_credential: Option<crate::vault::BoundCredential>,
     config: GitHubCopilotConfig,
     http: Client,
 }
 
 impl GitHubCopilotProvider {
+    #[cfg(feature = "vault-executor")]
+    pub(crate) fn with_bound_credential(
+        mut self,
+        secret: &str,
+    ) -> Result<Self, sinomo_runtime::api::vault::CredentialEffectError> {
+        self.http = Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .timeout(std::time::Duration::from_secs(80))
+            .build()
+            .map_err(|_| sinomo_runtime::api::vault::CredentialEffectError::Unavailable)?;
+        self.vault_credential = Some(crate::vault::BoundCredential::new(secret));
+        Ok(self)
+    }
+
     pub const PROVIDER_ID: &'static str = sinomo_runtime::api::lm::GITHUB_COPILOT_PROVIDER_ID;
 
     pub fn new(config: GitHubCopilotConfig) -> Self {
         Self {
+            #[cfg(feature = "vault-executor")]
+            vault_credential: None,
             config,
             http: Client::new(),
         }
@@ -103,6 +123,17 @@ impl GitHubCopilotProvider {
         &self,
         device_code: &str,
     ) -> Result<GitHubDevicePoll, LanguageModelError> {
+        let poll = self.poll_device_credential(device_code)?;
+        if let Some(token) = poll.access_token.as_ref() {
+            self.save_github_token(token, "device-login")?;
+        }
+        Ok(poll)
+    }
+
+    pub fn poll_device_credential(
+        &self,
+        device_code: &str,
+    ) -> Result<GitHubDevicePoll, LanguageModelError> {
         let url = format!(
             "https://{}/login/oauth/access_token",
             self.config.github_host.trim_end_matches('/')
@@ -142,14 +173,17 @@ impl GitHubCopilotProvider {
             }
         })?;
 
-        if let Some(token) = payload.access_token.as_ref() {
-            self.save_github_token(token, "device-login")?;
-        }
 
         Ok(payload)
     }
 
     pub fn github_token(&self) -> Result<String, LanguageModelError> {
+        #[cfg(feature = "vault-executor")]
+        if let Some(bound) = &self.vault_credential {
+            let token: StoredGitHubToken = bound.get()?;
+            validate_github_copilot_token(&token.github_token)?;
+            return Ok(token.github_token);
+        }
         if let Some(stored) = self.load_stored_github_token()? {
             validate_github_copilot_token(&stored.github_token)?;
             return Ok(stored.github_token);
@@ -788,7 +822,7 @@ fn apply_copilot_options(
     crate::apply_provider_vendor_options_to_payload(payload, options);
 }
 
-fn copilot_model_uses_responses_api(model: &str) -> bool {
+pub(crate) fn copilot_model_uses_responses_api(model: &str) -> bool {
     model == "gpt-5.5"
         || model.starts_with("gpt-5.5-")
         || model.starts_with("gpt-5.6")
