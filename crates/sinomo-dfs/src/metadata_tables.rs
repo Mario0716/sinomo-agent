@@ -2725,7 +2725,10 @@ impl DfsMetadataTableRollback {
             entry.insert(entries);
         }
         match op {
-            DfsMetadataTableOp::RemovePreparedOperation { digest } => {
+            // Both leave an outcome in place of a body: an eviction always, a
+            // commit when its rows are the operation's whole outcome.
+            DfsMetadataTableOp::RemovePreparedOperation { digest }
+            | DfsMetadataTableOp::CommitPreparedOperationV7 { digest, .. } => {
                 record_rollback_value(
                     &mut self.prepared_operation_evictions,
                     &tables.prepared_operation_evictions,
@@ -2742,8 +2745,7 @@ impl DfsMetadataTableRollback {
                 &tables.prepared_operations_v7,
                 record.digest.operation_id.clone(),
             ),
-            DfsMetadataTableOp::CommitPreparedOperationV7 { digest, .. }
-            | DfsMetadataTableOp::ResolvePreparedOperation { digest, .. } => record_rollback_value(
+            DfsMetadataTableOp::ResolvePreparedOperation { digest, .. } => record_rollback_value(
                 &mut self.prepared_operations_v7,
                 &tables.prepared_operations_v7,
                 digest.operation_id.clone(),

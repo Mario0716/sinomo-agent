@@ -25,6 +25,34 @@ use std::time::Duration;
 use time::OffsetDateTime;
 use tokio::sync::{Notify, Semaphore};
 
+/// `snapshot` as a test inspects it: the committed writes among its outcomes
+/// are shown in full beside the bodies its tables still hold. A commit takes
+/// a write's body out of the tables and leaves its outcome; `backend` reads
+/// the body back from the prepare frame its journal holds.
+pub(crate) fn with_recorded_writes(
+    backend: &(impl DfsMetadataBackend + ?Sized),
+    mut snapshot: DfsMetadataTableSnapshot,
+) -> DfsMetadataTableSnapshot {
+    for outcome in &snapshot.tables.prepared_operation_evictions {
+        snapshot.tables.prepared_operations_v7.extend(
+            backend
+                .prepared_operation_record(&outcome.digest.operation_id)
+                .unwrap(),
+        );
+    }
+    snapshot
+}
+
+/// The prepared operations [`with_recorded_writes`] shows for `snapshot`.
+pub(crate) fn recorded_prepared_operations(
+    backend: &(impl DfsMetadataBackend + ?Sized),
+    snapshot: DfsMetadataTableSnapshot,
+) -> Vec<DfsPreparedOperationRecord> {
+    with_recorded_writes(backend, snapshot)
+        .tables
+        .prepared_operations_v7
+}
+
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_OBSERVATIONS: usize = 4096;
 type RpcFuture<'a> =

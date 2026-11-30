@@ -57,7 +57,10 @@ fn cut(
         path_object: reader
             .get_object_by_path_on_shard(&id, &shard.file_system_id, path)
             .unwrap(),
-        tables: reader.export_shard_table_snapshot(&id).unwrap().unwrap(),
+        tables: crate::test_runtime::with_recorded_writes(
+            &reader,
+            reader.export_shard_table_snapshot(&id).unwrap().unwrap(),
+        ),
     };
     reader.end_inspection_snapshot();
     result

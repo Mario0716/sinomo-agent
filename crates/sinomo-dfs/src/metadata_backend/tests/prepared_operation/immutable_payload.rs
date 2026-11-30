@@ -139,27 +139,23 @@ fn native_commit_body_lookup_uses_exact_resident_content_without_current_view() 
         crate::local_dfs_metadata_shard_path(runtime.data_dir(&config.primary_node_id), &shard);
     let stale_reader = LocalSobjMetadataBackend::open_for_inspection(shard.clone(), &root).unwrap();
     let before = stale_reader.journal_last_sequence();
-    let stat = service
-        .posix_write_file(
-            "/services/body-lookup/actual",
-            b"actual immutable committed content",
-            crate::DfsWriteOptions {
-                policy: crate::DfsReplicationPolicy::new(1, 1).unwrap(),
-                replica_candidates: vec![service.node_id().clone()],
-                wait_for_commit: true,
-                foreground_replica_repair: true,
-            },
-        )
-        .unwrap();
+    // A directory's body stays in the tables after its commit: its request
+    // reads it again. A committed write's body does not, and is covered by
+    // `native_committed_write_leaves_its_outcome_and_is_read_back_from_the_journal`.
+    let created = directory(&mut service, "/services/body-lookup/actual");
     let reader = LocalSobjMetadataBackend::open_for_inspection(shard.clone(), &root).unwrap();
     let actual = reader
         .tables
         .prepared_operations_v7
         .values()
         .find(|record| {
-            record.terminal_intent.as_ref().is_some_and(|intent| {
-                intent.object_id == stat.object_id && intent.target_version == stat.version
-            })
+            record.status == DfsPreparedOperationStatus::Committed
+                && record.digest.prepare_sequence > before
+                && record
+                    .transaction
+                    .objects
+                    .iter()
+                    .any(|object| object.object_id == created.object_id)
         })
         .unwrap()
         .clone();
@@ -280,4 +276,136 @@ fn native_commit_body_lookup_uses_exact_resident_content_without_current_view() 
         current_view_calls, 0,
         "immutable body classification must not rebuild unrelated current tables"
     );
+}
+
+/// A committed write's rows are its outcome. Its commit leaves the tables the
+/// operation's identity and commit slot, and its body is read back from the
+/// prepare frame the journal holds, for as long as the journal holds it.
+#[test]
+fn native_committed_write_leaves_its_outcome_and_is_read_back_from_the_journal() {
+    let (runtime, mut service, config) = native_case("native-committed-write-outcome", 1);
+    directory(&mut service, "/services/outcome");
+    let shard = DfsMetadataShardId::new("services");
+    let root =
+        crate::local_dfs_metadata_shard_path(runtime.data_dir(&config.primary_node_id), &shard);
+    let stat = service
+        .posix_write_file(
+            "/services/outcome/actual",
+            b"actual committed content",
+            crate::DfsWriteOptions {
+                policy: crate::DfsReplicationPolicy::new(1, 1).unwrap(),
+                replica_candidates: vec![service.node_id().clone()],
+                wait_for_commit: true,
+                foreground_replica_repair: true,
+            },
+        )
+        .unwrap();
+    let reader = LocalSobjMetadataBackend::open_for_inspection(shard.clone(), &root).unwrap();
+    let terminal = reader
+        .tables
+        .intents
+        .values()
+        .find(|intent| intent.object_id == stat.object_id && intent.target_version == stat.version)
+        .cloned()
+        .expect("the commit recorded the write's terminal intent");
+    let operation_id = format!("write:{}", terminal.intent_id);
+    assert!(
+        !reader
+            .tables
+            .prepared_operations_v7
+            .contains_key(&operation_id),
+        "the commit took the write's body out of the tables"
+    );
+    let outcome = reader
+        .tables
+        .prepared_operation_evictions
+        .get(&operation_id)
+        .cloned()
+        .expect("the commit left the write's outcome");
+    assert_eq!(outcome.status, DfsPreparedOperationStatus::Committed);
+    let commit = outcome.committed_entry.clone().unwrap();
+
+    // The read API still shows the whole committed record, body from the journal.
+    let record = reader
+        .prepared_operation_record(&operation_id)
+        .unwrap()
+        .expect("the journal still holds the prepare frame");
+    record.validate().unwrap();
+    assert_eq!(record.digest, outcome.digest);
+    assert_eq!(record.status, DfsPreparedOperationStatus::Committed);
+    assert_eq!(record.committed_entry, Some(commit.clone()));
+    assert_eq!(record.terminal_intent.as_ref(), Some(&terminal));
+    assert_eq!(
+        reader.prepared_operation_digest(&operation_id).unwrap(),
+        Some(outcome.digest.clone())
+    );
+    assert_eq!(
+        reader
+            .committed_prepared_operation(&outcome.digest)
+            .unwrap(),
+        Some(commit.journal_entry())
+    );
+    assert_eq!(
+        reader
+            .prepared_operation_payload_for_digest(&outcome.digest)
+            .unwrap(),
+        Some(Arc::clone(&record.payload))
+    );
+
+    // Replaying the prepare or the commit against the outcome changes nothing.
+    let mut replay = reader.tables.clone();
+    replay
+        .apply_checked(DfsMetadataTableOp::PutPreparedOperationV7 {
+            record: Box::new(DfsPreparedOperationRecord {
+                status: DfsPreparedOperationStatus::Prepared,
+                committed_entry: None,
+                ..record.clone()
+            }),
+        })
+        .unwrap();
+    replay
+        .apply_checked(DfsMetadataTableOp::CommitPreparedOperationV7 {
+            digest: outcome.digest.clone(),
+            committed_entry: commit.clone(),
+        })
+        .unwrap();
+    assert_eq!(replay, reader.tables);
+    // Another body under the same operation id is refused.
+    let mut other = (*record.payload).clone();
+    other.transaction.created_at += time::Duration::nanoseconds(1);
+    let other = Arc::new(other);
+    let other_digest =
+        crate::DfsPreparedOperationDigest::at_sequence(&other, outcome.digest.prepare_sequence)
+            .unwrap();
+    assert!(
+        replay
+            .apply_checked(DfsMetadataTableOp::PutPreparedOperationV7 {
+                record: Box::new(DfsPreparedOperationRecord {
+                    digest: other_digest,
+                    payload: other,
+                    status: DfsPreparedOperationStatus::Prepared,
+                    committed_entry: None,
+                }),
+            })
+            .is_err()
+    );
+    assert_eq!(replay, reader.tables);
+
+    // The same write prepared again is the replay of its commit: the kernel
+    // answers with the recorded identity and writes nothing.
+    let entries_before = entries(&service, &shard).len();
+    let replayed = service
+        .metadata_backend_mut()
+        .unwrap()
+        .prepare_operation((*record.payload).clone(), None)
+        .unwrap();
+    assert_eq!(replayed, outcome.digest);
+    assert_eq!(entries(&service, &shard).len(), entries_before);
+    let recorded = service
+        .commit_stored_prepared_operation(&outcome.digest)
+        .unwrap();
+    assert!(!recorded.published);
+    assert_eq!(entries(&service, &shard).len(), entries_before);
+    drop((reader, service));
+    runtime.close().unwrap();
 }

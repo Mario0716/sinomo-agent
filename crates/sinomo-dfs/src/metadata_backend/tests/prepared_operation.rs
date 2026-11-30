@@ -1180,13 +1180,19 @@ fn prepared_v7_content_seals_terminal_intent_and_enforces_receipts_and_head() {
     assert_eq!(entries(&service, &shard), journal);
     assert_eq!(journal, actual_batch.entries);
     assert_eq!(replay.objects.get(&stat.object_id), Some(&current));
+    assert!(
+        !replay
+            .prepared_operations_v7
+            .contains_key(&digest.operation_id)
+    );
     assert_eq!(
         replay
-            .prepared_operations_v7
+            .prepared_operation_evictions
             .get(&digest.operation_id)
             .unwrap()
             .digest,
-        digest
+        digest,
+        "the commit leaves the write's outcome in the place of its body"
     );
     let primary = config.primary_node_id.clone();
     drop(service);

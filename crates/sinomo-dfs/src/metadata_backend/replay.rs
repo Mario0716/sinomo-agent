@@ -508,12 +508,30 @@ impl LocalSobjMetadataBackend {
         let planned = self.plan_written_journal_entries_table_ops_with_ingress_epoch(entries, Some(source_epoch))?;
         let proof = expected_operation.map(|operation| {
             let crate::DfsMetadataAuthorityOperation::PreparedOperation { operation_id, .. } = operation;
-            let record = self.tables.prepared_operations_v7.get(operation_id).ok_or_else(|| {
+            if let Some(record) = self.tables.prepared_operations_v7.get(operation_id) {
+                return crate::metadata_api::validated_metadata_authority_operation_digest(record, operation);
+            }
+            // A committed write's body is no longer in the tables. The
+            // operation still needs its complete body as evidence: the prepare
+            // these entries carry, or the frame this journal already holds.
+            let carried = entries.iter().find_map(|entry| match &entry.mutation {
+                DfsMetadataMutation::PrepareOperationV7 { record, .. }
+                    if &record.operation_id == operation_id => Some((**record).clone()),
+                _ => None,
+            });
+            let record = match carried {
+                Some(record) => Some(record),
+                None => self.tables.prepared_operation_evictions.get(operation_id)
+                    .map(|outcome| self.journaled_prepared_operation_record(outcome))
+                    .transpose()?
+                    .flatten(),
+            }
+            .ok_or_else(|| {
                 MetadataBackendError::Serde(
                     "authority operation has no complete original body in the validated current cut".into(),
                 )
             })?;
-            crate::metadata_api::validated_metadata_authority_operation_digest(record, operation)
+            crate::metadata_api::validated_metadata_authority_operation_digest(&record, operation)
         }).transpose();
         // Restore on both proof success and failure, before returning either.
         planned.rollback.rollback(&mut self.tables);

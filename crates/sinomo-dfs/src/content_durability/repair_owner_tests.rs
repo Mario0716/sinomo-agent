@@ -42,7 +42,8 @@ fn actual_cut(
     )
     .unwrap();
     reader.begin_inspection_snapshot().unwrap();
-    let cut = reader.export_table_snapshot().unwrap();
+    let cut =
+        crate::test_runtime::with_recorded_writes(&reader, reader.export_table_snapshot().unwrap());
     reader.end_inspection_snapshot();
     assert!(cut.prefix_proof.is_well_formed());
     cut

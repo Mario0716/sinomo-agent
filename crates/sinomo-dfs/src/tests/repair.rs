@@ -1920,23 +1920,26 @@ fn background_w2_stages_only_quorum_deficit_and_defers_n3_repair() {
     let jobs = dfs.coordinator().repair_jobs();
     assert_eq!(jobs.len(), 1);
     assert_ne!(jobs[0].missing_replica_node_id, calls[0].target);
-    let prepared =
+    let prepared = crate::test_runtime::recorded_prepared_operations(
+        dfs.metadata_backend().unwrap(),
         dfs.metadata_backend()
             .unwrap()
             .export_shard_table_snapshot(&DfsMetadataShardId::new("services"))
             .unwrap()
-            .unwrap()
-            .tables
-            .prepared_operations_v7
-            .into_iter()
-            .filter(|record| record.status == DfsPreparedOperationStatus::Committed)
-            .map(|record| record.payload)
-            .find(|record| {
-                record.transaction.objects.iter().any(|object| {
-                    object.object_id == stat.object_id && object.version == stat.version
-                }) && record.terminal_intent.is_some()
-            })
-            .unwrap();
+            .unwrap(),
+    )
+    .into_iter()
+    .filter(|record| record.status == DfsPreparedOperationStatus::Committed)
+    .map(|record| record.payload)
+    .find(|record| {
+        record
+            .transaction
+            .objects
+            .iter()
+            .any(|object| object.object_id == stat.object_id && object.version == stat.version)
+            && record.terminal_intent.is_some()
+    })
+    .unwrap();
     assert_eq!(prepared.content_receipts.len(), 2);
     assert_eq!(
         prepared
@@ -2445,15 +2448,16 @@ fn background_local_fetch_crossing_w_preserves_deferred_repair_mode() {
             .foreground_replica_repair
     );
     let owned_shard = restored.local_prepared_operation_shard().unwrap();
-    let body = restored
-        .metadata_backend()
-        .unwrap()
-        .export_shard_table_snapshot(&owned_shard)
-        .unwrap()
-        .unwrap()
-        .tables
-        .prepared_operations_v7
-        .into_iter()
+    let body = crate::test_runtime::recorded_prepared_operations(
+        restored.metadata_backend().unwrap(),
+        restored
+            .metadata_backend()
+            .unwrap()
+            .export_shard_table_snapshot(&owned_shard)
+            .unwrap()
+            .unwrap(),
+    )
+    .into_iter()
         .find(|record| {
             record.status == crate::DfsPreparedOperationStatus::Committed
                 && record.terminal_intent.as_ref().is_some_and(|intent| {

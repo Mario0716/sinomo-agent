@@ -499,6 +499,25 @@ impl DfsPreparedOperationPayload {
         self.required_replica_node_ids.dedup();
     }
 
+    /// Whether the commit of this body leaves the operation's whole outcome
+    /// in rows, so that the tables keep its identity and commit slot in place
+    /// of the body. That holds for a content write: its commit records the
+    /// terminal intent, the version, the receipts, the object and the
+    /// request's completion, and a retry is answered from those rows. A body
+    /// that carries its own request row, or an effect other than the
+    /// filesystem it was admitted under, is read again by the request or the
+    /// job it belongs to and stays until history collection.
+    pub fn commit_leaves_outcome_in_rows(&self) -> bool {
+        self.terminal_intent.is_some()
+            && self.completed_request.is_none()
+            && self.metadata_effects.iter().all(|effect| {
+                matches!(
+                    effect,
+                    super::DfsPreparedMetadataEffect::PutFileSystem { .. }
+                )
+            })
+    }
+
     pub fn canonical_digest(&self) -> Result<String> {
         self.validate()?;
         #[cfg(test)]

@@ -988,6 +988,14 @@ pub trait DfsMetadataBackend: std::fmt::Debug + Send {
         _operation_id: &str,
     ) -> Result<Option<crate::metadata_records::DfsPreparedOperationDigest>>;
 
+    /// The identity under which `operation_id` was prepared, whether the
+    /// tables hold its body or only the outcome that replaced it. It says
+    /// that the operation is recorded, not that its body can still be read.
+    fn recorded_operation_digest(
+        &self,
+        _operation_id: &str,
+    ) -> Result<Option<crate::metadata_records::DfsPreparedOperationDigest>>;
+
     fn prepared_operation_payload(
         &self,
         _operation_id: &str,

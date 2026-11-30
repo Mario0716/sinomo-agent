@@ -226,6 +226,25 @@ impl DfsMetadataBackend for LocalSobjMetadataBackend {
             .map(|record| record.map(|record| record.digest))
     }
 
+    fn recorded_operation_digest(
+        &self,
+        operation_id: &str,
+    ) -> Result<Option<crate::metadata_records::DfsPreparedOperationDigest>> {
+        let tables = self.current_tables_snapshot()?;
+        if let Some(record) = tables.prepared_operations_v7.get(operation_id) {
+            record.validate()?;
+            return Ok(Some(record.digest.clone()));
+        }
+        tables
+            .prepared_operation_evictions
+            .get(operation_id)
+            .map(|outcome| {
+                outcome.validate()?;
+                Ok(outcome.digest.clone())
+            })
+            .transpose()
+    }
+
     fn prepared_operation_payload(
         &self,
         operation_id: &str,

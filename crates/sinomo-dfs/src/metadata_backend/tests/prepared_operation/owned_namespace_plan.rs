@@ -32,10 +32,14 @@ fn native_commit_replay_uses_owned_namespace_plan_and_exact_rollback() {
         )
         .unwrap();
     let after = crate::metadata_table_store::read_metadata_table_state_lenient(&root).unwrap();
-    let actual = after
-        .tables
-        .prepared_operations_v7
-        .values()
+    // The commit took the write's body out of the tables; its journal frame
+    // still holds it.
+    let recorded = LocalSobjMetadataBackend::open_for_inspection(shard.clone(), &root)
+        .unwrap()
+        .recorded_prepared_operations()
+        .unwrap();
+    let actual = recorded
+        .iter()
         .find(|record| {
             record.terminal_intent.as_ref().is_some_and(|intent| {
                 intent.object_id == stat.object_id && intent.target_version == stat.version

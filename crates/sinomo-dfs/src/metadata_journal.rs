@@ -2825,8 +2825,8 @@ pub(crate) fn truncate_segmented_journal_after(root: &Path, sequence: u64) -> Re
     Ok(())
 }
 
-/// Remove complete journal segments strictly older than an authoritative,
-/// durable materialization checkpoint.
+/// Remove complete journal segments older than the one before an
+/// authoritative, durable materialization checkpoint.
 ///
 /// The segment containing `checkpoint_sequence` is deliberately retained even
 /// when the checkpoint lands on its final entry. A replica whose cursor
@@ -2834,6 +2834,12 @@ pub(crate) fn truncate_segmented_journal_after(root: &Path, sequence: u64) -> Re
 /// entry, reject it, and enter the existing authoritative snapshot-repair
 /// path. Never pruning the checkpoint segment also keeps a bounded durable
 /// witness for that gap when no newer writes exist.
+///
+/// The segment before it is retained as well. The tables keep a committed
+/// write's outcome and not its body; the body is read back from its prepare
+/// frame. Keeping one whole segment behind the checkpoint keeps that frame
+/// for at least a segment's worth of later entries, whichever entry of its
+/// segment the checkpoint lands on.
 pub(crate) fn prune_segmented_journal_before_checkpoint(
     root: &Path,
     checkpoint_sequence: u64,
@@ -2843,7 +2849,7 @@ pub(crate) fn prune_segmented_journal_before_checkpoint(
     if checkpoint_sequence == 0 {
         return Ok(0);
     }
-    let retain_segment_id = journal_segment_id(checkpoint_sequence);
+    let retain_segment_id = journal_segment_id(checkpoint_sequence).saturating_sub(1);
     if retain_segment_id <= 1 {
         return Ok(0);
     }
@@ -3587,14 +3593,19 @@ mod tests {
             3
         );
         assert_eq!(
+            prune_segmented_journal_before_checkpoint(root.path(), first_in_segment_two)
+                .expect("the segment before the checkpoint's is kept"),
+            0
+        );
+        assert_eq!(
             prune_segmented_journal_before_checkpoint(root.path(), first_in_segment_three)
                 .expect("prune checkpointed segments"),
-            2
+            1
         );
 
         let segments = root.join("journal").join("segments");
         assert!(!segments.join(format!("{:020}.slog", 1)).exists());
-        assert!(!segments.join(format!("{:020}.slog", 2)).exists());
+        assert!(segments.join(format!("{:020}.slog", 2)).is_file());
         assert!(segments.join(format!("{:020}.slog", 3)).is_file());
         assert_eq!(
             journal_entries_since_limited_with_next_sequence(
@@ -3607,7 +3618,7 @@ mod tests {
             .into_iter()
             .map(|entry| entry.sequence)
             .collect::<Vec<_>>(),
-            vec![first_in_segment_three],
+            vec![first_in_segment_two, first_in_segment_three],
             "a lagging replica must observe a non-contiguous retained entry and request a snapshot"
         );
     }

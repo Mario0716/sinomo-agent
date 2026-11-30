@@ -2364,7 +2364,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 .metadata_backend
                 .as_ref()
                 .map(|backend| {
-                    backend.prepared_operation_digest(&format!("write:{}", intent.intent_id))
+                    backend.recorded_operation_digest(&format!("write:{}", intent.intent_id))
                 })
                 .transpose()?
                 .flatten()

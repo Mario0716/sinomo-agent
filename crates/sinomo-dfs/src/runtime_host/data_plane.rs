@@ -1412,6 +1412,15 @@ impl DfsDataPlaneHost for DaemonDfsDataPlaneHost {
                         } else {
                             command.batch.decoded()
                         };
+                        // Resolved before the batch applies: a commit takes
+                        // its write's body out of the tables.
+                        let payloads = logical
+                            .map_err(crate::DfsError::from)
+                            .and_then(|batch| {
+                                crate::metadata_replication::committed_payloads_for_batch(
+                                    backend, &batch,
+                                )
+                            });
                         let response = sinomo_dfs::process_dfs_metadata_journal_batch_with_content(
                             backend,
                             Some(context),
@@ -1425,13 +1434,6 @@ impl DfsDataPlaneHost for DaemonDfsDataPlaneHost {
                                 "ingress_elapsed_us": started.elapsed().as_micros(),
                             }), false);
                         }
-                        let payloads = logical
-                            .map_err(crate::DfsError::from)
-                            .and_then(|batch| {
-                                crate::metadata_replication::committed_payloads_for_batch(
-                                    backend, &batch,
-                                )
-                            });
                         if response.applied_entries > 0
                             && response.result == sinomo_dfs::DfsMetadataJournalBatchResult::Applied
                             && let Ok(payloads) = &payloads

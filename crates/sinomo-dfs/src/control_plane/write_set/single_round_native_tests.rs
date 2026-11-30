@@ -134,8 +134,7 @@ fn changes(
         shard_id_of(config),
         shard_root(runtime, node, config),
     )
-    .and_then(|backend| backend.export_table_snapshot())
-    .map(|snapshot| snapshot.tables.prepared_operations_v7)
+    .and_then(|backend| backend.recorded_prepared_operations())
     .unwrap_or_default()
     .into_iter()
     .filter(|record| {

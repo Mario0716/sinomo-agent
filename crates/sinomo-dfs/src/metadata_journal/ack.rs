@@ -290,7 +290,8 @@ mod tests {
                 .unwrap(),
             Some(floor.clone())
         );
-        let next = super::super::tests::test_journal_entry(JOURNAL_SEGMENT_ENTRY_LIMIT + 1);
+        // Pruning keeps the checkpoint's segment and the one before it.
+        let next = super::super::tests::test_journal_entry(JOURNAL_SEGMENT_ENTRY_LIMIT * 2 + 1);
         append_segmented_journal_frame_with_record_bytes(
             root,
             &DfsMetadataJournalFrame::encode(&next).unwrap(),

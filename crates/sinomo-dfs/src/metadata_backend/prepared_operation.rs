@@ -205,6 +205,10 @@ impl LocalSobjMetadataBackend {
             .tables
             .prepared_operations_v7
             .contains_key(&payload.operation_id)
+            && !self
+                .tables
+                .prepared_operation_evictions
+                .contains_key(&payload.operation_id)
             && let Some(refusal) =
                 crate::publication_guard::fenced_source_rows_refusal(&scope, &payload)
         {
@@ -218,11 +222,37 @@ impl LocalSobjMetadataBackend {
                 "preparation names a retired authority epoch".into(),
             ));
         }
-        if self
+        if let Some(outcome) = self
             .tables
             .prepared_operation_evictions
-            .contains_key(&payload.operation_id)
+            .get(&payload.operation_id)
         {
+            outcome.validate()?;
+            // The digest binds the body. A committed write prepared again
+            // with that body is the replay of its commit: its outcome, which
+            // its commit left in the body's place, answers it and nothing is
+            // written. A body that history collection removed stays refused.
+            if outcome.status == DfsPreparedOperationStatus::Committed
+                && payload.commit_leaves_outcome_in_rows()
+                && outcome.digest.validate_payload(&payload).is_ok()
+            {
+                if let Some(source) = source {
+                    source.validate_for(&payload, &outcome.digest)?;
+                }
+                let digest = outcome.digest.clone();
+                #[cfg(any(test, feature = "test-support"))]
+                if let Some(observation) = &mut native_observation {
+                    observation.observe(
+                        &digest,
+                        crate::native_shard_trace::KernelPhase::ExactPreparedReplay,
+                        self.native_prepared_kernel_held_snapshot_v1(Some(digest.owner_epoch)),
+                        self.native_prepared_kernel_held_snapshot_v1(Some(digest.owner_epoch)),
+                        None,
+                    );
+                    observation.complete();
+                }
+                return Ok(digest);
+            }
             return Err(MetadataBackendError::Serde(
                 "operation identity was terminally evicted; it cannot be authored again".into(),
             ));
@@ -421,14 +451,68 @@ impl LocalSobjMetadataBackend {
         operation_id: &str,
     ) -> Result<Option<DfsPreparedOperationRecord>> {
         let tables = self.current_tables_snapshot()?;
-        tables
+        if let Some(record) = tables.prepared_operations_v7.get(operation_id) {
+            record.validate()?;
+            return Ok(Some(record.clone()));
+        }
+        let Some(outcome) = tables.prepared_operation_evictions.get(operation_id) else {
+            return Ok(None);
+        };
+        outcome.validate()?;
+        self.journaled_prepared_operation_record(outcome)
+    }
+
+    /// Every prepared operation this copy can still show in full: the bodies
+    /// its tables hold, and the committed writes whose bodies its journal
+    /// still holds. A test reads a write's sealed body through this after the
+    /// commit took the body out of the tables.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn recorded_prepared_operations(&self) -> Result<Vec<DfsPreparedOperationRecord>> {
+        let tables = self.current_tables_snapshot()?;
+        let mut records = tables
             .prepared_operations_v7
-            .get(operation_id)
-            .map(|record| {
-                record.validate()?;
-                Ok(record.clone())
-            })
-            .transpose()
+            .values()
+            .cloned()
+            .collect::<Vec<_>>();
+        for outcome in tables.prepared_operation_evictions.values() {
+            records.extend(self.journaled_prepared_operation_record(outcome)?);
+        }
+        records.sort_by_key(|record| record.digest.prepare_sequence);
+        Ok(records)
+    }
+
+    /// The record of a committed write, whose tables keep its outcome in
+    /// place of its body, with the body read back from the prepare frame the
+    /// journal still holds at the outcome's slot. `None` once the journal has
+    /// pruned that frame: the outcome is then all that is known of the
+    /// operation. The digest binds the body to that slot, so the frame is the
+    /// body or it is refused. A body that history collection removed is not
+    /// read back: only one that left the tables with its commit.
+    pub(super) fn journaled_prepared_operation_record(
+        &self,
+        outcome: &crate::metadata_records::DfsPreparedOperationEviction,
+    ) -> Result<Option<DfsPreparedOperationRecord>> {
+        let Some(entry) = crate::metadata_journal::segmented_journal_entry_at_sequence(
+            &self.root,
+            outcome.digest.prepare_sequence,
+        )?
+        else {
+            return Ok(None);
+        };
+        let DfsMetadataMutation::PrepareOperationV7 { record, .. } = entry.mutation else {
+            return Ok(None);
+        };
+        if record.digest != outcome.digest || !record.payload.commit_leaves_outcome_in_rows() {
+            return Ok(None);
+        }
+        let record = DfsPreparedOperationRecord {
+            digest: record.digest,
+            payload: record.payload,
+            status: outcome.status,
+            committed_entry: outcome.committed_entry.clone(),
+        };
+        record.validate()?;
+        Ok(Some(record))
     }
 
     pub(super) fn publication_scope_for_backend(
@@ -492,18 +576,31 @@ impl LocalSobjMetadataBackend {
             provider.validate_initial_epoch_binding(&scope, digest, execution, expected)?;
             self.instance_authority_epoch = Some(digest.owner_epoch);
         }
-        let record = self
-            .tables
-            .prepared_operations_v7
-            .get(&digest.operation_id)
-            .ok_or_else(|| {
-                MetadataBackendError::Serde("publication has no durable v7 prepare".into())
-            })?;
-        record.validate()?;
-        if record.digest != *digest
+        // The session names a durable prepare: its body, or the outcome its
+        // commit left in the body's place, whose replay the session serves.
+        let (recorded, status) = match self.tables.prepared_operations_v7.get(&digest.operation_id)
+        {
+            Some(record) => {
+                record.validate()?;
+                (&record.digest, record.status)
+            }
+            None => {
+                let outcome = self
+                    .tables
+                    .prepared_operation_evictions
+                    .get(&digest.operation_id)
+                    .filter(|outcome| outcome.status == DfsPreparedOperationStatus::Committed)
+                    .ok_or_else(|| {
+                        MetadataBackendError::Serde("publication has no durable v7 prepare".into())
+                    })?;
+                outcome.validate()?;
+                (&outcome.digest, outcome.status)
+            }
+        };
+        if recorded != digest
             || &digest.file_system_id != file_system_id
             || &digest.shard_id != shard_id
-            || record.status == DfsPreparedOperationStatus::Aborted
+            || status == DfsPreparedOperationStatus::Aborted
             || (clustered.is_some() && self.instance_authority_epoch != Some(digest.owner_epoch))
             || self
                 .instance_authority_epoch
@@ -541,6 +638,26 @@ impl LocalSobjMetadataBackend {
             self.native_observed_exact_frame = None;
         }
         let commit_owner = guard.consume_for(&scope, digest)?;
+        if let Some(outcome) = self
+            .tables
+            .prepared_operation_evictions
+            .get(&digest.operation_id)
+        {
+            outcome.validate()?;
+            // The commit this guard was minted for is already recorded; its
+            // kept outcome is the exact replay.
+            return match &outcome.committed_entry {
+                Some(entry) if outcome.digest == *digest => {
+                    Ok(crate::metadata_records::DfsPreparedOperationCommitResult {
+                        entry: entry.journal_entry(),
+                        published: false,
+                    })
+                }
+                _ => Err(MetadataBackendError::Serde(
+                    "commit digest does not name the durable prepared body".into(),
+                )),
+            };
+        }
         let record = self
             .tables
             .prepared_operations_v7
