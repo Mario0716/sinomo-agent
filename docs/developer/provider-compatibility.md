@@ -29,9 +29,12 @@ existing APIs.
 | Kimi | Authenticated Models API; default `kimi-k3`; K2.7 Code, K2.6, and K2.5 suggestions | Chat Completions, full assistant-message replay, native tools, K3 effort/output limits, and K2 thinking controls. |
 | DeepSeek | Authenticated Models API; default `deepseek-flash`; V4 Pro remains available | [Messages transport and harness-compatible editor](#deepseek). Explicit Chat Completions endpoints retain their previous wire contract. Signed thinking and native tool turns are preserved. |
 | NVIDIA | Authenticated `/models`; default Nemotron 3 Super retained | Shared Chat Completions codec carries native tools and results. Third-party IDs use their actual organization prefix. Vendor options reach the request. |
-| GitHub Copilot | Account catalog retained; direct default `gpt-6.1-sol` | GPT-5.5, GPT-5.6 and GPT-6 use Responses. Both API dialects retain tools and continuation state. The CLI forwards configured reasoning effort. |
+| GitHub Copilot | Account catalog retained; direct default `gpt-6.1-sol` | GPT-5.5, GPT-5.6 and GPT-6 use Responses. Both API dialects retain tools and continuation state. |
 | Ollama / LM Studio | Existing installed/local model discovery and defaults retained | Both Responses paths preserve native calls and continuation state. |
-| Claude Code | CLI-owned model selection retained; current Claude context inference shared | Existing effort flags and host-permission checks retained. |
+
+Saved `codex-cli`, `claude-code`, and `github-copilot-cli` selections use the
+`codex`, `claude`, and `github-copilot` model transports and their Sinomo
+sign-ins. Tools follow the same runtime grants as other model requests.
 
 Builds with the off-by-default `scripted-provider` feature also accept the
 `scripted` provider id, which replays a JSON model script for deterministic
@@ -91,8 +94,6 @@ drops the HTTP response and fails rather than completing.
   and permits forced selection with thinking disabled.
 - NVIDIA's model-specific controls use vendor options, for example
   `chat_template_kwargs.enable_thinking=false` for Nemotron.
-- Copilot CLI receives `--reasoning-effort`; external CLI tools still require
-  the existing node-local permission before execution.
 
 ## Codex
 
@@ -139,7 +140,7 @@ subscription backend, independently of OpenAI API context limits. Reasoning
 resolves it through `multi_agent_reasoning_effort`, falling back to `max` or
 the highest non-ultra catalog level, as upstream does. Codex also attaches
 delegation behavior to Ultra; selecting it in the direct provider does not
-change Sinomo's agent orchestration. `codex-cli` receives `ultra` unchanged.
+change Sinomo's agent orchestration.
 Known-model effort/tier mismatches return an
 explicit error before a Responses request; `flex` is allowed as in upstream,
 `fast` maps to `priority`, and `default` omits the service-tier override.

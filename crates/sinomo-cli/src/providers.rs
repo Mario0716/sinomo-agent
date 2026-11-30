@@ -15,12 +15,9 @@ pub(super) fn run_provider_command(command: ProviderCliCommand) -> Result<(), Cl
             ProviderName::GitHubCopilot => auth_github_copilot_account(&options.account),
             ProviderName::Codex => auth_codex_account(&options.account),
             ProviderName::Claude => auth_claude(),
-            ProviderName::Agy => {
-                println!(
-                    "Run agy interactively on the executing node to sign in. Sinomo uses the CLI active account."
-                );
-                Ok(())
-            }
+            ProviderName::Agy => Err(CliError::LanguageModel(
+                sinomo_lm::unavailable_agy_transport(sinomo_lm::PROVIDER_DEFAULT_MODEL),
+            )),
             ProviderName::Anthropic => auth_api_key_provider(
                 "Anthropic",
                 AnthropicProvider::PROVIDER_ID,
@@ -49,22 +46,9 @@ pub(super) fn run_provider_command(command: ProviderCliCommand) -> Result<(), Cl
             ProviderName::GitHubCopilot => test_github_copilot(),
             ProviderName::Codex => test_codex(),
             ProviderName::Claude => test_claude(),
-            ProviderName::Agy => {
-                let data = SinomoDataDir::from_env_or_home()?;
-                let (config, _) = load_model_config_for_node(&data)?;
-                let account = provider_account_config(
-                    &config,
-                    sinomo_lm::AGY_PROVIDER_ID,
-                    Some(&options.account),
-                );
-                sinomo_lm::test_provider_account_credentials_in_data_dir(
-                    &data,
-                    sinomo_lm::AGY_PROVIDER_ID,
-                    account,
-                )?;
-                println!("Antigravity CLI model turn succeeded.");
-                Ok(())
-            }
+            ProviderName::Agy => Err(CliError::LanguageModel(
+                sinomo_lm::unavailable_agy_transport(sinomo_lm::PROVIDER_DEFAULT_MODEL),
+            )),
             ProviderName::Anthropic => test_api_key_provider(
                 "Anthropic",
                 AnthropicProvider::PROVIDER_ID,

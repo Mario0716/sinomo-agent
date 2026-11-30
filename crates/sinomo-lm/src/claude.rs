@@ -203,8 +203,6 @@ impl ClaudeProvider {
     pub fn oauth_tokens(&self) -> Result<ClaudeOAuthTokens, LanguageModelError> {
         let mut tokens = self
             .stored_oauth_tokens()?
-            .or_else(read_claude_env_token)
-            .or_else(read_claude_code_credentials_file)
             .ok_or_else(missing_claude_auth)?;
         if !tokens.has_access_token() {
             return Err(missing_claude_auth());
@@ -219,8 +217,6 @@ impl ClaudeProvider {
         self.stored_oauth_tokens()
             .ok()
             .flatten()
-            .or_else(read_claude_env_token)
-            .or_else(read_claude_code_credentials_file)
             .is_some_and(|tokens| tokens.has_access_token())
     }
 
@@ -776,43 +772,6 @@ fn parse_claude_code_oauth_value(value: &serde_json::Value) -> Option<ClaudeOAut
         expires_at_ms,
         scopes,
     })
-}
-
-fn read_claude_env_token() -> Option<ClaudeOAuthTokens> {
-    for env_var in [
-        "SINOMO_CLAUDE_OAUTH_TOKEN",
-        "CLAUDE_CODE_OAUTH_TOKEN",
-        "ANTHROPIC_TOKEN",
-    ] {
-        if let Ok(token) = env::var(env_var) {
-            let token = token.trim();
-            if !token.is_empty() {
-                return Some(ClaudeOAuthTokens {
-                    access_token: token.to_string(),
-                    refresh_token: String::new(),
-                    expires_at_ms: None,
-                    scopes: Vec::new(),
-                });
-            }
-        }
-    }
-    None
-}
-
-fn read_claude_code_credentials_file() -> Option<ClaudeOAuthTokens> {
-    let path = env::var("CLAUDE_CONFIG_DIR")
-        .ok()
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            env::var("HOME")
-                .map(PathBuf::from)
-                .unwrap_or_else(|_| PathBuf::from("."))
-                .join(".claude")
-        })
-        .join(".credentials.json");
-    let content = std::fs::read_to_string(path).ok()?;
-    let value = serde_json::from_str::<serde_json::Value>(&content).ok()?;
-    parse_claude_tokens_value(&value).ok().flatten()
 }
 
 #[cfg(test)]

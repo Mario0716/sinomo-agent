@@ -388,10 +388,15 @@ pub fn upsert_provider_account_config(
     account.default_model = account
         .default_model
         .map(|model| normalize_model_id_for_provider(&account.provider, &model));
-    if let Some(existing) = config.accounts.iter_mut().find(|existing| {
-        existing.provider == account.provider
-            && normalize_provider_account_name(Some(&existing.account)) == account.account
-    }) {
+    if let Some(existing) = config
+        .accounts
+        .iter_mut()
+        .filter(|existing| {
+            model_transport_id(&existing.provider) == account.provider
+                && normalize_provider_account_name(Some(&existing.account)) == account.account
+        })
+        .min_by_key(|existing| existing.provider != account.provider)
+    {
         *existing = account;
     } else {
         config.accounts.push(account);
@@ -399,17 +404,37 @@ pub fn upsert_provider_account_config(
     Ok(())
 }
 
+/// Historical CLI selections use the corresponding Sinomo-managed inference transport.
+pub fn model_transport_id(provider: &str) -> &str {
+    match provider {
+        "antigravity" => AGY_PROVIDER_ID,
+        CODEX_CLI_PROVIDER_ID => CODEX_PROVIDER_ID,
+        CLAUDE_CODE_PROVIDER_ID | "anthropic-claude-code" => CLAUDE_PROVIDER_ID,
+        GITHUB_COPILOT_CLI_PROVIDER_ID => GITHUB_COPILOT_PROVIDER_ID,
+        _ => provider,
+    }
+}
+
+/// Map a retired CLI default sentinel to the provider-owned default on the wire.
+pub fn transport_model_id<'a>(provider: &str, model: &'a str) -> &'a str {
+    match (model_transport_id(provider), model) {
+        (CODEX_PROVIDER_ID, CODEX_CLI_DEFAULT_MODEL)
+        | (CLAUDE_PROVIDER_ID, CLAUDE_CODE_DEFAULT_MODEL)
+        | (GITHUB_COPILOT_PROVIDER_ID, GITHUB_COPILOT_CLI_DEFAULT_MODEL) => PROVIDER_DEFAULT_MODEL,
+        _ => model,
+    }
+}
+
 pub fn effective_model_name(provider: &str, configured_model: &str) -> String {
+    let provider = model_transport_id(provider);
+    let configured_model = transport_model_id(provider, configured_model);
     if configured_model != PROVIDER_DEFAULT_MODEL {
         return normalize_model_id_for_provider(provider, configured_model);
     }
     match provider {
         GITHUB_COPILOT_PROVIDER_ID => GITHUB_COPILOT_DEFAULT_MODEL.to_string(),
-        GITHUB_COPILOT_CLI_PROVIDER_ID => GITHUB_COPILOT_CLI_DEFAULT_MODEL.to_string(),
-        CODEX_CLI_PROVIDER_ID => CODEX_CLI_DEFAULT_MODEL.to_string(),
         CODEX_PROVIDER_ID => CODEX_DEFAULT_MODEL.to_string(),
         CLAUDE_PROVIDER_ID => CLAUDE_DEFAULT_MODEL.to_string(),
-        CLAUDE_CODE_PROVIDER_ID => CLAUDE_CODE_DEFAULT_MODEL.to_string(),
         ANTHROPIC_PROVIDER_ID => ANTHROPIC_DEFAULT_MODEL.to_string(),
         OPENAI_PROVIDER_ID => OPENAI_DEFAULT_MODEL.to_string(),
         OLLAMA_PROVIDER_ID => OLLAMA_DEFAULT_MODEL.to_string(),
@@ -431,17 +456,12 @@ pub fn normalize_model_id_for_provider(provider: &str, model: &str) -> String {
 }
 
 pub fn normalize_model_provider(provider: &str) -> Option<String> {
-    match provider {
+    match model_transport_id(provider) {
         GITHUB_COPILOT_PROVIDER_ID => Some(GITHUB_COPILOT_PROVIDER_ID.to_string()),
-        GITHUB_COPILOT_CLI_PROVIDER_ID => Some(GITHUB_COPILOT_CLI_PROVIDER_ID.to_string()),
-        AGY_PROVIDER_ID | "antigravity" => Some(AGY_PROVIDER_ID.to_string()),
-        CODEX_CLI_PROVIDER_ID => Some(CODEX_CLI_PROVIDER_ID.to_string()),
+        AGY_PROVIDER_ID => Some(AGY_PROVIDER_ID.to_string()),
         CODEX_PROVIDER_ID => Some(CODEX_PROVIDER_ID.to_string()),
         CLAUDE_PROVIDER_ID | "claude-subscription" | "anthropic-oauth" => {
             Some(CLAUDE_PROVIDER_ID.to_string())
-        }
-        CLAUDE_CODE_PROVIDER_ID | "anthropic-claude-code" => {
-            Some(CLAUDE_CODE_PROVIDER_ID.to_string())
         }
         ANTHROPIC_PROVIDER_ID => Some(ANTHROPIC_PROVIDER_ID.to_string()),
         OPENAI_PROVIDER_ID | "openai-api" => Some(OPENAI_PROVIDER_ID.to_string()),
@@ -474,9 +494,8 @@ pub fn model_supports_reasoning_effort(provider: &str, model: &str) -> bool {
         || model.starts_with("o3")
         || model.starts_with("o4");
 
-    match provider {
-        // Agent CLIs that always run a reasoning model.
-        CODEX_CLI_PROVIDER_ID | CODEX_PROVIDER_ID | CLAUDE_CODE_PROVIDER_ID => true,
+    match model_transport_id(provider) {
+        CODEX_PROVIDER_ID => true,
         // Anthropic extended-thinking models (the Claude 4 family).
         ANTHROPIC_PROVIDER_ID | CLAUDE_PROVIDER_ID => {
             model.contains("opus")
@@ -488,7 +507,7 @@ pub fn model_supports_reasoning_effort(provider: &str, model: &str) -> bool {
         // OpenAI: reasoning models only (not gpt-4*, etc.).
         OPENAI_PROVIDER_ID => openai_reasoning,
         // Copilot proxies many backends; gate on the underlying reasoning model.
-        GITHUB_COPILOT_PROVIDER_ID | GITHUB_COPILOT_CLI_PROVIDER_ID => {
+        GITHUB_COPILOT_PROVIDER_ID => {
             openai_reasoning
                 || model.contains("claude")
                 || model.contains("gemini-2.5")

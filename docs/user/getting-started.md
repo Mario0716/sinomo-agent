@@ -241,14 +241,10 @@ directory. A provider CLI or operating-system credential store may retain
 additional state elsewhere; back up or revoke it through that owning system.
 Never commit credentials or copy them into a shared SIFS path.
 
-For Antigravity CLI, run `agy` interactively under the operating-system account
-that runs Sinomo and complete its sign-in. Set `PROVIDER=agy` for the commands
-below. Sinomo uses the CLI's active account and requires the node-local Remote
-Management permission to launch the executable for discovery and model turns.
-Select a slug from the CLI's catalog or use `provider-default` for its current
-selection. Each text turn starts in a temporary workspace with strict tool
-permissions. Google defines the permitted account uses in its
-[Antigravity terms](https://antigravity.google/terms).
+Saved `agy` selections report an unavailable subscription transport. To use
+Google AI Studio, explicitly select `gemini` and authenticate with its own
+Gemini API key. That account supplies the quota for model turns. Sinomo sends
+tool requests to the configured runtime under the session's grants.
 
 Inspect available models and choose the default:
 

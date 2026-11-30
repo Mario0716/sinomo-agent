@@ -457,25 +457,6 @@ mod tests {
                 .unwrap_err()
                 .contains("outside")
         );
-        let mut process = request("worker", &temp.path().join("workers/jobs/candidate"));
-        let mut command: SessionRequest = decode_sobj(&process.payload_sobj).unwrap();
-        if let SessionRequest::Command {
-            command:
-                SessionCommand::Create {
-                    worker: Some(worker),
-                    ..
-                },
-        } = &mut command
-        {
-            worker.provider = sinomo_lm::CodexCliProvider::PROVIDER_ID.into();
-        }
-        process.payload_sobj = encode_sobj(&command).unwrap();
-        assert!(
-            access
-                .host_service(&process)
-                .unwrap_err()
-                .contains("host-mediated tools")
-        );
         let list = HostServiceRequest {
             interface_id: SESSION_INTERFACE.into(),
             interface_version: SESSION_VERSION.into(),
@@ -488,6 +469,24 @@ mod tests {
         };
         let entries: serde_json::Value = decode_sobj(&access.host_service(&list).unwrap()).unwrap();
         assert_eq!(entries, serde_json::json!([]));
+        let mut direct = request("worker", &temp.path().join("workers/jobs/candidate"));
+        let mut payload: SessionRequest = decode_sobj(&direct.payload_sobj).unwrap();
+        if let SessionRequest::Command {
+            command:
+                SessionCommand::Create {
+                    worker: Some(worker),
+                    start_paused,
+                    ..
+                },
+        } = &mut payload
+        {
+            worker.provider = sinomo_lm::CodexCliProvider::PROVIDER_ID.into();
+            *start_paused = true;
+        }
+        direct.payload_sobj = encode_sobj(&payload).unwrap();
+        access
+            .host_service(&direct)
+            .expect("direct model transport admitted with workspace grant");
         descriptor.component.requirements.clear();
         assert!(
             host.host_services(data.root().as_path(), &descriptor, &cancellation)

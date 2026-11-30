@@ -930,7 +930,7 @@ pub fn migrate_legacy_device_login_provider_accounts(
 
 /// A human-friendly label for a provider id (falls back to the id itself).
 pub fn provider_display_name(id: &str) -> String {
-    match id {
+    match sinomo_runtime::api::lm::model_transport_id(id) {
         "claude" => "Claude",
         "anthropic" => "Anthropic",
         "openai" => "OpenAI",
@@ -939,12 +939,9 @@ pub fn provider_display_name(id: &str) -> String {
         "nvidia" => "NVIDIA",
         "grok" => "Grok (xAI)",
         "kimi" => "Kimi (Moonshot)",
-        "claude-code" => "Claude Code (CLI)",
+        "agy" => "Antigravity (unavailable)",
         "codex" => "Codex",
-        "agy" => "Antigravity (agy CLI)",
-        "codex-cli" => "Codex (CLI)",
         "github-copilot" => "GitHub Copilot",
-        "github-copilot-cli" => "GitHub Copilot (CLI)",
         OLLAMA_PROVIDER_ID => "Ollama",
         LM_STUDIO_PROVIDER_ID => "LM Studio",
         other => other,
@@ -1004,7 +1001,6 @@ pub const CONFIGURABLE_PROVIDERS: &[&str] = &[
     "anthropic",
     "openai",
     "gemini",
-    "agy",
     "deepseek",
     "nvidia",
     "grok",
@@ -1019,8 +1015,7 @@ pub fn provider_requires_api_key(provider: &str) -> bool {
     let Some(provider) = normalize_model_provider(provider) else {
         return true;
     };
-    provider != sinomo_lm::AGY_PROVIDER_ID
-        && provider != OLLAMA_PROVIDER_ID
+    provider != OLLAMA_PROVIDER_ID
         && provider != LM_STUDIO_PROVIDER_ID
         && !provider_uses_device_login(&provider)
 }
@@ -1787,9 +1782,7 @@ pub fn add_provider_account(
         provider: provider.clone(),
         account: account_name.clone(),
         default_model: optional_trimmed(model),
-        api_base_url: (provider != sinomo_lm::AGY_PROVIDER_ID)
-            .then(|| optional_trimmed(api_base_url))
-            .flatten(),
+        api_base_url: optional_trimmed(api_base_url),
         api_key: requires_api_key.then_some(api_key),
         enabled: true,
         options: LanguageModelProviderOptions::default(),

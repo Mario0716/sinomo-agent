@@ -23,7 +23,6 @@ scripted-provider = []
 webrtc-media = ["dep:webrtc", "dep:rtc", "dep:audiopus", "dep:async-trait"]
 
 [dependencies]
-tempfile.workspace = true
 tracing.workspace = true
 async-trait = { version = "0.1", optional = true }
 audiopus = { version = "0.2.0", features = ["coder"], optional = true }
@@ -42,9 +41,6 @@ rtc = { version = "0.20.2", optional = true }
 webrtc = { version = "0.20.2", optional = true }
 tokio-websockets = { version = "0.13.3", default-features = false, features = ["client", "getrandom", "ring", "rustls-native-roots"] }
 sinomo-runtime = { path = "../sinomo-runtime", default-features = false, features = ["client"] }
-
-[target.'cfg(unix)'.dependencies]
-libc.workspace = true
 
 [dev-dependencies]
 sinomo-testdir = { path = "../sinomo-testdir" }

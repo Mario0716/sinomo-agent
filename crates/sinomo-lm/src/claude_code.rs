@@ -120,10 +120,6 @@ impl Default for ClaudeCodeProvider {
     }
 }
 
-pub(crate) fn inferred_context_window_tokens(model: &str) -> Option<usize> {
-    crate::anthropic::inferred_context_window_tokens(model)
-}
-
 impl LanguageModelProvider for ClaudeCodeProvider {
     fn info(&self) -> LanguageModelProviderInfo {
         LanguageModelProviderInfo {

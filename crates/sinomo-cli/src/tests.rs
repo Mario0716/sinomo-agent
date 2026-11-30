@@ -18077,7 +18077,7 @@ fn model_provider_aliases_normalize_to_supported_provider_ids() {
     );
     assert_eq!(
         normalize_model_provider("anthropic-claude-code").as_deref(),
-        Some("claude-code")
+        Some("claude")
     );
     assert_eq!(
         normalize_model_provider("github-copilot").as_deref(),

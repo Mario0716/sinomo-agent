@@ -460,6 +460,11 @@ fn parse_model_default_matches(
             detail: format!("unknown provider `{raw_provider}`"),
         }
     })?;
+    if provider == crate::AGY_PROVIDER_ID {
+        return Err(CliParseError::Parse {
+            detail: crate::unavailable_agy_transport(crate::PROVIDER_DEFAULT_MODEL).to_string(),
+        });
+    }
     let model =
         normalize_model_id_for_provider(&provider, required_match_value(matches, "--model")?);
     let account = normalize_provider_account_name(matches.value("--account"));

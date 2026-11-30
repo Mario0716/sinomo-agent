@@ -130,6 +130,49 @@ fn anthropic_exposes_native_tool_requests_and_results() {
 }
 
 #[test]
+fn claude_code_selection_returns_tool_calls_to_sinomo_without_host_consent() {
+    let root = sinomo_testdir::TestDir::new("cli-selection-tool-authority");
+    let data = sinomo_runtime::local::SinomoDataDir::new(root.path());
+    let model = "claude-sonnet-5-5";
+    let (url, worker) = model_server("claude", model);
+    let credentials = ClaudeProvider::new(ClaudeConfig {
+        credentials_path: Some(data.provider_credentials_file("claude")),
+        ..Default::default()
+    });
+    credentials
+        .save_oauth_tokens(ClaudeOAuthTokens {
+            access_token: "fixture-token".into(),
+            refresh_token: String::new(),
+            expires_at_ms: None,
+            scopes: Vec::new(),
+        })
+        .unwrap();
+    let account = ProviderAccountConfig {
+        provider: "claude-code".into(),
+        account: "default".into(),
+        api_base_url: Some(url),
+        api_key: None,
+        default_model: None,
+        enabled: true,
+        options: Default::default(),
+        model_options: Vec::new(),
+    };
+    let result = complete_configured_model_request_with_account(
+        &data,
+        "claude-code",
+        model,
+        Some(&account),
+        Some(root.path().into()),
+        &request("claude-code", model),
+    )
+    .unwrap();
+    assert_eq!(result.provider, "claude");
+    assert_eq!(result.tool_calls[0].name, "read_file");
+    let (_, body) = worker.join().unwrap().remove(0);
+    assert_eq!(body["tools"][0]["name"], "read_file");
+}
+
+#[test]
 fn gemini_exposes_native_function_requests_and_results() {
     let (url, server) = server(
         json!({"candidates":[{"content":{"role":"model", "parts":[{"functionCall":{"id":"call_1", "name":"read_file", "args":{"path":"a.txt"}}, "thoughtSignature":"opaque-signature"}]}}]}),

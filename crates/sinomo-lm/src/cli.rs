@@ -38,13 +38,16 @@ fn provider_value() -> CliValueSpec {
     CliValueSpec::new("provider", "provider id")
         .with_choices([
             CliAutocompleteChoice::new("github-copilot", "GitHub Copilot provider"),
-            CliAutocompleteChoice::new("codex", "Codex CLI provider"),
-            CliAutocompleteChoice::new("claude", "Claude CLI provider"),
+            CliAutocompleteChoice::new("github-copilot-cli", "Alias for github-copilot"),
+            CliAutocompleteChoice::new("codex", "Codex subscription provider"),
+            CliAutocompleteChoice::new("codex-cli", "Alias for codex"),
+            CliAutocompleteChoice::new("claude", "Claude subscription provider"),
+            CliAutocompleteChoice::new("claude-code", "Alias for claude"),
             CliAutocompleteChoice::new("anthropic", "Anthropic API provider"),
             CliAutocompleteChoice::new("openai", "OpenAI API provider"),
             CliAutocompleteChoice::new("deepseek", "DeepSeek API provider"),
-            CliAutocompleteChoice::new("agy", "Antigravity CLI provider"),
-            CliAutocompleteChoice::new("antigravity", "Antigravity CLI provider alias"),
+            CliAutocompleteChoice::new("agy", "Unavailable Antigravity subscription"),
+            CliAutocompleteChoice::new("antigravity", "Unavailable Antigravity subscription"),
             CliAutocompleteChoice::new("gemini", "Gemini API provider"),
             CliAutocompleteChoice::new("nvidia", "NVIDIA API provider"),
             CliAutocompleteChoice::new("grok", "Grok API provider"),
@@ -83,9 +86,9 @@ fn parse_provider_matches(
         .ok_or_else(|| CliParseError::Parse {
             detail: "provider is required".into(),
         })? {
-        "github-copilot" => ProviderName::GitHubCopilot,
-        "codex" => ProviderName::Codex,
-        "claude" => ProviderName::Claude,
+        "github-copilot" | "github-copilot-cli" => ProviderName::GitHubCopilot,
+        "codex" | "codex-cli" => ProviderName::Codex,
+        "claude" | "claude-code" => ProviderName::Claude,
         "anthropic" => ProviderName::Anthropic,
         "openai" => ProviderName::OpenAi,
         "deepseek" => ProviderName::DeepSeek,
