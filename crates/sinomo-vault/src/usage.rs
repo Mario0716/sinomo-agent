@@ -1,5 +1,5 @@
 use crate::service::VaultService;
-use crate::{Error, Result, UseGrant, authority};
+use crate::{Error, Result, authority};
 
 use serde::{Serialize, de::DeserializeOwned};
 use sinomo_api::vault::{self, ConfirmUse, ForwardUse, UseRequest};
@@ -80,6 +80,11 @@ impl VaultService {
         component: &str,
         request: UseRequest,
     ) -> Result<serde_json::Value> {
+        if request.participant.is_some()
+            && (component != vault::MODEL_HOST || request.agent.is_none())
+        {
+            return Err(Error::Denied);
+        }
         let workload = match (&request.agent, component) {
             (Some(session), vault::MODEL_HOST) => format!("agent-session/{session}"),
             (Some(_), _) => return Err(Error::Denied),
@@ -223,6 +228,61 @@ impl VaultService {
         workload: &str,
         input: &UseRequest,
     ) -> Result<serde_json::Value> {
+        let invocation = Id::generate();
+        if matches!(input.action, vault::VaultAction::DescribeRecord) {
+            return self
+                .execute_grant(cluster, origin, origin_key, workload, input, &invocation)
+                .await;
+        }
+        let (_, node) = self.local_ids()?;
+        let mut event = vault::records::AuditEvent {
+            time: crate::audit::now(),
+            reference: input.reference.clone(),
+            origin: origin.clone(),
+            executor: node,
+            workload: workload.into(),
+            operation: input.action.operation().into(),
+            outcome: "pending".into(),
+            invocation: invocation.clone(),
+        };
+        self.live
+            .lock()
+            .map_err(|_| Error::Storage)?
+            .store
+            .audit(&event)?;
+        let result = self
+            .execute_grant(cluster, origin, origin_key, workload, input, &invocation)
+            .await;
+        event.time = crate::audit::now();
+        event.outcome = match &result {
+            Ok(_) => "completed",
+            Err(Error::UnknownOutcome) => "unknown",
+            Err(Error::Denied) => "denied",
+            Err(_) => "failed",
+        }
+        .into();
+        if self
+            .live
+            .lock()
+            .map_err(|_| Error::Storage)?
+            .store
+            .audit(&event)
+            .is_err()
+            && result.is_ok()
+        {
+            return Err(Error::UnknownOutcome);
+        }
+        result
+    }
+    async fn execute_grant(
+        &self,
+        cluster: &dyn ClusterAccess,
+        origin: &Id,
+        origin_key: &str,
+        workload: &str,
+        input: &UseRequest,
+        invocation: &Id,
+    ) -> Result<serde_json::Value> {
         let (cluster_id, local) = self.local_ids()?;
         let (head, revision) = authority::resolve(
             cluster,
@@ -232,13 +292,6 @@ impl VaultService {
             Some((origin, origin_key)),
         )
         .await?;
-        let grant = UseGrant {
-            source_node: origin.clone(),
-            source_member_key: origin_key.into(),
-            workload: workload.into(),
-            operation: input.action.operation().into(),
-            destination: input.action.destination().into(),
-        };
         let item = {
             let mut replica = self.live.lock().map_err(|_| Error::Storage)?;
             let holder = &revision.placement.recipients[&local];
@@ -257,12 +310,65 @@ impl VaultService {
             {
                 return Err(Error::Denied);
             }
-            if !item.grants.contains(&grant) {
-                return Err(Error::Denied);
-            }
+
             replica.last_use = Instant::now();
             item
         };
+        if matches!(input.action, vault::VaultAction::DescribeRecord) {
+            return self
+                .describe_record(
+                    cluster,
+                    &input.reference,
+                    &head,
+                    &revision,
+                    &item,
+                    origin,
+                    origin_key,
+                    workload,
+                    input.participant.as_ref(),
+                )
+                .await;
+        }
+        let grant = item
+            .grants
+            .iter()
+            .find(|g| {
+                crate::records::matches_scope(
+                    g,
+                    origin,
+                    origin_key,
+                    workload,
+                    input.participant.as_ref(),
+                ) && g.operation == input.action.operation()
+                    && g.destination == input.action.destination()
+                    && crate::records::permits_operation(&item, g)
+            })
+            .ok_or(Error::Denied)?;
+        if let vault::VaultAction::Record {
+            binding, invoice, ..
+        } = &input.action
+        {
+            if binding.reference != input.reference {
+                return Err(Error::Denied);
+            }
+            match binding.operation {
+                vault::records::RecordOperation::Invoice
+                    if !invoice
+                        .as_deref()
+                        .is_some_and(vault::records::valid_invoice) =>
+                {
+                    return Err(Error::Invalid);
+                }
+                vault::records::RecordOperation::Submit if invoice.is_some() => {
+                    return Err(Error::Invalid);
+                }
+                _ => (),
+            }
+        }
+        if let vault::records::GrantLifetime::Once(id) = &grant.lifetime {
+            crate::claims::reserve(cluster, &input.reference, &head, &revision, id, invocation)
+                .await?;
+        }
         let identity = vault::EffectIdentity {
             node: local.clone(),
             source: origin.clone(),

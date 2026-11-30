@@ -21,7 +21,7 @@ use std::{
 
 pub type ModelVaultDispatcher =
     dyn Fn(UseRequest) -> Result<serde_json::Value, String> + Send + Sync;
-static HOSTS: OnceLock<Mutex<BTreeMap<PathBuf, Weak<ModelVaultDispatcher>>>> = OnceLock::new();
+static HOSTS: OnceLock<Mutex<BTreeMap<PathBuf, Weak<Dispatchers>>>> = OnceLock::new();
 thread_local! { static SESSION: RefCell<Option<Id>> = const { RefCell::new(None) }; }
 
 pub struct ModelVaultSession(Option<Id>, PhantomData<Rc<()>>);
@@ -36,15 +36,29 @@ impl Drop for ModelVaultSession {
     }
 }
 
+use sinomo_runtime::api::vault::records::{AgentActions, RecordBinding};
+pub type MenuDispatcher = dyn Fn(AgentActions) -> Result<Vec<RecordBinding>, String> + Send + Sync;
+struct Dispatchers {
+    use_item: Arc<ModelVaultDispatcher>,
+    catalog: Option<Arc<MenuDispatcher>>,
+}
 pub struct ModelVaultHost {
     path: PathBuf,
-    dispatcher: Arc<ModelVaultDispatcher>,
+    dispatcher: Arc<Dispatchers>,
 }
 impl ModelVaultHost {
     pub fn bind(
         data: &SinomoDataDir,
         dispatcher: Arc<ModelVaultDispatcher>,
     ) -> Result<Self, String> {
+        Self::bind_with_catalog(data, dispatcher, None)
+    }
+    pub fn bind_with_catalog(
+        data: &SinomoDataDir,
+        use_item: Arc<ModelVaultDispatcher>,
+        catalog: Option<Arc<MenuDispatcher>>,
+    ) -> Result<Self, String> {
+        let dispatcher = Arc::new(Dispatchers { use_item, catalog });
         let path = data.root();
         let mut hosts = HOSTS
             .get_or_init(Default::default)
@@ -315,7 +329,8 @@ pub(crate) fn dispatch(
         .and_then(|hosts| hosts.lock().ok()?.get(&data.root())?.upgrade());
     let agent = SESSION.with_borrow(Clone::clone);
     if let Some(host) = host {
-        return host(UseRequest {
+        return (host.use_item)(UseRequest {
+            participant: None,
             reference,
             agent,
             action,
@@ -402,7 +417,7 @@ mod tests {
             assert_eq!(call.reference,key);
             assert_eq!(call.agent.as_ref(),Some(&expected));
             let (provider,endpoint,payload)=match call.action {
-                VaultAction::Firebase{..}|VaultAction::Voice{..}|VaultAction::OAuth{..}|VaultAction::OpenAiHosted{..}=>return Err("unexpected hosted request".into()),
+                VaultAction::Record{..}|VaultAction::DescribeRecord|VaultAction::Firebase{..}|VaultAction::Voice{..}|VaultAction::OAuth{..}|VaultAction::OpenAiHosted{..}=>return Err("unexpected hosted request".into()),
                 VaultAction::ProviderChat{provider,endpoint,payload}=>(provider,endpoint,payload),
                 VaultAction::DeepSeekChat{endpoint,payload}=>(ApiKeyProvider::Deepseek,endpoint,payload),
                 VaultAction::ProviderModels{provider,cursor,..}=>{
@@ -1102,4 +1117,34 @@ mod effect_grant_tests {
         );
         assert!(oauth_endpoint(RenewalProtocol::Claude, OAuthOperation::Image, base, "").is_err());
     }
+}
+
+pub fn approved_record_actions(data: &SinomoDataDir, actor: AgentActions) -> Vec<RecordBinding> {
+    let host = HOSTS
+        .get()
+        .and_then(|all| all.lock().ok()?.get(&data.root())?.upgrade());
+    host.and_then(|host| host.catalog.as_ref()?.as_ref()(actor).ok())
+        .unwrap_or_default()
+}
+pub fn use_record(
+    data: &SinomoDataDir,
+    actor: AgentActions,
+    binding: RecordBinding,
+    invoice: Option<String>,
+) -> Result<serde_json::Value, String> {
+    let host = HOSTS
+        .get()
+        .and_then(|all| all.lock().ok()?.get(&data.root())?.upgrade())
+        .ok_or("Protected agent host is unavailable")?;
+    let action = VaultAction::Record {
+        binding: binding.clone(),
+        invocation: Id::generate(),
+        invoice,
+    };
+    (host.use_item)(UseRequest {
+        participant: actor.participant,
+        agent: Some(actor.session),
+        reference: binding.reference,
+        action,
+    })
 }

@@ -7,7 +7,8 @@ use std::{sync::Arc, time::Duration};
 pub(crate) fn factory() -> Result<StaticComponentFactory, ComponentError> {
     let requirement = ServiceRequirement::new("sinomo.vault", "1.0.0")
         .with_caller_capability("use")
-        .with_operation("use");
+        .with_operation("use")
+        .with_operation("actions");
     let descriptor = ComponentDescriptor::new(MODEL_HOST, env!("CARGO_PKG_VERSION"))
         .require(requirement.clone());
     StaticComponentFactory::new(descriptor, move |context, scope| {
@@ -16,6 +17,30 @@ pub(crate) fn factory() -> Result<StaticComponentFactory, ComponentError> {
         };
         let client = context.service_client(scope.descriptor())?;
         let requirement = requirement.clone();
+        let catalog_client = client.clone();
+        let catalog_requirement = requirement.clone();
+        let catalog_runtime = runtime.clone();
+        let catalog = Arc::new(
+            move |actor: sinomo_runtime::api::vault::records::AgentActions| {
+                let work = catalog_client.call_local_on_provider(
+                    "sinomo-vault",
+                    &catalog_requirement,
+                    "actions",
+                    "agent-record-actions",
+                    None,
+                    &actor,
+                    Duration::from_secs(8),
+                    512 * 1024,
+                );
+                match tokio::runtime::Handle::try_current() {
+                    Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+                        tokio::task::block_in_place(|| catalog_runtime.block_on(work))
+                    }
+                    Ok(_) => Err("Record discovery requires a model worker".into()),
+                    Err(_) => catalog_runtime.block_on(work),
+                }
+            },
+        );
         let dispatcher = Arc::new(move |request: UseRequest| {
             let client = client.clone();
             let requirement = requirement.clone();
@@ -43,8 +68,12 @@ pub(crate) fn factory() -> Result<StaticComponentFactory, ComponentError> {
                 Err(_) => runtime.block_on(work),
             }
         });
-        let host = sinomo_lm::vault::ModelVaultHost::bind(context.data_dir(), dispatcher)
-            .map_err(|e| ComponentError::component(MODEL_HOST, e))?;
+        let host = sinomo_lm::vault::ModelVaultHost::bind_with_catalog(
+            context.data_dir(),
+            dispatcher,
+            Some(catalog),
+        )
+        .map_err(|e| ComponentError::component(MODEL_HOST, e))?;
         scope.defer(move || drop(host));
         Ok(())
     })
@@ -89,6 +118,12 @@ impl sinomo_runtime::api::vault::CredentialEffects for Effects {
         value: &'a sinomo_runtime::api::vault::SecretValue,
         guard: &'a sinomo_runtime::api::vault::CredentialGuard<'a>,
     ) -> sinomo_runtime::api::vault::CredentialEffectFuture<'a> {
+        if matches!(
+            action,
+            sinomo_runtime::api::vault::VaultAction::Record { .. }
+        ) {
+            return Box::pin(crate::delegated_credentials::execute(action, value, guard));
+        }
         if matches!(
             action,
             sinomo_runtime::api::vault::VaultAction::Firebase { .. }

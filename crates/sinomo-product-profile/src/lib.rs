@@ -5,6 +5,7 @@
 //! process-specific components.
 
 mod model_credentials;
+mod delegated_credentials;
 
 use std::sync::Arc;
 

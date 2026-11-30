@@ -5,7 +5,7 @@ use super::{
     hosting::{Hosting, Site},
 };
 use serde_json::{Value, json};
-use sinomo_module_api::vault::{FirebaseAction, FirebaseSite};
+use sinomo_runtime::api::vault::{FirebaseAction, FirebaseSite};
 use sinomo_runtime::api::vault::{CredentialEffectError as Failure, SecretValue, VaultAction};
 
 pub async fn protected_site<'a>(
@@ -84,7 +84,7 @@ pub async fn protected_site_at<'g>(
 }
 
 pub async fn redeem_firebase(
-    proof: &sinomo_module_api::vault::FirebaseProof,
+    proof: &sinomo_runtime::api::vault::FirebaseProof,
     code: &str,
     secret: Option<&str>,
 ) -> Result<SecretValue, Failure> {
@@ -92,7 +92,7 @@ pub async fn redeem_firebase(
 }
 pub async fn redeem_at(
     google: &Google,
-    proof: &sinomo_module_api::vault::FirebaseProof,
+    proof: &sinomo_runtime::api::vault::FirebaseProof,
     code: &str,
     secret: Option<&str>,
 ) -> Result<SecretValue, Failure> {

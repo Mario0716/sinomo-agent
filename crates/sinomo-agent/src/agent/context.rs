@@ -1971,7 +1971,7 @@ impl<M: InteractionModel> Agent<M> {
 
     pub(super) fn tool_plan(&self, input: &AgentLoopInput) -> AgentToolPlan {
         AgentToolPlanner::plan(
-            self.tools.descriptors(),
+            self.tools.descriptors_for(Some(&input.session)),
             &self.config.module_tool_projection,
             input.tool_specs.clone(),
             self.config.definition.tools.clone(),

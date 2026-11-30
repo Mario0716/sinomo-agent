@@ -520,11 +520,20 @@ impl AgentToolRegistry {
     }
 
     pub fn descriptors(&self) -> Vec<AgentToolDescriptor> {
-        self.tools
+        self.descriptors_for(None)
+    }
+    pub fn descriptors_for(
+        &self,
+        session: Option<&InteractionSession>,
+    ) -> Vec<AgentToolDescriptor> {
+        let tools = self
+            .tools
             .read()
             .expect("agent tool registry lock poisoned")
+            .clone();
+        tools
             .iter()
-            .map(|tool| tool.descriptor())
+            .filter_map(|tool| tool.descriptor_for_session(session))
             .collect()
     }
 

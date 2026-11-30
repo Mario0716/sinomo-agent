@@ -585,3 +585,47 @@ pub fn stop_video(store: &LocalNodePermissionStore, target: &DesktopTarget) -> D
         "this platform has no persistent projection to stop".into(),
     ))
 }
+
+#[cfg(test)]
+mod credential_surface_tests {
+    use super::*;
+    #[test]
+    fn protected_entry_excludes_capture_input_and_accessibility_even_during_a_consent_change() {
+        let root = std::env::temp_dir().join(format!(
+            "sinomo-private-entry-{}",
+            sinomo_core::Id::generate()
+        ));
+        let store = LocalNodePermissionStore::new(&root);
+        let target = DesktopTarget::Monitor {
+            device_name: "private fixture".into(),
+        };
+        let lease = store.acquire_private_entry().unwrap();
+        let mut policy = store.load().unwrap();
+        policy.set_remote_management_enabled(true);
+        assert!(store.save(&policy).is_err());
+        let config = DesktopCaptureConfig {
+            target: target.clone(),
+            resolution: None,
+            pixel_format: None,
+            frames_per_second: 1,
+            include_cursor: false,
+            lease_ms: 1000,
+        };
+        assert!(matches!(
+            DesktopCapture::start(config, store.clone()),
+            Err(DesktopError::PermissionDenied(_))
+        ));
+        assert!(matches!(
+            accessibility_observe(&store, &target, 16),
+            Err(DesktopError::PermissionDenied(_))
+        ));
+        assert!(matches!(
+            authorize(&store, &target, "input"),
+            Err(DesktopError::PermissionDenied(_))
+        ));
+        drop(lease);
+        store.save(&policy).unwrap();
+        assert!(store.acquire_private_entry().is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}

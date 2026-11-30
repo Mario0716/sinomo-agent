@@ -10,6 +10,15 @@ use sinomo_runtime::{
 use std::collections::{BTreeMap, BTreeSet};
 
 enum Command {
+    SetField(ItemRef, String),
+    ReplaceLogin(ItemRef),
+    NewRecord(
+        String,
+        sinomo_runtime::api::vault::records::RecordKind,
+        Vec<String>,
+    ),
+    Reveal(ItemRef),
+    Recent(ItemRef),
     ModuleApproval {
         module: String,
         artifact: String,
@@ -56,6 +65,13 @@ fn spec() -> CliCommandSpec {
     CliCommandSpec::new("vault", "manage encrypted cluster credentials on this node")
         .help_on_empty()
         .with_children([
+            CliCommandSpec::new("set-field","add or replace a private named field").with_positionals([positional("reference"),positional("field")]),
+            CliCommandSpec::new("set-login","replace the username and password").with_positionals([positional("reference")]),
+            CliCommandSpec::new("add-login","save a login for a protected billing endpoint").with_positionals([positional("label"),positional("https-endpoint")]),
+            CliCommandSpec::new("add-note","save a private note").with_positionals([positional("label")]),
+            CliCommandSpec::new("add-fields","save named private fields").with_positionals([positional("label"),positional("field").repeatable()]),
+            CliCommandSpec::new("reveal","show an owned record on a private terminal").with_positionals([positional("reference")]),
+            CliCommandSpec::new("recent","inspect recent credential operations on approved holders").with_positionals([positional("reference")]),
             CliCommandSpec::new("approve-module","authorize an exact active module image to create private credentials").with_positionals([positional("module"),positional("artifact-hash")])
                 .with_options([CliOptionSpec::value("--isolated-recipient","public key held by the isolated module recipient",CliValueSpec::new("recipient","AGE_PUBLIC_KEY")), CliOptionSpec::value("--replace","extend the existing owner namespace to this approved replacement",CliValueSpec::new("previous","PREVIOUS_HASH"))]),
             CliCommandSpec::new("revoke-module","withdraw this node's vault access from a module image").with_positionals([positional("module")]),
@@ -132,13 +148,13 @@ fn spec() -> CliCommandSpec {
                 ]),
             CliCommandSpec::new(
                 "grant",
-                "approve an ongoing DeepSeek completion for a workload at the exact HTTPS endpoint",
+                "authorize an operation for a workload at its approved destination",
             )
             .with_options([CliOptionSpec::value(
                 "--operation",
                 "operation to authorize",
                 CliValueSpec::new("operation", "e.g. provider.openai.chat"),
-            )])
+            ),CliOptionSpec::value("--lifetime","once, session or ongoing",CliValueSpec::new("lifetime","LIFETIME"))])
             .with_positionals([
                 positional("reference"),
                 positional("source-node"),
@@ -159,6 +175,22 @@ fn parse(m: &CliCommandMatches) -> Result<Command, CliParseError> {
     let args = m.positionals();
     let reference = || ItemRef::parse(args.first().ok_or_else(invalid)?).ok_or_else(invalid);
     Ok(match m.command_name() {
+        "set-field" => Command::SetField(reference()?, args.get(1).cloned().ok_or_else(invalid)?),
+        "set-login" => Command::ReplaceLogin(reference()?),
+        "reveal" => Command::Reveal(reference()?),
+        "recent" => Command::Recent(reference()?),
+        "add-login" | "add-note" | "add-fields" => {
+            use sinomo_runtime::api::vault::records::RecordKind;
+            let label = args.first().cloned().ok_or_else(invalid)?;
+            let kind = match m.command_name() {
+                "add-login" => RecordKind::Login {
+                    endpoint: args.get(1).cloned().ok_or_else(invalid)?,
+                },
+                "add-fields" => RecordKind::Fields,
+                _ => RecordKind::Note,
+            };
+            Command::NewRecord(label, kind, args[1..].to_vec())
+        }
         "approve-module" => Command::ModuleApproval {
             module: args.first().cloned().ok_or_else(invalid)?,
             artifact: args.get(1).cloned().ok_or_else(invalid)?,
@@ -248,6 +280,10 @@ fn parse(m: &CliCommandMatches) -> Result<Command, CliParseError> {
         }
         "revoke" | "grant" => {
             let grant = sinomo_runtime::api::vault::UseGrant {
+                lifetime: sinomo_runtime::api::vault::records::GrantLifetime::from_choice(
+                    m.value("--lifetime").unwrap_or("ongoing"),
+                )
+                .ok_or_else(invalid)?,
                 source_node: args[1].parse().map_err(|_| invalid())?,
                 source_member_key: args[2].clone(),
                 workload: args[3].clone(),
@@ -287,11 +323,7 @@ pub(super) fn prompt(message: &str) -> Result<SecretValue, CliCommandError> {
 fn run(command: Command) -> Result<(), CliCommandError> {
     let data =
         SinomoDataDir::from_env_or_home().map_err(|e| CliCommandError::new(e.to_string()))?;
-    if !sinomo_client::vault::private_entry_available(&data) {
-        return Err(CliCommandError::new(
-            "Manage credentials from a node without administrator-equivalent agent access.",
-        ));
-    }
+    let _private = sinomo_client::vault::private_entry(&data).map_err(CliCommandError::new)?;
     let passphrase = prompt("Vault passphrase: ")?;
     if matches!(command, Command::Init) {
         let confirmation = prompt("Confirm vault passphrase: ")?;
@@ -305,6 +337,67 @@ fn run(command: Command) -> Result<(), CliCommandError> {
         return Ok(());
     }
     let action = match command {
+        Command::SetField(reference, name) => OperatorCommand::Edit {
+            reference,
+            change: sinomo_runtime::api::vault::ItemEdit::SetField {
+                name,
+                value: prompt("Private field value: ")?,
+            },
+        },
+        Command::ReplaceLogin(reference) => OperatorCommand::Edit {
+            reference,
+            change: sinomo_runtime::api::vault::ItemEdit::ReplaceLogin(
+                sinomo_runtime::api::vault::records::LoginValue {
+                    username: prompt("Username: ")?,
+                    password: prompt("Password: ")?,
+                },
+            ),
+        },
+        Command::Reveal(reference) => OperatorCommand::Reveal { reference },
+        Command::Recent(reference) => OperatorCommand::Recent { reference },
+        Command::NewRecord(label, kind, names) => {
+            use sinomo_runtime::api::vault::records::{RecordKind, LoginValue, PrivateFields};
+            let value = match &kind {
+                RecordKind::Note => prompt("Private note: ")?,
+                RecordKind::Login { .. } => SecretValue::new(
+                    serde_json::to_string(&LoginValue {
+                        username: prompt("Username: ")?,
+                        password: prompt("Password: ")?,
+                    })
+                    .map_err(|_| CliCommandError::new("Invalid login"))?,
+                ),
+                RecordKind::Fields => {
+                    let mut fields = PrivateFields::new();
+                    for name in names {
+                        if !sinomo_runtime::api::vault::records::valid_field(&name)
+                            || fields.contains_key(&name)
+                        {
+                            return Err(CliCommandError::new(
+                                "Field names must be unique and use letters, numbers, underscores or hyphens.",
+                            ));
+                        }
+                        let value = prompt(&format!("{name}: "))?;
+                        fields.insert(name, value);
+                    }
+                    SecretValue::new(
+                        serde_json::to_string(&fields)
+                            .map_err(|_| CliCommandError::new("Invalid private fields"))?,
+                    )
+                }
+            };
+            OperatorCommand::Create {
+                item: Item {
+                    record: Some(kind),
+                    module_owner: None,
+                    renewal: None,
+                    label,
+                    value,
+                    grants: Default::default(),
+                },
+                recipients: Default::default(),
+            }
+        }
+
         Command::RetireFile {
             provider,
             account,
@@ -392,6 +485,7 @@ fn run(command: Command) -> Result<(), CliCommandError> {
             let value = prompt("Private value: ")?;
             OperatorCommand::Create {
                 item: Item {
+                    record: None,
                     module_owner: None,
                     renewal: None,
                     label,
@@ -403,8 +497,16 @@ fn run(command: Command) -> Result<(), CliCommandError> {
         }
     };
     let list = matches!(action, OperatorCommand::List);
+    let recent = matches!(action, OperatorCommand::Recent { .. });
     let reply =
         sinomo_client::vault::manage(&data, passphrase, action).map_err(CliCommandError::new)?;
+    if let Some(value) = reply.revealed {
+        return show_private(value);
+    }
+    if recent {
+        println!("{}",serde_json::to_string_pretty(&serde_json::json!({"events":reply.recent,"unavailable_nodes":reply.missing_audit_nodes})).map_err(|_|CliCommandError::new("Invalid vault audit"))?);
+        return Ok(());
+    }
     if !reply.replicas.is_empty() {
         for (node, status) in reply.replicas {
             println!(
@@ -565,6 +667,7 @@ fn prepare_provider(
             location,
         },
         item: Item {
+            record: None,
             module_owner: None,
             renewal,
             label: format!("{} {account_name}", provider.as_str()),
@@ -573,4 +676,26 @@ fn prepare_provider(
         },
         recipients: [(node, recipient)].into(),
     })
+}
+
+fn show_private(value: SecretValue) -> Result<(), CliCommandError> {
+    use std::io::Write;
+    let terminal = if cfg!(windows) { "CONOUT$" } else { "/dev/tty" };
+    let mut out = std::fs::OpenOptions::new()
+        .write(true)
+        .open(terminal)
+        .map_err(|_| CliCommandError::new("An interactive terminal is required for reveal."))?;
+    let displayed = zeroize::Zeroizing::new(
+        serde_json::to_string(value.expose_secret())
+            .map_err(|_| CliCommandError::new("Invalid private record."))?,
+    );
+    out.write_all(b"\x1b[?1049h\x1b[2J")
+        .and_then(|_| out.write_all(displayed.as_bytes()))
+        .and_then(|_| out.flush())
+        .map_err(|_| CliCommandError::new("Cannot display the private record."))?;
+    let result = prompt("\nPress Enter to hide the record: ");
+    let _ = out
+        .write_all(b"\x1b[2J\x1b[?1049l")
+        .and_then(|_| out.flush());
+    result.map(drop)
 }

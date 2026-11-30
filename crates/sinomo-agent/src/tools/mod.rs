@@ -1,4 +1,6 @@
 mod hosted_model;
+mod credential;
+pub use credential::register_credential_tool;
 mod mcp;
 pub mod memory_notes;
 mod memory_notes_sifs;

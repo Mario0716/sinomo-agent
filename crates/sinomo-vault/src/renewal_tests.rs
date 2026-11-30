@@ -11,7 +11,10 @@ use std::{
 };
 
 #[derive(Default)]
-pub(crate) struct Authority(pub(crate) Mutex<InProcessKvStore>);
+pub(crate) struct Authority(
+    pub(crate) Mutex<InProcessKvStore>,
+    Mutex<Option<Arc<tokio::sync::Barrier>>>,
+);
 type Reply<'a, T> = Pin<Box<dyn Future<Output = std::result::Result<T, ServiceError>> + Send + 'a>>;
 fn proof(revision: KvRevision) -> KvAuthorityProof {
     KvAuthorityProof {
@@ -69,6 +72,18 @@ impl ClusterAccess for Authority {
     }
     fn kv_commit_async<'a>(&'a self, request: KvTxnRequest) -> Reply<'a, ClusterKvTxnCommitResult> {
         Box::pin(async move {
+            if request.txn.success.len() == 1
+                && request
+                    .txn
+                    .compares
+                    .iter()
+                    .any(|c| c.key().starts_with("/vault/claims/"))
+            {
+                let gate = self.1.lock().unwrap().clone();
+                if let Some(gate) = gate {
+                    gate.wait().await;
+                }
+            }
             let digest = kv_command_digest(&KvCommand::Txn(request.txn.clone()))?;
             let mut db = self.0.lock().unwrap();
             let result = db.txn(request.txn)?;
@@ -136,6 +151,7 @@ impl Fixture {
         };
         let (base, envelope) = placement
             .encrypt(&Item {
+                record: None,
                 module_owner: None,
                 label: "subscription".into(),
                 value: SecretValue::new("old".into()),
@@ -302,6 +318,7 @@ async fn interrupted_refresh_can_only_finish_from_its_durable_receipt() {
         Err(Error::RefreshPending)
     ));
     let item = Item {
+        record: None,
         module_owner: None,
         renewal: f.base.renewal,
         label: String::new(),
@@ -358,4 +375,99 @@ async fn lost_upstream_reply_requires_reconnection() {
             .await,
         Err(Error::Reauthenticate)
     ));
+}
+
+#[tokio::test]
+async fn two_executors_can_admit_only_one_use_and_rotation_cannot_reset_it() {
+    use sinomo_api::vault::records::{GrantLifetime, RecordKind, RecordOperation};
+    let f = Fixture::new(Arc::new(|_, _| panic!("private records do not refresh"))).await;
+    let id = Id::generate();
+    let endpoint = "https://billing.example.test/invoice";
+    let grant = crate::UseGrant {
+        source_node: f.local.clone(),
+        source_member_key: f.key.clone(),
+        workload: format!("agent-session/{}", Id::generate()),
+        operation: RecordOperation::Invoice.name().into(),
+        destination: endpoint.into(),
+        lifetime: GrantLifetime::Once(id.clone()),
+    };
+    let item = Item {
+        module_owner: None,
+        record: Some(RecordKind::Login {
+            endpoint: endpoint.into(),
+        }),
+        renewal: None,
+        label: "work".into(),
+        value: SecretValue::new(r#"{"username":"fixture","password":"private-fixture"}"#.into()),
+        grants: [grant].into(),
+    };
+    let signer = f.service.live.lock().unwrap().store.signer().unwrap();
+    let mut placement = f.base.placement.clone();
+    placement.revision += 1;
+    let (rev, envelope) = placement.encrypt(&item).unwrap();
+    f.service
+        .live
+        .lock()
+        .unwrap()
+        .store
+        .accept(&f.local, &rev, &envelope)
+        .unwrap();
+    authority::publish(&f.db, &f.cluster, &f.reference, &f.head, &signer, Some(rev))
+        .await
+        .unwrap();
+    let (head, base) = authority::resolve(&f.db, &f.cluster, &f.reference, &f.local, None)
+        .await
+        .unwrap();
+    *f.db.1.lock().unwrap() = Some(Arc::new(tokio::sync::Barrier::new(2)));
+    let a = Id::generate();
+    let b = Id::generate();
+    let (x, y) = tokio::join!(
+        crate::claims::reserve(&f.db, &f.reference, &head, &base, &id, &a),
+        crate::claims::reserve(&f.db, &f.reference, &head, &base, &id, &b)
+    );
+    assert_ne!(x.is_ok(), y.is_ok());
+    *f.db.1.lock().unwrap() = None;
+    placement.revision += 1;
+    let (rotated, env) = placement.encrypt(&item).unwrap();
+    f.service
+        .live
+        .lock()
+        .unwrap()
+        .store
+        .accept(&f.local, &rotated, &env)
+        .unwrap();
+    authority::publish(
+        &f.db,
+        &f.cluster,
+        &f.reference,
+        &head,
+        &signer,
+        Some(rotated),
+    )
+    .await
+    .unwrap();
+    let (head, base) = authority::resolve(&f.db, &f.cluster, &f.reference, &f.local, None)
+        .await
+        .unwrap();
+    assert!(
+        crate::claims::available(&f.db, &f.reference, &head, &base, &id)
+            .await
+            .is_err()
+    );
+    let key = format!(
+        "/vault/claims/{}/{}/{}",
+        blake3::Hash::from_bytes(f.reference.owner_key).to_hex(),
+        f.reference.item,
+        id
+    );
+    {
+        let mut store = f.db.0.lock().unwrap();
+        store.delete(&key).unwrap();
+        store.put_serde(key, &true, None).unwrap();
+    }
+    assert!(
+        crate::claims::available(&f.db, &f.reference, &head, &base, &id)
+            .await
+            .is_err()
+    );
 }

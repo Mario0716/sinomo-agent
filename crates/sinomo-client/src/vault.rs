@@ -17,6 +17,11 @@ use sinomo_runtime::{
 use std::time::Duration;
 use zeroize::Zeroizing;
 
+pub fn private_entry(data: &SinomoDataDir) -> Result<std::fs::File, String> {
+    sinomo_runtime::node::LocalNodePermissionStore::new(data.root())
+        .acquire_private_entry()
+        .map_err(|e| e.to_string())
+}
 pub fn private_entry_available(data: &SinomoDataDir) -> bool {
     sinomo_runtime::node::LocalNodePermissionStore::new(data.root())
         .load()
@@ -141,6 +146,7 @@ pub fn store_oauth_account(
         let grants = vault::provider_use_grants(&node, &recipient.member_key, scopes);
         OperatorCommand::Create {
             item: Item {
+                record: None,
                 module_owner: None,
                 renewal: Some(provider),
                 label,
@@ -194,6 +200,7 @@ pub fn use_foreground(
         .map_err(|_| "Renew foreground authorization.")?;
     let bytes = zeroize::Zeroizing::new(
         serde_json::to_vec(&vault::UseRequest {
+            participant: None,
             reference,
             agent: None,
             action,

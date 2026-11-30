@@ -217,6 +217,41 @@ An older binary cannot write the migrated Raft state. Historical logs and
 backups may still contain old credentials. Rotate or revoke those credentials
 at the upstream provider.
 
+## Delegated logins and private fields
+
+Use **Settings → Credentials** on an approved node or enter a value at a private
+terminal. The login adapter supports HTTPS billing services that accept Basic
+authentication, an invoice lookup request, and a bounded status response. The
+field adapter sends one named JSON field to the HTTPS recipient the user approves.
+
+```sh
+sinomo vault add-login work-billing https://billing.example.com/api/invoice-status
+sinomo vault add-fields billing-profile customer_id
+sinomo vault add-note personal
+```
+
+Choose the item, requesting node and authenticated workload when granting use.
+An invoice grant uses the exact billing endpoint. A field grant includes the
+field name in the destination. For example, the following grant lets one
+agent session submit the saved customer ID once.
+
+```sh
+sinomo vault grant "$ITEM" "$NODE" "$MEMBER_KEY" "agent-session/$SESSION" \
+  'https://billing.example.com/api/customer#field=customer_id' \
+  --operation record.field.submit --lifetime once
+```
+
+Use `record.invoice.lookup` for invoices. Select `session` for the current
+authenticated session or `ongoing` for continuing use. A one-use grant is
+consumed at admission. If the connection fails after submission, check the
+receipt with the recipient before granting another use. The agent sees the
+approved action and its result. Private notes have no delegated action.
+
+Use `sinomo vault recent "$ITEM"` to review operations on reachable approved
+holders, and `sinomo vault reveal "$ITEM"` to view a user-owned record after
+local reauthentication. Reveal uses the interactive terminal. Close the
+protected surface before enabling remote management.
+
 ## Recovery
 
 Start with observation rather than deleting local state:

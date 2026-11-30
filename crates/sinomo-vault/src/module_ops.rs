@@ -64,6 +64,7 @@ impl VaultService {
                         cluster,
                         &permit.principal(),
                         vault::UseRequest {
+                            participant: None,
                             reference,
                             agent: None,
                             action,
@@ -283,6 +284,7 @@ impl VaultService {
                             .iter()
                             .map(|action| {
                                 Ok(UseGrant {
+                                    lifetime: Default::default(),
                                     source_node: node.clone(),
                                     source_member_key: member_key.clone(),
                                     workload: format!("component/{}", permit.principal()),
@@ -327,6 +329,7 @@ impl VaultService {
                     isolated_recipient: recipient,
                 };
                 let item = Item {
+                    record: None,
                     module_owner: Some(owner),
                     label: name.clone(),
                     value,

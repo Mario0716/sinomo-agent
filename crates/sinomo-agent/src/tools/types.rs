@@ -159,6 +159,7 @@ fn default_toolsets_for_kind(kind: &crate::AgentToolKind) -> Vec<&'static str> {
         AgentToolKind::ModuleObjectRpc => vec!["module", "object_rpc"],
         AgentToolKind::ModuleService => vec!["module"],
         AgentToolKind::McpCall => vec!["core", "mcp", "network"],
+        AgentToolKind::Credential => vec!["core", "network"],
         AgentToolKind::WebSearch => vec!["core", "research", "network"],
         AgentToolKind::ImageGeneration => vec!["core", "media", "creative"],
         AgentToolKind::RequestUserInput => vec!["core", "interactive"],
@@ -1448,6 +1449,13 @@ pub struct AgentToolRequest<'a> {
 }
 
 pub trait AgentTool: Send + Sync {
+    fn descriptor_for_session(
+        &self,
+        _session: Option<&crate::InteractionSession>,
+    ) -> Option<AgentToolDescriptor> {
+        Some(self.descriptor())
+    }
+
     fn descriptor(&self) -> AgentToolDescriptor;
 
     fn execute(&self, request: AgentToolRequest<'_>) -> AgentToolResult;

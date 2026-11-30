@@ -11315,6 +11315,7 @@ dependencies = [
  "tracing",
  "wat",
  "windows",
+ "zeroize",
 ]
 
 [[package]]
@@ -11676,7 +11677,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.0",
- "sinomo-module-api",
  "sinomo-runtime",
  "time",
  "url",
@@ -11984,12 +11984,17 @@ dependencies = [
 name = "sinomo-product-profile"
 version = "0.1.0"
 dependencies = [
+ "futures-util",
+ "reqwest",
+ "serde_json",
  "sinomo-actions",
  "sinomo-firebase-hosting",
  "sinomo-lm",
  "sinomo-runtime",
+ "tempfile",
  "tokio",
  "tracing",
+ "zeroize",
 ]
 
 [[package]]
@@ -12563,6 +12568,7 @@ dependencies = [
  "thiserror 2.0.20",
  "time",
  "tokio",
+ "url",
  "zeroize",
 ]
 

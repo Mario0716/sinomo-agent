@@ -17,9 +17,16 @@ default = ["native-workers"]
 native-workers = []
 
 [dependencies]
+reqwest = { workspace = true, features = ["json","rustls","stream"] }
+futures-util.workspace = true
+serde_json.workspace = true
+zeroize.workspace = true
 sinomo-firebase-hosting.workspace = true
 sinomo-lm = {workspace=true,features=["vault-executor"]}
 tokio.workspace = true
 sinomo-actions.workspace = true
 sinomo-runtime = { path = "../sinomo-runtime" }
 tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

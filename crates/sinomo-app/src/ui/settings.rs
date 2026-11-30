@@ -2859,7 +2859,14 @@ impl SettingsState {
             match result.payload {
                 SettingsOperationPayload::Vault(reply) => {
                     if self.selected == Some(SettingsSection::Credentials) {
-                        self.credentials.feedback = reply.map(credentials::feedback).unwrap_or_else(|error| error);
+                        self.credentials.feedback = match reply {
+                            Ok(mut result) => {
+                                self.credentials.revealed = result.revealed.take();
+                                self.credentials.reset = self.credentials.reset.wrapping_add(1);
+                                credentials::feedback(result)
+                            }
+                            Err(error) => error,
+                        };
                     }
                 }
                 SettingsOperationPayload::Config(Ok(success)) => {

@@ -30,6 +30,7 @@ native-devices = [
 sandbox = ["sinomo-runtime/sandbox"]
 
 [dependencies]
+zeroize.workspace = true
 rpassword.workspace = true
 sinomo-actions.workspace = true
 base64.workspace = true

@@ -172,6 +172,7 @@ mod tests {
             location: ProviderImportLocation::ClusterAccount,
         };
         let mut item = Item {
+            record: None,
             module_owner: None,
             renewal: None,
             label: "work".into(),

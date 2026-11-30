@@ -163,6 +163,19 @@ pub(crate) async fn publish_with_renewal(
     }) {
         return Err(Error::Stale);
     }
+    let previous = if predecessor.version.0 > 1 {
+        verify_head(predecessor, cluster_id, reference)?.revision
+    } else {
+        None
+    };
+    let mut revision = revision;
+    if let Some(next) = revision.as_mut() {
+        crate::claims::carry(predecessor, previous.as_ref(), next)?;
+    }
+    let claims = revision
+        .as_ref()
+        .map(|r| r.claims.clone())
+        .unwrap_or_default();
     let renewable = revision.as_ref().is_some_and(|r| r.renewal.is_some());
     let head = Head {
         cluster: cluster_id.clone(),
@@ -192,6 +205,7 @@ pub(crate) async fn publish_with_renewal(
                 .map_err(|_| Error::Invalid)?,
         );
     }
+    crate::claims::initialize(&mut txn, reference, &claims)?;
     if predecessor.version.0 > 1
         && verify_head(predecessor, cluster_id, reference)?
             .revision

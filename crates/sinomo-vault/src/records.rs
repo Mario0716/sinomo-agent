@@ -1,0 +1,185 @@
+use crate::{
+    Error, Item, ItemRef, ReplicaStore, Result, Revision, UseGrant, authority, claims,
+    service::VaultService,
+};
+use sinomo_api::vault::{
+    self,
+    records::{
+        AgentActions, GrantLifetime, LoginValue, PrivateFields, RecordBinding, RecordKind,
+        RecordOperation,
+    },
+};
+use sinomo_core::{Id, kv::KvEntry, service::ClusterAccess};
+
+pub(crate) fn approved_endpoint(raw: &str) -> bool {
+    raw.len() <= 2048
+        && url::Url::parse(raw).is_ok_and(|url| {
+            url.scheme() == "https"
+                && url.host().is_some()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.fragment().is_none()
+                && url.query().is_none()
+        })
+}
+pub(crate) fn validate_record(item: &Item) -> Result<()> {
+    let Some(kind) = &item.record else {
+        return Ok(());
+    };
+    if item.module_owner.is_some() || item.renewal.is_some() {
+        return Err(Error::Invalid);
+    }
+    match kind {
+        RecordKind::Note => (),
+        RecordKind::Login { endpoint } => {
+            let info: LoginValue =
+                serde_json::from_str(item.value.expose_secret()).map_err(|_| Error::Invalid)?;
+            if !approved_endpoint(endpoint)
+                || info.username.expose_secret().is_empty()
+                || info.username.expose_secret().contains(':')
+                || info.password.expose_secret().is_empty()
+            {
+                return Err(Error::Invalid);
+            }
+        }
+        RecordKind::Fields => {
+            let info: PrivateFields =
+                serde_json::from_str(item.value.expose_secret()).map_err(|_| Error::Invalid)?;
+            if info.is_empty()
+                || info.len() > 64
+                || info.keys().any(|k| !vault::records::valid_field(k))
+            {
+                return Err(Error::Invalid);
+            }
+        }
+    }
+    if item.grants.iter().any(|g| !permits_operation(item, g)) {
+        return Err(Error::Denied);
+    }
+    Ok(())
+}
+pub(crate) fn permits_operation(item: &Item, grant: &UseGrant) -> bool {
+    if matches!(grant.lifetime, GrantLifetime::Session)
+        && !grant
+            .workload
+            .strip_prefix("agent-session/")
+            .is_some_and(|id| Id::new(id).is_ok())
+    {
+        return false;
+    }
+    match (&item.record, RecordOperation::parse(&grant.operation)) {
+        (None, None) => true,
+        (Some(RecordKind::Login { endpoint }), Some(RecordOperation::Invoice)) => {
+            grant.destination == *endpoint && approved_endpoint(endpoint)
+        }
+        (Some(RecordKind::Fields), Some(RecordOperation::Submit)) => {
+            vault::records::split_field(&grant.destination).is_some_and(|(url, name)| {
+                approved_endpoint(url)
+                    && serde_json::from_str::<PrivateFields>(item.value.expose_secret())
+                        .is_ok_and(|map| map.contains_key(name))
+            })
+        }
+        _ => false,
+    }
+}
+pub(crate) fn matches_scope(
+    grant: &UseGrant,
+    origin: &Id,
+    member: &str,
+    workload: &str,
+    participant: Option<&Id>,
+) -> bool {
+    &grant.source_node == origin
+        && grant.source_member_key == member
+        && (grant.workload == workload
+            || (!matches!(grant.lifetime, GrantLifetime::Session)
+                && workload.starts_with("agent-session/")
+                && participant.is_some_and(|agent| grant.workload == format!("agent/{agent}"))))
+}
+impl VaultService {
+    pub(crate) async fn record_menu(
+        &self,
+        cluster: &dyn ClusterAccess,
+        actor: AgentActions,
+    ) -> Result<Vec<RecordBinding>> {
+        let (id, _) = self.local_ids()?;
+        let mut menu = Vec::new();
+        for (reference, head) in authority::heads(cluster, &id).await? {
+            if !head.is_some_and(|r| r.delegated) {
+                continue;
+            }
+            let input = vault::UseRequest {
+                reference,
+                agent: Some(actor.session.clone()),
+                participant: actor.participant.clone(),
+                action: vault::VaultAction::DescribeRecord,
+            };
+            if let Ok(result) = self.use_local(cluster, vault::MODEL_HOST, input).await {
+                let entries: Vec<RecordBinding> =
+                    serde_json::from_value(result).map_err(|_| Error::Invalid)?;
+                menu.extend(entries);
+            }
+        }
+        Ok(menu)
+    }
+    pub(crate) async fn describe_record(
+        &self,
+        cluster: &dyn ClusterAccess,
+        reference: &ItemRef,
+        head: &KvEntry,
+        base: &Revision,
+        item: &Item,
+        origin: &Id,
+        key: &str,
+        workload: &str,
+        participant: Option<&Id>,
+    ) -> Result<serde_json::Value> {
+        let mut out = Vec::new();
+        for g in &item.grants {
+            if !matches_scope(g, origin, key, workload, participant) || !permits_operation(item, g)
+            {
+                continue;
+            }
+            let Some(operation) = RecordOperation::parse(&g.operation) else {
+                continue;
+            };
+            if let GrantLifetime::Once(id) = &g.lifetime
+                && claims::available(cluster, reference, head, base, id)
+                    .await
+                    .is_err()
+            {
+                continue;
+            }
+            out.push(RecordBinding {
+                reference: reference.clone(),
+                destination: g.destination.clone(),
+                operation,
+            });
+        }
+        serde_json::to_value(out).map_err(|_| Error::Invalid)
+    }
+    pub(crate) async fn operator_value(
+        &self,
+        cluster: &dyn ClusterAccess,
+        store: &ReplicaStore,
+        reference: &ItemRef,
+    ) -> Result<vault::SecretValue> {
+        let (cluster_id, local) = self.local_ids()?;
+        let (_, revision) =
+            authority::resolve(cluster, &cluster_id, reference, &local, None).await?;
+        store.check_enrollment(
+            &cluster_id,
+            &local,
+            &revision.placement.recipients[&local].member_key,
+        )?;
+        use ring::signature::KeyPair;
+        if store.signer()?.public_key().as_ref() != reference.owner_key {
+            return Err(Error::Denied);
+        }
+        let item = store.item(&local, &revision)?;
+        if item.module_owner.is_some() || item.renewal.is_some() {
+            return Err(Error::Denied);
+        }
+        Ok(item.value)
+    }
+}

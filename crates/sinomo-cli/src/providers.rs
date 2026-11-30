@@ -536,6 +536,7 @@ fn auth_api_key_provider(
             sinomo_lm::vault::account_grants(provider, &base, &model, &node, &recipient.member_key);
         OperatorCommand::Create {
             item: Item {
+                record: None,
                 module_owner: None,
                 renewal: None,
                 label: format!("{provider_name} {}", record.account),

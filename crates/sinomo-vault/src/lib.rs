@@ -1,5 +1,8 @@
 //! Trusted custody of encrypted credential revisions.
 mod authority;
+mod claims;
+mod records;
+mod audit;
 mod crypto;
 mod cutover;
 mod migration;
@@ -113,6 +116,7 @@ impl PlacementExt for Placement {
 
     fn encrypt(&self, item: &Item) -> Result<(Revision, Vec<u8>)> {
         self.validate()?;
+        crate::records::validate_record(item)?;
         let content = ProtectedItem {
             format: 1,
             placement: self.clone(),
@@ -126,7 +130,26 @@ impl PlacementExt for Placement {
             self.recipients.values().map(|r| &r.wrapping_key),
             &encoded,
         )?;
+        let mut claims: Vec<_> = item
+            .grants
+            .iter()
+            .filter_map(|g| match &g.lifetime {
+                sinomo_api::vault::records::GrantLifetime::Once(id) => {
+                    Some(sinomo_api::vault::records::ClaimSlot {
+                        id: id.clone(),
+                        creation: None,
+                    })
+                }
+                _ => None,
+            })
+            .collect();
+        claims.sort_by(|a, b| a.id.cmp(&b.id));
+        if claims.windows(2).any(|pair| pair[0].id == pair[1].id) {
+            return Err(Error::Invalid);
+        }
         let revision = Revision {
+            claims,
+            delegated: item.record.is_some() && !item.grants.is_empty(),
             renewal: item.renewal,
             placement: self.clone(),
             ciphertext_digest: *blake3::hash(&envelope).as_bytes(),
@@ -201,6 +224,7 @@ mod tests {
         };
         let secret = "synthetic-vault-test-credential";
         let item = Item {
+            record: None,
             module_owner: None,
             renewal: None,
             label: "private account label".into(),

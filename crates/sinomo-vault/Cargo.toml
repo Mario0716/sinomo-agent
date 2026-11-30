@@ -10,6 +10,7 @@ license.workspace = true
 ring = "r1"
 
 [dependencies]
+url.workspace = true
 sinomo-module-api.workspace = true
 sinomo-config.workspace = true
 subtle.workspace = true

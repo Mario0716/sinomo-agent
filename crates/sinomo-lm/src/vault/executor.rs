@@ -55,7 +55,9 @@ async fn execute(action: &VaultAction, secret: &str) -> Result<Value, Error> {
         .build()
         .map_err(|_| Error::Unavailable)?;
     let (provider, request, wire) = match action {
-        VaultAction::Firebase { .. }
+        VaultAction::Record { .. }
+        | VaultAction::DescribeRecord
+        | VaultAction::Firebase { .. }
         | VaultAction::Voice { .. }
         | VaultAction::OAuth { .. }
         | VaultAction::OpenAiHosted { .. } => return Err(Error::Invalid),

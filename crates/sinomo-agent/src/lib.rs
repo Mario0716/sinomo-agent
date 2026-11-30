@@ -524,6 +524,7 @@ pub enum AgentToolKind {
     ModuleService,
     McpCall,
     WebSearch,
+    Credential,
     ImageGeneration,
     ReadSifs,
     WriteSifs,

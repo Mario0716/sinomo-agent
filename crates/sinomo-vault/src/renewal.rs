@@ -436,6 +436,7 @@ impl VaultService {
             }
         };
         let item = Item {
+            record: None,
             module_owner: None,
             renewal: Some(protocol),
             value: new_token,

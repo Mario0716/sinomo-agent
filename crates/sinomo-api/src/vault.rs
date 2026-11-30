@@ -1,7 +1,7 @@
 //! Credential vault wire contracts. Secret-bearing values deliberately omit Debug.
 use serde::{Deserialize, Serialize};
 use sinomo_core::Id;
-pub use sinomo_module_api::vault::FirebaseProof;
+pub use sinomo_module_api::vault::{FirebaseAction,FirebaseProof,FirebaseSite};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const CHALLENGE: &str = "/vault/v1/operator/challenge";
@@ -35,6 +35,10 @@ pub struct Recipient {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Revision {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub claims: Vec<records::ClaimSlot>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub delegated: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub renewal: Option<RenewalProtocol>,
     pub placement: Placement,
@@ -44,6 +48,8 @@ pub struct Revision {
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct UseGrant {
+    #[serde(default, skip_serializing_if = "records::GrantLifetime::ongoing")]
+    pub lifetime: records::GrantLifetime,
     pub source_node: Id,
     pub source_member_key: String,
     pub workload: String,
@@ -64,6 +70,7 @@ pub fn provider_use_grants(
                 continue;
             }
             grants.insert(UseGrant {
+                lifetime: Default::default(),
                 source_node: node.clone(),
                 source_member_key: member_key.into(),
                 workload: format!("component/{principal}"),
@@ -90,6 +97,8 @@ impl SecretValue {
 /// Private item fields. Deliberately has no Debug, Display or Clone implementation.
 #[derive(Serialize, Deserialize)]
 pub struct Item {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record: Option<records::RecordKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub module_owner: Option<ModuleOwner>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -138,6 +147,12 @@ pub struct OperatorRequest {
 
 #[derive(Serialize, Deserialize)]
 pub enum OperatorCommand {
+    Reveal {
+        reference: ItemRef,
+    },
+    Recent {
+        reference: ItemRef,
+    },
     ApproveModule {
         module: String,
         artifact: String,
@@ -213,6 +228,12 @@ pub enum OperatorCommand {
 
 #[derive(Serialize, Deserialize)]
 pub struct OperatorReply {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_audit_nodes: Vec<Id>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent: Vec<records::AuditEvent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revealed: Option<SecretValue>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub foreground: Option<ForegroundTicket>,
     #[serde(default)]
@@ -243,6 +264,8 @@ pub const MODEL_HOST: &str = "sinomo-model-credentials";
 
 #[derive(Serialize, Deserialize)]
 pub struct UseRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub participant: Option<Id>,
     pub reference: ItemRef,
     /// Set by the trusted model host when an agent turn is executing.
     pub agent: Option<Id>,
@@ -309,6 +332,12 @@ impl ApiKeyProvider {
 }
 #[derive(Serialize, Deserialize)]
 pub enum VaultAction {
+    DescribeRecord,
+    Record {
+        binding: records::RecordBinding,
+        invocation: Id,
+        invoice: Option<String>,
+    },
     Firebase {
         endpoint: String,
         site: sinomo_module_api::vault::FirebaseSite,
@@ -352,6 +381,8 @@ pub enum VaultAction {
 impl VaultAction {
     pub fn operation(&self) -> &'static str {
         match self {
+            Self::DescribeRecord => "record.describe",
+            Self::Record { binding, .. } => binding.operation.name(),
             Self::Firebase { action, .. } => action.operation(),
             Self::Voice { provider, .. } => match provider {
                 VoiceProvider::OpenAi => "provider.openai.voice",
@@ -366,6 +397,8 @@ impl VaultAction {
     }
     pub fn destination(&self) -> &str {
         match self {
+            Self::DescribeRecord => "",
+            Self::Record { binding, .. } => &binding.destination,
             Self::Firebase { endpoint, .. } | Self::Voice { endpoint, .. } => endpoint,
             Self::OpenAiHosted { endpoint, .. } => endpoint,
             Self::OAuth { endpoint, .. } => endpoint,
@@ -433,6 +466,8 @@ impl Placement {
 
 #[derive(Serialize, Deserialize)]
 pub enum ItemEdit {
+    SetField { name: String, value: SecretValue },
+    ReplaceLogin(records::LoginValue),
     Rename(String),
     Rotate(SecretValue),
     Revoke(UseGrant),
@@ -600,6 +635,7 @@ pub struct ForegroundCall {
 }
 
 pub mod channel;
+pub mod records;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum VoiceProvider {
@@ -681,3 +717,7 @@ pub trait CredentialEffects: Send + Sync {
     ) -> CredentialEffectFuture<'a>;
     fn invalidate(&self, item: Option<&ItemRef>, keep_revision: Option<u64>);
 }
+
+pub const ACTIONS: &str = "/vault/v1/actions";
+
+pub const AUDIT_QUERY: &str = "/vault/v1/audit/read";

@@ -8,6 +8,10 @@ use zeroize::Zeroizing;
 #[derive(Default)]
 pub(super) struct CredentialForm {
     passphrase: Zeroizing<String>,
+    username: Zeroizing<String>,
+    field: String,
+    lifetime: String,
+    pub(super) revealed: Option<SecretValue>,
     value: Zeroizing<String>,
     label: String,
     reference: String,
@@ -34,6 +38,14 @@ enum Action {
     Grant,
     Revoke,
     Rename,
+    Login,
+    Fields,
+    Note,
+    Reveal,
+    Hide,
+    Recent,
+    SetField,
+    ReplaceLogin,
 }
 
 impl CredentialForm {
@@ -49,6 +61,72 @@ impl CredentialForm {
                 })
         };
         Ok(match action {
+            Action::SetField => OperatorCommand::Edit {
+                reference: reference()?,
+                change: ItemEdit::SetField {
+                    name: self.field.clone(),
+                    value: SecretValue::new(std::mem::take(&mut *self.value)),
+                },
+            },
+            Action::ReplaceLogin => OperatorCommand::Edit {
+                reference: reference()?,
+                change: ItemEdit::ReplaceLogin(sinomo_runtime::api::vault::records::LoginValue {
+                    username: SecretValue::new(std::mem::take(&mut *self.username)),
+                    password: SecretValue::new(std::mem::take(&mut *self.value)),
+                }),
+            },
+            Action::Hide => return Err("The private view is closed.".into()),
+            Action::Reveal => OperatorCommand::Reveal {
+                reference: reference()?,
+            },
+            Action::Recent => OperatorCommand::Recent {
+                reference: reference()?,
+            },
+            Action::Login | Action::Fields | Action::Note => {
+                use sinomo_runtime::api::vault::records::{RecordKind, LoginValue, PrivateFields};
+                if self.label.trim().is_empty() || self.value.is_empty() {
+                    return Err("Enter an item label and a private value.".into());
+                }
+                let entered = SecretValue::new(std::mem::take(&mut *self.value));
+                let (record, value) = match action {
+                    Action::Login => (
+                        RecordKind::Login {
+                            endpoint: self.endpoint.clone(),
+                        },
+                        SecretValue::new(
+                            serde_json::to_string(&LoginValue {
+                                username: SecretValue::new(std::mem::take(&mut *self.username)),
+                                password: entered,
+                            })
+                            .map_err(|_| "Invalid login")?,
+                        ),
+                    ),
+                    Action::Fields => {
+                        if !sinomo_runtime::api::vault::records::valid_field(&self.field) {
+                            return Err("Enter a valid field name.".into());
+                        }
+                        let fields: PrivateFields = [(self.field.clone(), entered)].into();
+                        (
+                            RecordKind::Fields,
+                            SecretValue::new(
+                                serde_json::to_string(&fields).map_err(|_| "Invalid field")?,
+                            ),
+                        )
+                    }
+                    _ => (RecordKind::Note, entered),
+                };
+                OperatorCommand::Create {
+                    item: Item {
+                        record: Some(record),
+                        module_owner: None,
+                        renewal: None,
+                        label: self.label.clone(),
+                        value,
+                        grants: Default::default(),
+                    },
+                    recipients: Default::default(),
+                }
+            }
             Action::Enroll => OperatorCommand::Enroll,
             Action::Lock => OperatorCommand::Lock,
             Action::Unlock => OperatorCommand::Unlock,
@@ -62,6 +140,7 @@ impl CredentialForm {
                 }
                 OperatorCommand::Create {
                     item: Item {
+                        record: None,
                         module_owner: None,
                         renewal: None,
                         label: self.label.clone(),
@@ -80,6 +159,10 @@ impl CredentialForm {
                     return Err("Enter a workload and its approved HTTPS endpoint.".into());
                 }
                 let grant = UseGrant {
+                    lifetime: sinomo_runtime::api::vault::records::GrantLifetime::from_choice(
+                        self.lifetime.trim(),
+                    )
+                    .ok_or("Choose once, session or ongoing access.")?,
                     source_node,
                     source_member_key: recipient.member_key,
                     workload: self.workload.clone(),
@@ -128,6 +211,11 @@ fn submit(shared: &Shared, action: Action) {
     let operation = {
         let mut settings = shared.settings_mut();
         let form = &mut settings.credentials;
+        form.revealed = None;
+        if matches!(action, Action::Hide) {
+            form.reset = form.reset.wrapping_add(1);
+            return;
+        }
         if form.passphrase.is_empty() {
             form.feedback = "Enter the local vault passphrase.".into();
             return;
@@ -151,6 +239,11 @@ fn submit(shared: &Shared, action: Action) {
 }
 
 pub(super) fn feedback(reply: OperatorReply) -> String {
+    if !reply.recent.is_empty() || !reply.missing_audit_nodes.is_empty() {
+        let mut rows:Vec<_>=reply.recent.into_iter().map(|e|format!("{}  {}  {} on {}  {}",e.time,e.operation,e.workload,e.executor,e.outcome)).collect();
+        rows.extend(reply.missing_audit_nodes.into_iter().map(|node|format!("Audit unavailable on {node}")));
+        return rows.join("\n");
+    }
     if !reply.replicas.is_empty() {
         return reply
             .replicas
@@ -189,8 +282,18 @@ pub(super) fn feedback(reply: OperatorReply) -> String {
                     .iter()
                     .map(|g| {
                         format!(
-                            "{} on {} can use {} at {}",
-                            g.workload, g.source_node, g.operation, g.destination
+                            "{} on {} can use {} at {} ({})",
+                            g.workload,
+                            g.source_node,
+                            g.operation,
+                            g.destination,
+                            match g.lifetime {
+                                sinomo_runtime::api::vault::records::GrantLifetime::Once(_) =>
+                                    "one use",
+                                sinomo_runtime::api::vault::records::GrantLifetime::Session =>
+                                    "this session",
+                                _ => "ongoing",
+                            }
                         )
                     })
                     .collect::<Vec<_>>()
@@ -213,11 +316,12 @@ pub(super) fn feedback(reply: OperatorReply) -> String {
 }
 
 pub(super) fn section(shared: &Shared, reader: &ThemeReader) -> impl Widget + use<> {
-    if !sinomo_client::vault::private_entry_available(&shared.settings().data_dir) {
+    let Ok(private) = sinomo_client::vault::private_entry(&shared.settings().data_dir) else {
         return widgets::Boxed::new(Label::new(
             "Open Credentials on a node without administrator-equivalent agent access.",
         ));
-    }
+    };
+    let protected = std::sync::Arc::new(private);
     let resets = settings_projection(shared, "credential entry cleared", |s| s.credential_reset);
     let entry = |name: &str, label: &str, write: fn(&mut CredentialForm, String), secret: bool| {
         let s = shared.clone();
@@ -298,6 +402,47 @@ pub(super) fn section(shared: &Shared, reader: &ThemeReader) -> impl Widget + us
                 ("Delete item", Action::Delete),
             ]))
             .with_child(entry(
+                "vault-username",
+                "Login username",
+                |f, v| f.username = Zeroizing::new(v),
+                true,
+            ))
+            .with_child(entry(
+                "vault-field",
+                "Private field name",
+                |f, v| f.field = v,
+                false,
+            ))
+            .with_child(buttons(&[
+                ("Save login", Action::Login),
+                ("Save private field", Action::Fields),
+                ("Save note", Action::Note),
+            ]))
+            .with_child(buttons(&[
+                ("Update named field", Action::SetField),
+                ("Replace login", Action::ReplaceLogin),
+            ]))
+            .with_child(buttons(&[
+                ("Reveal record", Action::Reveal),
+                ("Hide", Action::Hide),
+                ("Recent use", Action::Recent),
+            ]))
+            .with_child(RebuildOnChange::key_from(resets.clone(), {
+                let shared = shared.clone();
+                move |_| {
+                    let _lease = &protected;
+                    let state = shared.settings();
+                    WidgetPod::new(Label::new(
+                        state
+                            .credentials
+                            .revealed
+                            .as_ref()
+                            .map_or("", SecretValue::expose_secret)
+                            .to_owned(),
+                    ))
+                }
+            }))
+            .with_child(entry(
                 "vault-recipient",
                 "Public recipient details",
                 |f, v| f.recipient = v,
@@ -324,6 +469,12 @@ pub(super) fn section(shared: &Shared, reader: &ThemeReader) -> impl Widget + us
                 "vault-destination",
                 "Approved HTTPS endpoint",
                 |f, v| f.endpoint = v,
+                false,
+            ))
+            .with_child(entry(
+                "vault-lifetime",
+                "Access duration (once, session, ongoing)",
+                |f, v| f.lifetime = v,
                 false,
             ))
             .with_child(buttons(&[

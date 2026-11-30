@@ -84,12 +84,16 @@ pub fn component_factory(
         .with_route(vault::FORWARD)
         .with_route(vault::CONFIRM)
         .with_route(vault::READY)
+        .with_route(vault::AUDIT_QUERY)
         .with_route(vault::FETCH_RENEWAL)
         .with_route(vault::FETCH)
         .with_route(vault::WRITER_PROTOCOL)
         .with_route(vault::VERIFY_PROVIDER);
     let offer = ServiceOffer::new("credential-vault", "sinomo.vault", "1.0.0")
-        .with_operation(sinomo_module::ServiceOperationOffer::new("use").at_route(vault::USE));
+        .with_operation(sinomo_module::ServiceOperationOffer::new("use").at_route(vault::USE))
+        .with_operation(
+            sinomo_module::ServiceOperationOffer::new("actions").at_route(vault::ACTIONS),
+        );
     let descriptor = ComponentDescriptor::new(OWNER, env!("CARGO_PKG_VERSION"))
         .with_display_name("Credential vault")
         .with_offer(offer)
@@ -276,6 +280,9 @@ impl VaultService {
         .await
         .map_err(|_| Error::Storage)??;
         let mut reply = OperatorReply {
+            missing_audit_nodes: vec![],
+            recent: vec![],
+            revealed: None,
             foreground: None,
             may_retire_source: false,
             provider_result: None,
@@ -325,8 +332,17 @@ impl VaultService {
                     store.enroll(&cluster_id, &node, &local.member_key)?;
                 }
                 store.check_enrollment(&cluster_id, &node, &local.member_key)?;
+                let audit = crate::audit::change(&command);
                 match command {
                     OperatorCommand::Enroll | OperatorCommand::Identity => (),
+                    OperatorCommand::Reveal { reference } => {
+                        reply.revealed =
+                            Some(self.operator_value(cluster, &store, &reference).await?)
+                    }
+                    OperatorCommand::Recent { reference } => {
+                        (reply.recent, reply.missing_audit_nodes) =
+                            self.collect_audit(cluster, &store, &reference).await?;
+                    }
                     OperatorCommand::ApproveModule {
                         module,
                         artifact,
@@ -369,6 +385,7 @@ impl VaultService {
                             cluster,
                             vault::MODEL_HOST,
                             vault::UseRequest {
+                                participant: None,
                                 reference,
                                 agent: None,
                                 action: vault::VaultAction::ProviderChat {
@@ -386,6 +403,7 @@ impl VaultService {
                         model,
                     } => {
                         self.use_local(cluster, vault::MODEL_HOST, vault::UseRequest {
+                            participant:None,
                             reference, agent: None, action: vault::VaultAction::DeepSeekChat {
                                 endpoint, payload: serde_json::json!({"model":model,"messages":[{"role":"user","content":"Reply OK."}],"max_tokens":16})
                             }
@@ -397,6 +415,7 @@ impl VaultService {
                                 cluster,
                                 vault::MODEL_HOST,
                                 vault::UseRequest {
+                                    participant: None,
                                     reference,
                                     agent: None,
                                     action,
@@ -605,6 +624,22 @@ impl VaultService {
                     | OperatorCommand::Lock
                     | OperatorCommand::Unlock => unreachable!(),
                 }
+                if let Some((reference, operation)) = audit
+                    && let Some(reference) = reference.or_else(|| reply.reference.clone())
+                {
+                    store
+                        .audit(&vault::records::AuditEvent {
+                            time: crate::audit::now(),
+                            reference,
+                            origin: node.clone(),
+                            executor: node.clone(),
+                            workload: "operator".into(),
+                            operation: operation.into(),
+                            outcome: "completed".into(),
+                            invocation: Id::generate(),
+                        })
+                        .map_err(|_| Error::UnknownOutcome)?;
+                }
                 reply.node = Some(node);
                 reply.recipient = Some(local);
             }
@@ -664,16 +699,38 @@ impl VaultService {
         let mut placement = current.placement;
         match (grant, edit) {
             (Some(grant), None) => {
+                if !crate::records::permits_operation(&item, &grant) {
+                    return Err(Error::Denied);
+                }
+                item.grants.retain(|g| !same_grant(g, &grant));
                 item.grants.insert(grant);
             }
             (None, Some(ItemEdit::Revoke(grant))) => {
-                item.grants.remove(&grant);
+                item.grants.retain(|g| !same_grant(g, &grant));
             }
             (None, Some(ItemEdit::Approve { node, recipient })) => {
                 placement.recipients.insert(node, recipient);
             }
             (None, Some(ItemEdit::Remove { node: target })) if &target != node => {
                 placement.recipients.remove(&target);
+            }
+            (None, Some(ItemEdit::SetField { name, value }))
+                if matches!(item.record, Some(vault::records::RecordKind::Fields))
+                    && vault::records::valid_field(&name) =>
+            {
+                let mut fields: vault::records::PrivateFields =
+                    serde_json::from_str(item.value.expose_secret()).map_err(|_| Error::Invalid)?;
+                fields.insert(name, value);
+                item.value = crate::SecretValue::new(
+                    serde_json::to_string(&fields).map_err(|_| Error::Invalid)?,
+                );
+            }
+            (None, Some(ItemEdit::ReplaceLogin(value)))
+                if matches!(item.record, Some(vault::records::RecordKind::Login { .. })) =>
+            {
+                item.value = crate::SecretValue::new(
+                    serde_json::to_string(&value).map_err(|_| Error::Invalid)?,
+                );
             }
             (None, Some(ItemEdit::Rename(label))) => item.label = label,
             (None, Some(ItemEdit::Rotate(value))) => item.value = value,
@@ -781,9 +838,11 @@ impl Service for VaultService {
             vault::MANAGE,
             vault::REPLICA,
             vault::USE,
+            vault::ACTIONS,
             vault::READY,
             vault::WRITER_PROTOCOL,
             vault::VERIFY_PROVIDER,
+            vault::AUDIT_QUERY,
             vault::FETCH_RENEWAL,
             vault::FETCH,
             vault::FORWARD,
@@ -795,7 +854,7 @@ impl Service for VaultService {
             .iter()
             .map(|&route| {
                 let auth = match route {
-                    vault::USE => "component",
+                    vault::USE | vault::ACTIONS => "component",
                     vault::FOREGROUND | vault::CHALLENGE | vault::MANAGE => "local-command",
                     _ => "cluster-member",
                 };
@@ -834,6 +893,12 @@ impl Service for VaultService {
                     let reply = self.manage(&mut ctx, self.unseal(sealed)?).await?;
                     ctx.respond_value(&request.route, serde_bytes::ByteBuf::from(reply))?;
                 }
+                vault::ACTIONS if ctx.component_caller() == Some(vault::MODEL_HOST) => {
+                    let actor = ctx.decode_request_body_bounded(&request, 4096).await?;
+                    let cluster = self.cluster.as_ref().ok_or(Error::Stale)?;
+                    let menu = self.record_menu(cluster.as_ref(), actor).await?;
+                    ctx.respond_value(&request.route, menu)?;
+                }
                 vault::USE if ctx.component_caller().is_some() => {
                     let input = ctx
                         .decode_request_body_bounded(&request, MAX_COMMAND)
@@ -848,7 +913,8 @@ impl Service for VaultService {
                         .await?;
                     ctx.respond_value(&request.route, value)?;
                 }
-                vault::FETCH_RENEWAL
+                vault::AUDIT_QUERY
+                | vault::FETCH_RENEWAL
                 | vault::WRITER_PROTOCOL
                 | vault::VERIFY_PROVIDER
                 | vault::FETCH
@@ -862,6 +928,13 @@ impl Service for VaultService {
                     let key = key.to_owned();
                     let cluster = ctx.require_cluster(&request.route)?;
                     match request.route.as_str() {
+                        vault::AUDIT_QUERY => {
+                            let audit = ctx.decode_request_body_bounded(&request, 4096).await?;
+                            let rows = self
+                                .peer_audit(cluster.as_ref(), audit, &peer, &key)
+                                .await?;
+                            ctx.respond_value(&request.route, rows)?;
+                        }
                         vault::WRITER_PROTOCOL => {
                             let (): () = ctx.decode_request_body_bounded(&request, 128).await?;
                             let (id, node) = self.local_ids()?;
@@ -1067,4 +1140,12 @@ impl VaultService {
         )
         .map_err(|_| Error::Crypto)
     }
+}
+
+fn same_grant(a: &crate::UseGrant, b: &crate::UseGrant) -> bool {
+    a.source_node == b.source_node
+        && a.source_member_key == b.source_member_key
+        && a.workload == b.workload
+        && a.operation == b.operation
+        && a.destination == b.destination
 }

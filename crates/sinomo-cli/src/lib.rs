@@ -5202,6 +5202,7 @@ fn configure_agent_tool_registry_for_workspace_projection_with_modules(
         ConfigAgentToolConfig::new(data_dir.clone(), store)
             .allowing_writes(principal_authority.config_writes),
     );
+    sinomo_agent::register_credential_tool(registry, data_dir);
     sinomo_agent::register_skill_tools(
         registry,
         sinomo_agent::SkillAgentToolConfig::new(data_dir.clone()),
