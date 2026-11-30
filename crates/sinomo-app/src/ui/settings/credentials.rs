@@ -8,6 +8,10 @@ use zeroize::Zeroizing;
 #[derive(Default)]
 pub(super) struct CredentialForm {
     passphrase: Zeroizing<String>,
+    backup_path: String,
+    identity_path: String,
+    recovery_recipient: String,
+    approved_node: String,
     username: Zeroizing<String>,
     field: String,
     lifetime: String,
@@ -25,6 +29,12 @@ pub(super) struct CredentialForm {
 
 #[derive(Copy, Clone)]
 enum Action {
+    DeviceUnlock,
+    EnableDevice,
+    DisableDevice,
+    GenerateRecovery,
+    Backup,
+    Restore,
     Enroll,
     List,
     Status,
@@ -207,6 +217,82 @@ impl CredentialForm {
     }
 }
 
+pub(super) enum Management {
+    Command(OperatorCommand),
+    DeviceUnlock,
+    EnableDevice,
+    DisableDevice,
+    GenerateRecovery(std::path::PathBuf),
+    Backup {
+        path: std::path::PathBuf,
+        recipient: String,
+        refs: Vec<ItemRef>,
+    },
+    Restore {
+        path: std::path::PathBuf,
+        identity: std::path::PathBuf,
+        node: sinomo_runtime::core::Id,
+    },
+}
+impl Management {
+    pub(super) fn execute(
+        self,
+        data: &sinomo_runtime::local::SinomoDataDir,
+        passphrase: SecretValue,
+    ) -> Result<OperatorReply, String> {
+        use sinomo_client::vault::{self, platform, recovery};
+        match self {
+            Self::Command(c) => vault::manage(data, passphrase, c),
+            Self::DeviceUnlock => platform::unlock(data),
+            Self::EnableDevice => platform::configure(data, passphrase, None, false),
+            Self::DisableDevice => platform::disable(data, passphrase),
+            Self::GenerateRecovery(path) => Ok(OperatorReply {
+                recovery_recipient: Some(recovery::create_recovery_identity(data, &path)?),
+                ..Default::default()
+            }),
+            Self::Backup {
+                path,
+                recipient,
+                refs,
+            } => recovery::backup(data, passphrase, &path, recipient, refs),
+            Self::Restore {
+                path,
+                identity,
+                node,
+            } => recovery::restore(
+                data,
+                passphrase,
+                &path,
+                recovery::read_identity(data, &identity)?,
+                node,
+            ),
+        }
+    }
+}
+fn management(form: &mut CredentialForm, action: Action) -> Result<Management, String> {
+    Ok(match action {
+        Action::DeviceUnlock => Management::DeviceUnlock,
+        Action::EnableDevice => Management::EnableDevice,
+        Action::DisableDevice => Management::DisableDevice,
+        Action::GenerateRecovery => Management::GenerateRecovery(form.identity_path.trim().into()),
+        Action::Backup => Management::Backup {
+            path: form.backup_path.trim().into(),
+            recipient: form.recovery_recipient.trim().into(),
+            refs: if form.reference.trim().is_empty() {
+                vec![]
+            } else {
+                vec![ItemRef::parse(form.reference.trim()).ok_or("Invalid selected item")?]
+            },
+        },
+        Action::Restore => Management::Restore {
+            path: form.backup_path.trim().into(),
+            identity: form.identity_path.trim().into(),
+            node: sinomo_runtime::core::Id::new(form.approved_node.trim())
+                .map_err(|_| "Enter the exact node ID to authorize this transfer.")?,
+        },
+        _ => Management::Command(form.action(action)?),
+    })
+}
 fn submit(shared: &Shared, action: Action) {
     let operation = {
         let mut settings = shared.settings_mut();
@@ -216,11 +302,13 @@ fn submit(shared: &Shared, action: Action) {
             form.reset = form.reset.wrapping_add(1);
             return;
         }
-        if form.passphrase.is_empty() {
+        if form.passphrase.is_empty()
+            && !matches!(action, Action::DeviceUnlock | Action::GenerateRecovery)
+        {
             form.feedback = "Enter the local vault passphrase.".into();
             return;
         }
-        let command = match form.action(action) {
+        let command = match management(form, action) {
             Ok(c) => c,
             Err(e) => {
                 form.feedback = e;
@@ -239,6 +327,18 @@ fn submit(shared: &Shared, action: Action) {
 }
 
 pub(super) fn feedback(reply: OperatorReply) -> String {
+    if let Some(key) = reply.recovery_recipient {
+        return format!("Recovery recipient  {key}");
+    }
+    if !reply.restored.is_empty() {
+        return reply
+            .restored
+            .into_iter()
+            .map(|(old, new)| format!("{} → {}", old.encode(), new.encode()))
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+
     if !reply.recent.is_empty() || !reply.missing_audit_nodes.is_empty() {
         let mut rows:Vec<_>=reply.recent.into_iter().map(|e|format!("{}  {}  {} on {}  {}",e.time,e.operation,e.workload,e.executor,e.outcome)).collect();
         rows.extend(reply.missing_audit_nodes.into_iter().map(|node|format!("Audit unavailable on {node}")));
@@ -299,8 +399,9 @@ pub(super) fn feedback(reply: OperatorReply) -> String {
                     .collect::<Vec<_>>()
                     .join("\n");
                 format!(
-                    "{}\n{}\nApproved nodes  {}\n{}",
+                    "{}{}\n{}\nApproved nodes  {}\n{}",
                     i.label,
+                    i.module_workload.as_ref().map(|w|format!("\nModule owner  {w}\nDeleting this item withdraws its module credential.")).unwrap_or_default(),
                     i.reference.encode(),
                     recipients,
                     grants
@@ -376,6 +477,11 @@ pub(super) fn section(shared: &Shared, reader: &ThemeReader) -> impl Widget + us
                 ("Unlock", Action::Unlock),
                 ("Lock", Action::Lock),
                 ("List items", Action::List),
+            ]))
+            .with_child(buttons(&[
+                ("Enable device unlock", Action::EnableDevice),
+                ("Unlock with device", Action::DeviceUnlock),
+                ("Disable device unlock", Action::DisableDevice),
             ]))
             .with_child(entry(
                 "vault-label",
@@ -481,6 +587,41 @@ pub(super) fn section(shared: &Shared, reader: &ThemeReader) -> impl Widget + us
                 ("Grant use", Action::Grant),
                 ("Revoke use", Action::Revoke),
             ]))
+            .with_child(entry(
+                "vault-backup-path",
+                "Encrypted backup path",
+                |f, v| f.backup_path = v,
+                false,
+            ))
+            .with_child(entry(
+                "vault-recovery-file",
+                "Separate recovery identity path",
+                |f, v| f.identity_path = v,
+                false,
+            ))
+            .with_child(entry(
+                "vault-recovery-recipient",
+                "Public recovery recipient",
+                |f, v| f.recovery_recipient = v,
+                false,
+            ))
+            .with_child(buttons(&[
+                ("Create recovery key", Action::GenerateRecovery),
+                ("Export encrypted backup", Action::Backup),
+            ]))
+            .with_child(entry(
+                "vault-restore-node",
+                "Destination node ID",
+                |f, v| f.approved_node = v,
+                false,
+            ))
+            .with_child(Label::new(
+                "Restoring retires the archived source references and clears their grants.",
+            ))
+            .with_child(buttons(&[(
+                "Approve restore on this node",
+                Action::Restore,
+            )]))
             .with_child(Label::new(feedback.get()).text_from(feedback)),
     )
 }

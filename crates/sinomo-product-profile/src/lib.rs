@@ -179,6 +179,7 @@ pub fn base_component_catalog(
         builder = builder.register_factory(Arc::new(
             sinomo_runtime::vault::component_factory(
                 module_vault,
+                sinomo_client::vault::platform::read_key,
                 model_credentials::effect_host,
                 Arc::new(sinomo_lm::vault::refresh_credential),
             )

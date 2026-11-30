@@ -1177,7 +1177,7 @@ struct SettingsOperationRequest {
 enum SettingsOperation {
     Vault {
         passphrase: sinomo_runtime::api::vault::SecretValue,
-        command: sinomo_runtime::api::vault::OperatorCommand,
+        command: credentials::Management,
     },
     RefreshNodeSettings,
     SetConfigValue {
@@ -4407,11 +4407,7 @@ fn execute_settings_operation(
         SettingsOperation::Vault {
             passphrase,
             command,
-        } => SettingsOperationPayload::Vault(sinomo_client::vault::manage(
-            &backend.data_dir,
-            passphrase,
-            command,
-        )),
+        } => SettingsOperationPayload::Vault(command.execute(&backend.data_dir, passphrase)),
         SettingsOperation::RefreshNodeSettings => SettingsOperationPayload::Modules((|| {
             backend
                 .config

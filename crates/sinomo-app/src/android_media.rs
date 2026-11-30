@@ -10,6 +10,7 @@ static BRIDGE: OnceLock<(jni::JavaVM, Global<JObject<'static>>)> = OnceLock::new
 
 pub(crate) fn install(vm: jni::JavaVM, callback: Global<JObject<'static>>) {
     let _ = BRIDGE.set((vm, callback));
+    sinomo_client::vault::platform::install_android_bridge(vault_key);
     sinomo_runtime::device::install_android_camera(open_camera);
     sinomo_video::codec::install_h264_encoder(open_video_encoder);
     sinomo_video::decoder::install_h264_decoder(open_video_decoder);
@@ -375,4 +376,24 @@ impl Drop for VideoDecoder {
             });
         }
     }
+}
+
+fn vault_key(operation: i32, id: &str, input: &[u8]) -> Result<Vec<u8>, String> {
+    use jni::objects::JByteArray;
+    let (vm, callback) = BRIDGE.get().ok_or("Android key service unavailable")?;
+    vm.attach_current_thread(|env| {
+        let id = env.new_string(id)?;
+        let bytes = env.byte_array_from_slice(input)?;
+        let result = env
+            .call_method(
+                callback,
+                jni_str!("vaultKey"),
+                jni_sig!("(ILjava/lang/String;[B)[B"),
+                &[operation.into(), (&id).into(), (&bytes).into()],
+            )?
+            .l()?;
+        let result = JByteArray::cast_local(env, result)?;
+        env.convert_byte_array(&result)
+    })
+    .map_err(|_: jni::errors::Error| "Android Keystore is locked or unavailable.".into())
 }

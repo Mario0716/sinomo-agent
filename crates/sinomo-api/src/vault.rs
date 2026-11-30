@@ -110,6 +110,10 @@ pub struct Item {
 
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
 pub struct ModuleOwner {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recovery_sealed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_name: Option<String>,
     pub namespace: Id,
     pub module: String,
     pub isolated_recipient: Option<String>,
@@ -147,6 +151,27 @@ pub struct OperatorRequest {
 
 #[derive(Serialize, Deserialize)]
 pub enum OperatorCommand {
+    VerifyLocal,
+    EnableUnlock {
+        policy: unlock::UnlockPolicy,
+        expected: Option<Id>,
+        key: SecretValue,
+    },
+    DisableUnlock {
+        id: Id,
+    },
+    UnlockExternal {
+        id: Id,
+    },
+    Backup {
+        references: Vec<ItemRef>,
+        recipient: String,
+    },
+    Restore {
+        archive: String,
+        recovery: SecretValue,
+        approve_node: Id,
+    },
     Reveal {
         reference: ItemRef,
     },
@@ -226,8 +251,14 @@ pub enum OperatorCommand {
     },
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize)]
 pub struct OperatorReply {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_recipient: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub restored: Vec<(ItemRef, ItemRef)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub missing_audit_nodes: Vec<Id>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -477,6 +508,8 @@ pub enum ItemEdit {
 
 #[derive(Serialize, Deserialize)]
 pub struct ItemSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub module_workload: Option<String>,
     pub reference: ItemRef,
     pub label: String,
     pub revision: u64,
@@ -636,6 +669,7 @@ pub struct ForegroundCall {
 
 pub mod channel;
 pub mod records;
+pub mod unlock;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum VoiceProvider {

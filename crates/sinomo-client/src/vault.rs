@@ -1,5 +1,7 @@
 //! Operator-only client. Authenticate the ephemeral recipient before transferring
 //! a passphrase, and require the private reply nonce inside the encrypted answer.
+pub mod platform;
+pub mod recovery;
 use age::x25519;
 use ring::signature;
 use sinomo_runtime::{
@@ -40,8 +42,16 @@ pub fn manage(
     }
     let client = api::DaemonApiClient::connect_for_paths(&api::DaemonPaths::new(data))
         .map_err(|e| e.to_string())?;
+    let timeout = if matches!(
+        &command,
+        OperatorCommand::Backup { .. } | OperatorCommand::Restore { .. }
+    ) {
+        Duration::from_secs(180)
+    } else {
+        Duration::from_secs(25)
+    };
     let send = |request: ObjectRpcRequest| {
-        api::send_daemon_rpc(client.address(), &request, Duration::from_secs(25))
+        api::send_daemon_rpc(client.address(), &request, timeout)
             .map_err(|_| "local vault request failed".to_string())
     };
     let nonce = Id::generate();

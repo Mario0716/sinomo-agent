@@ -27,6 +27,8 @@ pub enum ModuleSecretRequest {
         actions: Vec<FirebaseAction>,
     },
     UseFirebase {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
         reference: String,
         action: FirebaseAction,
         site: FirebaseSite,

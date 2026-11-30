@@ -122,6 +122,13 @@ impl ReplicaStore {
             return Err(Error::Invalid);
         }
         let tag = self.module_tag(&("item", namespace, name))?;
+        self.indexed_reference(tag, create)
+    }
+    pub(crate) fn restore_reference(&self, backup: &Id, original: &ItemRef) -> Result<ItemRef> {
+        let tag = self.module_tag(&("restored-item", backup, original))?;
+        self.indexed_reference(tag, true)
+    }
+    fn indexed_reference(&self, tag: [u8; 32], create: bool) -> Result<ItemRef> {
         let mut db = self.module_index()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if let Some(raw) = tx

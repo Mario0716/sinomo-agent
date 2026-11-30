@@ -42,6 +42,7 @@ pub(crate) struct LiveReplica {
 
 #[derive(Clone)]
 pub(crate) struct VaultService {
+    unlock_epoch: Arc<std::sync::atomic::AtomicU64>,
     pub(crate) refresher: Arc<crate::CredentialRefresher>,
     pub(crate) executor: Arc<dyn vault::CredentialEffects>,
     foreground: Arc<Mutex<BTreeMap<Id, Foreground>>>,
@@ -75,6 +76,10 @@ pub fn register_storage_paths(
 
 pub fn component_factory(
     module_host: Arc<crate::ModuleVaultHost>,
+    load_external: fn(
+        &SinomoDataDir,
+        &vault::unlock::UnlockPolicy,
+    ) -> std::result::Result<crate::SecretValue, String>,
     make_executor: fn() -> Arc<dyn vault::CredentialEffects>,
     refresher: Arc<crate::CredentialRefresher>,
 ) -> std::result::Result<StaticComponentFactory, ComponentError> {
@@ -118,6 +123,7 @@ pub fn component_factory(
         let stop_effects = executor.clone();
         scope.defer(move || stop_effects.invalidate(None, None));
         let service = VaultService {
+            unlock_epoch: Default::default(),
             foreground: Default::default(),
             executor: executor.clone(),
             refresher: refresher.clone(),
@@ -131,6 +137,41 @@ pub fn component_factory(
             challenges: Arc::default(),
             transport: ctx.object_rpc_transport(),
         };
+        if let Some(runtime) = ctx.runtime() {
+            let start = service.clone();
+            scope.own_task(
+                "explicit unattended vault unlock",
+                runtime.spawn(async move {
+                    let data = start.data.clone();
+                    let result =
+                        tokio::task::spawn_blocking(move || -> Result<Option<ReplicaStore>> {
+                            let mut store = ReplicaStore::new(&data);
+                            let policy = match store.unlock_policy() {
+                                Ok(Some(p)) if p.unattended => p,
+                                Ok(_) | Err(Error::NotInitialized) => return Ok(None),
+                                Err(e) => return Err(e),
+                            };
+                            store.check_host()?;
+                            let key = load_external(&data, &policy).map_err(|_| Error::Locked)?;
+                            store.unlock_external(&policy.id, &key)?;
+                            Ok(Some(store))
+                        })
+                        .await;
+                    if let Ok(Ok(Some(store))) = result
+                        && let Ok(mut live) = start.live.lock()
+                        && start
+                            .unlock_epoch
+                            .load(std::sync::atomic::Ordering::Acquire)
+                            == 0
+                    {
+                        live.store = store;
+                        live.last_use = Instant::now();
+                        start.wake.notify_one();
+                        start.unlocked.notify_one();
+                    }
+                }),
+            );
+        }
         if let (Some(runtime), Some(cluster)) = (ctx.runtime(), ctx.cluster_access()) {
             let paths = ClusterPaths::new(ctx.data_dir());
             let wake = service.wake.clone();
@@ -272,14 +313,25 @@ impl VaultService {
     ) -> Result<OperatorReply> {
         let data = self.data.clone();
         let passphrase = request.passphrase;
+        let external = match &request.command {
+            OperatorCommand::UnlockExternal { id } => Some(id.clone()),
+            _ => None,
+        };
         let store = tokio::task::spawn_blocking(move || {
             let mut store = ReplicaStore::new(&data);
-            store.unlock(passphrase.expose_secret().as_bytes())?;
+            if let Some(id) = external {
+                store.unlock_external(&id, &passphrase)?;
+            } else {
+                store.unlock(passphrase.expose_secret().as_bytes())?;
+            }
             Ok::<_, Error>(store)
         })
         .await
         .map_err(|_| Error::Storage)??;
         let mut reply = OperatorReply {
+            recovery_recipient: None,
+            archive: None,
+            restored: Vec::new(),
             missing_audit_nodes: vec![],
             recent: vec![],
             revealed: None,
@@ -296,7 +348,9 @@ impl VaultService {
             OperatorCommand::AuthenticateForeground => {
                 reply.foreground = Some(self.open_foreground()?);
             }
-            OperatorCommand::Unlock => {
+            OperatorCommand::Unlock | OperatorCommand::UnlockExternal { .. } => {
+                self.unlock_epoch
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                 reply.foreground = Some(self.open_foreground()?);
                 let mut live = self.live.lock().map_err(|_| Error::Storage)?;
                 live.store = store;
@@ -305,9 +359,26 @@ impl VaultService {
                 self.unlocked.notify_one();
             }
             OperatorCommand::Lock => {
+                self.unlock_epoch
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                 self.executor.invalidate(None, None);
                 self.foreground.lock().map_err(|_| Error::Storage)?.clear();
                 self.live.lock().map_err(|_| Error::Storage)?.store.lock();
+            }
+            OperatorCommand::VerifyLocal => (),
+            OperatorCommand::EnableUnlock {
+                policy,
+                expected,
+                key,
+            } => {
+                self.unlock_epoch
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                store.enable_unlock(&policy, expected.as_ref(), &key)?;
+            }
+            OperatorCommand::DisableUnlock { id } => {
+                self.unlock_epoch
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                store.disable_unlock(&id)?;
             }
             command => {
                 let cluster = ctx.cluster.as_deref().ok_or(Error::Stale)?;
@@ -335,6 +406,31 @@ impl VaultService {
                 let audit = crate::audit::change(&command);
                 match command {
                     OperatorCommand::Enroll | OperatorCommand::Identity => (),
+                    OperatorCommand::Backup {
+                        references,
+                        recipient,
+                    } => {
+                        reply.archive = Some(
+                            self.export_archive(cluster, &store, references, &recipient)
+                                .await?,
+                        )
+                    }
+                    OperatorCommand::Restore {
+                        archive,
+                        recovery,
+                        approve_node,
+                    } => {
+                        reply.restored = self
+                            .restore_archive(
+                                cluster,
+                                &store,
+                                &approve_node,
+                                local.clone(),
+                                &archive,
+                                &recovery,
+                            )
+                            .await?
+                    }
                     OperatorCommand::Reveal { reference } => {
                         reply.revealed =
                             Some(self.operator_value(cluster, &store, &reference).await?)
@@ -563,6 +659,9 @@ impl VaultService {
                                 continue;
                             };
                             reply.items.push(vault::ItemSummary {
+                                module_workload: item.module_owner.as_ref().map(|o| {
+                                    format!("component/module-vault/{}/{}", o.module, o.namespace)
+                                }),
                                 reference,
                                 label: item.label,
                                 revision: current.placement.revision,
@@ -622,6 +721,10 @@ impl VaultService {
                     }
                     OperatorCommand::AuthenticateForeground
                     | OperatorCommand::Lock
+                    | OperatorCommand::UnlockExternal { .. }
+                    | OperatorCommand::VerifyLocal
+                    | OperatorCommand::EnableUnlock { .. }
+                    | OperatorCommand::DisableUnlock { .. }
                     | OperatorCommand::Unlock => unreachable!(),
                 }
                 if let Some((reference, operation)) = audit
@@ -833,6 +936,7 @@ impl Service for VaultService {
     }
     fn routes(&self) -> &'static [&'static str] {
         &[
+            vault::unlock::INFO,
             vault::FOREGROUND,
             vault::CHALLENGE,
             vault::MANAGE,
@@ -855,7 +959,9 @@ impl Service for VaultService {
             .map(|&route| {
                 let auth = match route {
                     vault::USE | vault::ACTIONS => "component",
-                    vault::FOREGROUND | vault::CHALLENGE | vault::MANAGE => "local-command",
+                    vault::unlock::INFO | vault::FOREGROUND | vault::CHALLENGE | vault::MANAGE => {
+                        "local-command"
+                    }
                     _ => "cluster-member",
                 };
                 let descriptor = ServiceRoute::new(route, self.name());
@@ -874,6 +980,16 @@ impl Service for VaultService {
     fn handle(&self, mut ctx: ServiceContext, request: ObjectRpcRequest) -> ServiceFuture<'_> {
         Box::pin(async move {
             match request.route.as_str() {
+                vault::unlock::INFO if ctx.signer.is_local() => {
+                    let (): () = ctx.decode_request_body_bounded(&request, 32).await?;
+                    let store = ReplicaStore::new(&self.data);
+                    let info = match store.unlock_policy() {
+                        Ok(p) => p,
+                        Err(Error::NotInitialized) => None,
+                        Err(e) => return Err(e.into()),
+                    };
+                    ctx.respond_value(&request.route, info)?;
+                }
                 vault::FOREGROUND if ctx.signer.is_local() => {
                     let call = ctx
                         .decode_request_body_bounded(&request, MAX_COMMAND)
@@ -888,7 +1004,7 @@ impl Service for VaultService {
                 }
                 vault::MANAGE if ctx.signer.is_local() => {
                     let sealed = ctx
-                        .decode_request_body_bounded(&request, MAX_COMMAND)
+                        .decode_request_body_bounded(&request, 12 * 1024 * 1024)
                         .await?;
                     let reply = self.manage(&mut ctx, self.unseal(sealed)?).await?;
                     ctx.respond_value(&request.route, serde_bytes::ByteBuf::from(reply))?;
@@ -1029,6 +1145,7 @@ pub(crate) fn renewal_test_service(
         fn invalidate(&self, _: Option<&ItemRef>, _: Option<u64>) {}
     }
     VaultService {
+        unlock_epoch: Default::default(),
         foreground: Default::default(),
         executor: Arc::new(NoEffects),
         refresher,

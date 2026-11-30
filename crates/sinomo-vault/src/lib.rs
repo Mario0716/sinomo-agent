@@ -3,6 +3,7 @@ mod authority;
 mod claims;
 mod records;
 mod audit;
+mod backup;
 mod crypto;
 mod cutover;
 mod migration;
@@ -33,6 +34,10 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Debug, Serialize, Deserialize, thiserror::Error)]
 pub enum Error {
+    #[error("backup exceeds the archive limit; select fewer items")]
+    BackupLimit,
+    #[error("restore requires a fresh destination binding")]
+    RecoveryTarget,
     #[error("credential vault is locked")]
     Locked,
     #[error("credential vault has already been initialized")]

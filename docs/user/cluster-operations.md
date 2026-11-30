@@ -252,6 +252,60 @@ holders, and `sinomo vault reveal "$ITEM"` to view a user-owned record after
 local reauthentication. Reveal uses the interactive terminal. Close the
 protected surface before enabling remote management.
 
+## Vault unlock and recovery
+
+The vault starts locked by default. In **Settings → Credentials**, choose
+**Enable device unlock**, or run `sinomo vault configure-unlock` at a private
+terminal. The Linux client uses Secret Service, macOS uses the login Keychain,
+Windows uses the current user's DPAPI key, and Android uses a device-unlocked
+Android Keystore key. Use `sinomo vault device-unlock` for a configured
+method. The local passphrase authorizes changes, reveal and export.
+
+To opt a headless Unix node into automatic unlock, select a new private file
+in a service-account directory outside the Sinomo data directory.
+
+```sh
+sinomo vault configure-unlock --key-file /secure/sinomo/unlock.key --unattended
+```
+
+Keep that file accessible only to the daemon account. An unavailable key
+leaves the vault locked. Use `sinomo vault disable-unlock` to withdraw consent.
+The operator owns the external key file and its removal. Rotate the upstream
+credentials if an old replica or its unlock material was exposed.
+
+Create a recovery identity on separate storage and keep its private file safe.
+The command prints the public recipient. Export from an enrolled owner node
+holding the current encrypted items.
+
+```sh
+sinomo vault recovery-key /secure/recovery/vault.agekey
+sinomo vault backup /backups/credentials.age "$RECOVERY_RECIPIENT"
+```
+
+For a smaller backup, append selected item references. Each archive holds up
+to 6 MiB of signed records before encryption. A recovery key protects the
+archived credentials independently of device unlock and the local passphrase.
+An isolated module's private values also require its own recipient key.
+Keep backups current after changes to items, placement and OAuth tokens.
+
+On the replacement, initialize and enroll the vault. Review the target node ID
+and authorize the transfer in **Credentials** or at the terminal.
+
+```sh
+sinomo vault restore /backups/credentials.age /secure/recovery/vault.agekey "$NEW_NODE_ID"
+```
+
+Restore checks the live cluster, target membership, item policy and token
+versions. One quorum transaction retires the archived references and publishes
+the replacements after the destination has stored them durably. A stale or
+revoked source stops the transfer. Retrying a completed transfer on the same
+destination returns its original mapping. Select the new references in provider
+settings and approve each workload and replica again. Module items require an
+approved destination module and retain their ownership. Google Cloud still
+authorizes each site operation. If all current copies and usable recovery
+material are lost, reconnect the affected provider accounts. A private note
+requires a surviving copy or a usable backup.
+
 ## Recovery
 
 Start with observation rather than deleting local state:

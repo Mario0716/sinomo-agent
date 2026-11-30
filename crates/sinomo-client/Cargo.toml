@@ -11,6 +11,9 @@ include = ["src/**/*.rs", "Cargo.toml"]
 ring = "r2"
 
 [dependencies]
+base64.workspace = true
+getrandom.workspace = true
+tempfile.workspace = true
 age.workspace = true
 ring.workspace = true
 serde_bytes.workspace = true
@@ -22,6 +25,14 @@ sinomo-runtime = { path = "../sinomo-runtime", default-features = false, feature
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [
+    "Win32_Security_Cryptography",
     "Win32_System_JobObjects",
     "Win32_System_Threading",
 ] }
+
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework.workspace = true

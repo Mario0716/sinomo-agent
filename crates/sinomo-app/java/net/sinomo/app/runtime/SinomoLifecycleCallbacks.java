@@ -656,4 +656,36 @@ public final class SinomoLifecycleCallbacks implements
     private native void sinomoWindowInsetsChanged(int left, int top, int right, int bottom, float density);
 
     private native void sinomoOperatingConditionsChanged();
+
+    public byte[] vaultKey(int operation, String slot, byte[] input) throws Exception {
+        if (!slot.matches("[a-zA-Z0-9]{26}")) throw new IllegalArgumentException("Invalid vault slot");
+        String alias = "net.sinomo.credential-vault." + slot;
+        java.security.KeyStore store = java.security.KeyStore.getInstance("AndroidKeyStore");
+        store.load(null);
+        if (operation == 2) {
+            store.deleteEntry(alias);
+            return new byte[0];
+        }
+        javax.crypto.Cipher cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding");
+        if (operation == 0) {
+            if (input.length != 32 || store.containsAlias(alias)) throw new IllegalStateException("Invalid vault slot");
+            if (android.os.Build.VERSION.SDK_INT < 28) throw new IllegalStateException("Unlocked-device keys require Android 9");
+            android.security.keystore.KeyGenParameterSpec spec = new android.security.keystore.KeyGenParameterSpec.Builder(
+                alias, android.security.keystore.KeyProperties.PURPOSE_ENCRYPT | android.security.keystore.KeyProperties.PURPOSE_DECRYPT)
+                .setBlockModes(android.security.keystore.KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(android.security.keystore.KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setUnlockedDeviceRequired(true).setKeySize(256).build();
+            javax.crypto.KeyGenerator generator = javax.crypto.KeyGenerator.getInstance("AES", "AndroidKeyStore");
+            generator.init(spec);
+            cipher.init(javax.crypto.Cipher.ENCRYPT_MODE, generator.generateKey());
+            cipher.updateAAD(alias.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            byte[] ciphertext = cipher.doFinal(input);
+            byte[] nonce = cipher.getIV();
+            return java.nio.ByteBuffer.allocate(nonce.length + ciphertext.length).put(nonce).put(ciphertext).array();
+        }
+        if (operation != 1 || input.length != 60) throw new IllegalArgumentException("Invalid protected vault key");
+        cipher.init(javax.crypto.Cipher.DECRYPT_MODE, store.getKey(alias,null),new javax.crypto.spec.GCMParameterSpec(128,input,0,12));
+        cipher.updateAAD(alias.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        return cipher.doFinal(input,12,input.length-12);
+    }
 }

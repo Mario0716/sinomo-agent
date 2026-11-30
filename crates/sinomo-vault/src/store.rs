@@ -1,5 +1,7 @@
 #[path = "module_store.rs"]
 pub(crate) mod modules;
+#[path = "store_unlock.rs"]
+mod unlock;
 use crate::{Error, Item, MAX_ENVELOPE_BYTES, Result, Revision, RevisionExt, crypto};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use sinomo_core::{Id, local::SinomoDataDir};
@@ -253,6 +255,14 @@ impl ReplicaStore {
             return Err(Error::Stale);
         }
         Ok(std::mem::take(&mut *envelope))
+    }
+
+    pub(crate) fn discard_staged(&self, revision: &Revision) -> Result<()> {
+        self.connect(false)?.execute(
+            "DELETE FROM revisions WHERE digest=?1",
+            [revision.ciphertext_digest.as_slice()],
+        )?;
+        Ok(())
     }
 
     pub(crate) fn item(&self, node: &Id, revision: &Revision) -> Result<Item> {

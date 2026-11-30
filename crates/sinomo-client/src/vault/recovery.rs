@@ -1,0 +1,99 @@
+//! File operations stay on the trusted foreground device. Only ciphertext may
+//! be exported, and existing files are preserved on failed or repeated exports.
+use super::*;
+use age::secrecy::ExposeSecret;
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use std::{io::Read, path::Path};
+use zeroize::Zeroizing;
+const MAX: usize = 8 * 1024 * 1024;
+pub fn create_recovery_identity(data: &SinomoDataDir, path: &Path) -> Result<String, String> {
+    let _lease = private_entry(data)?;
+    let path = platform::external_path(data, path)?;
+    let identity = age::x25519::Identity::generate();
+    let encoded = identity.to_string();
+    platform::write_new(&path, encoded.expose_secret().as_bytes())?;
+    Ok(identity.to_public().to_string())
+}
+fn read_regular(path: &Path, limit: usize) -> Result<Zeroizing<Vec<u8>>, String> {
+    let link = std::fs::symlink_metadata(path).map_err(|_| "Cannot inspect the selected file.")?;
+    if !link.file_type().is_file() {
+        return Err("Select a regular file.".into());
+    }
+    let mut bytes = Zeroizing::new(Vec::new());
+    std::fs::File::open(path)
+        .and_then(|f| f.take(limit as u64 + 1).read_to_end(&mut bytes))
+        .map_err(|_| "Cannot read the selected file.")?;
+    if bytes.len() > limit {
+        return Err("Selected file exceeds the vault limit.".into());
+    }
+    Ok(bytes)
+}
+pub fn read_identity(data: &SinomoDataDir, path: &Path) -> Result<SecretValue, String> {
+    let path = platform::external_path(data, path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if std::fs::metadata(&path)
+            .map_err(|_| "Recovery key is unavailable.")?
+            .permissions()
+            .mode()
+            & 0o077
+            != 0
+        {
+            return Err("The recovery identity must be private to its owner.".into());
+        }
+    }
+    let raw = read_regular(&path, 4096)?;
+    let identity = std::str::from_utf8(&raw)
+        .map_err(|_| "Invalid recovery identity.")?
+        .trim();
+    identity
+        .parse::<age::x25519::Identity>()
+        .map_err(|_| "Invalid recovery identity.")?;
+    Ok(SecretValue::new(identity.to_owned()))
+}
+pub fn backup(
+    data: &SinomoDataDir,
+    passphrase: SecretValue,
+    path: &Path,
+    recipient: String,
+    refs: Vec<vault::ItemRef>,
+) -> Result<OperatorReply, String> {
+    let _lease = private_entry(data)?;
+    let mut reply = manage(
+        data,
+        passphrase,
+        OperatorCommand::Backup {
+            references: refs,
+            recipient,
+        },
+    )?;
+    let archive = reply
+        .archive
+        .take()
+        .ok_or("Vault returned no encrypted backup.")?;
+    let bytes = STANDARD
+        .decode(archive)
+        .map_err(|_| "Invalid backup from the vault.")?;
+    platform::write_new(path, &bytes)?;
+    Ok(reply)
+}
+pub fn restore(
+    data: &SinomoDataDir,
+    passphrase: SecretValue,
+    path: &Path,
+    key: SecretValue,
+    node: Id,
+) -> Result<OperatorReply, String> {
+    let _lease = private_entry(data)?;
+    let archive = read_regular(path, MAX)?;
+    manage(
+        data,
+        passphrase,
+        OperatorCommand::Restore {
+            archive: STANDARD.encode(&archive),
+            recovery: key,
+            approve_node: node,
+        },
+    )
+}

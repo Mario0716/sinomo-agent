@@ -145,6 +145,7 @@ fn fixture_broker(
                         }
                     }
                     Q::UseFirebase {
+                        name: _,
                         reference,
                         site,
                         action,

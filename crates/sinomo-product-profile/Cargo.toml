@@ -17,6 +17,7 @@ default = ["native-workers"]
 native-workers = []
 
 [dependencies]
+sinomo-client = { path="../sinomo-client" }
 reqwest = { workspace = true, features = ["json","rustls","stream"] }
 futures-util.workspace = true
 serde_json.workspace = true

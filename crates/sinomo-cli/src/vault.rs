@@ -10,6 +10,23 @@ use sinomo_runtime::{
 use std::collections::{BTreeMap, BTreeSet};
 
 enum Command {
+    DeviceUnlock,
+    ConfigureUnlock {
+        file: Option<std::path::PathBuf>,
+        auto: bool,
+    },
+    DisableUnlock,
+    RecoveryKey(std::path::PathBuf),
+    Backup {
+        file: std::path::PathBuf,
+        recipient: String,
+        refs: Vec<ItemRef>,
+    },
+    Restore {
+        file: std::path::PathBuf,
+        identity: std::path::PathBuf,
+        approved: Id,
+    },
     SetField(ItemRef, String),
     ReplaceLogin(ItemRef),
     NewRecord(
@@ -65,6 +82,16 @@ fn spec() -> CliCommandSpec {
     CliCommandSpec::new("vault", "manage encrypted cluster credentials on this node")
         .help_on_empty()
         .with_children([
+            CliCommandSpec::new("device-unlock","unlock using the configured device or external key"),
+            CliCommandSpec::new("configure-unlock","configure the OS key store or a private external key file").with_options([
+                CliOptionSpec::value("--key-file","create a new external unlock file",CliValueSpec::new("path","ABSOLUTE_PATH")),
+                CliOptionSpec::flag("--unattended","allow this node to unlock automatically at daemon start")]),
+            CliCommandSpec::new("disable-unlock","withdraw OS or external-file unlock and keep passphrase access"),
+            CliCommandSpec::new("recovery-key","create a separately held recovery identity and print its public recipient").with_positionals([positional("private-key-path")]),
+            CliCommandSpec::new("backup","export selected owned items, or all owned items, to a new encrypted archive").with_positionals([
+                positional("archive-path"),positional("public-recovery-recipient"),CliPositionalSpec::optional(CliValueSpec::new("item","VAULT_REFERENCE")).repeatable()]),
+            CliCommandSpec::new("restore","retire archived source bindings and restore them on the approved node with fresh grants").with_positionals([
+                positional("archive-path"),positional("private-recovery-key-path"),positional("approved-destination-node")]),
             CliCommandSpec::new("set-field","add or replace a private named field").with_positionals([positional("reference"),positional("field")]),
             CliCommandSpec::new("set-login","replace the username and password").with_positionals([positional("reference")]),
             CliCommandSpec::new("add-login","save a login for a protected billing endpoint").with_positionals([positional("label"),positional("https-endpoint")]),
@@ -175,6 +202,27 @@ fn parse(m: &CliCommandMatches) -> Result<Command, CliParseError> {
     let args = m.positionals();
     let reference = || ItemRef::parse(args.first().ok_or_else(invalid)?).ok_or_else(invalid);
     Ok(match m.command_name() {
+        "device-unlock" => Command::DeviceUnlock,
+        "disable-unlock" => Command::DisableUnlock,
+        "configure-unlock" => Command::ConfigureUnlock {
+            file: m.value("--key-file").map(std::path::PathBuf::from),
+            auto: m.contains("--unattended"),
+        },
+        "recovery-key" => Command::RecoveryKey(args.first().ok_or_else(invalid)?.into()),
+        "backup" => Command::Backup {
+            file: args.first().ok_or_else(invalid)?.into(),
+            recipient: args.get(1).cloned().ok_or_else(invalid)?,
+            refs: args
+                .iter()
+                .skip(2)
+                .map(|s| ItemRef::parse(s).ok_or_else(invalid))
+                .collect::<Result<_, _>>()?,
+        },
+        "restore" => Command::Restore {
+            file: args.first().ok_or_else(invalid)?.into(),
+            identity: args.get(1).ok_or_else(invalid)?.into(),
+            approved: Id::new(args.get(2).ok_or_else(invalid)?).map_err(|_| invalid())?,
+        },
         "set-field" => Command::SetField(reference()?, args.get(1).cloned().ok_or_else(invalid)?),
         "set-login" => Command::ReplaceLogin(reference()?),
         "reveal" => Command::Reveal(reference()?),
@@ -324,6 +372,17 @@ fn run(command: Command) -> Result<(), CliCommandError> {
     let data =
         SinomoDataDir::from_env_or_home().map_err(|e| CliCommandError::new(e.to_string()))?;
     let _private = sinomo_client::vault::private_entry(&data).map_err(CliCommandError::new)?;
+    if let Command::RecoveryKey(path) = &command {
+        let public = sinomo_client::vault::recovery::create_recovery_identity(&data, path)
+            .map_err(CliCommandError::new)?;
+        println!("{public}");
+        return Ok(());
+    }
+    if matches!(command, Command::DeviceUnlock) {
+        sinomo_client::vault::platform::unlock(&data).map_err(CliCommandError::new)?;
+        println!("Vault unlocked.");
+        return Ok(());
+    }
     let passphrase = prompt("Vault passphrase: ")?;
     if matches!(command, Command::Init) {
         let confirmation = prompt("Confirm vault passphrase: ")?;
@@ -337,6 +396,45 @@ fn run(command: Command) -> Result<(), CliCommandError> {
         return Ok(());
     }
     let action = match command {
+        Command::RecoveryKey(_) | Command::DeviceUnlock => unreachable!(),
+        Command::ConfigureUnlock { file, auto } => {
+            sinomo_client::vault::platform::configure(&data, passphrase, file.as_deref(), auto)
+                .map_err(CliCommandError::new)?;
+            println!("Unlock method verified and enabled.");
+            return Ok(());
+        }
+        Command::DisableUnlock => {
+            sinomo_client::vault::platform::disable(&data, passphrase)
+                .map_err(CliCommandError::new)?;
+            println!("Unlock method disabled.");
+            return Ok(());
+        }
+        Command::Backup {
+            file,
+            recipient,
+            refs,
+        } => {
+            sinomo_client::vault::recovery::backup(&data, passphrase, &file, recipient, refs)
+                .map_err(CliCommandError::new)?;
+            println!("Encrypted backup written.");
+            return Ok(());
+        }
+        Command::Restore {
+            file,
+            identity,
+            approved,
+        } => {
+            let key = sinomo_client::vault::recovery::read_identity(&data, &identity)
+                .map_err(CliCommandError::new)?;
+            let reply =
+                sinomo_client::vault::recovery::restore(&data, passphrase, &file, key, approved)
+                    .map_err(CliCommandError::new)?;
+            for (prior, new) in reply.restored {
+                println!("{} -> {}", prior.encode(), new.encode());
+            }
+            return Ok(());
+        }
+
         Command::SetField(reference, name) => OperatorCommand::Edit {
             reference,
             change: sinomo_runtime::api::vault::ItemEdit::SetField {

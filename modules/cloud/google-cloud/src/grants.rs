@@ -410,6 +410,7 @@ impl State {
             super::hosting::expected(v)?
         };
         let response = vault.call(Request::UseFirebase {
+            name: Some(g.grant_id.clone()),
             reference,
             site,
             action,

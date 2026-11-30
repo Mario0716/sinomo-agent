@@ -145,6 +145,32 @@ pub(crate) async fn publish_with_renewal(
     revision: Option<Revision>,
     expected_renewal: Option<&KvEntry>,
 ) -> Result<()> {
+    let txn = prepare_publish(
+        cluster_id,
+        reference,
+        predecessor,
+        signer,
+        revision,
+        expected_renewal,
+    )?;
+    let result = cluster
+        .kv_commit_compact_async(KvTxnRequest::generated(txn))
+        .await
+        .map_err(|_| Error::Stale)?;
+    if result.txn_response.is_some_and(|r| r.succeeded) {
+        Ok(())
+    } else {
+        Err(Error::Stale)
+    }
+}
+pub(crate) fn prepare_publish(
+    cluster_id: &Id,
+    reference: &ItemRef,
+    predecessor: &KvEntry,
+    signer: &signature::Ed25519KeyPair,
+    revision: Option<Revision>,
+    expected_renewal: Option<&KvEntry>,
+) -> Result<KvTxn> {
     if signer.public_key().as_ref() != reference.owner_key || predecessor.key != reference.key() {
         return Err(Error::Denied);
     }
@@ -221,16 +247,9 @@ pub(crate) async fn publish_with_renewal(
             revision: expected.modify_revision,
         });
     }
-    let result = cluster
-        .kv_commit_compact_async(KvTxnRequest::generated(txn))
-        .await
-        .map_err(|_| Error::Stale)?;
-    if result.txn_response.is_some_and(|r| r.succeeded) {
-        Ok(())
-    } else {
-        Err(Error::Stale)
-    }
+    Ok(txn)
 }
+
 
 /// Resolve head, executor and authenticated request origin at one quorum barrier.
 pub(crate) async fn resolve(
@@ -443,4 +462,19 @@ mod tests {
 
 pub(crate) fn is_tombstone(entry: &KvEntry, cluster: &Id, reference: &ItemRef) -> Result<bool> {
     Ok(verify_head(entry, cluster, reference)?.revision.is_none())
+}
+
+pub(crate) fn verify_recovery_tombstone(
+    source: &KvEntry,
+    cluster: &Id,
+    reference: &ItemRef,
+    raw: &[u8],
+) -> Result<()> {
+    let mut next = source.clone();
+    next.version.0 = next.version.0.checked_add(1).ok_or(Error::Stale)?;
+    next.value = raw.to_vec();
+    if verify_head(&next, cluster, reference)?.revision.is_some() {
+        return Err(Error::Denied);
+    }
+    Ok(())
 }

@@ -43,6 +43,7 @@ impl VaultService {
             }
             Request::Retire { name } | Request::ReadPrivate { name } => (name, false),
             Request::UseFirebase {
+                name,
                 reference,
                 site,
                 action,
@@ -50,7 +51,20 @@ impl VaultService {
                 version,
                 confirm_site,
             } => {
-                let reference = ItemRef::parse(reference).ok_or(Error::Invalid)?;
+                let supplied = ItemRef::parse(reference).ok_or(Error::Invalid)?;
+                // A restore preserves the module's private slot name and replaces
+                // its public reference. Grants and site ownership are checked on
+                // the currently mapped item, including on the replacement node.
+                let reference = if let Some(name) = name {
+                    let live = self.live.lock().map_err(|_| Error::Storage)?;
+                    match live.store.module_reference(&permit.namespace, name, false) {
+                        Ok(current) => current,
+                        Err(Error::Denied) => supplied,
+                        Err(error) => return Err(error),
+                    }
+                } else {
+                    supplied
+                };
                 let action = vault::VaultAction::Firebase {
                     endpoint: site.destination().ok_or(Error::Invalid)?,
                     site: site.clone(),
@@ -142,7 +156,15 @@ impl VaultService {
                         .decode(item.value.expose_secret())
                         .map_err(|_| Error::Invalid)?,
                 );
-                let sealed = age::encrypt(&recipient, &value).map_err(|_| Error::Crypto)?;
+                let sealed = if item
+                    .module_owner
+                    .as_ref()
+                    .is_some_and(|o| o.recovery_sealed)
+                {
+                    value.to_vec()
+                } else {
+                    age::encrypt(&recipient, &value).map_err(|_| Error::Crypto)?
+                };
                 let (final_head, _) =
                     authority::resolve(cluster, &cluster_id, &reference, &node, None).await?;
                 if final_head != predecessor || rev.placement.revision != predecessor.version.0 {
@@ -324,6 +346,8 @@ impl VaultService {
                     return Err(Error::SourceChanged);
                 }
                 let owner = ModuleOwner {
+                    recovery_sealed: false,
+                    original_name: Some(name.clone()),
                     module: permit.module.clone(),
                     namespace: permit.namespace.clone(),
                     isolated_recipient: recipient,
