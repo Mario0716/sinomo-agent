@@ -1741,8 +1741,7 @@ where
             });
         }
         let expected_public_key = crate::daemon_auth::cached_daemon_signing_public_key(data_dir)?;
-        let endpoint_node_id =
-            NodeId::derived("sinomo.network.local-object-rpc-call", &expected_public_key);
+        let endpoint_node_id = crate::local_object_rpc_node_id(&expected_public_key);
         let endpoint = crate::endpoint_advertisement::daemon_loopback_endpoint(
             &endpoint_node_id,
             address.to_string(),

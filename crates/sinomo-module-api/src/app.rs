@@ -15,6 +15,43 @@ pub const WORKSPACE_PANEL_INTERFACE: &str = "sinomo.ui.workspace-panel";
 pub const WORKSPACE_PANEL_RENDER: &str = "ui.workspace-panel.render";
 pub const WORKSPACE_PANEL_ROUTE: &str = "/module/ui/workspace-panel";
 
+/// A document panel is fetched once on mount, independently of the catalog poll.
+pub const WORKSPACE_DOCUMENT_SCHEMA: &str = "sinomo.ui.workspace-document/v1";
+pub const WORKSPACE_DOCUMENT_INTERFACE: &str = "sinomo.ui.workspace-document";
+pub const WORKSPACE_DOCUMENT_GET: &str = "ui.workspace-document.get";
+pub const WORKSPACE_DOCUMENT_CONTROL: &str = "ui.workspace-document.control";
+pub const WORKSPACE_DOCUMENT_CONTROL_ROUTE: &str = "/module/ui/workspace-document/control";
+pub const MAX_DOCUMENT_CONTROL_BYTES: usize = 16 * 1024;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WorkspaceDocumentControlRequest {
+    pub document: WorkspaceDocumentRequest,
+    pub input: serde_json::Value,
+}
+
+pub const WORKSPACE_DOCUMENT_ROUTE: &str = "/module/ui/workspace-document";
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WorkspaceDocumentRequest {
+    pub module_id: String,
+    pub contribution_id: String,
+    pub expected_generation: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
+pub struct WorkspaceDocument {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub controls: bool,
+    pub html: String,
+    pub connect_origins: Vec<String>,
+}
+
+impl WorkspaceDocument {
+    pub fn validate(&self) -> Result<(), String> {
+        validate_document(&self.html, &self.connect_origins)
+    }
+}
+
 pub const APP_COMMANDS: &str = "sinomo.app.commands";
 pub const APP_COMMAND_SCHEMA: &str = "sinomo.ui.command/v1";
 pub const APP_COMMAND_INTERFACE: &str = "sinomo.ui.command";
@@ -174,33 +211,12 @@ impl AppCommandResponse {
                     connect_origins,
                     ..
                 } => {
-                    if connect_origins.len() > 8
-                        || connect_origins.iter().any(|origin| {
-                            !origin.strip_prefix("https://").is_some_and(|host| {
-                                host.len() <= 253
-                                    && host.contains('.')
-                                    && host.split('.').all(|part| {
-                                        !part.is_empty()
-                                            && part.len() <= 63
-                                            && part.bytes().all(|c| {
-                                                c.is_ascii_lowercase()
-                                                    || c.is_ascii_digit()
-                                                    || c == b'-'
-                                            })
-                                    })
-                            })
-                        })
-                    {
-                        return Err("invalid browser document connection origin".into());
-                    }
                     if self.effects.len() != 1 {
                         return Err(
                             "opening a browser document must be a standalone command effect".into(),
                         );
                     }
-                    if html.is_empty() || html.len() > 56 * 1024 {
-                        return Err("browser document exceeds its size limit".into());
-                    }
+                    validate_document(html, connect_origins)?;
                     continue;
                 }
                 AppEffect::Notice { text } => text,
@@ -223,6 +239,30 @@ pub fn app_commands_extension_point() -> ExtensionPointDefinition {
         ExtensionCompositionPolicy::ManyOrdered,
     )
     .with_limits(64, 16 * 1024, MAX_APP_COMMAND_RESPONSE_BYTES as u64, 5000)
+}
+
+fn validate_document(html: &str, connect_origins: &[String]) -> Result<(), String> {
+    if connect_origins.len() > 8
+        || connect_origins.iter().any(|origin| {
+            !origin.strip_prefix("https://").is_some_and(|host| {
+                host.len() <= 253
+                    && host.contains('.')
+                    && host.split('.').all(|part| {
+                        !part.is_empty()
+                            && part.len() <= 63
+                            && part
+                                .bytes()
+                                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+                    })
+            })
+        })
+    {
+        return Err("invalid browser document connection origin".into());
+    }
+    if html.is_empty() || html.len() > 56 * 1024 {
+        return Err("browser document exceeds its size limit".into());
+    }
+    Ok(())
 }
 
 fn validate_label(label: &str, what: &str) -> Result<(), String> {

@@ -140,6 +140,65 @@ impl Drop for Origin {
     }
 }
 impl ReportHost {
+    pub(super) fn document_panel(
+        &self,
+        module: &str,
+        title: &str,
+        doc: sinomo_runtime::module_api::app::WorkspaceDocument,
+        root: &Path,
+        owner: Option<String>,
+        control: Option<super::browser_document::DocumentControl>,
+    ) -> Result<WidgetPod, String> {
+        let (origin, url) = super::browser_document::BrowserDocument::start(
+            module,
+            doc.html,
+            &doc.connect_origins,
+            root,
+            None,
+            owner,
+            true,
+            control,
+        )?;
+        let origin = Rc::new(origin);
+        let host = self.native.clone();
+        let views = self.views.clone();
+        let title = title.to_owned();
+        Ok(WidgetPod::new(RebuildOnChange::key_from(
+            self.failure.clone(),
+            move |error| {
+                if let Some(error) = error {
+                    return WidgetPod::new(Label::new(error));
+                }
+                let entry = url.clone();
+                let origin = origin.clone();
+                let view =
+                    host.borrow()
+                        .url(&url)
+                        .accessible_name(&title)
+                        .configure(move |builder| {
+                            let origin = origin.clone();
+                            let entry = entry.clone();
+                            builder
+                                .with_incognito(true)
+                                .with_devtools(false)
+                                .with_clipboard(false)
+                                .with_navigation_handler(move |url| {
+                                    url.split('#').next() == Some(entry.as_str())
+                                })
+                                .with_new_window_req_handler(move |url, _| {
+                                    if let Err(error) = origin.open_from_panel(&url) {
+                                        tracing::warn!(%error,"panel browser action failed");
+                                    }
+                                    NewWindowResponse::Deny
+                                })
+                                .with_download_started_handler(|_, _| false)
+                        });
+                views.borrow_mut().push((view.handle(), true));
+                WidgetPod::new(view)
+            },
+        )))
+    }
+
     pub(super) fn widget(&self, report: Report) -> WidgetPod {
         let notebook = report.mime == NOTEBOOK_MIME;
         let origin = match Origin::start(report) {

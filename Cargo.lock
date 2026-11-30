@@ -10725,6 +10725,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "two-face",
+ "url",
  "windows-sys 0.61.2",
  "winresource",
  "zip",
@@ -11244,8 +11245,12 @@ dependencies = [
 name = "sinomo-google-cloud"
 version = "0.1.0"
 dependencies = [
+ "getrandom 0.4.3",
  "serde",
+ "serde_json",
  "sinomo-module-api",
+ "sinomo-runtime",
+ "tempfile",
 ]
 
 [[package]]

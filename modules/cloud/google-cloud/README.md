@@ -1,10 +1,10 @@
 # Google Cloud Publications
 
 `module.google-cloud` publishes static websites to a user's Firebase Hosting
-project. It adds **Google Cloud Publications** and **Review selected site
-draft** to the desktop command palette, and contributes the `publish-site`
-agent skill. The browser on the user's device handles sign-in, review and
-release. Google serves the resulting HTTPS site independently of Sinomo.
+project. **Cloud Resources** manages those sites inside the Sinomo desktop.
+**Google Cloud Publications** and **Review selected site draft** open the
+publisher. The module contributes the `publish-site` and `manage-hosting`
+agent skills. Google serves the resulting HTTPS site independently of Sinomo.
 
 ## Configure the desktop OAuth application
 
@@ -35,6 +35,66 @@ and activate the verified artifact through the standard
 The desktop client and daemon must support the browser-document command effect.
 A build alone does not activate or deploy the module.
 
+## Manage resources inside Sinomo
+
+Open **Cloud Resources** in the desktop command palette, or add the **Cloud
+Resources** workspace panel from the dock. Connect Google in the system browser
+and return to the panel. The dashboard lists Hosting sites for the selected
+Firebase project and their last confirmed live release. **Refresh** checks Google
+directly. A failed refresh shows its error and the last check time. Reconnect
+after authorization expires. These controls work without a model provider.
+
+**Take offline** disables serving and retains the Hosting site and its versions.
+**Restore** serves the reviewed previous version again. **Delete permanently**
+requires entering the site ID; it is available only for additional Firebase
+Hosting sites. Google retains the default site. Actions require the user's
+Google IAM permissions. The dashboard reads the current ownership and release
+before a change and refreshes inventory afterward.
+
+Sites created by this publisher carry the Sinomo cluster identity (or node
+identity for a standalone daemon) and a resource ID in their Firebase labels.
+Existing Sinomo sites without an owner are listed for explicit **Adopt site**.
+Adoption updates their labels without changing the live version. Sites owned by
+another cluster stay outside this inventory. Users with sufficient Google IAM
+permissions can change labels externally; coordinate simultaneous administrators.
+
+The panel runs in the desktop's isolated webview. Install the configured desktop
+OAuth client on the viewing device. The manual connection keeps its access
+token in panel memory. Closing or reloading the panel ends that connection. On Linux the embedded desktop webview requires an X11 session
+(or running the desktop client through XWayland). Publishing and draft review
+also remain available through the existing system-browser commands.
+
+## Give agents unattended access
+
+1. Keep the Sinomo daemon with the active Google Cloud module running on the
+   node that will manage the site. Install Node.js 22.13 or later with built-in SQLite in a system
+   program directory on that node, and install the same desktop OAuth client
+   JSON there at the module path above. The module uses this client for Google
+   authorization and refresh.
+2. In **Cloud Resources**, connect Google and find the site. Choose **Agent
+   access…**. Inspection is included. Select each additional action an agent
+   may perform: **Take offline**, **Restore**, or **Permanently delete**.
+   Google only permits deletion of additional Hosting sites.
+3. Select **Continue**, then **Authorize with Google**. The module exchanges
+   the single-use browser authorization code and checks the site's ownership
+   in Google before saving the grant. The Google account must have Hosting
+   permissions. Changing the selected actions requires another authorization.
+4. An agent with permission to call the module can list grants and use the
+   approved actions on that node after the desktop closes. Each change checks
+   the site's resource identity and the live release the agent inspected.
+   Keep the daemon running independently of the desktop for this to work.
+5. Under **Unattended agent access**, choose **Revoke access** to remove the
+   site's saved credential on that node. This works while signed out of Google
+   in the panel. If Google revokes or expires the credential, authorize the
+   site again. Revoking the OAuth app in your Google Account can affect
+   multiple site grants.
+
+The node stores renewable credentials in `agent-grants.sqlite` in the module's
+runtime directory, readable by the daemon's OS account. Protect that directory
+and its backups. Google grants the Firebase OAuth scope. Sinomo enforces the
+narrower site and operation permissions on every agent call. Grants stay on
+the enrolled node. Agents receive site details and operation results.
+
 ## Publish, update and take down
 
 1. Ask the agent to prepare the report as a site draft using the `publish-site`
@@ -60,8 +120,8 @@ A build alone does not activate or deploy the module.
 
 Google authorization uses a loopback redirect, PKCE and a random state value.
 The user access token stays in the browser window's memory. Reconnect after
-expiration or after closing the window. Only sites labelled by this publisher
-are offered for updates and take-down. Collaborators with appropriate Google
+expiration or after closing the window. Only sites claimed by this cluster are offered for updates and take-down.
+Adopt older Sinomo sites in **Cloud Resources** first. Collaborators with appropriate Google
 project access can see their current releases from another desktop.
 
 The release message records the SHA-256 revision of the reviewed path/hash
@@ -76,12 +136,13 @@ and [Hosting quotas](https://firebase.google.com/docs/hosting/usage-quotas-prici
 ## Verification
 
 `cargo test -p sinomo-google-cloud` checks the module contract.
-`node --test modules/cloud/google-cloud/tests/hosting.test.mjs` exercises
-snapshot validation, uploads and release handling with fixture responses.
+`node --test modules/cloud/google-cloud/tests/*.test.mjs` exercises snapshot
+validation, releases, authorization, refresh and revocation with fixture responses.
 The optional Chromium workflow uses Playwright and intercepts Google requests:
 
 ```sh
 node modules/cloud/google-cloud/tests/browser.mjs
+node modules/cloud/google-cloud/tests/dashboard.mjs
 ```
 
 Set `PLAYWRIGHT_MODULE` to a Playwright ES module path or `CHROMIUM_BIN` to

@@ -4,7 +4,7 @@
 use sinomo_runtime::module::{UiExtensionCatalogEntry, UiExtensionCatalogResponse};
 use sinomo_runtime::module_api::app::{
     APP_COMMAND_SCHEMA, APP_COMMANDS, AppCommandDefinition, AppCommandResponse, AppEffect,
-    WORKSPACE_PANEL_SCHEMA, WORKSPACE_PANELS, WorkspacePanelDefinition,
+    WORKSPACE_DOCUMENT_SCHEMA, WORKSPACE_PANEL_SCHEMA, WORKSPACE_PANELS, WorkspacePanelDefinition,
 };
 use sinomo_runtime::module_api::panels::{
     CONVERSATION_PANELS, PANEL_SCHEMA, SessionPanelDefinition,
@@ -109,6 +109,15 @@ impl ModuleCatalog {
                         )
                         .filter(|definition| definition.validate().is_ok())
                         .map(|definition| (definition.label, false))
+                    })
+                    .or_else(|| {
+                        declarative::<WorkspacePanelDefinition>(
+                            &entry,
+                            WORKSPACE_PANELS,
+                            WORKSPACE_DOCUMENT_SCHEMA,
+                        )
+                        .filter(|definition| definition.validate().is_ok())
+                        .map(|definition| (definition.label, false))
                     });
             if let Some((title, follows_chat)) = panel {
                 let key = key(&entry);
@@ -183,7 +192,7 @@ impl Shared {
         }
     }
 
-    fn bump_modules(&self) {
+    pub(crate) fn bump_modules(&self) {
         let signal = &self.signals().modules;
         signal.set(signal.get().wrapping_add(1));
     }
@@ -267,6 +276,13 @@ impl Shared {
                         .find(|panel| panel.key == key && panel.entry.is_some())
                         .map(|panel| panel.panel);
                     if let Some(panel) = panel {
+                        if self.borrow().dock.is_none() {
+                            self.state.borrow_mut().modules.notice = Some(
+                                "Choose the Docked panels workspace to open this panel.".into(),
+                            );
+                            self.bump_modules();
+                            continue;
+                        }
                         crate::ui::dock::show_panel(
                             self,
                             crate::ui::dock::DrawerPanel::Module(panel),
@@ -311,6 +327,10 @@ impl Shared {
                                 &connect_origins,
                                 &root,
                                 selected,
+                                self.borrow()
+                                    .ready
+                                    .as_ref()
+                                    .and_then(|r| r.backend.module_resource_owner()),
                             )
                         })();
                         let mut state = self.state.borrow_mut();

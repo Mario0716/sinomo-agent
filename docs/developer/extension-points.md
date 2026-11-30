@@ -364,6 +364,22 @@ stays where the user put it and says that it is unavailable. A contribution
 cannot choose its own placement. A window without a docked workspace shows
 conversation panels inside the chat instead.
 
+Desktop modules can also contribute a document to the workspace panel slot
+using `sinomo.ui.workspace-document/v1`. The definition carries the label and
+service ID. On mount the desktop fetches the bounded HTML and declared HTTPS
+origins through `ui.workspace-document.get`, checked against the live catalog
+generation. The desktop renders the document in a restricted child webview.
+This surface has no workspace file grant. Google desktop OAuth uses a
+user-confirmed system-browser handoff and a state-bound, single-use loopback
+callback. A document that declares `controls` can POST bounded JSON to its
+private same-origin control endpoint. The desktop binds each request to the
+mounted contribution, module and catalog generation. The local-command
+service dispatches `ui.workspace-document.control` to the owning provider.
+A module can use this channel to redeem an explicitly authorized offline
+sign-in on its node. The desktop confirms renewable access before opening
+the Google consent screen. Other HTTPS site-root links open in the system
+browser with local confirmation.
+
 A command appears in the command palette under **Modules** and in
 **Settings → Shortcuts**. Running it invokes the provider with the conversation
 on screen, if there is one, and the provider answers with up to 16 app effects,

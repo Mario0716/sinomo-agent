@@ -10,14 +10,26 @@ const upload =
 const file = (path, text) => ({ path, blob: new Blob([text]) });
 const ok = (data) =>
   new Response(data === undefined ? "" : JSON.stringify(data));
-const owned = { labels: { "sinomo-publisher": "sites-v1" } };
+const owned = {
+  name: "projects/123/sites/test-site",
+  type: "USER_SITE",
+  labels: {
+    "sinomo-publisher": "sites-v1",
+    "sinomo-owner": "cluster-test",
+    "sinomo-resource": "fixture-id",
+  },
+};
 function mock(handler) {
-  return new Hosting("fixture-token", async (url, req) => {
-    assert.equal(req.headers.Authorization, "Bearer fixture-token");
-    assert.equal(req.redirect, "error");
-    assert.equal(req.credentials, "omit");
-    return handler(url, req);
-  });
+  return new Hosting(
+    "fixture-token",
+    async (url, req) => {
+      assert.equal(req.headers.Authorization, "Bearer fixture-token");
+      assert.equal(req.redirect, "error");
+      assert.equal(req.credentials, "omit");
+      return handler(url, req);
+    },
+    "cluster-test",
+  );
 }
 test("snapshot includes exact compressed bytes, stable revision and validated paths", async () => {
   const files = [
@@ -156,4 +168,36 @@ test("a lost release response is reconciled through the live channel", async () 
     ),
     /outcome is unconfirmed/,
   );
+});
+
+test("deletion requires the reviewed identity, owner, user site and release", async () => {
+  for (const change of [
+    { type: "DEFAULT_SITE" },
+    { type: "UNKNOWN" },
+    { labels: { ...owned.labels, "sinomo-owner": "cluster-other" } },
+    { labels: { ...owned.labels, "sinomo-resource": "replacement" } },
+    { name: "projects/other/sites/test-site" },
+  ]) {
+    const api = mock((url, req) => {
+      assert.equal(req.method, "GET");
+      return ok({ ...owned, ...change });
+    });
+    await assert.rejects(api.remove("123", "test-site", "fixture-id", null));
+  }
+  let deletes = 0;
+  const api = mock((url, req) => {
+    if (req.method === "DELETE") {
+      deletes++;
+      throw new TypeError("response lost");
+    }
+    if (url.endsWith("/channels/live")) return ok({ release: { name: "r1" } });
+    return deletes ? new Response("", { status: 404 }) : ok(owned);
+  });
+  await assert.rejects(
+    api.remove("123", "test-site", "fixture-id", "old"),
+    /changed/,
+  );
+  assert.equal(deletes, 0);
+  await api.remove("123", "test-site", "fixture-id", "r1");
+  assert.equal(deletes, 1);
 });

@@ -290,13 +290,20 @@
         status("Create a Firebase project, then refresh projects.");
         return;
       }
-      for (const s of await api.sites($("project").value)) {
+      const discovered = await api.sites($("project").value);
+      for (const s of discovered) {
+        if (!s.labels["sinomo-owner"]) continue;
         const id = s.name.split("/").pop();
         $("site").add(option(id, id));
       }
       if ([...$("site").options].some((o) => o.value === prefer))
         $("site").value = prefer;
       await inspect();
+      if (discovered.some((site) => !site.labels["sinomo-owner"])) {
+        status(
+          "Older Sinomo sites are available to adopt in the Cloud Resources panel.",
+        );
+      }
     }
     async function inspect() {
       const id = $("site").value;
@@ -423,7 +430,7 @@
           throw new Error(
             data.error_description || "Could not connect Google.",
           );
-        api = new Hosting(data.access_token);
+        api = new Hosting(data.access_token, undefined, owner);
         $("identity").textContent = "Google connected";
         status("");
         await projects();
@@ -707,6 +714,8 @@
     };
     controls();
     /* Initial draft travels on the local client only. */
+    const context = await fetch("./context", { credentials: "omit" });
+    const owner = context.ok ? (await context.json()).owner : null;
     const provisioned = await fetch("./client", { credentials: "omit" });
     if (provisioned.ok) client = await provisioned.json();
     const selected = await fetch("./selected", { credentials: "omit" });

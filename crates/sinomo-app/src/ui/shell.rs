@@ -205,6 +205,15 @@ impl CommandController for BackgroundWorkController {
             ctx.set_handled();
             return;
         }
+        if command.is(super::module_panels::DOCUMENT_READY) {
+            self.shared.bump_modules();
+            ctx.request_measure();
+            ctx.request_arrange();
+            ctx.request_semantics();
+            ctx.request_paint();
+            ctx.set_handled();
+            return;
+        }
         if command.is(chat::CHAT_WORK_READY) {
             // Re-arm before draining so events sent from here on queue a new broadcast.
             chat::clear_chat_work_broadcast();

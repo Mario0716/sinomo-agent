@@ -65,14 +65,19 @@ export async function snapshot(entries) {
   };
 }
 function id(value) {
-  if (!idPattern.test(value))
+  if (typeof value !== "string" || !idPattern.test(value))
     throw new Error("Invalid Google project or Hosting site ID.");
   return value;
 }
 export class Hosting {
-  constructor(token, fetcher = globalThis.fetch.bind(globalThis)) {
+  constructor(
+    token,
+    fetcher = globalThis.fetch.bind(globalThis),
+    owner = null,
+  ) {
     this.token = token;
     this.fetcher = fetcher;
+    this.owner = owner;
   }
   async call(url, method = "GET", body, binary = false) {
     const response = await this.fetcher(url, {
@@ -128,22 +133,131 @@ export class Hosting {
       "sites",
     );
     return sites.filter(
-      (site) => site.labels?.["sinomo-publisher"] === "sites-v1",
+      (site) =>
+        site.name?.startsWith("projects/" + project + "/sites/") &&
+        idPattern.test(
+          site.name.slice(("projects/" + project + "/sites/").length),
+        ) &&
+        site.labels?.["sinomo-publisher"] === "sites-v1" &&
+        (!site.labels["sinomo-owner"] ||
+          site.labels["sinomo-owner"] === this.owner),
     );
+  }
+  ownershipLabels() {
+    if (!this.owner || !/^[a-z][a-z0-9_-]{0,62}$/.test(this.owner))
+      throw new Error(
+        "Reconnect to a Sinomo cluster to manage cloud resources.",
+      );
+    return {
+      "sinomo-publisher": "sites-v1",
+      "sinomo-owner": this.owner,
+      "sinomo-resource": crypto.randomUUID(),
+    };
   }
   async create(project, name) {
     return this.call(
       hosting + "/projects/" + id(project) + "/sites?siteId=" + id(name),
       "POST",
-      { labels: { "sinomo-publisher": "sites-v1" } },
+      { labels: this.ownershipLabels() },
     );
   }
-  async owned(project, name) {
-    const site = await this.call(
-      hosting + "/projects/" + id(project) + "/sites/" + id(name),
+  siteURL(project, name) {
+    return hosting + "/projects/" + id(project) + "/sites/" + id(name);
+  }
+  async owned(project, name, identity) {
+    const site = await this.call(this.siteURL(project, name));
+    if (
+      site.name !== "projects/" + project + "/sites/" + name ||
+      !this.owner ||
+      site.labels?.["sinomo-publisher"] !== "sites-v1" ||
+      site.labels["sinomo-owner"] !== this.owner ||
+      !site.labels["sinomo-resource"] ||
+      (identity !== undefined && site.labels["sinomo-resource"] !== identity)
+    )
+      throw new Error(
+        "Site ownership changed or is unconfirmed. Review it in Cloud Resources.",
+      );
+    return site;
+  }
+  async adopt(project, name, expected) {
+    const url = this.siteURL(project, name),
+      labels = this.ownershipLabels();
+    const site = await this.call(url);
+    if (
+      site.name !== "projects/" + project + "/sites/" + name ||
+      site.labels?.["sinomo-publisher"] !== "sites-v1" ||
+      site.labels["sinomo-owner"]
+    )
+      throw new Error("Only an unclaimed Sinomo publication can be adopted.");
+    await this.checkRelease(name, expected);
+    await this.call(url + "?updateMask=labels", "PATCH", {
+      labels: { ...site.labels, ...labels },
+    });
+    await this.owned(project, name, labels["sinomo-resource"]);
+  }
+  async checkRelease(name, expected) {
+    const live = await this.latest(name);
+    if ((live?.name || null) !== expected)
+      throw new Error("The live release changed. Refresh and review it again.");
+    return live;
+  }
+  async remove(project, name, identity, expected) {
+    if (!identity) throw new Error("Refresh to verify the site identity.");
+    const site = await this.owned(project, name, identity);
+    if (site.type !== "USER_SITE")
+      throw new Error("Only additional Firebase Hosting sites can be deleted.");
+    await this.checkRelease(name, expected);
+    const url = this.siteURL(project, name);
+    try {
+      await this.call(url, "DELETE");
+    } catch (e) {
+      if (e.status && e.status < 500 && e.status !== 404) throw e;
+    }
+    try {
+      await this.call(url);
+    } catch (e) {
+      if (e.status === 404) return;
+    }
+    throw new Error(
+      "Deletion is unconfirmed. Refresh the inventory before retrying.",
     );
-    if (site.labels?.["sinomo-publisher"] !== "sites-v1")
-      throw new Error("Choose a site created by Sinomo.");
+  }
+  async previousVersion(name) {
+    const releases = await this.pages(
+      hosting + "/sites/" + id(name) + "/channels/live/releases",
+      "releases",
+    );
+    const release = releases.find(
+      (r) => r.version?.name && r.type !== "SITE_DISABLE",
+    );
+    const version = release?.version?.name;
+    if (
+      !version ||
+      !version.startsWith("sites/" + name + "/versions/") ||
+      !/^[a-zA-Z0-9_-]+$/.test(version.split("/").pop()) ||
+      version.split("/").length !== 4
+    )
+      throw new Error("No previous live version is available to restore.");
+    return release;
+  }
+  async restore(project, name, identity, expected, version) {
+    await this.owned(project, name, identity);
+    const live = await this.checkRelease(name, expected);
+    if (live?.type !== "SITE_DISABLE")
+      throw new Error("Refresh to check the site status before restoring.");
+    const previous = await this.previousVersion(name);
+    if (previous.version.name !== version)
+      throw new Error("The available version changed. Review it again.");
+    await this.release(
+      name,
+      hosting +
+        "/sites/" +
+        id(name) +
+        "/releases?versionName=" +
+        encodeURIComponent(version),
+      { message: previous.message || "Restored from Sinomo" },
+      (r) => r?.version?.name === version,
+    );
   }
   async latest(name) {
     try {
@@ -231,12 +345,10 @@ export class Hosting {
       (live) => live?.version?.name === version.name,
     );
   }
-  async takeDown(project, name, expectedRelease) {
-    await this.owned(project, name);
-    const latest = await this.latest(name);
+  async takeDown(project, name, expectedRelease, identity) {
+    await this.owned(project, name, identity);
+    const latest = await this.checkRelease(name, expectedRelease);
     if (!latest || latest.type === "SITE_DISABLE") return;
-    if (latest.name !== expectedRelease)
-      throw new Error("The live release changed. Refresh and review it again.");
     await this.release(
       name,
       hosting + "/sites/" + id(name) + "/releases",

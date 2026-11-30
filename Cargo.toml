@@ -159,6 +159,7 @@ wasmer-vm = { path = "modules/sandbox/wasix/vendor/wasmer-vm" }
 wasmer-wasix = { path = "modules/sandbox/wasix/vendor/wasmer-wasix" }
 
 [workspace.dependencies]
+url = "2.5"
 fuser = { version = "0.17.0", default-features = false, features = ["abi-7-31"] }
 winresource = "0.1"
 cc = "1"

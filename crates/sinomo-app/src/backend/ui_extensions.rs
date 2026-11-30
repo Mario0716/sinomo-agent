@@ -80,6 +80,45 @@ pub(crate) fn workspace_panel_at_address(
     Ok(response)
 }
 
+#[cfg(all(
+    feature = "desktop",
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
+pub(crate) fn workspace_document_at_address(
+    address: &str,
+    request: &sinomo_runtime::module_api::app::WorkspaceDocumentRequest,
+) -> Result<sinomo_runtime::module_api::app::WorkspaceDocument, String> {
+    use sinomo_runtime::module_api::app::*;
+    let document: WorkspaceDocument =
+        module_surface_call(address, WORKSPACE_DOCUMENT_ROUTE, request)?;
+    document.validate()?;
+    Ok(document)
+}
+
+#[cfg(all(
+    feature = "desktop",
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
+pub(crate) fn workspace_document_control(
+    address: &str,
+    document: sinomo_runtime::module_api::app::WorkspaceDocumentRequest,
+    input: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    use sinomo_runtime::module_api::app::*;
+    let request = ObjectRpcRequest::encode_body(
+        WORKSPACE_DOCUMENT_CONTROL_ROUTE,
+        "module.app-surface",
+        &WorkspaceDocumentControlRequest { document, input },
+    )
+    .map_err(|e| e.to_string())?;
+    let reply = DaemonApiClient::at_address(address)
+        .with_timeout(Duration::from_secs(45))
+        .call_request(&request)
+        .map_err(|e| e.to_string())?;
+    reply.error_detail().map_err(|e| e.to_string())?;
+    reply.decode_body().map_err(|e| e.to_string())
+}
+
 pub(crate) fn app_command_at_address(
     address: &str,
     request: &sinomo_runtime::module_api::app::AppCommandRequest,

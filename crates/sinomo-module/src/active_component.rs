@@ -253,6 +253,16 @@ impl ActiveNativeComponent {
         Request: Serialize,
         Response: DeserializeOwned,
     {
+        self.invoke_with_root(operation, request, callbacks, None)
+    }
+
+    pub(crate) fn invoke_with_root<Request: Serialize, Response: DeserializeOwned>(
+        &self,
+        operation: &str,
+        request: &Request,
+        callbacks: Option<Arc<dyn NativeModuleHostCallbacks>>,
+        root: Option<&Path>,
+    ) -> Result<ActiveNativeComponentResponse<Response>, ActiveNativeComponentError> {
         if !self
             .module
             .descriptor()
@@ -303,7 +313,7 @@ impl ActiveNativeComponent {
         let native_request = NativeModuleRequest::Invoke(NativeModuleInvocationRequest {
             operation: operation.to_string(),
             payload_sobj,
-            host_data_dir_root: None,
+            host_data_dir_root: root.map(|p| p.to_string_lossy().into_owned()),
             cancellation_wait_handle,
             request_body: None,
             response_body_path: None,

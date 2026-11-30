@@ -42,6 +42,7 @@ const server = http.createServer((req, res) => {
     }),
     "/doc/selected": JSON.stringify(draft("First revision")),
     "/doc/alive": "ok",
+    "/doc/context":JSON.stringify({owner:"cluster-test"}),
     "/": callback,
   }[path];
   res.writeHead(body === undefined ? 404 : 200, {

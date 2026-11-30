@@ -602,7 +602,12 @@ For system health and incident workflows, continue with
 
 ## Publish a static site
 
-With the Google Cloud module active, open **Google Cloud Publications** from
+With the Google Cloud module active, open **Cloud Resources** from the command
+palette to inspect, take offline, restore or delete managed Hosting sites
+inside the desktop app. Choose **Agent access…** on a site to let agents manage
+it while the desktop is closed. Select the permitted actions, then authorize
+Google access. The module node must stay online. Remove access at any time in
+the dashboard under **Unattended agent access**. Open **Google Cloud Publications** from
 the desktop command palette, review a site and publish it to a Firebase project
 you control. To review an agent-generated site directly from SIFS, select its
 `.sinomo-site.json` file in Files and run **Review selected site draft**.

@@ -596,6 +596,9 @@ pub struct NativeModuleObjectRpcRoute {
     pub category: String,
     pub operation: String,
     pub auth: String,
+    /// Optional agent-facing JSON schema; the effect owner still validates requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_schema: Option<serde_json::Value>,
     pub request_body_mode: NativeModuleBodyMode,
     pub response_body_mode: NativeModuleBodyMode,
     /// Node-local permissions that must be granted before this route may run.
@@ -632,6 +635,7 @@ impl NativeModuleObjectRpcRoute {
             category: category.into(),
             operation: operation.into(),
             auth: auth.into(),
+            request_schema: None,
             request_body_mode: NativeModuleBodyMode::None,
             response_body_mode: NativeModuleBodyMode::None,
             required_local_permissions: Vec::new(),

@@ -21,3 +21,7 @@ source = "rollout:modules/cloud/google-cloud"
 [dependencies]
 sinomo-module-api.workspace = true
 serde.workspace = true
+serde_json.workspace = true
+getrandom.workspace = true
+tempfile.workspace = true
+sinomo-runtime = { workspace = true, default-features = false, features = ["client"] }

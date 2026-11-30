@@ -1,5 +1,6 @@
-//! The module supplies a user-invoked publisher. The browser on the user's
-//! device owns Google authorization and the reviewed snapshot.
+//! Desktop site publishing and resource management with optional node-local
+//! renewable grants for scoped, unattended Firebase Hosting operations.
+mod agents;
 use serde::Serialize;
 use sinomo_module_api::{app::*, host::InvocationHost, *};
 
@@ -7,27 +8,39 @@ const MODULE: &str = "module.google-cloud";
 const SERVICE: &str = "google-cloud-publications";
 const OPEN: &str = "module.google-cloud.publications";
 const REVIEW: &str = "module.google-cloud.review-site";
+const DASHBOARD: &str = "module.google-cloud.resources";
+const SHOW_DASHBOARD: &str = "module.google-cloud.show-resources";
+const DASHBOARD_SERVICE: &str = "google-cloud-resources";
+const ORIGINS: [&str; 4] = [
+    "https://oauth2.googleapis.com",
+    "https://firebase.googleapis.com",
+    "https://firebasehosting.googleapis.com",
+    "https://upload-firebasehosting.googleapis.com",
+];
+
+fn document(template: &str) -> String {
+    template.replace("/* HOSTING_MODULE */", include_str!("../web/hosting.mjs"))
+}
 static LIFECYCLE: NativeModuleLifecycle = NativeModuleLifecycle::new();
 
 fn run_command(invocation: AppCommandInvocation) -> Result<AppCommandResponse, String> {
+    if invocation.contribution_id == SHOW_DASHBOARD {
+        return Ok(AppCommandResponse {
+            effects: vec![AppEffect::ShowPanel {
+                contribution_id: DASHBOARD.into(),
+            }],
+        });
+    }
     let request_site_draft = match invocation.contribution_id.as_str() {
         OPEN => false,
         REVIEW => true,
         _ => return Err("unknown Google Cloud command".into()),
     };
-    let library = include_str!("../web/hosting.mjs");
-    let html = include_str!("../web/publications.html").replace("/* HOSTING_MODULE */", library);
+    let html = document(include_str!("../web/publications.html"));
     let response = AppCommandResponse {
         effects: vec![AppEffect::OpenBrowserDocument {
             html,
-            connect_origins: [
-                "https://oauth2.googleapis.com",
-                "https://firebase.googleapis.com",
-                "https://firebasehosting.googleapis.com",
-                "https://upload-firebasehosting.googleapis.com",
-            ]
-            .map(String::from)
-            .to_vec(),
+            connect_origins: ORIGINS.map(String::from).to_vec(),
             request_site_draft,
         }],
     };
@@ -37,10 +50,11 @@ fn run_command(invocation: AppCommandInvocation) -> Result<AppCommandResponse, S
 
 pub fn descriptor() -> NativeModuleDescriptor {
     let commands = [
+        (SHOW_DASHBOARD, "Cloud Resources"),
         (OPEN, "Google Cloud Publications"),
         (REVIEW, "Review selected site draft"),
     ];
-    let contributions = commands
+    let mut contributions: Vec<_> = commands
         .into_iter()
         .map(|(id, title)| UiExtensionContribution {
             contribution_id: id.into(),
@@ -63,6 +77,34 @@ pub fn descriptor() -> NativeModuleDescriptor {
             },
         })
         .collect();
+    contributions.push(UiExtensionContribution {
+        contribution_id: DASHBOARD.into(),
+        extension_point_id: WORKSPACE_PANELS.into(),
+        extension_point_version: "1.0.0".into(),
+        group: "publishing".into(),
+        order: 0,
+        before: vec![],
+        after: vec![],
+        when: vec![],
+        payload: UiContributionPayload::Declarative {
+            schema_id: WORKSPACE_DOCUMENT_SCHEMA.into(),
+            payload_sobj: encode_sobj(&WorkspacePanelDefinition {
+                label: "Cloud Resources".into(),
+                service_id: DASHBOARD_SERVICE.into(),
+            })
+            .expect("static panel definition"),
+        },
+    });
+    let mut operations = vec![
+        APP_COMMAND_RUN.into(),
+        WORKSPACE_DOCUMENT_GET.into(),
+        WORKSPACE_DOCUMENT_CONTROL.into(),
+    ];
+    operations.extend(
+        agents::AGENT_OPERATIONS
+            .iter()
+            .map(|op| agents::operation(op)),
+    );
     NativeModuleDescriptor {
         module_id: MODULE.into(),
         module_version: env!("CARGO_PKG_VERSION").into(),
@@ -76,11 +118,13 @@ pub fn descriptor() -> NativeModuleDescriptor {
             std::env::consts::OS,
             std::env::consts::FAMILY
         ),
-        supported_operations: vec![APP_COMMAND_RUN.into()],
-        capabilities: vec![APP_COMMAND_RUN.into()],
+        supported_operations: operations.clone(),
+        capabilities: operations.clone(),
         surfaces: NativeModuleSurfaces {
             ui_contributions: contributions,
-            capability_exports: vec![APP_COMMAND_RUN.into()],
+            storage_owners: vec![MODULE.into()],
+            object_rpc_routes: agents::AGENT_OPERATIONS.iter().map(|name|agents::route(name)).collect(),
+            capability_exports: operations.clone(),
             declarative_resources: vec![NativeModuleDeclarativeResource {
                 id: "publish-site".into(),
                 kind: "skill".into(),
@@ -91,11 +135,17 @@ pub fn descriptor() -> NativeModuleDescriptor {
                 activation_tags: vec!["publishing".into()],
                 required_capabilities: vec![],
                 embedded_text: Some(include_str!("../skills/publish-site/SKILL.md").into()),
+            }, NativeModuleDeclarativeResource {
+                id:"manage-hosting".into(),kind:"skill".into(),path:"skills/manage-hosting/SKILL.md".into(),
+                description:"Inspect and manage explicitly delegated Firebase Hosting sites using the Google Cloud module.".into(),
+                target_agents:vec![],model_families:vec![],activation_tags:vec!["hosting".into()],required_capabilities:vec![],
+                embedded_text:Some(include_str!("../skills/manage-hosting/SKILL.md").into()),
             }],
             ..Default::default()
         },
         component: ComponentDescriptor::new(MODULE, env!("CARGO_PKG_VERSION"))
             .with_display_name("Google Cloud")
+            .with_offer(ServiceOffer::new(DASHBOARD_SERVICE, WORKSPACE_DOCUMENT_INTERFACE, "1.0.0").with_operation(ServiceOperationOffer::new(WORKSPACE_DOCUMENT_GET)).with_operation(ServiceOperationOffer::new(WORKSPACE_DOCUMENT_CONTROL)))
             .with_offer(
                 ServiceOffer::new(SERVICE, APP_COMMAND_INTERFACE, "1.0.0")
                     .with_operation(ServiceOperationOffer::new(APP_COMMAND_RUN)),
@@ -142,19 +192,20 @@ pub extern "C" fn sinomo_module_invoke(
     request: SinomoModuleByteSlice,
     out: *mut SinomoModuleByteBuffer,
 ) -> SinomoModuleStatusCode {
-    invoke(request, out)
+    invoke(request, out, None)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn sinomo_module_invoke_with_host_v1(
     request: SinomoModuleByteSlice,
-    _host: InvocationHost,
+    host: InvocationHost,
     out: *mut SinomoModuleByteBuffer,
 ) -> SinomoModuleStatusCode {
-    invoke(request, out)
+    invoke(request, out, Some(&host))
 }
 fn invoke(
     request: SinomoModuleByteSlice,
     out: *mut SinomoModuleByteBuffer,
+    host: Option<&InvocationHost>,
 ) -> SinomoModuleStatusCode {
     let Some(_lease) = LIFECYCLE.begin_invocation() else {
         return SINOMO_MODULE_STATUS_RUNTIME_ERROR;
@@ -170,11 +221,50 @@ fn invoke(
             )),
             NativeModuleRequest::Invoke(request) => {
                 let payload_sobj = match request.operation.as_str() {
+                    WORKSPACE_DOCUMENT_GET => {
+                        let panel: String =
+                            decode_sobj(&request.payload_sobj).map_err(|e| e.to_string())?;
+                        if panel != DASHBOARD {
+                            return Err("unknown dashboard".into());
+                        }
+                        let response = WorkspaceDocument {
+                            controls: true,
+                            html: document(include_str!("../web/dashboard.html")),
+                            connect_origins: ORIGINS.map(String::from).to_vec(),
+                        };
+                        response.validate()?;
+                        encode_sobj(&response)
+                    }
                     APP_COMMAND_RUN => {
                         let payload =
                             decode_sobj(&request.payload_sobj).map_err(|e| e.to_string())?;
                         let response = run_command(payload)?;
                         encode_sobj(&response)
+                    }
+                    op if op == WORKSPACE_DOCUMENT_CONTROL
+                        || agents::AGENT_OPERATIONS
+                            .iter()
+                            .any(|a| agents::operation(a) == op) =>
+                    {
+                        let input = if op == WORKSPACE_DOCUMENT_CONTROL {
+                            let control: WorkspaceDocumentControlRequest =
+                                decode_sobj(&request.payload_sobj)
+                                    .map_err(|_| "invalid panel control request")?;
+                            if control.document.contribution_id != DASHBOARD {
+                                return Err("unknown control panel".into());
+                            }
+                            control.input
+                        } else {
+                            decode_sobj(&request.payload_sobj)
+                                .map_err(|_| "invalid Hosting request payload")?
+                        };
+                        let result = agents::execute(
+                            request.host_data_dir_root.as_deref(),
+                            op,
+                            input,
+                            host,
+                        )?;
+                        encode_sobj(&result)
                     }
                     _ => return Err("unsupported Google Cloud operation".into()),
                 }

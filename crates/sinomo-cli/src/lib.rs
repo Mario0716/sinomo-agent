@@ -1868,27 +1868,26 @@ fn remote_management_cli_rpc(
                     );
                 }
             };
+        let local_node_id = match &status.cluster {
+            Some(cluster) => Some(cluster.node_id.clone()),
+            None if call.request.route.starts_with("/module/") => {
+                let key = network::cached_daemon_signing_public_key(&data_dir)
+                    .map_err(|source| source.to_string())?;
+                Some(network::local_object_rpc_node_id(&key))
+            }
+            None => None,
+        };
         let target_node_id = match target_node_id {
-            Some(target_node_id) => NodeId::new(target_node_id.clone()).map_err(|source| {
-                format!("invalid remote-management target node id `{target_node_id}`: {source}")
+            Some(target) => NodeId::new(target.clone())
+                .map_err(|source| format!("invalid target node id `{target}`: {source}"))?,
+            None => local_node_id.clone().ok_or_else(|| {
+                "remote management requires the local daemon to have cluster identity".to_string()
             })?,
-            None => status
-                .cluster
-                .as_ref()
-                .map(|cluster| cluster.node_id.clone())
-                .ok_or_else(|| {
-                    "remote management requires the local daemon to have cluster identity"
-                        .to_string()
-                })?,
         };
         let timeouts = network::DaemonRpcTimeouts::connect_only(REMOTE_MANAGEMENT_CONNECT_TIMEOUT)
             .with_idle_timeout(Some(REMOTE_MANAGEMENT_IDLE_TIMEOUT));
         let options = network::ClusterObjectRpcOptions::new(timeouts);
-        if status
-            .cluster
-            .as_ref()
-            .is_some_and(|cluster| cluster.node_id == target_node_id)
-        {
+        if local_node_id.as_ref() == Some(&target_node_id) {
             daemon_send_daemon_rpc_call_async(&status.address, call, options, &runtime)
                 .await
                 .map_err(|source| source.to_string())

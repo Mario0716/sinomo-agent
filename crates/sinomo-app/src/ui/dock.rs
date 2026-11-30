@@ -1938,6 +1938,46 @@ mod tests {
     }
 
     #[test]
+    fn cloud_resources_command_opens_the_document_panel_in_the_dock() -> sui::Result<()> {
+        use crate::state::modules_fixtures::{catalog, entry};
+        use sinomo_runtime::module_api::app::*;
+        let shared = docked_shared();
+        let app = shell_app(&shared)?;
+        let panel = entry(
+            "module.google-cloud",
+            "module.google-cloud.resources",
+            WORKSPACE_PANELS,
+            WORKSPACE_DOCUMENT_SCHEMA,
+            &WorkspacePanelDefinition {
+                label: "Cloud Resources".into(),
+                service_id: "google-cloud-resources".into(),
+            },
+        );
+        shared.adopt_module_catalog(catalog(1, vec![panel]));
+        app.run_until_idle()?;
+        let number = shared.borrow().modules.panels[0].panel;
+        shared.apply_module_effects(
+            "module.google-cloud",
+            Ok(AppCommandResponse {
+                effects: vec![AppEffect::ShowPanel {
+                    contribution_id: "module.google-cloud.resources".into(),
+                }],
+            }),
+            &|_| false,
+        );
+        app.run_until_idle()?;
+        assert!(panel_shown(&shared, DrawerPanel::Module(number)));
+        dock_tab(&app.main_window()?, "Cloud Resources")?;
+        shared.adopt_module_catalog(catalog(2, vec![]));
+        app.run_until_idle()?;
+        app.main_window()?
+            .get_by_text("Cloud Resources is unavailable because its module is not active.")
+            .expect()
+            .to_be_visible()?;
+        Ok(())
+    }
+
+    #[test]
     fn a_module_commands_notice_is_shown_until_it_is_dismissed() -> sui::Result<()> {
         use sinomo_runtime::module_api::app::{AppCommandResponse, AppEffect};
 

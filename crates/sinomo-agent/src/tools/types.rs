@@ -940,6 +940,7 @@ impl AgentModuleToolProjection {
                 let base_name = module_object_rpc_tool_name(&route.category, &route.operation);
                 let name = unique_module_tool_name(base_name, &mut names);
                 let mut input_schema = serde_json::json!({"type":"object","properties":{
+                    "target_node_id":{"type":"string","description":"Optional exact node ID for this module invocation."},
                     "route_key":{"type":"string","description":"Optional routing key for the module invocation."},
                     "input":route.request_schema.clone().unwrap_or_else(||serde_json::json!({"description":"Route-specific object-RPC request payload."}))
                 }});
