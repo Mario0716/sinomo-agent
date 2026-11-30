@@ -396,3 +396,91 @@ fn a_touch_after_a_cut_short_touch_of_its_directory_finishes_that_touch_first() 
     assert!(after.modified_at_unix_nanos > touched.modified_at_unix_nanos);
     cluster.close();
 }
+
+/// A body of a job's row left Prepared, its commit outcome unknown, is
+/// finished before a successor of the same row is prepared. Recovery then
+/// finds nothing of the row to finish, so the successor's row stays: an
+/// earlier body of a row never commits after a later one.
+#[test]
+fn a_successor_of_a_job_row_finishes_its_prepared_predecessor_first() {
+    let mut cluster = sifs_two_primary_cluster("job-row-prepared-predecessor");
+    let users = cluster.users_primary_node.clone();
+    let replica = cluster.replica_node.clone();
+    tree(
+        &mut cluster.replica,
+        &replica,
+        "/users/row-predecessor/from",
+    );
+    let runtime = &cluster._runtime;
+    runtime
+        .with_main_maintenance_service(&users, |service| {
+            let job = service
+                .posix_rename_directory_bounded(
+                    "/users/row-predecessor/from",
+                    "/users/row-predecessor/to",
+                    0,
+                )
+                .unwrap();
+            assert_eq!(job.status, DfsNamespaceJobStatus::Running);
+            let now = time::OffsetDateTime::now_utc();
+            let mut route = crate::posix_object::new_posix_metadata_object(
+                &users,
+                &job.root_path,
+                DfsObjectKind::Directory,
+            );
+            route.file_system_id = job.file_system_id.clone();
+            // An earlier write of the row, prepared and never finished.
+            let mut earlier = job.clone();
+            earlier.processed_object_count += 1;
+            earlier.updated_at = now;
+            let scope = service
+                .metadata_effect_scope_for_object(
+                    &route,
+                    format!("namespace-job:{}:earlier", job.job_id),
+                )
+                .unwrap();
+            let payload = crate::DfsPreparedOperationPayload::for_metadata_effects(
+                scope,
+                Vec::new(),
+                Vec::new(),
+                vec![crate::DfsPreparedMetadataEffect::PutNamespaceJob {
+                    job: earlier.clone(),
+                }],
+                now,
+            )
+            .unwrap();
+            let earlier_digest = service
+                .metadata_backend_mut()
+                .unwrap()
+                .prepare_operation(payload, None)
+                .unwrap();
+            // A later driver writes the same row.
+            let mut ended = job.clone();
+            ended.status = DfsNamespaceJobStatus::Completed;
+            ended.pending_frames.clear();
+            ended.completed_at = Some(now);
+            ended.updated_at = now;
+            service.persist_namespace_job(&ended).unwrap();
+            let earlier_record = |service: &NetworkedDfsService<DfsNodeTransport>| {
+                service
+                    .metadata_backend()
+                    .unwrap()
+                    .prepared_operation_record(&earlier_digest.operation_id)
+                    .unwrap()
+                    .unwrap()
+            };
+            service.recover_durable_namespace_prepares().unwrap();
+            assert_eq!(
+                service.namespace_job(&job.job_id).unwrap().unwrap(),
+                ended,
+                "the successor's row stays after recovery"
+            );
+            assert_eq!(
+                earlier_record(service).status,
+                DfsPreparedOperationStatus::Committed,
+                "the successor finished the earlier body before it was prepared"
+            );
+        })
+        .unwrap();
+    cluster.close();
+}
