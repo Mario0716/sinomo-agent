@@ -8,6 +8,7 @@
 mod client;
 mod endpoint_advertisement;
 mod error;
+pub mod vault;
 
 mod idle_stats;
 mod paths;

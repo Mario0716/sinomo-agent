@@ -29,6 +29,7 @@ observe-client = ["client"]
 # Complete trusted-runtime aggregation. This preserves the historical facade for daemon hosts,
 # R2 services, CLI applications, tests, and native module packages.
 host = [
+    "dep:sinomo-vault",
     "dep:sinomo-observe",
     "dep:sinomo-module",
     "dep:sinomo-dfs",
@@ -72,6 +73,7 @@ network-test-support = ["client", "sinomo-core/network-test-support"]
 dfs-test-support = ["host", "sinomo-dfs/test-support", "sinomo-vfs-sifs/test-support"]
 
 [dependencies]
+sinomo-vault = { workspace = true, optional = true }
 sinomo-file-sync = { path = "../sinomo-file-sync", optional = true }
 sinomo-api = { path = "../sinomo-api", default-features = false, optional = true }
 sinomo-build = { path = "../sinomo-build", optional = true }

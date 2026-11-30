@@ -310,6 +310,41 @@ impl LanguageModelProvider for DeepSeekProvider {
     }
 }
 
+/// The exact HTTP destination to bind to a vault use grant.
+pub fn deepseek_completion_endpoint(base: &str) -> String {
+    if messages::uses_messages(base) {
+        messages::endpoint(base)
+    } else {
+        deepseek_chat_completions_url(base)
+    }
+}
+
+pub(crate) fn vault_payload(
+    config: &DeepSeekConfig,
+    request: &LanguageModelRequest,
+    model: &str,
+) -> Result<serde_json::Value, LanguageModelError> {
+    if messages::uses_messages(&config.api_base_url) {
+        let mut payload = messages::payload(request, model, &config.options)?;
+        payload["stream"] = false.into();
+        Ok(payload)
+    } else {
+        deepseek_payload_with_options(request, model, &config.options)
+    }
+}
+
+pub(crate) fn vault_response(
+    config: &DeepSeekConfig,
+    value: &serde_json::Value,
+    model: &str,
+) -> LanguageModelResponse {
+    if messages::uses_messages(&config.api_base_url) {
+        crate::anthropic::messages_response(value, DeepSeekProvider::PROVIDER_ID, model)
+    } else {
+        crate::chat_completions::response(value, DeepSeekProvider::PROVIDER_ID, model)
+    }
+}
+
 fn deepseek_chat_completions_url(api_base_url: &str) -> String {
     let base = api_base_url.trim().trim_end_matches('/');
     if base.ends_with("/chat/completions") {

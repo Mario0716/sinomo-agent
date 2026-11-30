@@ -99,6 +99,8 @@ pub mod r1 {
     #[cfg(feature = "host")]
     pub use sinomo_test as test;
     #[cfg(feature = "host")]
+    pub use sinomo_vault as vault;
+    #[cfg(feature = "host")]
     pub mod vfs {
         #[cfg(feature = "dfs-test-support")]
         pub use sinomo_vfs_sifs::test_support as native_test_support;
@@ -151,7 +153,7 @@ pub use r1::{
     rollout, rollout_host, sandbox, sandbox_simple, storage, supervision, test, vfs,
 };
 #[cfg(feature = "host")]
-pub use r1::{dfs_attachments, dfs_history, dfs_migration, dfs_nfs};
+pub use r1::{dfs_attachments, dfs_history, dfs_migration, dfs_nfs, vault};
 pub use r1::{events, kv, local, network, node, service};
 
 #[cfg(all(test, feature = "host"))]

@@ -2758,11 +2758,21 @@ impl ObjectRpcCall {
 pub struct ObjectRpcIncomingRequest {
     pub request: crate::ObjectRpcRequest,
     pub body: ObjectRpcIncomingBody,
+    pub(crate) routed_protection: Option<crate::RoutedSessionProtection>,
 }
 
 impl ObjectRpcIncomingRequest {
+    /// Verified carrier protection. This is transport state and cannot be set by wire metadata.
+    pub fn routed_protection(&self) -> Option<crate::RoutedSessionProtection> {
+        self.routed_protection
+    }
+
     pub fn new(request: crate::ObjectRpcRequest, body: ObjectRpcIncomingBody) -> Self {
-        Self { request, body }
+        Self {
+            request,
+            body,
+            routed_protection: None,
+        }
     }
 
     pub fn value(request: crate::ObjectRpcRequest) -> Self {

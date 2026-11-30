@@ -1,0 +1,383 @@
+//! The control plane stores only signed references to encrypted data. A vault
+//! signature binds the KV key's creation revision and next version: overwriting
+//! or recreating the key through a generic KV writer cannot replay an old grant.
+use crate::{Error, ItemRef, PlacementExt, ReplicaStore, Result, Revision};
+use ring::signature::{self, KeyPair};
+use serde::{Deserialize, Serialize};
+use sinomo_core::{
+    ClusterMemberRecord, Id,
+    kv::{KvCompare, KvEntry, KvOp, KvTxn, KvTxnRequest},
+    node::cluster_member_key,
+    service::ClusterAccess,
+};
+
+pub(crate) trait ItemRefExt {
+    fn new(store: &ReplicaStore) -> Result<ItemRef>;
+    fn key(&self) -> String;
+}
+impl ItemRefExt for ItemRef {
+    fn new(store: &ReplicaStore) -> Result<Self> {
+        Ok(Self {
+            item: Id::generate(),
+            owner_key: store
+                .signer()?
+                .public_key()
+                .as_ref()
+                .try_into()
+                .map_err(|_| Error::Crypto)?,
+        })
+    }
+
+    fn key(&self) -> String {
+        format!(
+            "/vault/items/{}/{}",
+            blake3::Hash::from_bytes(self.owner_key).to_hex(),
+            self.item
+        )
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Head {
+    cluster: Id,
+    reference: ItemRef,
+    creation: u64,
+    version: u64,
+    revision: Option<Revision>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SignedHead {
+    head: Head,
+    #[serde(with = "serde_bytes")]
+    signature: Vec<u8>,
+}
+
+impl Head {
+    fn message(&self) -> Result<Vec<u8>> {
+        serde_json::to_vec(&("sinomo.vault.head.v1", self)).map_err(|_| Error::Invalid)
+    }
+}
+
+fn verify_head(entry: &KvEntry, cluster: &Id, reference: &ItemRef) -> Result<Head> {
+    let signed: SignedHead = entry.decode().map_err(|_| Error::Stale)?;
+    let head = signed.head;
+    if entry.key != reference.key()
+        || head.reference != *reference
+        || &head.cluster != cluster
+        || head.version != entry.version.0
+        || head.creation != entry.create_revision.0
+        || entry.lease_id.is_some()
+    {
+        return Err(Error::Stale);
+    }
+    signature::UnparsedPublicKey::new(&signature::ED25519, reference.owner_key)
+        .verify(&head.message()?, &signed.signature)
+        .map_err(|_| Error::Denied)?;
+    if let Some(revision) = &head.revision {
+        let p = &revision.placement;
+        if p.owner_key != reference.owner_key
+            || p.cluster != *cluster
+            || p.item != reference.item
+            || p.revision != head.version
+        {
+            return Err(Error::Stale);
+        }
+        p.validate()?;
+    }
+    Ok(head)
+}
+
+pub(crate) async fn reserve(cluster: &dyn ClusterAccess, reference: &ItemRef) -> Result<KvEntry> {
+    let key = reference.key();
+    let txn = KvTxn {
+        compares: vec![KvCompare::Missing { key: key.clone() }],
+        success: vec![KvOp::put_serde(key.clone(), &"reserved", None).map_err(|_| Error::Invalid)?],
+        failure: vec![],
+    };
+    let commit = cluster
+        .kv_commit_compact_async(KvTxnRequest::generated(txn))
+        .await
+        .map_err(|_| Error::Stale)?;
+    let response = commit.txn_response.ok_or(Error::Stale)?;
+    if !response.succeeded {
+        return Err(Error::Stale);
+    }
+    let entry = cluster
+        .kv_get_authoritative_async(&key)
+        .await
+        .map_err(|_| Error::Stale)?
+        .value
+        .ok_or(Error::Stale)?;
+    if entry.create_revision != response.revision || entry.version.0 != 1 {
+        return Err(Error::Stale);
+    }
+    Ok(entry)
+}
+
+/// Publish only after local durable acceptance. A tombstone requires no reachable holder.
+pub(crate) async fn publish(
+    cluster: &dyn ClusterAccess,
+    cluster_id: &Id,
+    reference: &ItemRef,
+    predecessor: &KvEntry,
+    signer: &signature::Ed25519KeyPair,
+    revision: Option<Revision>,
+) -> Result<()> {
+    if signer.public_key().as_ref() != reference.owner_key || predecessor.key != reference.key() {
+        return Err(Error::Denied);
+    }
+    if predecessor.version.0 != 1
+        && verify_head(predecessor, cluster_id, reference)?
+            .revision
+            .is_none()
+    {
+        return Err(Error::Stale);
+    }
+    let version = predecessor.version.0.checked_add(1).ok_or(Error::Stale)?;
+    if revision.as_ref().is_some_and(|r| {
+        r.placement.revision != version
+            || r.placement.cluster != *cluster_id
+            || r.placement.item != reference.item
+    }) {
+        return Err(Error::Stale);
+    }
+    let head = Head {
+        cluster: cluster_id.clone(),
+        reference: reference.clone(),
+        creation: predecessor.create_revision.0,
+        version,
+        revision,
+    };
+    let signature = signer.sign(&head.message()?).as_ref().to_vec();
+    let key = reference.key();
+    let txn = KvTxn {
+        compares: vec![KvCompare::ModifyRevisionEquals {
+            key: key.clone(),
+            revision: predecessor.modify_revision,
+        }],
+        success: vec![
+            KvOp::put_serde(key, &SignedHead { head, signature }, None)
+                .map_err(|_| Error::Invalid)?,
+        ],
+        failure: vec![],
+    };
+    let result = cluster
+        .kv_commit_compact_async(KvTxnRequest::generated(txn))
+        .await
+        .map_err(|_| Error::Stale)?;
+    if result.txn_response.is_some_and(|r| r.succeeded) {
+        Ok(())
+    } else {
+        Err(Error::Stale)
+    }
+}
+
+/// Resolve head, executor and authenticated request origin at one quorum barrier.
+pub(crate) async fn resolve(
+    cluster: &dyn ClusterAccess,
+    cluster_id: &Id,
+    reference: &ItemRef,
+    local_node: &Id,
+    peer: Option<(&Id, &str)>,
+) -> Result<(KvEntry, Revision)> {
+    let mut keys = vec![reference.key(), cluster_member_key(local_node)];
+    if let Some((id, _)) = peer
+        && id != local_node
+    {
+        keys.push(cluster_member_key(id));
+    }
+    let mut rows = cluster
+        .kv_get_authoritative_exact_set_async(keys)
+        .await
+        .map_err(|_| Error::Stale)?
+        .value
+        .into_iter();
+    let entry = rows.next().flatten().ok_or(Error::Stale)?;
+    let revision = verify_head(&entry, cluster_id, reference)?
+        .revision
+        .ok_or(Error::Denied)?;
+    let member = |entry: Option<Option<KvEntry>>, node: &Id| -> Result<ClusterMemberRecord> {
+        let row = entry.flatten().ok_or(Error::Denied)?;
+        let m: ClusterMemberRecord = row.decode().map_err(|_| Error::Denied)?;
+        if m.cluster_id != *cluster_id
+            || m.node_id != *node
+            || !m.state.is_authorized()
+            || row.key != cluster_member_key(node)
+        {
+            return Err(Error::Denied);
+        }
+        Ok(m)
+    };
+    let local = member(rows.next(), local_node)?;
+    let holder = revision
+        .placement
+        .recipients
+        .get(local_node)
+        .ok_or(Error::Denied)?;
+    if local.node_public_key != holder.member_key {
+        return Err(Error::Denied);
+    }
+    if let Some((node, key)) = peer {
+        let origin = if node == local_node {
+            local
+        } else {
+            member(rows.next(), node)?
+        };
+        if origin.node_public_key != key {
+            return Err(Error::Denied);
+        }
+    }
+    Ok((entry, revision))
+}
+
+pub(crate) async fn validate_recipients(
+    cluster: &dyn ClusterAccess,
+    cluster_id: &Id,
+    recipients: &std::collections::BTreeMap<Id, crate::Recipient>,
+) -> Result<()> {
+    if recipients.is_empty() || recipients.len() > crate::crypto::MAX_RECIPIENTS {
+        return Err(Error::InvalidRecipient);
+    }
+    let keys = recipients.keys().map(cluster_member_key).collect();
+    let rows = cluster
+        .kv_get_authoritative_exact_set_async(keys)
+        .await
+        .map_err(|_| Error::Stale)?
+        .value;
+    if rows.len() != recipients.len() {
+        return Err(Error::Denied);
+    }
+    for ((node, recipient), row) in recipients.iter().zip(rows) {
+        use base64::Engine as _;
+        let key = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(&recipient.member_key)
+            .map_err(|_| Error::Denied)?;
+        signature::UnparsedPublicKey::new(&signature::ED25519, key)
+            .verify(
+                &recipient
+                    .enrollment_message(cluster_id, node)
+                    .map_err(|_| Error::Invalid)?,
+                &recipient.enrollment_signature,
+            )
+            .map_err(|_| Error::Denied)?;
+        let row = row.ok_or(Error::Denied)?;
+        let member: ClusterMemberRecord = row.decode().map_err(|_| Error::Denied)?;
+        if row.key != cluster_member_key(node)
+            || member.cluster_id != *cluster_id
+            || &member.node_id != node
+            || !member.state.is_authorized()
+            || member.node_public_key != recipient.member_key
+        {
+            return Err(Error::Denied);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn current(
+    cluster: &dyn ClusterAccess,
+    cluster_id: &Id,
+    reference: &ItemRef,
+) -> Result<Revision> {
+    let row = cluster
+        .kv_get_authoritative_async(&reference.key())
+        .await
+        .map_err(|_| Error::Stale)?
+        .value
+        .ok_or(Error::Stale)?;
+    verify_head(&row, cluster_id, reference)?
+        .revision
+        .ok_or(Error::Denied)
+}
+
+/// Discovery supplies candidates only. Each record must verify against its own
+/// address and a fresh exact-set read still gates acceptance or execution.
+pub(crate) async fn heads(
+    cluster: &dyn ClusterAccess,
+    cluster_id: &Id,
+) -> Result<Vec<(ItemRef, Option<Revision>)>> {
+    let rows = cluster
+        .kv_range_prefix_complete_authoritative_async("/vault/items/".into())
+        .await
+        .map_err(|_| Error::Stale)?
+        .value;
+    let mut result = Vec::new();
+    for row in rows {
+        if let Ok(candidate) = row.decode::<SignedHead>() {
+            let reference = candidate.head.reference;
+            if let Ok(head) = verify_head(&row, cluster_id, &reference) {
+                result.push((reference, head.revision));
+            }
+        }
+    }
+    Ok(result)
+}
+
+pub(crate) async fn revision_floor(
+    cluster: &dyn ClusterAccess,
+    cluster_id: &Id,
+    reference: &ItemRef,
+    node: &Id,
+) -> Result<Option<u64>> {
+    let row = cluster
+        .kv_get_authoritative_async(&reference.key())
+        .await
+        .map_err(|_| Error::Stale)?
+        .value
+        .ok_or(Error::Stale)?;
+    let head = verify_head(&row, cluster_id, reference)?;
+    Ok((!head
+        .revision
+        .is_some_and(|r| r.placement.recipients.contains_key(node)))
+    .then_some(head.version))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sinomo_core::kv::{KvRevision, KvVersion};
+
+    #[test]
+    fn generic_writers_cannot_restore_a_previously_signed_head() {
+        let root = tempfile::tempdir().unwrap();
+        let mut store = ReplicaStore::new(&sinomo_core::local::SinomoDataDir::new(root.path()));
+        store.initialize(b"authority fixture").unwrap();
+        let reference = ItemRef::new(&store).unwrap();
+        let cluster = Id::generate();
+        let head = Head {
+            cluster: cluster.clone(),
+            reference: reference.clone(),
+            creation: 11,
+            version: 2,
+            revision: None,
+        };
+        let signature = store
+            .signer()
+            .unwrap()
+            .sign(&head.message().unwrap())
+            .as_ref()
+            .to_vec();
+        let mut entry = KvEntry {
+            key: reference.key(),
+            value: sinomo_core::kv::encode_kv_value(&SignedHead { head, signature }).unwrap(),
+            create_revision: KvRevision(11),
+            modify_revision: KvRevision(15),
+            version: KvVersion(2),
+            lease_id: None,
+        };
+        assert!(verify_head(&entry, &cluster, &reference).is_ok());
+        entry.version = KvVersion(3);
+        assert!(verify_head(&entry, &cluster, &reference).is_err());
+        entry.version = KvVersion(2);
+        entry.create_revision = KvRevision(18);
+        assert!(verify_head(&entry, &cluster, &reference).is_err());
+        entry.create_revision = KvRevision(11);
+        assert!(verify_head(&entry, &Id::generate(), &reference).is_err());
+        let mut forged: SignedHead = entry.decode().unwrap();
+        forged.head.version = 3;
+        entry.value = sinomo_core::kv::encode_kv_value(&forged).unwrap();
+        entry.version = KvVersion(3);
+        assert!(verify_head(&entry, &cluster, &reference).is_err());
+    }
+}

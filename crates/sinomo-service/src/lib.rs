@@ -261,6 +261,7 @@ pub struct ServiceContext {
     /// Host-assigned identity of a checked in-process component invocation.
     /// Never populated from wire metadata or a domain's producer label.
     component_caller: Option<String>,
+    routed_protection: Option<sinomo_network::RoutedSessionProtection>,
     request_body: ObjectRpcIncomingBody,
     response_sink: Option<Box<dyn ResponseSink>>,
     response_body_mode: ServiceBodyMode,
@@ -280,6 +281,7 @@ impl ServiceContext {
             cluster,
             signer,
             component_caller: None,
+            routed_protection: None,
             request_body,
             response_sink: Some(response_sink),
             response_body_mode: ServiceBodyMode::None,
@@ -292,6 +294,19 @@ impl ServiceContext {
     pub fn with_component_caller(mut self, component_id: String) -> Self {
         self.component_caller = Some(component_id);
         self
+    }
+
+    /// Supplied by the transport adapter from the accepted carrier.
+    pub fn with_routed_protection(
+        mut self,
+        protection: Option<sinomo_network::RoutedSessionProtection>,
+    ) -> Self {
+        self.routed_protection = protection;
+        self
+    }
+
+    pub fn routed_protection(&self) -> Option<sinomo_network::RoutedSessionProtection> {
+        self.routed_protection
     }
 
     pub fn component_caller(&self) -> Option<&str> {

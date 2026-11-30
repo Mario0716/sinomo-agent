@@ -1,0 +1,686 @@
+use crate::{
+    Error, ItemRef, Placement, PlacementExt, Recipient, ReplicaStore, Result,
+    authority::{self, ItemRefExt},
+};
+use age::x25519;
+use ring::signature::KeyPair as _;
+use sinomo_api::vault::{
+    self, Challenge, OperatorCommand, OperatorReply, OperatorRequest, SealedCommand, Transfer,
+};
+use sinomo_core::{
+    Id,
+    cluster::read_cluster_state_without_kv,
+    local::SinomoDataDir,
+    network::{ClusterPaths, ObjectRpcRequest, RoutedSessionProtection},
+    node::load_or_create_main_node_identity,
+    service::{
+        ClusterAccess, Service, ServiceContext, ServiceDisposition, ServiceError, ServiceFuture,
+        ServiceRegistryBuilder, ServiceRoute,
+    },
+    storage::{StorageContractError, StorageLayout, StorageRing},
+};
+use sinomo_module::{
+    ComponentDescriptor, ComponentError, ComponentObjectRpcTransport, ServiceOffer,
+    StaticComponentFactory,
+};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use zeroize::Zeroizing;
+
+const OWNER: &str = "sinomo-vault";
+const CHALLENGE_TTL: Duration = Duration::from_secs(45);
+const IDLE_LOCK: Duration = Duration::from_secs(15 * 60);
+const MAX_COMMAND: usize = 2 * 1024 * 1024;
+
+pub(crate) struct LiveReplica {
+    pub(crate) store: ReplicaStore,
+    pub(crate) last_use: Instant,
+}
+
+#[derive(Clone)]
+pub(crate) struct VaultService {
+    cluster: Option<Arc<dyn ClusterAccess>>,
+    unlocked: Arc<tokio::sync::Notify>,
+    wake: Arc<tokio::sync::Notify>,
+    pub(crate) pending: Arc<Mutex<BTreeMap<Id, crate::usage::PendingUse>>>,
+    data: SinomoDataDir,
+    pub(crate) live: Arc<Mutex<LiveReplica>>,
+    challenges: Arc<Mutex<BTreeMap<Id, (Instant, x25519::Identity)>>>,
+    pub(crate) transport: Option<Arc<dyn ComponentObjectRpcTransport>>,
+}
+
+impl From<Error> for ServiceError {
+    fn from(error: Error) -> Self {
+        ServiceError::Service(error.to_string())
+    }
+}
+
+pub fn register_storage_paths(
+    layout: &mut StorageLayout,
+) -> std::result::Result<(), StorageContractError> {
+    layout.register_escape_path(
+        OWNER,
+        StorageRing::R1,
+        "vault",
+        "encrypted replica database and its transaction journals",
+    )
+}
+
+pub fn component_factory() -> std::result::Result<StaticComponentFactory, ComponentError> {
+    let peer_offer = ServiceOffer::new("credential-replicas", "sinomo.vault.replica", "1.0.0")
+        .cluster_visible()
+        .with_route(vault::REPLICA)
+        .with_route(vault::FORWARD)
+        .with_route(vault::CONFIRM)
+        .with_route(vault::READY)
+        .with_route(vault::FETCH);
+    let offer = ServiceOffer::new("credential-vault", "sinomo.vault", "1.0.0")
+        .with_operation(sinomo_module::ServiceOperationOffer::new("use").at_route(vault::USE));
+    let descriptor = ComponentDescriptor::new(OWNER, env!("CARGO_PKG_VERSION"))
+        .with_display_name("Credential vault")
+        .with_offer(offer)
+        .with_offer(peer_offer);
+    StaticComponentFactory::new(descriptor, |ctx, scope| {
+        let live = Arc::new(Mutex::new(LiveReplica {
+            store: ReplicaStore::new(ctx.data_dir()),
+            last_use: Instant::now(),
+        }));
+        let unlocked = Arc::new(tokio::sync::Notify::new());
+        let service = VaultService {
+            unlocked: unlocked.clone(),
+            cluster: ctx.cluster_access(),
+            wake: Arc::default(),
+            pending: Arc::default(),
+            data: ctx.data_dir().clone(),
+            live: live.clone(),
+            challenges: Arc::default(),
+            transport: ctx.object_rpc_transport(),
+        };
+        if let (Some(runtime), Some(cluster)) = (ctx.runtime(), ctx.cluster_access()) {
+            let paths = ClusterPaths::new(ctx.data_dir());
+            let wake = service.wake.clone();
+            let subscription =
+                sinomo_core::cluster::subscribe_cluster_kv_committed_deltas(&paths, move |delta| {
+                    if delta.events.iter().any(|e| {
+                        e.key.starts_with("/vault/items/") || e.key.starts_with("/cluster/members/")
+                    }) {
+                        wake.notify_one();
+                    }
+                });
+            scope.defer(move || drop(subscription));
+            let worker = service.clone();
+            let mut stop = scope.shutdown_receiver();
+            let mut connectivity =
+                sinomo_core::network::__connectivity_store::subscribe_local_cluster_connectivity_routing_generation(
+                    &paths,
+                );
+            scope.own_task(
+                "credential replica synchronization",
+                runtime.spawn(async move {
+                    let mut retry = false;
+                    loop {
+                        tokio::select! {
+                            _ = stop.changed() => break,
+                            _ = worker.wake.notified() => {},
+                            _ = connectivity.changed(), if retry => {},
+                            _ = tokio::time::sleep(Duration::from_secs(30)), if retry => {},
+                        }
+                        retry = worker.reconcile(cluster.as_ref()).await.is_err();
+                    }
+                }),
+            );
+        }
+        scope.set_services(ServiceRegistryBuilder::default().register(service).build());
+        if let Some(runtime) = ctx.runtime() {
+            let mut stop = scope.shutdown_receiver();
+            scope.own_task("vault idle lock", runtime.spawn(async move {
+                loop {
+                    let active = live.lock().is_ok_and(|replica| replica.store.is_unlocked());
+                    tokio::select! {
+                        _ = stop.changed() => break,
+                        _ = unlocked.notified(), if !active => {},
+                        _ = tokio::time::sleep(Duration::from_secs(30)), if active => {
+                            if let Ok(mut replica) = live.lock() && (replica.last_use.elapsed() >= IDLE_LOCK || replica.store.check_host().is_err()) {
+                                replica.store.lock();
+                            }
+                        }
+                    }
+                }
+            }));
+        }
+        Ok(())
+    })
+}
+
+impl VaultService {
+    pub(crate) fn local_ids(&self) -> Result<(Id, Id)> {
+        let paths = ClusterPaths::new(&self.data);
+        let state = read_cluster_state_without_kv(&paths).map_err(|_| Error::Stale)?;
+        Ok((state.cluster_id, state.local_node_id))
+    }
+
+    fn challenge(&self, nonce: Id) -> Result<Challenge> {
+        let mut pending = self.challenges.lock().map_err(|_| Error::Storage)?;
+        pending.retain(|_, (at, _)| at.elapsed() < CHALLENGE_TTL);
+        if pending.len() >= 16 || pending.contains_key(&nonce) {
+            return Err(Error::Denied);
+        }
+        let identity = x25519::Identity::generate();
+        let mut challenge = Challenge {
+            nonce: nonce.clone(),
+            recipient: identity.to_public().to_string(),
+            signature: vec![],
+        };
+        let signer = load_or_create_main_node_identity(&self.data.root())
+            .map_err(|_| Error::Crypto)?
+            .key_pair()
+            .map_err(|_| Error::Crypto)?;
+        challenge.signature = signer
+            .sign(&challenge.signed_bytes().map_err(|_| Error::Invalid)?)
+            .as_ref()
+            .to_vec();
+        pending.insert(nonce, (Instant::now(), identity));
+        Ok(challenge)
+    }
+
+    fn unseal(&self, sealed: SealedCommand) -> Result<OperatorRequest> {
+        let (at, key) = self
+            .challenges
+            .lock()
+            .map_err(|_| Error::Storage)?
+            .remove(&sealed.nonce)
+            .ok_or(Error::Denied)?;
+        if at.elapsed() >= CHALLENGE_TTL {
+            return Err(Error::Denied);
+        }
+        let plaintext =
+            Zeroizing::new(age::decrypt(&key, &sealed.ciphertext).map_err(|_| Error::Crypto)?);
+        let request: OperatorRequest =
+            serde_json::from_slice(&plaintext).map_err(|_| Error::Invalid)?;
+        if request.nonce != sealed.nonce {
+            return Err(Error::Denied);
+        }
+        Ok(request)
+    }
+
+    async fn manage(&self, ctx: &mut ServiceContext, request: OperatorRequest) -> Result<Vec<u8>> {
+        let reply_key: x25519::Recipient = request
+            .reply_key
+            .parse()
+            .map_err(|_| Error::InvalidRecipient)?;
+        let nonce = request.reply_nonce.clone();
+        let outcome = self
+            .perform(ctx, request)
+            .await
+            .map_err(|error| error.to_string());
+        let bytes =
+            Zeroizing::new(serde_json::to_vec(&(nonce, outcome)).map_err(|_| Error::Invalid)?);
+        age::encrypt(&reply_key, &bytes).map_err(|_| Error::Crypto)
+    }
+
+    async fn perform(
+        &self,
+        ctx: &mut ServiceContext,
+        request: OperatorRequest,
+    ) -> Result<OperatorReply> {
+        let data = self.data.clone();
+        let passphrase = request.passphrase;
+        let store = tokio::task::spawn_blocking(move || {
+            let mut store = ReplicaStore::new(&data);
+            store.unlock(passphrase.expose_secret().as_bytes())?;
+            Ok::<_, Error>(store)
+        })
+        .await
+        .map_err(|_| Error::Storage)??;
+        let mut reply = OperatorReply {
+            replicas: BTreeMap::new(),
+            items: vec![],
+            node: None,
+            recipient: None,
+            reference: None,
+        };
+        match request.command {
+            OperatorCommand::Unlock => {
+                let mut live = self.live.lock().map_err(|_| Error::Storage)?;
+                live.store = store;
+                live.last_use = Instant::now();
+                self.wake.notify_one();
+                self.unlocked.notify_one();
+            }
+            OperatorCommand::Lock => self.live.lock().map_err(|_| Error::Storage)?.store.lock(),
+            command => {
+                let cluster = ctx.cluster.as_deref().ok_or(Error::Stale)?;
+                let (cluster_id, node) = self.local_ids()?;
+                let identity = load_or_create_main_node_identity(&self.data.root())
+                    .map_err(|_| Error::Crypto)?;
+                let signer = identity.key_pair().map_err(|_| Error::Crypto)?;
+                let mut local = Recipient {
+                    enrollment_signature: Vec::new(),
+                    member_key: identity.public_key,
+                    wrapping_key: store.public_key()?,
+                };
+                local.enrollment_signature = signer
+                    .sign(
+                        &local
+                            .enrollment_message(&cluster_id, &node)
+                            .map_err(|_| Error::Invalid)?,
+                    )
+                    .as_ref()
+                    .to_vec();
+                if matches!(command, OperatorCommand::Enroll) {
+                    store.enroll(&cluster_id, &node, &local.member_key)?;
+                }
+                store.check_enrollment(&cluster_id, &node, &local.member_key)?;
+                match command {
+                    OperatorCommand::Enroll | OperatorCommand::Identity => (),
+                    OperatorCommand::Probe {
+                        reference,
+                        endpoint,
+                        model,
+                    } => {
+                        self.use_local(cluster, vault::MODEL_HOST, vault::UseRequest {
+                            reference, agent: None, action: vault::VaultAction::DeepSeekChat {
+                                endpoint, payload: serde_json::json!({"model":model,"messages":[{"role":"user","content":"Reply OK."}],"max_tokens":16})
+                            }
+                        }).await?;
+                    }
+                    OperatorCommand::Create {
+                        item,
+                        mut recipients,
+                    } => {
+                        recipients
+                            .entry(node.clone())
+                            .or_insert_with(|| local.clone());
+                        if recipients.get(&node) != Some(&local) {
+                            return Err(Error::InvalidRecipient);
+                        }
+                        authority::validate_recipients(cluster, &cluster_id, &recipients).await?;
+                        let reference = ItemRef::new(&store)?;
+                        let predecessor = authority::reserve(cluster, &reference).await?;
+                        let placement = Placement {
+                            owner_key: reference.owner_key,
+                            cluster: cluster_id.clone(),
+                            item: reference.item.clone(),
+                            revision: 2,
+                            recipients,
+                        };
+                        let (revision, envelope) = placement.encrypt(&item)?;
+                        store.accept(&node, &revision, &envelope)?;
+                        authority::publish(
+                            cluster,
+                            &cluster_id,
+                            &reference,
+                            &predecessor,
+                            &store.signer()?,
+                            Some(revision),
+                        )
+                        .await?;
+                        reply.reference = Some(reference);
+                    }
+                    OperatorCommand::PlacementStatus { ref reference } => {
+                        use futures_util::StreamExt;
+                        let current = authority::current(cluster, &cluster_id, reference).await?;
+                        if store.signer()?.public_key().as_ref() != reference.owner_key
+                            && current.placement.recipients.get(&node) != Some(&local)
+                        {
+                            return Err(Error::Denied);
+                        }
+                        let results =
+                            futures_util::stream::iter(current.placement.recipients.into_keys())
+                                .map(|target| {
+                                    let here = target == node;
+                                    async move {
+                                        let state = if here {
+                                            self.replica_state(cluster, reference, None).await
+                                        } else {
+                                            self.protected_rpc(
+                                                &target,
+                                                vault::READY,
+                                                reference.clone(),
+                                                Duration::from_secs(2),
+                                            )
+                                            .await
+                                            .unwrap_or(vault::ReplicaState::Unavailable)
+                                        };
+                                        (target, state)
+                                    }
+                                })
+                                .buffer_unordered(8)
+                                .collect::<Vec<_>>()
+                                .await;
+                        reply.replicas = results.into_iter().collect();
+                    }
+                    OperatorCommand::List => {
+                        for (reference, head) in authority::heads(cluster, &cluster_id).await? {
+                            if head
+                                .as_ref()
+                                .is_none_or(|r| r.placement.recipients.get(&node) != Some(&local))
+                            {
+                                continue;
+                            }
+                            // Each item is reauthorized at the effect boundary before returning private labels.
+                            let (_, current) =
+                                authority::resolve(cluster, &cluster_id, &reference, &node, None)
+                                    .await?;
+                            let Ok(item) = store.item(&node, &current) else {
+                                continue;
+                            };
+                            reply.items.push(vault::ItemSummary {
+                                reference,
+                                label: item.label,
+                                revision: current.placement.revision,
+                                holders: current.placement.recipients.into_keys().collect(),
+                                grants: item.grants.into_iter().collect(),
+                            });
+                        }
+                    }
+                    OperatorCommand::Grant { reference, grant } => {
+                        self.update(
+                            cluster,
+                            &cluster_id,
+                            &node,
+                            &store,
+                            &reference,
+                            Some(grant),
+                            None,
+                        )
+                        .await?;
+                        reply.reference = Some(reference);
+                    }
+                    OperatorCommand::Edit { reference, change } => {
+                        self.update(
+                            cluster,
+                            &cluster_id,
+                            &node,
+                            &store,
+                            &reference,
+                            None,
+                            Some(change),
+                        )
+                        .await?;
+                        reply.reference = Some(reference);
+                    }
+                    OperatorCommand::Delete { reference } => {
+                        // The operator can revoke even when no credential holder is online.
+                        let entry = cluster
+                            .kv_get_authoritative_async(&reference.key())
+                            .await
+                            .map_err(|_| Error::Stale)?
+                            .value
+                            .ok_or(Error::Stale)?;
+                        authority::publish(
+                            cluster,
+                            &cluster_id,
+                            &reference,
+                            &entry,
+                            &store.signer()?,
+                            None,
+                        )
+                        .await?;
+                        store.purge(&reference)?;
+                    }
+                    OperatorCommand::Sync { reference, target } => {
+                        self.sync(cluster, &cluster_id, &node, reference, target, &store)
+                            .await?;
+                    }
+                    OperatorCommand::Lock | OperatorCommand::Unlock => unreachable!(),
+                }
+                reply.node = Some(node);
+                reply.recipient = Some(local);
+            }
+        }
+        Ok(reply)
+    }
+
+    async fn update(
+        &self,
+        cluster: &dyn ClusterAccess,
+        cluster_id: &Id,
+        node: &Id,
+        store: &ReplicaStore,
+        reference: &ItemRef,
+        grant: Option<crate::UseGrant>,
+        edit: Option<vault::ItemEdit>,
+    ) -> Result<()> {
+        use vault::ItemEdit;
+        let source = grant
+            .as_ref()
+            .map(|g| (&g.source_node, g.source_member_key.as_str()));
+        let (predecessor, current) =
+            authority::resolve(cluster, cluster_id, reference, node, source).await?;
+        let signer = store.signer()?;
+        if ring::signature::KeyPair::public_key(&signer).as_ref() != reference.owner_key {
+            return Err(Error::Denied);
+        }
+        let mut item = store.item(node, &current)?;
+        let mut placement = current.placement;
+        match (grant, edit) {
+            (Some(grant), None) => {
+                item.grants.insert(grant);
+            }
+            (None, Some(ItemEdit::Revoke(grant))) => {
+                item.grants.remove(&grant);
+            }
+            (None, Some(ItemEdit::Approve { node, recipient })) => {
+                placement.recipients.insert(node, recipient);
+            }
+            (None, Some(ItemEdit::Remove { node: target })) if &target != node => {
+                placement.recipients.remove(&target);
+            }
+            (None, Some(ItemEdit::Rename(label))) => item.label = label,
+            (None, Some(ItemEdit::Rotate(value))) => item.value = value,
+            _ => return Err(Error::Invalid),
+        }
+        authority::validate_recipients(cluster, cluster_id, &placement.recipients).await?;
+        placement.revision = predecessor.version.0.checked_add(1).ok_or(Error::Stale)?;
+        let (next, envelope) = placement.encrypt(&item)?;
+        store.accept(node, &next, &envelope)?;
+        authority::publish(
+            cluster,
+            cluster_id,
+            reference,
+            &predecessor,
+            &signer,
+            Some(next),
+        )
+        .await
+    }
+
+    async fn sync(
+        &self,
+        cluster: &dyn ClusterAccess,
+        cluster_id: &Id,
+        node: &Id,
+        reference: ItemRef,
+        target: Id,
+        store: &ReplicaStore,
+    ) -> Result<()> {
+        let (_, revision) = authority::resolve(cluster, cluster_id, &reference, node, None).await?;
+        let recipient = revision
+            .placement
+            .recipients
+            .get(&target)
+            .ok_or(Error::InvalidRecipient)?;
+        let (_, latest) = authority::resolve(
+            cluster,
+            cluster_id,
+            &reference,
+            node,
+            Some((&target, &recipient.member_key)),
+        )
+        .await?;
+        if latest != revision {
+            return Err(Error::Stale);
+        }
+        let transfer = Transfer {
+            reference,
+            envelope: store.envelope(&revision)?,
+        };
+        let ack: [u8; 32] = self
+            .protected_rpc(&target, vault::REPLICA, transfer, Duration::from_secs(15))
+            .await?;
+        if ack != revision.ciphertext_digest {
+            return Err(Error::Stale);
+        }
+        Ok(())
+    }
+
+    async fn receive(&self, ctx: &mut ServiceContext, transfer: Transfer) -> Result<[u8; 32]> {
+        if ctx.routed_protection() != Some(RoutedSessionProtection::Aead) {
+            return Err(Error::Denied);
+        }
+        let (peer, member_key) = ctx.signer.cluster_identity().ok_or(Error::Denied)?;
+        let peer = Id::new(peer).map_err(|_| Error::Denied)?;
+        let (cluster_id, node) = self.local_ids()?;
+        let cluster = ctx.cluster.as_deref().ok_or(Error::Stale)?;
+        let (_, revision) = authority::resolve(
+            cluster,
+            &cluster_id,
+            &transfer.reference,
+            &node,
+            Some((&peer, member_key)),
+        )
+        .await?;
+        if !revision
+            .placement
+            .recipients
+            .get(&peer)
+            .is_some_and(|r| r.member_key == member_key)
+        {
+            return Err(Error::Denied);
+        }
+        let mut live = self.live.lock().map_err(|_| Error::Storage)?;
+        live.store.check_enrollment(
+            &cluster_id,
+            &node,
+            &revision.placement.recipients[&node].member_key,
+        )?;
+        live.store.accept(&node, &revision, &transfer.envelope)?;
+        live.last_use = Instant::now();
+        Ok(revision.ciphertext_digest)
+    }
+}
+
+impl Service for VaultService {
+    fn name(&self) -> &'static str {
+        "vault"
+    }
+    fn routes(&self) -> &'static [&'static str] {
+        &[
+            vault::CHALLENGE,
+            vault::MANAGE,
+            vault::REPLICA,
+            vault::USE,
+            vault::READY,
+            vault::FETCH,
+            vault::FORWARD,
+            vault::CONFIRM,
+        ]
+    }
+    fn route_categories(&self) -> Vec<ServiceRoute> {
+        self.routes()
+            .iter()
+            .map(|&route| {
+                let auth = match route {
+                    vault::USE => "component",
+                    vault::CHALLENGE | vault::MANAGE => "local-command",
+                    _ => "cluster-member",
+                };
+                let descriptor = ServiceRoute::new(route, self.name());
+                let descriptor = if route == vault::USE {
+                    descriptor.require_capability("use")
+                } else {
+                    descriptor
+                };
+                descriptor
+                    .with_auth_scope(auth)
+                    .require_exact_member_identity()
+                    .with_concurrency_limit(if route == vault::MANAGE { 2 } else { 16 })
+            })
+            .collect()
+    }
+    fn handle(&self, mut ctx: ServiceContext, request: ObjectRpcRequest) -> ServiceFuture<'_> {
+        Box::pin(async move {
+            match request.route.as_str() {
+                vault::CHALLENGE if ctx.signer.is_local() => {
+                    let nonce = ctx.decode_request_body_bounded(&request, 256).await?;
+                    ctx.respond_value(&request.route, self.challenge(nonce)?)?;
+                }
+                vault::MANAGE if ctx.signer.is_local() => {
+                    let sealed = ctx
+                        .decode_request_body_bounded(&request, MAX_COMMAND)
+                        .await?;
+                    let reply = self.manage(&mut ctx, self.unseal(sealed)?).await?;
+                    ctx.respond_value(&request.route, serde_bytes::ByteBuf::from(reply))?;
+                }
+                vault::USE if ctx.component_caller().is_some() => {
+                    let input = ctx
+                        .decode_request_body_bounded(&request, MAX_COMMAND)
+                        .await?;
+                    let cluster = self.cluster.as_ref().ok_or(Error::Stale)?;
+                    let value = self
+                        .use_local(
+                            cluster.as_ref(),
+                            ctx.component_caller().ok_or(Error::Denied)?,
+                            input,
+                        )
+                        .await?;
+                    ctx.respond_value(&request.route, value)?;
+                }
+                vault::FETCH | vault::READY | vault::CONFIRM | vault::FORWARD
+                    if ctx.routed_protection() == Some(RoutedSessionProtection::Aead) =>
+                {
+                    let (id, key) = ctx.signer.cluster_identity().ok_or(Error::Denied)?;
+                    let peer = Id::new(id).map_err(|_| Error::Denied)?;
+                    let key = key.to_owned();
+                    let cluster = ctx.require_cluster(&request.route)?;
+                    match request.route.as_str() {
+                        vault::FETCH => {
+                            let reference = ctx.decode_request_body_bounded(&request, 4096).await?;
+                            let envelope = self
+                                .fetch(cluster.as_ref(), &reference, &peer, &key)
+                                .await?;
+                            ctx.respond_value(&request.route, envelope)?;
+                        }
+                        vault::READY => {
+                            let reference = ctx.decode_request_body_bounded(&request, 4096).await?;
+                            let ready = self
+                                .replica_state(cluster.as_ref(), &reference, Some((&peer, &key)))
+                                .await;
+                            ctx.respond_value(&request.route, ready)?;
+                        }
+                        vault::CONFIRM => {
+                            let confirmation =
+                                ctx.decode_request_body_bounded(&request, 4096).await?;
+                            ctx.respond_value(
+                                &request.route,
+                                self.confirm(confirmation, &peer, &key)?,
+                            )?;
+                        }
+                        _ => {
+                            let input = ctx
+                                .decode_request_body_bounded(&request, MAX_COMMAND)
+                                .await?;
+                            let result = self.forwarded(cluster.as_ref(), &peer, &key, input).await;
+                            ctx.respond_value(&request.route, result)?;
+                        }
+                    }
+                }
+                vault::REPLICA
+                    if ctx.routed_protection() == Some(RoutedSessionProtection::Aead) =>
+                {
+                    let transfer = ctx
+                        .decode_request_body_bounded(&request, MAX_COMMAND)
+                        .await?;
+                    let digest = self.receive(&mut ctx, transfer).await?;
+                    ctx.respond_value(&request.route, digest)?;
+                }
+                _ => return Err(Error::Denied.into()),
+            }
+            Ok(ServiceDisposition::Continue)
+        })
+    }
+}

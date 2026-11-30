@@ -9,7 +9,7 @@ pub(super) fn uses_messages(base: &str) -> bool {
     base.ends_with("/anthropic") || base.ends_with("/anthropic/v1") || base.ends_with("/messages")
 }
 
-fn endpoint(base: &str) -> String {
+pub(super) fn endpoint(base: &str) -> String {
     let base = base.trim_end_matches('/');
     if base.ends_with("/messages") {
         base.into()

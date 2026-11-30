@@ -340,6 +340,7 @@ fn register_device_login_provider_account(
             account: account.clone(),
             default_model: None,
             api_base_url: None,
+            credential_ref: None,
             api_key: None,
             enabled: true,
             options: LanguageModelProviderOptions::default(),
@@ -433,6 +434,9 @@ fn auth_api_key_provider(
     account: &str,
 ) -> Result<(), CliError> {
     let data_dir = SinomoDataDir::from_env_or_home()?;
+    if provider_id == DeepSeekProvider::PROVIDER_ID {
+        return auth_vault_deepseek(&data_dir, account);
+    }
     let (api_key, source) = api_key_from_env_or_stored_or_prompt(provider_name, provider_id, true)?;
     let (mut config, _) = load_model_config_for_node(&data_dir)?;
     let account_info =
@@ -454,6 +458,79 @@ fn auth_api_key_provider(
     Ok(())
 }
 
+fn auth_vault_deepseek(data: &SinomoDataDir, account_name: &str) -> Result<(), CliError> {
+    use sinomo_runtime::api::vault::{Item, OperatorCommand, UseGrant};
+    let error = |detail: String| CliError::AuthProvider { detail };
+    let passphrase = vault::prompt("Vault passphrase: ").map_err(|e| error(e.to_string()))?;
+    let local = sinomo_client::vault::manage(
+        data,
+        sinomo_runtime::api::vault::SecretValue::new(passphrase.expose_secret().into()),
+        OperatorCommand::Identity,
+    )
+    .map_err(error)?;
+    let node = local
+        .node
+        .ok_or_else(|| error("node is not enrolled".into()))?;
+    let recipient = local
+        .recipient
+        .ok_or_else(|| error("node is not enrolled".into()))?;
+    let (mut config, _) = load_model_config_for_node(data)?;
+    let mut account = provider_account_config(&config, "deepseek", Some(account_name))
+        .cloned()
+        .unwrap_or_else(|| ProviderAccountConfig {
+            provider: "deepseek".into(),
+            account: normalize_provider_account_name(Some(account_name)),
+            default_model: None,
+            api_base_url: None,
+            credential_ref: None,
+            api_key: None,
+            enabled: true,
+            options: Default::default(),
+            model_options: vec![],
+        });
+    let base = account
+        .api_base_url
+        .clone()
+        .unwrap_or_else(|| sinomo_lm::DeepSeekConfig::default().api_base_url);
+    let destination = sinomo_lm::deepseek_completion_endpoint(&base);
+    let value = vault::prompt("DeepSeek API key: ").map_err(|e| error(e.to_string()))?;
+    if value.expose_secret().is_empty() {
+        return Err(error("empty API key".into()));
+    }
+    let grant = UseGrant {
+        source_node: node.clone(),
+        source_member_key: recipient.member_key.clone(),
+        workload: format!("component/{}", sinomo_runtime::api::vault::MODEL_HOST),
+        operation: "provider.deepseek.chat".into(),
+        destination,
+    };
+    let reply = sinomo_client::vault::manage(
+        data,
+        passphrase,
+        OperatorCommand::Create {
+            item: Item {
+                label: format!("DeepSeek {}", account.account),
+                value,
+                grants: [grant].into(),
+            },
+            recipients: [(node, recipient)].into(),
+        },
+    )
+    .map_err(error)?;
+    let reference = reply
+        .reference
+        .ok_or_else(|| error("vault returned no item reference".into()))?;
+    account.api_key = None;
+    account.credential_ref = Some(reference.encode());
+    upsert_provider_account_config(&mut config, account)?;
+    write_model_config_for_node(data, &config)?;
+    println!(
+        "DeepSeek account saved. Vault reference {}",
+        reference.encode()
+    );
+    Ok(())
+}
+
 fn test_api_key_provider(
     provider_name: &str,
     provider_id: &str,
@@ -469,6 +546,37 @@ fn test_api_key_provider(
                 ),
             }
         })?;
+    if let Some(encoded) = &account_config.credential_ref {
+        use sinomo_runtime::api::vault::{ItemRef, OperatorCommand};
+        let reference = ItemRef::parse(encoded).ok_or_else(|| CliError::AuthProvider {
+            detail: "invalid vault reference".into(),
+        })?;
+        let passphrase =
+            vault::prompt("Vault passphrase: ").map_err(|e| CliError::AuthProvider {
+                detail: e.to_string(),
+            })?;
+        let endpoint = sinomo_lm::deepseek_completion_endpoint(
+            &account_config
+                .api_base_url
+                .clone()
+                .unwrap_or_else(|| sinomo_lm::DeepSeekConfig::default().api_base_url),
+        );
+        sinomo_client::vault::manage(
+            &data_dir,
+            passphrase,
+            OperatorCommand::Probe {
+                reference,
+                endpoint,
+                model: account_config
+                    .default_model
+                    .clone()
+                    .unwrap_or_else(|| sinomo_lm::DEEPSEEK_DEFAULT_MODEL.into()),
+            },
+        )
+        .map_err(|detail| CliError::AuthProvider { detail })?;
+        println!("{provider_name} provider connection: ok");
+        return Ok(());
+    }
     let source_label = if model_config_uses_cluster(&data_dir) {
         LM_PROVIDER_CONFIG_KV_KEY
     } else {

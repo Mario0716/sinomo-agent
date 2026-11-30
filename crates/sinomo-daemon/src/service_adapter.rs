@@ -3457,6 +3457,7 @@ async fn dispatch_service_registry_request(
 ) -> Result<ObjectRpcOutgoingResponse, NetworkError> {
     let route = request.request.route.clone();
     let response = Arc::new(Mutex::new(None));
+    let protection = request.routed_protection();
     let ctx = ServiceContext::new(
         data_dir,
         cluster,
@@ -3465,7 +3466,8 @@ async fn dispatch_service_registry_request(
         Box::new(BufferSink {
             response: Arc::clone(&response),
         }),
-    );
+    )
+    .with_routed_protection(protection);
     let service_disposition = registry
         .dispatch(ctx, request.request)
         .await

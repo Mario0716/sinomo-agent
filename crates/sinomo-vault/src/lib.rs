@@ -1,0 +1,223 @@
+//! Trusted custody of encrypted credential revisions.
+mod authority;
+mod crypto;
+mod sync;
+mod usage;
+pub use sinomo_api::vault::{Item, ItemRef, Placement, Recipient, Revision, SecretValue, UseGrant};
+mod service;
+mod store;
+pub use service::{component_factory, register_storage_paths};
+
+use serde::{Deserialize, Serialize};
+use sinomo_core::Id;
+use std::collections::BTreeSet;
+pub use store::ReplicaStore;
+use zeroize::Zeroizing;
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Debug, Serialize, Deserialize, thiserror::Error)]
+pub enum Error {
+    #[error("credential vault is locked")]
+    Locked,
+    #[error("credential vault has already been initialized")]
+    AlreadyInitialized,
+    #[error("credential vault has not been initialized")]
+    NotInitialized,
+    #[error("credential vault identity or encrypted data could not be verified")]
+    Crypto,
+    #[error("credential vault entropy source is unavailable")]
+    Entropy,
+    #[error("a nonempty vault passphrase of at most 4096 bytes is required")]
+    Passphrase,
+    #[error("vault recipient is invalid or unapproved")]
+    InvalidRecipient,
+    #[error("credential revision has not been synchronized")]
+    MissingRevision,
+    #[error("credential vault authority is unavailable or stale")]
+    Stale,
+    #[error("credential custody requires a node without administrator-equivalent agent access")]
+    UnsafeHost,
+    #[error("credential vault access denied")]
+    Denied,
+    #[error("no ready credential replica")]
+    Unavailable,
+    #[error("credential operation outcome is unknown")]
+    UnknownOutcome,
+    #[error("credential destination returned HTTP {0}")]
+    Upstream(u16),
+    #[error("invalid credential vault record")]
+    Invalid,
+    #[error("credential vault storage is unavailable")]
+    Storage,
+}
+
+impl From<rusqlite::Error> for Error {
+    fn from(_: rusqlite::Error) -> Self {
+        Self::Storage
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct ProtectedItem<T> {
+    format: u8,
+    placement: Placement,
+    item: T,
+}
+
+const MAX_RECORD_BYTES: usize = 1024 * 1024;
+const MAX_ENVELOPE_BYTES: usize = MAX_RECORD_BYTES + 64 * 1024;
+
+trait PlacementExt {
+    fn validate(&self) -> Result<()>;
+    fn encrypt(&self, item: &Item) -> Result<(Revision, Vec<u8>)>;
+}
+impl PlacementExt for Placement {
+    fn validate(&self) -> Result<()> {
+        if self.revision == 0
+            || self.recipients.is_empty()
+            || self.recipients.len() > crypto::MAX_RECIPIENTS
+        {
+            return Err(Error::Invalid);
+        }
+        let distinct: BTreeSet<_> = self.recipients.values().map(|r| &r.wrapping_key).collect();
+        if distinct.len() != self.recipients.len() {
+            return Err(Error::InvalidRecipient);
+        }
+        Ok(())
+    }
+
+    fn encrypt(&self, item: &Item) -> Result<(Revision, Vec<u8>)> {
+        self.validate()?;
+        let content = ProtectedItem {
+            format: 1,
+            placement: self.clone(),
+            item,
+        };
+        let encoded = Zeroizing::new(serde_json::to_vec(&content).map_err(|_| Error::Invalid)?);
+        if encoded.len() > MAX_RECORD_BYTES {
+            return Err(Error::Invalid);
+        }
+        let envelope = crypto::encrypt_for_recipients(
+            self.recipients.values().map(|r| &r.wrapping_key),
+            &encoded,
+        )?;
+        let revision = Revision {
+            placement: self.clone(),
+            ciphertext_digest: *blake3::hash(&envelope).as_bytes(),
+        };
+        Ok((revision, envelope))
+    }
+}
+
+trait RevisionExt {
+    fn decode(&self, keys: &crypto::Keys, node: &Id, envelope: &[u8]) -> Result<Item>;
+}
+impl RevisionExt for Revision {
+    fn decode(&self, keys: &crypto::Keys, node: &Id, envelope: &[u8]) -> Result<Item> {
+        self.placement.validate()?;
+        if self.placement.recipients.get(node).map(|r| &r.wrapping_key)
+            != Some(&keys.identity.to_public().to_string())
+        {
+            return Err(Error::InvalidRecipient);
+        }
+        if envelope.len() > MAX_ENVELOPE_BYTES
+            || blake3::hash(envelope).as_bytes() != &self.ciphertext_digest
+        {
+            return Err(Error::Stale);
+        }
+        let plain =
+            Zeroizing::new(age::decrypt(&keys.identity, envelope).map_err(|_| Error::Crypto)?);
+        if plain.len() > MAX_RECORD_BYTES {
+            return Err(Error::Invalid);
+        }
+        let content: ProtectedItem<Item> =
+            serde_json::from_slice(&plain).map_err(|_| Error::Invalid)?;
+        if content.format != 1 || content.placement != self.placement {
+            return Err(Error::Stale);
+        }
+        Ok(content.item)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sinomo_core::local::SinomoDataDir;
+
+    #[test]
+    fn approved_transfer_survives_restart_and_excludes_other_recipients() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_a = SinomoDataDir::new(tmp.path().join("a"));
+        let data_b = SinomoDataDir::new(tmp.path().join("b"));
+        let mut a = ReplicaStore::new(&data_a);
+        let mut b = ReplicaStore::new(&data_b);
+        let node_a = Id::generate();
+        let node_b = Id::generate();
+        let a_key = Recipient {
+            enrollment_signature: vec![],
+            member_key: "member A".into(),
+            wrapping_key: a.initialize(b"test passphrase A").unwrap(),
+        };
+        let b_key = Recipient {
+            enrollment_signature: vec![],
+            member_key: "member B".into(),
+            wrapping_key: b.initialize(b"test passphrase B").unwrap(),
+        };
+        let placement = Placement {
+            owner_key: [1; 32],
+            cluster: Id::generate(),
+            item: Id::generate(),
+            revision: 1,
+            recipients: [(node_a.clone(), a_key.clone()), (node_b.clone(), b_key)].into(),
+        };
+        let secret = "synthetic-vault-test-credential";
+        let item = Item {
+            label: "private account label".into(),
+            value: SecretValue::new(secret.into()),
+            grants: BTreeSet::new(),
+        };
+        let (revision, envelope) = placement.encrypt(&item).unwrap();
+        a.accept(&node_a, &revision, &envelope).unwrap();
+        b.accept(&node_b, &revision, &a.envelope(&revision).unwrap())
+            .unwrap();
+        assert_eq!(
+            b.item(&node_b, &revision).unwrap().value.expose_secret(),
+            secret
+        );
+        let mut changed = revision.clone();
+        changed.placement.revision += 1;
+        assert!(b.accept(&node_b, &changed, &envelope).is_err());
+        let exclusive = Placement {
+            recipients: [(node_a.clone(), a_key)].into(),
+            revision: 2,
+            ..placement
+        };
+        let (other, encrypted) = exclusive.encrypt(&item).unwrap();
+        assert!(b.accept(&node_b, &other, &encrypted).is_err());
+        for file in std::fs::read_dir(data_b.vault_dir()).unwrap() {
+            let bytes = std::fs::read(file.unwrap().path()).unwrap();
+            for value in [secret, "private account label", "test passphrase B"] {
+                assert!(!bytes.windows(value.len()).any(|x| x == value.as_bytes()));
+            }
+        }
+        b.lock();
+        assert!(matches!(b.item(&node_b, &revision), Err(Error::Locked)));
+        let mut restarted = ReplicaStore::new(&data_b);
+        assert!(restarted.unlock(b"wrong").is_err());
+        restarted.unlock(b"test passphrase B").unwrap();
+        assert_eq!(
+            restarted
+                .item(&node_b, &revision)
+                .unwrap()
+                .value
+                .expose_secret(),
+            secret
+        );
+        restarted.purge(&revision.placement.item_ref()).unwrap();
+        assert!(matches!(
+            restarted.item(&node_b, &revision),
+            Err(Error::MissingRevision)
+        ));
+    }
+}

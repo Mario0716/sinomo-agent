@@ -651,6 +651,7 @@ int main(int argc, char **argv) {
             provider: AGY_PROVIDER_ID.into(),
             account: "work".into(),
             default_model: None,
+            credential_ref: None,
             api_key: None,
             api_base_url: None,
             enabled: true,

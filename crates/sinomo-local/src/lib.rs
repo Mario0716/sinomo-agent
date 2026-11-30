@@ -200,6 +200,10 @@ impl SinomoDataDir {
             .join("endpoints.json")
     }
 
+    pub fn vault_dir(&self) -> PathBuf {
+        self.root.join("vault")
+    }
+
     pub fn providers_dir(&self) -> PathBuf {
         self.root.join("providers")
     }

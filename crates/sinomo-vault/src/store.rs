@@ -1,0 +1,218 @@
+use crate::{Error, Item, MAX_ENVELOPE_BYTES, Result, Revision, RevisionExt, crypto};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use sinomo_core::{Id, local::SinomoDataDir};
+use std::{fs, path::PathBuf, time::Duration};
+
+/// Local custody for one replica. Mutable access is held by the component while
+/// changing lock state or accepting a transfer. Persistent rows contain ciphertext.
+pub struct ReplicaStore {
+    path: PathBuf,
+    keys: Option<crypto::Keys>,
+}
+
+impl ReplicaStore {
+    pub fn new(data: &SinomoDataDir) -> Self {
+        Self {
+            path: data.vault_dir().join("replica.sqlite"),
+            keys: None,
+        }
+    }
+
+    pub(crate) fn check_host(&self) -> Result<()> {
+        let root = self
+            .path
+            .parent()
+            .and_then(|vault| vault.parent())
+            .ok_or(Error::Storage)?;
+        let policy = sinomo_core::node::LocalNodePermissionStore::new(root)
+            .load()
+            .map_err(|_| Error::UnsafeHost)?;
+        if policy.remote_management_enabled() {
+            Err(Error::UnsafeHost)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn connect(&self, create: bool) -> Result<Connection> {
+        let parent = self.path.parent().ok_or(Error::Storage)?;
+        if create {
+            fs::create_dir_all(parent).map_err(|_| Error::Storage)?;
+            let mut options = fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+            match options.open(&self.path) {
+                Ok(_) => (),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
+                Err(_) => return Err(Error::Storage),
+            }
+        } else if !self.path.try_exists().map_err(|_| Error::Storage)? {
+            return Err(Error::NotInitialized);
+        }
+        let db = Connection::open_with_flags(
+            &self.path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        db.busy_timeout(Duration::from_secs(5))?;
+        db.execute_batch(
+            "PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL; PRAGMA temp_store=MEMORY;",
+        )?;
+        Ok(db)
+    }
+
+    pub fn initialize(&mut self, passphrase: &[u8]) -> Result<String> {
+        self.check_host()?;
+        let keys = crypto::Keys::generate()?;
+        let protected = keys.protect(passphrase)?;
+        let mut db = self.connect(true)?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS node_keys (
+                id INTEGER PRIMARY KEY CHECK(id=1), format INTEGER NOT NULL, protected BLOB NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS enrollment (id INTEGER PRIMARY KEY CHECK(id=1), sealed BLOB NOT NULL);
+            CREATE TABLE IF NOT EXISTS revisions (
+                digest BLOB PRIMARY KEY CHECK(length(digest)=32), item TEXT NOT NULL, version INTEGER NOT NULL, sealed BLOB NOT NULL
+            ) WITHOUT ROWID;"
+        )?;
+        if tx.execute(
+            "INSERT INTO node_keys VALUES(1,1,?1) ON CONFLICT(id) DO NOTHING",
+            [&protected],
+        )? != 1
+        {
+            return Err(Error::AlreadyInitialized);
+        }
+        tx.commit()?;
+        let key = keys.identity.to_public().to_string();
+        self.keys = Some(keys);
+        Ok(key)
+    }
+
+    pub fn unlock(&mut self, passphrase: &[u8]) -> Result<String> {
+        self.check_host()?;
+        let db = self.connect(false)?;
+        let protected: Vec<u8> = db.query_row(
+            "SELECT protected FROM node_keys WHERE id=1 AND format=1 AND length(protected)<=1024",
+            [], |row| row.get(0),
+        ).optional()?.ok_or(Error::Crypto)?;
+        let keys = crypto::Keys::unlock(passphrase, &protected)?;
+        let key = keys.identity.to_public().to_string();
+        self.keys = Some(keys);
+        Ok(key)
+    }
+
+    pub(crate) fn is_unlocked(&self) -> bool {
+        self.keys.is_some()
+    }
+
+    pub fn lock(&mut self) {
+        self.keys = None;
+    }
+
+    pub(crate) fn enroll(&self, cluster: &Id, node: &Id, member_key: &str) -> Result<()> {
+        let keys = self.keys.as_ref().ok_or(Error::Locked)?;
+        let binding =
+            serde_json::to_vec(&(cluster, node, member_key)).map_err(|_| Error::Invalid)?;
+        let sealed = crypto::seal(&keys.storage, b"sinomo.vault.enrollment.v1", &binding)?;
+        self.connect(false)?
+            .execute("INSERT OR IGNORE INTO enrollment VALUES(1,?1)", [sealed])?;
+        self.check_enrollment(cluster, node, member_key)
+    }
+
+    pub(crate) fn check_enrollment(&self, cluster: &Id, node: &Id, member_key: &str) -> Result<()> {
+        self.check_host()?;
+        let keys = self.keys.as_ref().ok_or(Error::Locked)?;
+        let sealed: Vec<u8> = self
+            .connect(false)?
+            .query_row(
+                "SELECT sealed FROM enrollment WHERE id=1 AND length(sealed)<=4096",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or(Error::Denied)?;
+        let bound = crypto::open(&keys.storage, b"sinomo.vault.enrollment.v1", &sealed)?;
+        let requested =
+            serde_json::to_vec(&(cluster, node, member_key)).map_err(|_| Error::Invalid)?;
+        if *bound != requested {
+            return Err(Error::Denied);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn signer(&self) -> Result<ring::signature::Ed25519KeyPair> {
+        self.keys.as_ref().ok_or(Error::Locked)?.signer()
+    }
+
+    pub fn public_key(&self) -> Result<String> {
+        self.keys
+            .as_ref()
+            .map(|keys| keys.identity.to_public().to_string())
+            .ok_or(Error::Locked)
+    }
+
+    /// The caller obtains the expected revision and local node ID from the
+    /// authority. The sender cannot select them by supplying a transfer body.
+    pub(crate) fn accept(&self, node: &Id, revision: &Revision, envelope: &[u8]) -> Result<()> {
+        let keys = self.keys.as_ref().ok_or(Error::Locked)?;
+        revision.decode(keys, node, envelope)?;
+        let sealed = crypto::seal(&keys.storage, &revision.ciphertext_digest, envelope)?;
+        // Rewriting the same verified content also repairs a damaged local copy.
+        self.connect(false)?.execute(
+            "INSERT INTO revisions(digest,item,version,sealed) VALUES(?1,?2,?3,?4)
+             ON CONFLICT(digest) DO UPDATE SET sealed=excluded.sealed,item=excluded.item",
+            params![
+                revision.ciphertext_digest.as_slice(),
+                revision.placement.item_ref().encode(),
+                i64::try_from(revision.placement.revision).map_err(|_| Error::Invalid)?,
+                sealed
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn envelope(&self, revision: &Revision) -> Result<Vec<u8>> {
+        let keys = self.keys.as_ref().ok_or(Error::Locked)?;
+        let row: Vec<u8> = self
+            .connect(false)?
+            .query_row(
+                "SELECT sealed FROM revisions WHERE digest=?1 AND item=?2 AND length(sealed)<=?3",
+                params![
+                    revision.ciphertext_digest.as_slice(),
+                    revision.placement.item_ref().encode(),
+                    (MAX_ENVELOPE_BYTES + 40) as i64
+                ],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or(Error::MissingRevision)?;
+        let mut envelope = crypto::open(&keys.storage, &revision.ciphertext_digest, &row)?;
+        if blake3::hash(&envelope).as_bytes() != &revision.ciphertext_digest {
+            return Err(Error::Stale);
+        }
+        Ok(std::mem::take(&mut *envelope))
+    }
+
+    pub(crate) fn item(&self, node: &Id, revision: &Revision) -> Result<Item> {
+        let envelope = self.envelope(revision)?;
+        revision.decode(self.keys.as_ref().ok_or(Error::Locked)?, node, &envelope)
+    }
+
+    pub(crate) fn purge_through(&self, item: &crate::ItemRef, version: u64) -> Result<()> {
+        self.connect(false)?.execute(
+            "DELETE FROM revisions WHERE item=?1 AND version<=?2",
+            params![
+                item.encode(),
+                i64::try_from(version).map_err(|_| Error::Invalid)?
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn purge(&self, item: &crate::ItemRef) -> Result<()> {
+        self.connect(false)?
+            .execute("DELETE FROM revisions WHERE item=?1", [item.encode()])?;
+        Ok(())
+    }
+}

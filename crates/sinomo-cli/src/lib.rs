@@ -315,6 +315,7 @@ mod sandbox_host;
 #[cfg(test)]
 mod tests;
 mod tui;
+mod vault;
 mod voice;
 
 /// GUI-facing surface over the main-agent chat runtime (used by `sinomo-app`).
@@ -1787,6 +1788,7 @@ impl CliCommandHandler for DeferredModuleCliCommandHandler {
 pub fn default_cli_command_registry() -> CliCommandRegistry {
     let local_data_dir = SinomoDataDir::from_env_or_home().ok();
     let mut registry = CliCommandRegistry::new()
+        .register(vault::handler())
         .register(help_cli_command_handler())
         .register(app_cli_command_handler())
         .register(cluster_cli_command_handler())

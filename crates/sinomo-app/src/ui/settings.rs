@@ -132,6 +132,7 @@ const SETTINGS_GROUPS: &[SettingsGroup] = &[
         list_name: "settings-ai",
         sections: &[
             SettingsSection::Providers,
+            SettingsSection::Credentials,
             SettingsSection::Usage,
             SettingsSection::Agents,
             SettingsSection::Skills,
@@ -175,6 +176,7 @@ pub enum SettingsSection {
     /// Connection status, app version, and diagnostics.
     System,
     Providers,
+    Credentials,
     Usage,
     Agents,
     Skills,
@@ -189,11 +191,12 @@ pub enum SettingsSection {
 }
 
 impl SettingsSection {
-    pub const ALL: [SettingsSection; 12] = [
+    pub const ALL: [SettingsSection; 13] = [
         SettingsSection::Appearance,
         SettingsSection::Shortcuts,
         SettingsSection::System,
         SettingsSection::Providers,
+        SettingsSection::Credentials,
         SettingsSection::Usage,
         SettingsSection::Agents,
         SettingsSection::Skills,
@@ -215,6 +218,7 @@ impl SettingsSection {
             SettingsSection::Shortcuts => "Shortcuts",
             SettingsSection::System => "System",
             SettingsSection::Providers => "Providers",
+            SettingsSection::Credentials => "Credentials",
             SettingsSection::Agents => "Agents",
             SettingsSection::Skills => "Skills",
             SettingsSection::Storage => "Storage",
@@ -232,6 +236,9 @@ impl SettingsSection {
             SettingsSection::Shortcuts => "See and change the keyboard shortcut of every command.",
             SettingsSection::System => {
                 "Connection status, app version, and details for reporting a problem."
+            }
+            SettingsSection::Credentials => {
+                "Manage private items, approved replicas and agent access."
             }
             SettingsSection::Providers => {
                 "Configure model provider accounts, defaults, and connection health."
@@ -269,6 +276,7 @@ impl SettingsSection {
             SettingsSection::Shortcuts => IconGlyph::Named("keyboard"),
             SettingsSection::System => IconGlyph::Monitor,
             SettingsSection::Providers => IconGlyph::Chat,
+            SettingsSection::Credentials => IconGlyph::Lock,
             SettingsSection::Agents => IconGlyph::Sparkles,
             SettingsSection::Skills => IconGlyph::FileText,
             SettingsSection::Storage => IconGlyph::Storage,
@@ -321,6 +329,7 @@ pub struct SettingsState {
     pub provider_add_provider_index: usize,
     pub provider_add_account: String,
     pub provider_add_api_key: String,
+    credentials: credentials::CredentialForm,
     pub provider_add_model: String,
     pub provider_add_base_url: String,
     pub provider_add_error: Option<String>,
@@ -596,6 +605,7 @@ enum ProviderAddAuth {
     ApiKey,
     None,
     Agy,
+    Vault,
 }
 
 impl ProviderAddAuth {
@@ -605,6 +615,7 @@ impl ProviderAddAuth {
             ProviderAddAuth::ApiKey => 1,
             ProviderAddAuth::None => 2,
             ProviderAddAuth::Agy => 3,
+            ProviderAddAuth::Vault => 4,
         }
     }
 }
@@ -718,6 +729,8 @@ struct SettingsFeedbackStructure {
 
 #[derive(Clone, Debug, PartialEq)]
 struct SettingsStructureSnapshot {
+    credential_reset: u64,
+    credential_feedback: String,
     node_target: (Option<String>, bool, Option<String>),
     selected: Option<SettingsSection>,
     navigation_previews: Vec<(SettingsSection, String)>,
@@ -784,6 +797,8 @@ pub(crate) fn settings_structure_key(shared: &Shared) -> SettingsStructureKey {
             add_provider_index: settings.provider_add_provider_index,
             add_auth: if settings.provider_add_uses_device_login() {
                 ProviderAddAuth::DeviceLogin
+            } else if settings.provider_add_provider() == "deepseek" {
+                ProviderAddAuth::Vault
             } else if settings.provider_add_requires_api_key() {
                 ProviderAddAuth::ApiKey
             } else if settings.provider_add_provider() == sinomo_lm::AGY_PROVIDER_ID {
@@ -951,6 +966,8 @@ pub(crate) fn settings_structure_key(shared: &Shared) -> SettingsStructureKey {
             ),
         };
         SettingsStructureSnapshot {
+            credential_reset: settings.credentials.reset,
+            credential_feedback: settings.credentials.feedback.clone(),
             node_target: (
                 settings.module_selected_node_id.clone(),
                 settings.node_settings_loading,
@@ -1088,6 +1105,7 @@ enum SettingsOperationDomain {
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 enum SettingsOperationScope {
+    Vault,
     ConfigField(String),
     Providers,
     Agents,
@@ -1105,7 +1123,7 @@ impl SettingsOperationScope {
     fn domain(&self) -> SettingsOperationDomain {
         match self {
             Self::ConfigField(_) => SettingsOperationDomain::Config,
-            Self::Providers => SettingsOperationDomain::Providers,
+            Self::Vault | Self::Providers => SettingsOperationDomain::Providers,
             Self::Agents => SettingsOperationDomain::Agents,
             Self::Modules => SettingsOperationDomain::Modules,
             Self::SifsMount => SettingsOperationDomain::SifsMount,
@@ -1149,6 +1167,10 @@ struct SettingsOperationRequest {
 }
 
 enum SettingsOperation {
+    Vault {
+        passphrase: sinomo_runtime::api::vault::SecretValue,
+        command: sinomo_runtime::api::vault::OperatorCommand,
+    },
     RefreshNodeSettings,
     SetConfigValue {
         key: String,
@@ -1298,6 +1320,7 @@ struct SettingsOperationResult {
 }
 
 enum SettingsOperationPayload {
+    Vault(Result<sinomo_runtime::api::vault::OperatorReply, String>),
     Config(Result<ConfigOperationSuccess, String>),
     Providers(Result<ProviderOperationSuccess, String>),
     ProviderHealth(ProviderHealthOperationResult),
@@ -1913,6 +1936,7 @@ impl SettingsState {
             provider_add_provider_index: 0,
             provider_add_account: "default".to_string(),
             provider_add_api_key: String::new(),
+            credentials: Default::default(),
             provider_add_model: provider_default_model(CONFIGURABLE_PROVIDERS[0]),
             provider_add_base_url: String::new(),
             provider_add_error: None,
@@ -2037,6 +2061,7 @@ impl SettingsState {
             provider_add_provider_index: 0,
             provider_add_account: "default".to_string(),
             provider_add_api_key: String::new(),
+            credentials: Default::default(),
             provider_add_model: provider_default_model(CONFIGURABLE_PROVIDERS[0]),
             provider_add_base_url: String::new(),
             provider_add_error: None,
@@ -2180,6 +2205,9 @@ impl SettingsState {
         });
         for scope in &pending_scopes {
             match scope {
+                SettingsOperationScope::Vault => {
+                    self.credentials.feedback = retry_message.to_string();
+                }
                 SettingsOperationScope::ConfigField(key) => {
                     self.field_errors
                         .insert(key.clone(), retry_message.to_string());
@@ -2576,6 +2604,7 @@ impl SettingsState {
 
     fn mark_operation_pending(&mut self, operation: &SettingsOperation) {
         match operation {
+            SettingsOperation::Vault { .. } => {}
             SettingsOperation::SetConfigValue { draft_key, .. } => {
                 self.field_errors
                     .insert(draft_key.clone(), "Saving…".to_string());
@@ -2739,6 +2768,10 @@ impl SettingsState {
     }
 
     fn apply_operation_queue_error(&mut self, scope: &SettingsOperationScope, error: String) {
+        if matches!(scope, SettingsOperationScope::Vault) {
+            self.credentials.feedback = error;
+            return;
+        }
         match scope.domain() {
             SettingsOperationDomain::Config => {
                 if let SettingsOperationScope::ConfigField(key) = scope {
@@ -2812,6 +2845,11 @@ impl SettingsState {
             effects.changed = true;
             let domain = result.scope.domain();
             match result.payload {
+                SettingsOperationPayload::Vault(reply) => {
+                    if self.selected == Some(SettingsSection::Credentials) {
+                        self.credentials.feedback = reply.map(credentials::feedback).unwrap_or_else(|error| error);
+                    }
+                }
                 SettingsOperationPayload::Config(Ok(success)) => {
                     self.server_generations
                         .bump(SettingsOperationDomain::Config);
@@ -3192,6 +3230,11 @@ impl SettingsState {
 
     /// Open a section's detail page.
     pub fn open(&mut self, section: SettingsSection) {
+        if self.selected == Some(SettingsSection::Credentials)
+            && section != SettingsSection::Credentials
+        {
+            self.credentials = Default::default();
+        }
         self.selected = Some(section);
     }
 
@@ -4313,6 +4356,14 @@ fn execute_settings_operation(
     operation: SettingsOperation,
 ) -> SettingsOperationPayload {
     match operation {
+        SettingsOperation::Vault {
+            passphrase,
+            command,
+        } => SettingsOperationPayload::Vault(sinomo_client::vault::manage(
+            &backend.data_dir,
+            passphrase,
+            command,
+        )),
         SettingsOperation::RefreshNodeSettings => SettingsOperationPayload::Modules((|| {
             backend
                 .config
@@ -6052,6 +6103,7 @@ pub fn section_preview(shared: &Shared, section: SettingsSection) -> String {
                 "Local".to_string()
             }
         }
+        SettingsSection::Credentials => "Cluster vault".into(),
         SettingsSection::Providers => {
             let settings = shared.settings();
             provider_sidebar_preview(&settings.provider_forms)
@@ -9988,7 +10040,11 @@ fn provider_advanced_settings(
             shared,
             reader,
             &format!("provider-{index}-api-key"),
-            "API key",
+            if form.provider == "deepseek" {
+                "Vault reference"
+            } else {
+                "API key"
+            },
             api_key,
             api_value,
             has_key,
@@ -11183,6 +11239,13 @@ fn provider_add_view(shared: &Shared, reader: &ThemeReader) -> impl Widget + use
         .with_child(value_row(
             shared, reader, "Authentication",
             "Run sinomo providers auth agy --account NAME on the execution node.",
+        ))
+        .with_child(field(
+            "provider-add-vault-reference",
+            "Vault reference",
+            "Item reference from the credential vault",
+            |settings| settings.provider_add_api_key.clone(),
+            SettingsState::set_provider_add_api_key,
         ))
         .selected_from(settings_projection(
             shared,
@@ -16370,6 +16433,9 @@ fn section_body(
             ),
             SettingsSection::System => widgets::Boxed::new(section_system(shared, reader)),
             SettingsSection::Providers => widgets::Boxed::new(section_providers(shared, reader)),
+            SettingsSection::Credentials => {
+                widgets::Boxed::new(credentials::section(shared, reader))
+            }
             SettingsSection::Agents => widgets::Boxed::new(section_agents(shared, reader)),
             SettingsSection::Skills => widgets::Boxed::new(section_skills(shared, reader)),
             SettingsSection::Storage => widgets::Boxed::new(node_settings_page(
@@ -23069,6 +23135,7 @@ mod tests {
     }
 }
 
+mod credentials;
 mod usage_settings;
 pub(crate) fn open_usage_skill(shared: &Shared, id: &str, version: &str) {
     let selected = (id.to_string(), version.to_string());

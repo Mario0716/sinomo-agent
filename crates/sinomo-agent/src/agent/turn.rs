@@ -68,6 +68,7 @@ impl<M: InteractionModel> Agent<M> {
         model_progress_sink: AgentModelProgressSink,
         progress: &mut AgentTurnProgress,
     ) -> Result<AgentRun, AgentError> {
+        let _vault_session = sinomo_lm::vault::ModelVaultSession::enter(&input.session.session_id);
         let _usage_scope = sinomo_lm::usage::enter_attribution(self.usage_attribution(input));
         if let Some(subagents) = self.session_host.get() {
             subagents.set_input(input);

@@ -531,11 +531,13 @@ where
     // sampled request trace becomes available only after service-head validation.
     let request_timeline_identity =
         crate::network_timeline_capture_is_active().then(|| stream.timeline_stream_identity());
+    let protection = stream.protection;
     let chunks = stream.into_chunk_stream()?;
     serve_object_rpc_chunk_stream(chunks, context, options, move |incoming, peer| async move {
         let request_id = incoming.request_id.clone();
         tracing::Span::current().record("rpc_request_id", request_id.as_str());
-        let request = service_request_from_stream(incoming, true).await?;
+        let mut request = service_request_from_stream(incoming, true).await?;
+        request.routed_protection = Some(protection);
         tracing::Span::current().record("rpc_route", request.request.route.as_str());
         let timeline_trace = crate::network_timeline_trace_context_for_request(&request.request);
         if let (Some(trace), Some((connection, call))) = (timeline_trace, request_timeline_identity)

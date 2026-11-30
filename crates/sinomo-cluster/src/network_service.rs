@@ -213,6 +213,7 @@ pub async fn handle_cluster_network_ping_service_request_for_node(
     let ObjectRpcIncomingRequest {
         request: request_head,
         body: request_body,
+        ..
     } = request;
     let decode_started_ns = cluster_network_service_timeline_started_ns(timeline);
     let ping_request = crate::decode_cluster_network_ping_rpc_request(&request_head);

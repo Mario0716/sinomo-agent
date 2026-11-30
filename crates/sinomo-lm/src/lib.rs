@@ -27,6 +27,7 @@ mod responses_tools;
 mod scripted;
 #[cfg(feature = "test-cases")]
 mod test_cases;
+pub mod vault;
 mod vendor_api;
 mod video_grounding;
 
@@ -58,6 +59,7 @@ pub use codex::{
 pub use codex_cli::{
     CODEX_CLI_DEFAULT_MODEL, CodexCliConfig, CodexCliProvider, CodexColor, CodexSandboxMode,
 };
+pub use deepseek::deepseek_completion_endpoint;
 pub use deepseek::{
     DEEPSEEK_DEFAULT_MODEL, DEEPSEEK_V4_FLASH_MODEL, DEEPSEEK_V4_PRO_MODEL, DeepSeekConfig,
     DeepSeekProvider,
@@ -1096,6 +1098,12 @@ fn provider_account_schema() -> ConfigSchemaValue {
             "api_base_url",
             "API base URL",
             "Optional provider API endpoint override.",
+            ConfigSchemaValue::string(),
+        ),
+        optional_config_field(
+            "credential_ref",
+            "Vault credential",
+            "Opaque cluster vault item reference.",
             ConfigSchemaValue::string(),
         ),
         optional_config_field(
@@ -2789,6 +2797,13 @@ fn configured_model_provider(
     let provider = model_transport_id(provider);
     let model = transport_model_id(provider, model);
     let provider_options = provider_options_for_model(account, model);
+    if let Some(account) = account
+        && let Some(reference) = account.credential_ref.as_deref()
+    {
+        return Ok(Box::new(vault::VaultProvider::new(
+            data_dir, provider, model, account, reference,
+        )?));
+    }
     match provider {
         #[cfg(feature = "scripted-provider")]
         SCRIPTED_PROVIDER_ID => Ok(Box::new(scripted::configured_scripted_provider()?)),
@@ -3645,6 +3660,7 @@ pub fn save_provider_api_key_in_model_config(
             api_base_url: existing
                 .as_ref()
                 .and_then(|existing| existing.api_base_url.clone()),
+            credential_ref: None,
             api_key: Some(api_key.trim().to_string()),
             enabled: true,
             options: existing
@@ -4933,6 +4949,7 @@ data: third
                 account: "work".to_string(),
                 default_model: Some("gpt-5.5".to_string()),
                 api_base_url: Some("https://api.example.test/v1".to_string()),
+                credential_ref: None,
                 api_key: Some("sk-test".to_string()),
                 enabled: true,
                 options: LanguageModelProviderOptions {
@@ -5150,6 +5167,7 @@ data: third
                 account: DEFAULT_PROVIDER_ACCOUNT.to_string(),
                 default_model: None,
                 api_base_url: None,
+                credential_ref: None,
                 api_key: None,
                 enabled: true,
                 options: LanguageModelProviderOptions {
@@ -5197,6 +5215,7 @@ data: third
             account: DEFAULT_PROVIDER_ACCOUNT.to_string(),
             default_model: Some("gpt-5.5".to_string()),
             api_base_url: None,
+            credential_ref: None,
             api_key: None,
             enabled: true,
             options: account_options,
@@ -5239,6 +5258,7 @@ data: third
                 account: DEFAULT_PROVIDER_ACCOUNT.to_string(),
                 default_model: Some("gpt-5.5".to_string()),
                 api_base_url: Some("https://api.example.test/v1".to_string()),
+                credential_ref: None,
                 api_key: None,
                 enabled: true,
                 options: account_options.clone(),
@@ -5598,6 +5618,7 @@ data: third
             account: DEFAULT_PROVIDER_ACCOUNT.to_string(),
             default_model: Some("gpt-5.5-custom".to_string()),
             api_base_url: Some("http://127.0.0.1:0/v1".to_string()),
+            credential_ref: None,
             api_key: Some("sk-test".to_string()),
             enabled: true,
             options: LanguageModelProviderOptions::default(),

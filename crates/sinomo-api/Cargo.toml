@@ -12,6 +12,7 @@ include = ["src/**/*.rs", "Cargo.toml", "build.rs"]
 ring = "r1"
 
 [dependencies]
+zeroize.workspace = true
 metrics.workspace = true
 tracing.workspace = true
 blake3.workspace = true

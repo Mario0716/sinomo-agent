@@ -16,6 +16,7 @@ pub mod modules;
 pub mod sifs;
 pub mod skills;
 pub mod updates;
+pub mod vault;
 
 pub use sinomo_runtime::api;
 pub use sinomo_runtime::api::app::agent as agent_contract;

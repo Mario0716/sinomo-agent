@@ -463,6 +463,14 @@ pub(crate) fn validate_anthropic_payload(
     Ok(())
 }
 
+pub(crate) fn messages_response(
+    value: &serde_json::Value,
+    provider: &str,
+    model: &str,
+) -> LanguageModelResponse {
+    wire::response(value, provider, model)
+}
+
 pub(crate) fn extract_anthropic_text(value: &serde_json::Value) -> String {
     value
         .get("content")

@@ -4,6 +4,8 @@
 //! and embedded app hosts start from this same base profile and add only their
 //! process-specific components.
 
+mod model_credentials;
+
 use std::sync::Arc;
 
 use sinomo_runtime::local::SinomoDataDir;
@@ -93,6 +95,10 @@ pub fn base_component_catalog(
     let rollout_component_id = sinomo_runtime::rollout::rollout_module_id().to_string();
     let sandbox_component_id = sinomo_runtime::sandbox::sandbox_module_id().to_string();
     let mut builder = ComponentCatalog::builder()
+        .register_storage_contributor(
+            "sinomo-vault",
+            sinomo_runtime::vault::register_storage_paths,
+        )?
         .register_native_request_preparer(Arc::new(RemoteManagementRequestPreparer))?
         .register_storage_contributor(
             build_component_id,
@@ -167,6 +173,12 @@ pub fn base_component_catalog(
         profile.host_role,
         ComponentHostRole::Main | ComponentHostRole::Embedded
     ) {
+        builder = builder.register_factory(Arc::new(
+            sinomo_runtime::vault::component_factory().expect("valid credential vault descriptor"),
+        ))?;
+        builder = builder.register_factory(Arc::new(
+            model_credentials::factory().expect("valid model credential component"),
+        ))?;
         builder = register_module_factory(
             builder,
             sinomo_runtime::sandbox::sandbox_module_registration(),

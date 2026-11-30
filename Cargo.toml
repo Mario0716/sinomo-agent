@@ -74,6 +74,7 @@ default-members = [
     "crates/sinomo-test",
     "crates/sinomo-testdir",
     "crates/sinomo-ui-extension-host",
+    "crates/sinomo-vault",
     "crates/sinomo-vfs",
     "crates/sinomo-vfs-sifs",
     "crates/sinomo-video",
@@ -159,6 +160,13 @@ wasmer-vm = { path = "modules/sandbox/wasix/vendor/wasmer-vm" }
 wasmer-wasix = { path = "modules/sandbox/wasix/vendor/wasmer-wasix" }
 
 [workspace.dependencies]
+age = { version = "0.12.1", default-features = false }
+argon2 = { version = "0.5.3", features = ["zeroize"] }
+chacha20poly1305 = "0.10.1"
+zeroize = { version = "1.8", features = ["derive"] }
+sinomo-vault = { path = "crates/sinomo-vault" }
+ring = "0.17.14"
+rpassword = "7.5.4"
 flate2 = "1.1"
 reqwest = { version = "0.13.4", default-features = false }
 url = "2.5"

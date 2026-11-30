@@ -11,6 +11,10 @@ include = ["src/**/*.rs", "Cargo.toml"]
 ring = "r2"
 
 [dependencies]
+age.workspace = true
+ring.workspace = true
+serde_bytes.workspace = true
+zeroize.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

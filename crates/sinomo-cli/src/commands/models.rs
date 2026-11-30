@@ -408,6 +408,7 @@ fn mutable_provider_account<'a>(
         account,
         default_model: None,
         api_base_url: None,
+        credential_ref: None,
         api_key: None,
         enabled: true,
         options: LanguageModelProviderOptions::default(),

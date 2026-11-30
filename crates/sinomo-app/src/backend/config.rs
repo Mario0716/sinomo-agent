@@ -737,6 +737,43 @@ mod tests {
     }
 
     #[test]
+    fn deepseek_setup_persists_only_a_vault_reference() {
+        let (client, _root) = test_client("vault-provider-binding");
+        assert!(
+            add_provider_account(
+                &client,
+                "deepseek",
+                "work",
+                "synthetic-inline-key",
+                "deepseek-v4-flash",
+                ""
+            )
+            .is_err()
+        );
+        let reference = sinomo_runtime::api::vault::ItemRef {
+            item: sinomo_runtime::core::Id::generate(),
+            owner_key: [4; 32],
+        }
+        .encode();
+        add_provider_account(
+            &client,
+            "deepseek",
+            "work",
+            &reference,
+            "deepseek-v4-flash",
+            "",
+        )
+        .unwrap();
+        assert!(set_provider_api_key(&client, "deepseek", "work", "synthetic-inline-key").is_err());
+        let model = load_provider_config(&client).unwrap();
+        assert_eq!(
+            model.accounts[0].credential_ref.as_deref(),
+            Some(reference.as_str())
+        );
+        assert!(model.accounts[0].api_key.is_none());
+    }
+
+    #[test]
     fn removing_default_provider_account_repairs_defaults() {
         let (client, _root) = test_client("remove-default-account");
         add_provider_account(&client, "openai", "work", "sk-work", "gpt-5", "")
@@ -745,7 +782,11 @@ mod tests {
             &client,
             "deepseek",
             "default",
-            "sk-deepseek",
+            &sinomo_runtime::api::vault::ItemRef {
+                item: sinomo_runtime::core::Id::generate(),
+                owner_key: [3; 32],
+            }
+            .encode(),
             "deepseek-v4-flash",
             "",
         )
@@ -924,6 +965,7 @@ pub fn migrate_legacy_device_login_provider_accounts(
                 account: DEFAULT_PROVIDER_ACCOUNT.to_string(),
                 default_model: None,
                 api_base_url: None,
+                credential_ref: None,
                 api_key: None,
                 enabled: true,
                 options: LanguageModelProviderOptions::default(),
@@ -1110,7 +1152,7 @@ pub fn provider_forms(client: &dyn ConfigClient) -> Vec<ProviderForm> {
             .api_key
             .as_deref()
             .is_some_and(|key| !key.trim().is_empty());
-        let has_api_key = has_inline_api_key;
+        let has_api_key = has_inline_api_key || account.credential_ref.is_some();
         let signed_in = if provider == sinomo_lm::AGY_PROVIDER_ID {
             SinomoDataDir::from_env_or_home()
                 .is_ok_and(|data| sinomo_lm::agy_account_signed_in(&data, &account_name))
@@ -1735,6 +1777,15 @@ pub fn set_provider_api_key(
     if api_key.is_empty() {
         return Err("API key cannot be empty".to_string());
     }
+    if provider == "deepseek" {
+        let reference = sinomo_runtime::api::vault::ItemRef::parse(api_key)
+            .ok_or("Enter a vault item reference for this DeepSeek account.")?
+            .encode();
+        return update_provider_account(client, provider, account, move |account| {
+            account.credential_ref = Some(reference);
+            account.api_key = None;
+        });
+    }
     let api_key = api_key.to_string();
     update_provider_account(client, provider, account, move |account| {
         account.api_key = Some(api_key);
@@ -1770,12 +1821,22 @@ pub fn add_provider_account(
         ));
     }
 
+    let reference = if provider == "deepseek" {
+        Some(
+            sinomo_runtime::api::vault::ItemRef::parse(&api_key)
+                .ok_or("Enter a vault item reference for this DeepSeek account.")?
+                .encode(),
+        )
+    } else {
+        None
+    };
     let account_config = ProviderAccountConfig {
         provider: provider.clone(),
         account: account_name.clone(),
         default_model: optional_trimmed(model),
         api_base_url: if provider == sinomo_lm::AGY_PROVIDER_ID { None } else { optional_trimmed(api_base_url) },
-        api_key: requires_api_key.then_some(api_key),
+        api_key: (requires_api_key && reference.is_none()).then_some(api_key),
+        credential_ref: reference,
         enabled: true,
         options: LanguageModelProviderOptions::default(),
         model_options: Vec::new(),
@@ -1807,6 +1868,7 @@ fn update_provider_account(
             account: account_name.clone(),
             default_model: None,
             api_base_url: None,
+            credential_ref: None,
             api_key: None,
             enabled: true,
             options: LanguageModelProviderOptions::default(),
