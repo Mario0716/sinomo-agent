@@ -122,7 +122,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn startup_reads_only_the_two_model_settings_together() {
+    fn startup_reads_model_settings_and_verification_together() {
         use sinomo_runtime::kv::{KvEntry, KvOp, KvRevision, KvVersion};
         let models = ModelConfig {
             default_provider: Some("deepseek".to_string()),
@@ -136,9 +136,13 @@ mod tests {
             },
             ..Default::default()
         };
+        let health:sinomo_lm::LanguageModelProviderHealthConfig=serde_json::from_value(serde_json::json!({"accounts":{
+            "deepseek:default":{"provider":"deepseek","account":"default","checked_at_unix":8,"last_verified_at_unix":8,"healthy":true}
+        }})).unwrap();
         let entries: Vec<_> = [
             KvOp::put_serde(LM_PROVIDER_CONFIG_KV_KEY, &models, None).unwrap(),
             KvOp::put_serde(LM_RUNTIME_CONFIG_KV_KEY, &runtime, None).unwrap(),
+            KvOp::put_serde(sinomo_lm::LM_PROVIDER_HEALTH_CONFIG_KV_KEY, &health, None).unwrap(),
         ]
         .into_iter()
         .map(|op| {
@@ -161,15 +165,23 @@ mod tests {
         })
         .collect();
         let mut reads = 0;
-        let (actual_runtime, actual_models) = read_tui_startup_configs(|keys, _| {
+        let (actual_runtime, actual_models, actual_health) = read_tui_startup_configs(|keys, _| {
             reads += 1;
-            assert_eq!(keys, [LM_PROVIDER_CONFIG_KV_KEY, LM_RUNTIME_CONFIG_KV_KEY]);
+            assert_eq!(
+                keys,
+                [
+                    LM_PROVIDER_CONFIG_KV_KEY,
+                    LM_RUNTIME_CONFIG_KV_KEY,
+                    sinomo_lm::LM_PROVIDER_HEALTH_CONFIG_KV_KEY
+                ]
+            );
             Ok(entries.clone())
         })
         .unwrap();
         assert_eq!(reads, 1);
         assert_eq!(actual_runtime, runtime);
         assert_eq!(actual_models, models);
+        assert_eq!(actual_health, health);
     }
 
     #[test]

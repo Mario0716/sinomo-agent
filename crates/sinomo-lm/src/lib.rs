@@ -949,13 +949,7 @@ pub struct CurrentDefaultModel {
     pub config_path: PathBuf,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ResolvedDefaultModel {
-    pub provider: String,
-    pub account: String,
-    pub configured_model: String,
-    pub model: String,
-}
+pub use sinomo_runtime::api::lm::{ResolvedDefaultModel, configured_chat_default};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DefaultModelConfigUpdate {
@@ -1733,6 +1727,24 @@ pub fn model_config_from_cluster_kv_entries(
         .transpose()
 }
 
+pub fn provider_health_from_cluster_kv_entries(
+    entries: &[KvEntry],
+) -> Result<LanguageModelProviderHealthConfig, LanguageModelError> {
+    let Some(entry) = entries
+        .iter()
+        .find(|e| e.key == LM_PROVIDER_HEALTH_CONFIG_KV_KEY)
+    else {
+        return Ok(Default::default());
+    };
+    let definition = provider_health_config_definition()?;
+    let value = sinomo_runtime::config::decode_cluster_config_entry(entry, &definition)
+        .map_err(map_lm_config_error)?;
+    serde_json::from_value(value).map_err(|e| LanguageModelError::ConfigStore {
+        path: entry.key.clone(),
+        detail: e.to_string(),
+    })
+}
+
 fn decode_model_config_entry(entry: &KvEntry) -> Result<ModelConfig, LanguageModelError> {
     let definition = model_config_definition()?;
     match sinomo_runtime::config::decode_cluster_config_entry(entry, &definition) {
@@ -1837,14 +1849,14 @@ pub fn current_default_model(
     data_dir: &SinomoDataDir,
 ) -> Result<CurrentDefaultModel, LanguageModelError> {
     let model_paths = ModelPaths::new(data_dir);
-    let model_config = model_config_store()
-        .and_then(|store| {
-            store
-                .get_typed(data_dir, None, LM_PROVIDER_CONFIG_KEY)
-                .map_err(map_lm_config_error)
-        })
-        .ok();
-    let resolved = resolve_default_model(model_config.as_ref(), None)?;
+    let store = model_config_store()?;
+    let model_config: ModelConfig = store
+        .get_typed(data_dir, None, LM_PROVIDER_CONFIG_KEY)
+        .map_err(map_lm_config_error)?;
+    let health: LanguageModelProviderHealthConfig = store
+        .get_typed(data_dir, None, LM_PROVIDER_HEALTH_CONFIG_KEY)
+        .unwrap_or_default();
+    let resolved = resolve_default_model_with_health(Some(&model_config), None, Some(&health))?;
     Ok(CurrentDefaultModel {
         provider: resolved.provider,
         account: resolved.account,
@@ -1868,37 +1880,50 @@ pub fn resolve_default_model(
     model_config: Option<&ModelConfig>,
     fallback_config: Option<&ModelConfig>,
 ) -> Result<ResolvedDefaultModel, LanguageModelError> {
-    let provider = model_config
-        .and_then(|config| config.default_provider.clone())
-        .or_else(|| fallback_config.and_then(|config| config.default_provider.clone()))
-        .unwrap_or_else(|| GitHubCopilotProvider::PROVIDER_ID.to_string());
-    let provider = normalize_configurable_model_provider(&provider).ok_or_else(|| {
-        LanguageModelError::ProviderInvocationFailed {
-            provider: provider.clone(),
-            model: PROVIDER_DEFAULT_MODEL.to_string(),
-            detail: format!("unknown provider `{provider}`"),
+    resolve_default_model_with_health(model_config, fallback_config, None)
+}
+
+pub fn resolve_default_model_with_health(
+    model_config: Option<&ModelConfig>,
+    fallback_config: Option<&ModelConfig>,
+    health: Option<&LanguageModelProviderHealthConfig>,
+) -> Result<ResolvedDefaultModel, LanguageModelError> {
+    if let Some(resolved) = configured_chat_default(model_config, fallback_config, health) {
+        if normalize_configurable_model_provider(&resolved.provider).is_none() {
+            return Err(LanguageModelError::ProviderInvocationFailed {
+                detail: format!("unknown provider `{}`", resolved.provider),
+                provider: resolved.provider,
+                model: resolved.configured_model,
+            });
         }
-    })?;
-    let account = normalize_provider_account_name(
-        model_config
-            .and_then(|config| config.default_account.as_deref())
-            .or_else(|| fallback_config.and_then(|config| config.default_account.as_deref())),
-    );
+        return Ok(resolved);
+    }
+    if [model_config, fallback_config]
+        .into_iter()
+        .flatten()
+        .any(|c| !c.accounts.is_empty())
+    {
+        return Err(LanguageModelError::ProviderInvocationFailed {
+            provider: "chat".into(),
+            model: PROVIDER_DEFAULT_MODEL.into(),
+            detail: "no enabled provider accounts are configured for chat".into(),
+        });
+    }
+    // Preserve the legacy environment/device-login path on an unconfigured installation.
+    let provider = GitHubCopilotProvider::PROVIDER_ID.to_string();
     let configured_model = model_config
-        .and_then(|config| config.default_model.clone())
-        .or_else(|| fallback_config.and_then(|config| config.default_model.clone()))
-        .or_else(|| {
-            model_config
-                .and_then(|config| provider_account_config(config, &provider, Some(&account)))
-                .and_then(|account| account.default_model.clone())
-        })
-        .unwrap_or_else(|| PROVIDER_DEFAULT_MODEL.to_string());
-    let model = effective_model_name(&provider, &configured_model);
+        .and_then(|c| c.default_model.clone())
+        .or_else(|| fallback_config.and_then(|c| c.default_model.clone()))
+        .unwrap_or_else(|| PROVIDER_DEFAULT_MODEL.into());
     Ok(ResolvedDefaultModel {
+        model: effective_model_name(&provider, &configured_model),
         provider,
-        account,
+        account: normalize_provider_account_name(
+            model_config
+                .and_then(|c| c.default_account.as_deref())
+                .or_else(|| fallback_config.and_then(|c| c.default_account.as_deref())),
+        ),
         configured_model,
-        model,
     })
 }
 
@@ -1963,13 +1988,16 @@ pub fn stored_provider_api_key_in_data_dir(
     data_dir: &SinomoDataDir,
     provider: &str,
 ) -> Result<Option<String>, LanguageModelError> {
-    let provider = normalize_model_provider(provider).ok_or_else(|| {
-        LanguageModelError::ProviderInvocationFailed {
+    let provider = normalize_model_provider(provider)
+        .or_else(|| {
+            RealtimeAudioProvider::from_id(provider)
+                .map(|realtime| realtime.provider_id().to_owned())
+        })
+        .ok_or_else(|| LanguageModelError::ProviderInvocationFailed {
             provider: provider.to_string(),
             model: PROVIDER_DEFAULT_MODEL.to_string(),
             detail: format!("unknown provider `{provider}`"),
-        }
-    })?;
+        })?;
     if provider_api_key_env_vars(&provider).is_none() {
         return Err(LanguageModelError::ProviderInvocationFailed {
             provider,

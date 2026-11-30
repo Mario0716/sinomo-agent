@@ -88,7 +88,7 @@ use sinomo_lm::{
     model_runtime_config_cluster_kv_txn, model_runtime_config_definition,
     model_runtime_config_from_cluster_kv_snapshot, normalize_model_id_for_provider,
     normalize_model_provider, normalize_provider_account_name, provider_account_config,
-    provider_api_key_from_env, provider_options_for_model, resolve_default_model,
+    provider_api_key_from_env, provider_options_for_model, resolve_default_model_with_health,
     save_provider_api_key_in_model_config, stored_provider_api_key,
     stored_provider_api_key_in_data_dir, subscription_usage_provider_ids,
     test_provider_account_credentials, test_provider_credentials, upsert_provider_account_config,
