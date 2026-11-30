@@ -939,7 +939,7 @@ pub fn provider_display_name(id: &str) -> String {
         "nvidia" => "NVIDIA",
         "grok" => "Grok (xAI)",
         "kimi" => "Kimi (Moonshot)",
-        "agy" => "Antigravity (unavailable)",
+        "agy" => "Antigravity (isolated CLI)",
         "codex" => "Codex",
         "github-copilot" => "GitHub Copilot",
         OLLAMA_PROVIDER_ID => "Ollama",
@@ -1001,6 +1001,7 @@ pub const CONFIGURABLE_PROVIDERS: &[&str] = &[
     "anthropic",
     "openai",
     "gemini",
+    "agy",
     "deepseek",
     "nvidia",
     "grok",
@@ -1015,7 +1016,8 @@ pub fn provider_requires_api_key(provider: &str) -> bool {
     let Some(provider) = normalize_model_provider(provider) else {
         return true;
     };
-    provider != OLLAMA_PROVIDER_ID
+    provider != sinomo_lm::AGY_PROVIDER_ID
+        && provider != OLLAMA_PROVIDER_ID
         && provider != LM_STUDIO_PROVIDER_ID
         && !provider_uses_device_login(&provider)
 }
@@ -1100,7 +1102,10 @@ pub fn provider_forms(client: &dyn ConfigClient) -> Vec<ProviderForm> {
             .as_deref()
             .is_some_and(|key| !key.trim().is_empty());
         let has_api_key = has_inline_api_key;
-        let signed_in = if uses_device_login {
+        let signed_in = if provider == sinomo_lm::AGY_PROVIDER_ID {
+            SinomoDataDir::from_env_or_home()
+                .is_ok_and(|data| sinomo_lm::agy_account_signed_in(&data, &account_name))
+        } else if uses_device_login {
             provider_signed_in(&provider)
         } else if requires_api_key {
             has_api_key
@@ -1782,7 +1787,7 @@ pub fn add_provider_account(
         provider: provider.clone(),
         account: account_name.clone(),
         default_model: optional_trimmed(model),
-        api_base_url: optional_trimmed(api_base_url),
+        api_base_url: if provider == sinomo_lm::AGY_PROVIDER_ID { None } else { optional_trimmed(api_base_url) },
         api_key: requires_api_key.then_some(api_key),
         enabled: true,
         options: LanguageModelProviderOptions::default(),

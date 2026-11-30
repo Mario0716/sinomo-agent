@@ -7938,6 +7938,13 @@ pub fn provider_summaries() -> Vec<ProviderSummary> {
             capabilities: app_provider_capabilities("gemini"),
         },
         ProviderSummary {
+            id: sinomo_lm::AGY_PROVIDER_ID.into(),
+            account: sinomo_lm::DEFAULT_PROVIDER_ACCOUNT.into(),
+            name: "Antigravity (isolated CLI)".into(),
+            models: vec![sinomo_lm::PROVIDER_DEFAULT_MODEL.into()],
+            capabilities: app_provider_capabilities(sinomo_lm::AGY_PROVIDER_ID),
+        },
+        ProviderSummary {
             id: sinomo_lm::CODEX_PROVIDER_ID.into(),
             account: sinomo_lm::DEFAULT_PROVIDER_ACCOUNT.into(),
             name: "Codex".into(),

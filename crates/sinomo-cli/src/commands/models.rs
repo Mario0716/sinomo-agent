@@ -119,6 +119,33 @@ pub(crate) fn models_list(options: ModelListOptions) -> Result<(), CliError> {
             .map(|value| value.to_string())
             .collect(),
     };
+    if let Some(name) = options.account {
+        if !explicit_provider {
+            return Err(CliError::Parse {
+                detail: "--account requires --provider for model discovery".into(),
+            });
+        }
+        let provider = &providers[0];
+        let data = SinomoDataDir::from_env_or_home()?;
+        let (config, _) = load_model_config_for_node(&data)?;
+        let account = provider_account_config(&config, provider, Some(&name)).ok_or_else(|| {
+            CliError::AuthProvider {
+                detail: format!(
+                    "Provider {provider} account {name:?} is not configured or enabled"
+                ),
+            }
+        })?;
+        let models = sinomo_lm::provider_available_model_ids_for_account_in_data_dir(
+            &data,
+            provider,
+            Some(account),
+        )?;
+        println!("{provider}:");
+        for model in models {
+            println!("  {model}");
+        }
+        return Ok(());
+    }
     let catalogs = collect_provider_model_catalogs(providers, explicit_provider)
         .map_err(CliError::LanguageModel)?;
     for catalog in catalogs {

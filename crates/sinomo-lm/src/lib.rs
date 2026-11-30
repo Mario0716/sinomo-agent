@@ -1,5 +1,6 @@
 //! Language model provider contracts and integrations.
 
+mod agy;
 mod anthropic;
 mod api_key;
 mod catalog;
@@ -29,6 +30,8 @@ mod test_cases;
 mod vendor_api;
 mod video_grounding;
 
+use agy::AgyProvider;
+pub use agy::{agy_account_signed_in, authenticate_agy_account};
 pub use sinomo_runtime::api::lm::AGY_PROVIDER_ID;
 use sinomo_runtime::api::lm::{model_transport_id, transport_model_id};
 
@@ -2041,18 +2044,10 @@ pub use sinomo_runtime::api::lm::effective_model_name;
 
 pub use sinomo_runtime::api::lm::normalize_model_id_for_provider;
 
-/// Saved subscription selections must never use an agent process or silently switch billing.
-pub fn unavailable_agy_transport(model: &str) -> LanguageModelError {
-    LanguageModelError::ProviderInvocationFailed {
-        provider: AGY_PROVIDER_ID.into(),
-        model: model.into(),
-        detail: "Antigravity subscription inference has no supported direct model transport. To use the Gemini API, configure its own credentials with `sinomo providers auth gemini` and explicitly select `gemini`.".into(),
-    }
-}
-
 pub fn default_model_provider_ids() -> &'static [&'static str] {
     &[
         GitHubCopilotProvider::PROVIDER_ID,
+        AGY_PROVIDER_ID,
         CODEX_PROVIDER_ID,
         ClaudeProvider::PROVIDER_ID,
         AnthropicProvider::PROVIDER_ID,
@@ -2176,7 +2171,10 @@ pub fn provider_known_model_ids(provider: &str) -> Vec<String> {
 pub fn provider_available_model_ids(provider: &str) -> Result<Vec<String>, LanguageModelError> {
     let provider = model_transport_id(provider);
     match provider {
-        AGY_PROVIDER_ID => Err(unavailable_agy_transport(PROVIDER_DEFAULT_MODEL)),
+        AGY_PROVIDER_ID => {
+            AgyProvider::new(&provider_data_dir(provider)?, PROVIDER_DEFAULT_MODEL, None)
+                .available_models()
+        }
         GitHubCopilotProvider::PROVIDER_ID => {
             let (provider, _) = github_copilot_provider()?;
             provider.list_models()
@@ -2238,6 +2236,12 @@ pub fn provider_available_model_ids_for_account(
         .filter(|model| !model.trim().is_empty())
         .map(str::to_string);
     let mut models = match provider {
+        AGY_PROVIDER_ID => AgyProvider::new(
+            &provider_data_dir(provider)?,
+            PROVIDER_DEFAULT_MODEL,
+            account.map(|a| a.account.as_str()),
+        )
+        .available_models()?,
         AnthropicProvider::PROVIDER_ID => {
             let mut config = AnthropicConfig::default();
             apply_account_to_api_config(
@@ -2779,7 +2783,11 @@ fn configured_model_provider(
             });
             Ok(Box::new(provider))
         }
-        AGY_PROVIDER_ID => Err(unavailable_agy_transport(model)),
+        AGY_PROVIDER_ID => Ok(Box::new(AgyProvider::new(
+            data_dir,
+            model,
+            account.map(|a| a.account.as_str()),
+        ))),
         CODEX_PROVIDER_ID => {
             let credentials_path = data_dir.provider_credentials_file(CODEX_PROVIDER_ID);
             Ok(Box::new(
@@ -5655,28 +5663,26 @@ data: third
     }
 
     #[test]
-    fn saved_agy_selections_never_run_a_cli_or_select_gemini() {
-        let root = sinomo_testdir::TestDir::new("agy-direct-unavailable");
+    fn saved_agy_selection_requires_its_own_profile_without_host_consent() {
+        let root = sinomo_testdir::TestDir::new("agy-isolated-selection");
         let data = SinomoDataDir::new(&root);
-        assert!(!default_model_provider_ids().contains(&AGY_PROVIDER_ID));
-        for alias in ["agy", "antigravity"] {
-            let provider = normalize_model_provider(alias).unwrap();
-            let mut events = Vec::new();
-            let error = complete_configured_model_request_streaming_events_with_account(
-                &data,
-                &provider,
-                "saved-subscription-model",
-                None,
-                None,
-                &request(),
-                &mut |e| events.push(e),
-            )
-            .unwrap_err();
-            assert!(events.is_empty());
-            assert!(
-                matches!(error, LanguageModelError::ProviderInvocationFailed { ref provider, ref detail, .. } if provider == "agy" && detail.contains("explicitly select `gemini`"))
-            );
-        }
+        let info = configured_model_provider_info(&data, "antigravity", "saved-model", None, None)
+            .unwrap();
+        assert_eq!(info.host_access, LanguageModelHostAccess::Bounded);
+        let mut events = Vec::new();
+        let error = complete_configured_model_request_streaming_events_with_account(
+            &data,
+            "agy",
+            "saved-model",
+            None,
+            None,
+            &request(),
+            &mut |e| events.push(e),
+        )
+        .unwrap_err();
+        assert!(events.is_empty());
+        assert!(!error.to_string().contains("remote-management"));
+        assert!(error.to_string().contains("agy") || error.to_string().contains("Antigravity"));
     }
 
     #[test]

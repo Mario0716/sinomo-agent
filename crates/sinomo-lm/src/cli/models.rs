@@ -30,6 +30,7 @@ pub enum ModelsCliCommand {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ModelListOptions {
     pub provider: Option<String>,
+    pub account: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -360,7 +361,7 @@ pub fn models_cli_spec() -> CliCommandSpec {
     .with_aliases(["model"])
     .with_children([
         CliCommandSpec::new("list", "list available or known models")
-            .with_options([provider_option()]),
+            .with_options([provider_option(), account_option()]),
         CliCommandSpec::new("default", "set the default model for model-backed commands")
             .with_options([
                 provider_option().required(),
@@ -448,6 +449,7 @@ fn parse_local_model_action_matches(
 fn parse_models_list_matches(matches: &CliCommandMatches) -> ModelListOptions {
     ModelListOptions {
         provider: matches.value("--provider").map(str::to_string),
+        account: matches.value("--account").map(str::to_string),
     }
 }
 
@@ -460,11 +462,6 @@ fn parse_model_default_matches(
             detail: format!("unknown provider `{raw_provider}`"),
         }
     })?;
-    if provider == crate::AGY_PROVIDER_ID {
-        return Err(CliParseError::Parse {
-            detail: crate::unavailable_agy_transport(crate::PROVIDER_DEFAULT_MODEL).to_string(),
-        });
-    }
     let model =
         normalize_model_id_for_provider(&provider, required_match_value(matches, "--model")?);
     let account = normalize_provider_account_name(matches.value("--account"));

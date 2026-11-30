@@ -9230,7 +9230,7 @@ impl RuntimeMainAgentInteractionHandler<DefaultMainAgentChatModel> {
             .with_tool_registry(tool_registry));
         }
         let account =
-            provider_account_config(&config, &resolved.provider, Some(&resolved.account)).cloned();
+            super::providers::selected_model_account(&config, &resolved.provider, &resolved.account)?.cloned();
         let options = provider_options_for_model(account.as_ref(), &resolved.model);
         Ok(Self::with_thinking(
             DefaultMainAgentChatModel::configured(
@@ -9517,8 +9517,7 @@ impl RuntimeMainAgentInteractionHandler<DefaultMainAgentChatModel> {
                 provider => {
                     let (config, _) = load_model_config_for_node(data_dir)?;
                     let account =
-                        provider_account_config(&config, provider, Some(&selection.account))
-                            .cloned();
+                        super::providers::selected_model_account(&config, provider, &selection.account)?.cloned();
                     let options = provider_options_for_model(account.as_ref(), &selection.model);
                     let model = DefaultMainAgentChatModel::configured(
                         data_dir,

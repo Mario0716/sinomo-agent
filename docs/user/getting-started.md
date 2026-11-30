@@ -241,10 +241,29 @@ directory. A provider CLI or operating-system credential store may retain
 additional state elsewhere; back up or revoke it through that owning system.
 Never commit credentials or copy them into a shared SIFS path.
 
-Saved `agy` selections report an unavailable subscription transport. To use
-Google AI Studio, explicitly select `gemini` and authenticate with its own
-Gemini API key. That account supplies the quota for model turns. Sinomo sends
-tool requests to the configured runtime under the session's grants.
+The `agy` provider runs the official Antigravity CLI in a private Linux
+namespace. Install `agy` on the execution node and put it on the service user's
+PATH. The launcher uses the distribution's Python 3, bubblewrap, glibc
+`ldd`, shell, CA bundle and socat. Unprivileged user and network namespaces
+must be available. Sign in as the same operating-system user with the same
+Sinomo data directory used for inference:
+
+```sh
+sinomo providers auth agy --account work
+sinomo models list --provider agy --account work
+sinomo providers test agy --account work
+sinomo models default --provider agy --account work --model provider-default
+```
+
+Complete Google's browser flow and paste the authorization code into the
+terminal. Sinomo keeps the CLI home, including its credentials and session data, under the node's
+`providers/agy/accounts` data directory. Sign in separately on each node
+that runs inference. Discovery and turns require that account's saved sign-in.
+The real workspace stays outside the CLI namespace. Each turn receives text
+context in a temporary workspace and returns proposed tool calls to Sinomo's
+configured runtime. Google restricts third-party headless wrappers under
+consumer plans. Check the terms for the account you intend to use.
+[Antigravity FAQ](https://antigravity.google/docs/faq).
 
 Inspect available models and choose the default:
 

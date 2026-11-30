@@ -4049,8 +4049,12 @@ pub(crate) fn run_agent_once(options: AgentRunOptions) -> Result<(), CliError> {
         (current_root, None)
     };
     let account = if let Some(account_name) = options.account.as_deref() {
-        let config = load_model_config(&ModelPaths::new(&data_dir))?;
-        provider_account_config(&config, &provider, Some(account_name)).cloned()
+        let config = if provider == sinomo_lm::AGY_PROVIDER_ID {
+            load_model_config_for_node(&data_dir)?.0
+        } else {
+            load_model_config(&ModelPaths::new(&data_dir))?
+        };
+        providers::selected_model_account(&config, &provider, account_name)?.cloned()
     } else {
         None
     };
