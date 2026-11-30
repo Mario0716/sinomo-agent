@@ -6909,6 +6909,9 @@ struct NativeConfigurationFault {
     denied_browser_content_preflights: AtomicUsize,
     deny_operation_floor_key: Mutex<Option<String>>,
     denied_operation_floor_reads: AtomicUsize,
+    /// The authority keeps its current publication while this is set: what
+    /// it applies meanwhile is published when the hold is released.
+    hold_publication: AtomicBool,
 }
 
 pub struct DfsTestNativeConfigurationFault {
@@ -6995,6 +6998,16 @@ impl DfsTestNativeConfigurationFault {
     pub fn release(&self) {
         self.fault.release.close();
     }
+    /// Publish what the held authority applied while its publication was
+    /// held, as its own next publication would have.
+    pub fn release_held_publication(&self) {
+        if !self.fault.hold_publication.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        if let Some(authority) = self.fault.authority.upgrade() {
+            authority.publish_current_state();
+        }
+    }
 }
 impl Drop for DfsTestNativeConfigurationFault {
     fn drop(&mut self) {
@@ -7062,6 +7075,14 @@ pub(crate) async fn pause_native_configuration_rebuild(
     let _ = fault.release.acquire().await;
 }
 
+/// Whether a test holds `authority`'s publication where it is.
+pub(crate) fn native_configuration_publication_is_held(
+    authority: &crate::DfsMetadataAuthorityRuntime,
+) -> bool {
+    configuration_fault(authority)
+        .is_some_and(|fault| fault.hold_publication.load(Ordering::Acquire))
+}
+
 pub(crate) fn native_operation_floor_read_is_denied(
     authority: &crate::DfsMetadataAuthorityRuntime,
     key: &str,
@@ -7126,6 +7147,17 @@ impl DfsTestRuntime {
         key: String,
     ) -> Result<DfsTestNativeConfigurationFault, String> {
         self.install_configuration_fault(node, Some(key), false)
+    }
+    /// Hold `node`'s configuration projection where it is: its authority
+    /// goes on applying what commits, but keeps its current publication
+    /// until the fault releases it.
+    pub fn hold_configuration_projection(
+        &self,
+        node: &NodeId,
+    ) -> Result<DfsTestNativeConfigurationFault, String> {
+        let fault = self.install_configuration_fault(node, None, false)?;
+        fault.fault.hold_publication.store(true, Ordering::Release);
+        Ok(fault)
     }
     /// Pause only the next actual configuration rebuild. The triggering commit
     /// and all native observations remain intact; releasing this fault resumes
@@ -7212,6 +7244,7 @@ impl DfsTestRuntime {
             denied_browser_content_preflights: AtomicUsize::new(0),
             deny_operation_floor_key: Mutex::new(None),
             denied_operation_floor_reads: AtomicUsize::new(0),
+            hold_publication: AtomicBool::new(false),
         });
         let entry = Arc::new(NativeKvHookEntry {
             root: root.clone(),

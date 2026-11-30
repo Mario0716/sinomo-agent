@@ -223,6 +223,52 @@ mod tests {
     }
 }
 
+/// Stamps that name a newer epoch of a shard than the receiver's record:
+/// how often a receiver waited on its projection for one, and how often it
+/// refused one, by receiving node.
+#[cfg(test)]
+pub(crate) mod stamp_ahead_test {
+    use sinomo_core::node::NodeId;
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+
+    static WAITS: Mutex<BTreeMap<NodeId, usize>> = Mutex::new(BTreeMap::new());
+    static REFUSALS: Mutex<BTreeMap<NodeId, usize>> = Mutex::new(BTreeMap::new());
+
+    fn note(counts: &Mutex<BTreeMap<NodeId, usize>>, node: &NodeId) {
+        *counts
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .entry(node.clone())
+            .or_default() += 1;
+    }
+
+    fn count(counts: &Mutex<BTreeMap<NodeId, usize>>, node: &NodeId) -> usize {
+        counts
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(node)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn note_wait(node: &NodeId) {
+        note(&WAITS, node);
+    }
+
+    pub(crate) fn note_refusal(node: &NodeId) {
+        note(&REFUSALS, node);
+    }
+
+    pub(crate) fn waits(node: &NodeId) -> usize {
+        count(&WAITS, node)
+    }
+
+    pub(crate) fn refusals(node: &NodeId) -> usize {
+        count(&REFUSALS, node)
+    }
+}
+
 fn namespace_authority_shards_match(
     stamped: &[DfsMetadataShardConfig],
     current: &[DfsMetadataShardConfig],
@@ -2694,6 +2740,16 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                         .ok()
                         .flatten()
                         .map(|shard| shard.primary_node_id);
+                        #[cfg(test)]
+                        if command.authority_shards.iter().any(|stamp| {
+                            shards.iter().any(|current| {
+                                current.file_system_id == stamp.file_system_id
+                                    && current.shard_id == stamp.shard_id
+                                    && current.epoch < stamp.epoch
+                            })
+                        }) {
+                            stamp_ahead_test::note_refusal(&self.node_id);
+                        }
                         DfsNamespaceResult::Rejected {
                             reason: format!(
                                 "namespace authority shard stamp does not match the receiver's current affected shard configurations: stamped {:?}, current {:?}",
@@ -4699,6 +4755,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                         command,
                         pending,
                         deadline,
+                        job_claim: None,
                     },
                 },
             ),

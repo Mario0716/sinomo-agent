@@ -1929,6 +1929,8 @@ pub(crate) enum RemoteNamespacePhase {
         plan: SourcePreparationPlan,
         /// The requester's budget, if the request this phase runs for set one.
         deadline: Option<std::time::Instant>,
+        /// The step claim of the job whose step handed this phase off.
+        job_claim: Option<crate::maintenance::job_claims::DfsJobStepClaim>,
     },
     PublishTarget(RemoteTargetNamespacePhase),
     /// A file sync waits for repair progress on its object's primary with
@@ -1970,28 +1972,35 @@ pub(crate) struct RemoteTargetNamespacePhase {
     pub(crate) pending: crate::service_state::PendingRoutedNamespaceOp,
     /// The requester's budget, if the request this phase runs for set one.
     pub(crate) deadline: Option<std::time::Instant>,
+    /// The step claim of the job whose step handed this phase off.
+    pub(crate) job_claim: Option<crate::maintenance::job_claims::DfsJobStepClaim>,
 }
 #[derive(Debug)]
 pub(crate) enum CompletedRemoteNamespacePhase {
     SourcePrepared {
         request_id: String,
         prepared: PreparedSourceAdoption,
+        job_claim: Option<crate::maintenance::job_claims::DfsJobStepClaim>,
     },
-    TargetPublished(CompletedRemoteTargetNamespacePhase),
+    TargetPublished(
+        CompletedRemoteTargetNamespacePhase,
+        Option<crate::maintenance::job_claims::DfsJobStepClaim>,
+    ),
     /// A file sync's repair wait ended: progress advanced or the deadline came.
     RepairProgress {
         object_id: crate::DfsObjectId,
         version: crate::DfsVersion,
         deadline: Option<std::time::Instant>,
     },
-    /// The step claim a request waited for was released, or the request's
-    /// deadline came.
-    JobStepClaimReleased,
+    /// The step claim a request waited for on the job `job_id` was
+    /// released, or the request's deadline came.
+    JobStepClaimReleased { job_id: String },
     /// A read the request yielded came back from its primary, or failed as
     /// its send would have failed on the request's own run.
     ReadAnswered {
         key: String,
         answer: std::result::Result<CompletedRemoteTargetNamespacePhase, crate::DfsError>,
+        job_claim: Option<crate::maintenance::job_claims::DfsJobStepClaim>,
     },
 }
 #[derive(Clone, Debug)]
@@ -2002,6 +2011,39 @@ pub(crate) struct CompletedRemoteTargetNamespacePhase {
     pub(crate) target: NodeId,
 }
 impl RemoteNamespacePhase {
+    /// Hold `claim`, the step claim of the job whose step handed this phase
+    /// off, until the phase completes: its completion gives the claim to the
+    /// run that takes its result, and a failed or dropped phase releases it.
+    /// A phase no job step hands off gives the claim back.
+    pub(crate) fn carry_job_claim(
+        &mut self,
+        claim: crate::maintenance::job_claims::DfsJobStepClaim,
+    ) -> Option<crate::maintenance::job_claims::DfsJobStepClaim> {
+        let slot = match self {
+            Self::PrepareSource { job_claim, .. } => job_claim,
+            Self::PublishTarget(phase) => &mut phase.job_claim,
+            Self::ReadAtPrimary(phase) => &mut phase.read.job_claim,
+            Self::AwaitRepairProgress(_) | Self::AwaitJobStepClaim(_) => return Some(claim),
+        };
+        let mut claim = claim;
+        claim.enter_phase();
+        *slot = Some(claim);
+        None
+    }
+
+    /// Release the step claim this phase holds, if any.
+    pub(crate) fn release_job_claim(&mut self) {
+        let claim = match self {
+            Self::PrepareSource { job_claim, .. } => job_claim.take(),
+            Self::PublishTarget(phase) => phase.job_claim.take(),
+            Self::ReadAtPrimary(phase) => phase.read.job_claim.take(),
+            Self::AwaitRepairProgress(_) | Self::AwaitJobStepClaim(_) => None,
+        };
+        if let Some(mut claim) = claim {
+            claim.leave_phase();
+        }
+    }
+
     /// The host has not returned this phase for dispatch. Release only an
     /// exact local source/job offer that the real actor still proves unclaimed.
     pub(crate) fn cancel_local_before_failed_restore(&self) -> Result<bool> {
@@ -2036,6 +2078,7 @@ impl RemoteNamespacePhase {
                 actor,
                 plan,
                 deadline,
+                job_claim,
             } => {
                 if deadline.is_some_and(|deadline| deadline <= std::time::Instant::now()) {
                     return Err(crate::DfsError::NetworkDelivery {
@@ -2045,15 +2088,33 @@ impl RemoteNamespacePhase {
                     });
                 }
                 let request_id = plan.request_id.clone();
-                let prepared = actor.prepare_cross_node_source(plan, deadline)?;
-                Ok(CompletedRemoteNamespacePhase::SourcePrepared {
-                    request_id,
-                    prepared,
-                })
+                let file_system_id = plan.job.file_system_id.clone();
+                match actor.prepare_cross_node_source(plan, deadline) {
+                    Ok(prepared) => Ok(CompletedRemoteNamespacePhase::SourcePrepared {
+                        request_id,
+                        prepared,
+                        job_claim,
+                    }),
+                    Err(error) => {
+                        let error = crate::DfsError::from(error);
+                        end_refused_job_claim(job_claim, &file_system_id, &error);
+                        Err(error)
+                    }
+                }
             }
-            Self::PublishTarget(phase) => phase
-                .dispatch()
-                .map(CompletedRemoteNamespacePhase::TargetPublished),
+            Self::PublishTarget(mut phase) => {
+                let job_claim = phase.job_claim.take();
+                let file_system_id = phase.command.file_system_id.clone();
+                match phase.dispatch() {
+                    Ok(completed) => Ok(CompletedRemoteNamespacePhase::TargetPublished(
+                        completed, job_claim,
+                    )),
+                    Err(error) => {
+                        end_refused_job_claim(job_claim, &file_system_id, &error);
+                        Err(error)
+                    }
+                }
+            }
             Self::AwaitRepairProgress(phase) => {
                 crate::repair_executor::repair_executor_wait_for_progress(
                     &phase.node_id,
@@ -2072,15 +2133,42 @@ impl RemoteNamespacePhase {
                     &phase.job_id,
                     phase.deadline,
                 );
-                Ok(CompletedRemoteNamespacePhase::JobStepClaimReleased)
+                Ok(CompletedRemoteNamespacePhase::JobStepClaimReleased {
+                    job_id: phase.job_id,
+                })
             }
             // The read's own failure is its answer: the re-run meets it where
             // the read would have been sent.
-            Self::ReadAtPrimary(phase) => Ok(CompletedRemoteNamespacePhase::ReadAnswered {
-                key: phase.key,
-                answer: phase.read.dispatch(),
-            }),
+            Self::ReadAtPrimary(mut phase) => {
+                let job_claim = phase.read.job_claim.take();
+                Ok(CompletedRemoteNamespacePhase::ReadAnswered {
+                    key: phase.key,
+                    answer: phase.read.dispatch(),
+                    job_claim,
+                })
+            }
         }
+    }
+}
+/// The phase holding `claim` failed with `error`. A refusal by a shard's
+/// pending membership handoff leaves the job due once that handoff ends,
+/// not at the claim's release.
+fn end_refused_job_claim(
+    claim: Option<crate::maintenance::job_claims::DfsJobStepClaim>,
+    file_system_id: &crate::DfsFileSystemId,
+    error: &crate::DfsError,
+) {
+    let Some(mut claim) = claim else {
+        return;
+    };
+    // The phase's failure decides what its job waits for.
+    claim.leave_phase();
+    if let Some(handoff) = crate::maintenance::job_triggers::RefusingHandoff::in_refusal(
+        file_system_id,
+        &error.to_string(),
+    ) && let Some((root, shard)) = claim.take_due()
+    {
+        crate::maintenance::job_triggers::request_jobs_turn_after_handoff(&root, handoff, [shard]);
     }
 }
 #[cfg(test)]
@@ -2374,18 +2462,39 @@ impl<T: crate::DfsMessageTransport> crate::NetworkedDfsService<T> {
             CompletedRemoteNamespacePhase::SourcePrepared {
                 request_id,
                 prepared,
+                job_claim,
             } => {
                 self.prepared_remote_sources.insert(request_id, prepared);
+                if let Some(claim) = job_claim {
+                    self.namespace_execution.hold_job_claim(claim);
+                }
                 return Ok(());
             }
-            CompletedRemoteNamespacePhase::TargetPublished(completed) => completed,
-            CompletedRemoteNamespacePhase::ReadAnswered { key, answer } => {
+            CompletedRemoteNamespacePhase::TargetPublished(completed, job_claim) => {
+                // The re-run steps the job under the claim its phase held.
+                if let Some(claim) = job_claim {
+                    self.namespace_execution.hold_job_claim(claim);
+                }
+                completed
+            }
+            CompletedRemoteNamespacePhase::ReadAnswered {
+                key,
+                answer,
+                job_claim,
+            } => {
                 // The re-run's read takes this answer in place of a send.
                 self.answered_remote_reads.insert(key, answer);
+                if let Some(claim) = job_claim {
+                    self.namespace_execution.hold_job_claim(claim);
+                }
                 return Ok(());
             }
-            // The re-run reads its job again.
-            CompletedRemoteNamespacePhase::JobStepClaimReleased => return Ok(()),
+            // The re-run reads its job again, and the job it waited for
+            // answers it if that job ended meanwhile.
+            CompletedRemoteNamespacePhase::JobStepClaimReleased { job_id } => {
+                self.awaited_namespace_job = Some(job_id);
+                return Ok(());
+            }
             CompletedRemoteNamespacePhase::RepairProgress {
                 object_id,
                 version,

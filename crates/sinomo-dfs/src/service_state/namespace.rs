@@ -19,6 +19,11 @@ pub(crate) struct NamespaceReadSet {
 struct NamespacePlanningState {
     depth: usize,
     reads: NamespaceReadSet,
+    /// Job step claims the operation holds between runs of its jobs: the
+    /// claim a completed phase handed back to the run that takes its result,
+    /// and one an earlier run kept while its job runs on. The operation's
+    /// end releases them (see `maintenance/job_claims.rs`).
+    held_job_claims: Vec<crate::maintenance::job_claims::DfsJobStepClaim>,
 }
 
 impl NamespaceReadSet {
@@ -103,14 +108,24 @@ impl Drop for NamespacePlanningGuard {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(suspended) = self.suspended.take() {
-            *state = suspended;
-            return;
-        }
-        state.depth = state.depth.saturating_sub(1);
-        if state.depth == 0 {
-            state.reads = NamespaceReadSet::default();
-        }
+        // Claims an ended operation still holds are released once this
+        // state is no longer locked; the claims a separately planned phase
+        // still holds go back to the operation it ran in.
+        let released = if let Some(suspended) = self.suspended.take() {
+            let held = std::mem::replace(&mut *state, suspended).held_job_claims;
+            state.held_job_claims.extend(held);
+            Vec::new()
+        } else {
+            state.depth = state.depth.saturating_sub(1);
+            if state.depth == 0 {
+                state.reads = NamespaceReadSet::default();
+                std::mem::take(&mut state.held_job_claims)
+            } else {
+                Vec::new()
+            }
+        };
+        drop(state);
+        drop(released);
     }
 }
 
@@ -153,17 +168,65 @@ impl DfsNamespaceExecution {
             .planning
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // The claims the operation holds go with it: a run in this phase
+        // takes the claim of the job it steps.
+        let held_job_claims = std::mem::take(&mut state.held_job_claims);
         let suspended = std::mem::replace(
             &mut *state,
             NamespacePlanningState {
                 depth: 1,
                 reads: NamespaceReadSet::default(),
+                held_job_claims,
             },
         );
         NamespacePlanningGuard {
             state: Arc::clone(&self.planning),
             suspended: Some(suspended),
         }
+    }
+
+    /// Hold `claim` until this operation ends or a run of its job takes it.
+    pub(crate) fn hold_job_claim(&self, claim: crate::maintenance::job_claims::DfsJobStepClaim) {
+        self.planning
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .held_job_claims
+            .push(claim);
+    }
+
+    /// The claim on the job `job_id` this operation holds.
+    pub(crate) fn take_held_job_claim(
+        &self,
+        job_id: &str,
+    ) -> Option<crate::maintenance::job_claims::DfsJobStepClaim> {
+        let mut state = self
+            .planning
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let held = state
+            .held_job_claims
+            .iter()
+            .position(|claim| claim.job_id() == job_id)?;
+        let mut claim = state.held_job_claims.swap_remove(held);
+        claim.leave_phase();
+        Some(claim)
+    }
+
+    /// Release the claims a completed phase handed to an operation that
+    /// ended without a run of their jobs taking them. An operation in
+    /// progress keeps its claims.
+    pub(crate) fn release_idle_job_claims(&self) {
+        let mut state = self
+            .planning
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let released = if state.depth == 0 {
+            std::mem::take(&mut state.held_job_claims)
+        } else {
+            Vec::new()
+        };
+        drop(state);
+        drop(released);
     }
 
     pub(crate) fn captured_reads(&self) -> Option<NamespaceReadSet> {

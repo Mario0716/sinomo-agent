@@ -1068,6 +1068,16 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             return Ok(false);
         }
 
+        #[cfg(test)]
+        if let Some((root, _)) = self.native_publication_owner_for_observation()
+            && membership_handoff_activation_test::held(
+                &root,
+                &retiring.file_system_id,
+                &retiring.shard_id,
+            )
+        {
+            return Ok(false);
+        }
         // Hold the retiring-primary guard across the final exact local-state
         // check and activation CAS. The control-plane transaction also
         // compares the immutable DFS fence acknowledgement.
@@ -1130,18 +1140,33 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 );
             }
         }
+        // A test holds the retiring primary's own unfreeze after activation.
+        #[cfg(test)]
+        let unfreeze_held =
+            self.native_publication_owner_for_observation()
+                .is_some_and(|(root, _)| {
+                    membership_handoff_activation_test::unfreeze_held(
+                        &root,
+                        &retiring.file_system_id,
+                        &retiring.shard_id,
+                    )
+                });
+        #[cfg(not(test))]
+        let unfreeze_held = false;
         if completed {
             let backend = self
                 .metadata_backend
                 .as_deref_mut()
                 .expect("membership handoff backend checked above");
             if handoff.desired_shard.primary_node_id == self.node_id {
-                backend.clear_metadata_shard_membership_handoff_freeze(
-                    &shard_id,
-                    &handoff.handoff_id,
-                    &handoff.desired_shard,
-                    &checked_prefix,
-                )?;
+                if !unfreeze_held {
+                    backend.clear_metadata_shard_membership_handoff_freeze(
+                        &shard_id,
+                        &handoff.handoff_id,
+                        &handoff.desired_shard,
+                        &checked_prefix,
+                    )?;
+                }
             } else {
                 // Record completion durably but never bind the retiring
                 // instance to the promoted epoch. This lane remains fenced;
@@ -5111,5 +5136,140 @@ impl MetadataSyncResend {
             .values()
             .map(|(due, _)| due.saturating_duration_since(now))
             .min()
+    }
+}
+
+/// Holds a shard's membership handoff short of activation, with its retiring
+/// shard frozen and its members caught up: while held, the retiring primary
+/// finds the handoff not ready to activate. Dropping the hold asks that
+/// primary's maintenance to reconcile again, as the readiness the hold
+/// withheld would have.
+#[cfg(test)]
+pub(crate) mod membership_handoff_activation_test {
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+    use std::sync::{Condvar, Mutex};
+    use std::time::{Duration, Instant};
+
+    type Key = (PathBuf, crate::DfsFileSystemId, String);
+
+    /// Each held shard, by its retiring primary's data root: whether an
+    /// activation reached the hold.
+    static HELD: Mutex<BTreeMap<Key, bool>> = Mutex::new(BTreeMap::new());
+    static CHANGED: Condvar = Condvar::new();
+
+    pub(crate) struct ActivationHold {
+        key: Key,
+    }
+
+    impl ActivationHold {
+        /// Wait until the handoff's activation reached the hold.
+        pub(crate) fn wait_reached(&self, budget: Duration) -> bool {
+            let deadline = Instant::now() + budget;
+            let mut held = HELD.lock().unwrap_or_else(|error| error.into_inner());
+            while !held.get(&self.key).copied().unwrap_or(false) {
+                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                    return false;
+                };
+                held = CHANGED
+                    .wait_timeout(held, remaining)
+                    .unwrap_or_else(|error| error.into_inner())
+                    .0;
+            }
+            true
+        }
+    }
+
+    impl Drop for ActivationHold {
+        fn drop(&mut self) {
+            HELD.lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .remove(&self.key);
+            let _ = crate::runtime_host::request_daemon_dfs_maintenance_reconciliation(
+                &crate::runtime_host::DfsRuntimePaths::new(
+                    &sinomo_core::local::SinomoDataDir::new(self.key.0.clone()),
+                ),
+            );
+        }
+    }
+
+    /// Hold the activation of `shard_id`'s handoff at its retiring primary,
+    /// whose data root is `primary_root`.
+    pub(crate) fn hold(
+        file_system_id: &crate::DfsFileSystemId,
+        shard_id: &str,
+        primary_root: PathBuf,
+    ) -> ActivationHold {
+        let key = (primary_root, file_system_id.clone(), shard_id.to_owned());
+        HELD.lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(key.clone(), false);
+        ActivationHold { key }
+    }
+
+    /// Keeps the retiring primary at `primary_root` frozen after it
+    /// activates `shard_id`'s handoff, until dropped: its own unfreeze lags
+    /// the activation's publication.
+    pub(crate) struct UnfreezeHold(Key);
+
+    impl Drop for UnfreezeHold {
+        fn drop(&mut self) {
+            UNFREEZE_HELD
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .remove(&self.0);
+        }
+    }
+
+    static UNFREEZE_HELD: Mutex<std::collections::BTreeSet<Key>> =
+        Mutex::new(std::collections::BTreeSet::new());
+
+    pub(crate) fn hold_unfreeze(
+        file_system_id: &crate::DfsFileSystemId,
+        shard_id: &str,
+        primary_root: PathBuf,
+    ) -> UnfreezeHold {
+        let key = (primary_root, file_system_id.clone(), shard_id.to_owned());
+        UNFREEZE_HELD
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(key.clone());
+        UnfreezeHold(key)
+    }
+
+    pub(super) fn unfreeze_held(
+        root: &std::path::Path,
+        file_system_id: &crate::DfsFileSystemId,
+        shard_id: &str,
+    ) -> bool {
+        UNFREEZE_HELD
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .contains(&(
+                root.to_path_buf(),
+                file_system_id.clone(),
+                shard_id.to_owned(),
+            ))
+    }
+
+    /// Whether the activation of the shard's handoff at the primary whose
+    /// data root is `root` is held.
+    pub(super) fn held(
+        root: &std::path::Path,
+        file_system_id: &crate::DfsFileSystemId,
+        shard_id: &str,
+    ) -> bool {
+        let key = (
+            root.to_path_buf(),
+            file_system_id.clone(),
+            shard_id.to_owned(),
+        );
+        let mut held = HELD.lock().unwrap_or_else(|error| error.into_inner());
+        let Some(reached) = held.get_mut(&key) else {
+            return false;
+        };
+        *reached = true;
+        CHANGED.notify_all();
+        true
     }
 }

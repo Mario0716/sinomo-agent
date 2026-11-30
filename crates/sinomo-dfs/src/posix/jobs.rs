@@ -583,6 +583,23 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                             crate::read_handoff::DfsReadOwner::Job(latest.job_id.clone()),
                         );
                     }
+                    // A step a shard's pending membership handoff refused
+                    // runs again once that handoff ends.
+                    if !cancelled
+                        && let Some(root) = reads
+                        && let Some(handoff) =
+                            crate::maintenance::job_triggers::RefusingHandoff::in_refusal(
+                                &latest.file_system_id,
+                                &reason,
+                            )
+                        && let Ok(Some(shard)) = self.namespace_job_primary_shard(&latest)
+                    {
+                        crate::maintenance::job_triggers::request_jobs_turn_after_handoff(
+                            root,
+                            handoff,
+                            [crate::DfsMetadataShardId::new(&shard.shard_id)],
+                        );
+                    }
                 }
                 match latest.status {
                     DfsNamespaceJobStatus::Completed => {
@@ -939,20 +956,46 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         Ok(())
     }
 
-    /// This driver's claim on the step of the job `job_id` (see
-    /// `maintenance/job_claims.rs`). While another driver's step holds it, a
-    /// run maintenance makes leaves its owner to the claim's release and
-    /// ends with a cancellation, which leaves the job and its request as they
-    /// are; a served request hands the wait to its host; and a caller without
-    /// a host waits in place.
+    /// This driver's claim on the step of the job `job_id`, whose root
+    /// `shard` holds (see `maintenance/job_claims.rs`): one it already holds,
+    /// else a new one. While another driver holds it, a run maintenance
+    /// makes leaves its owner to the claim's release and ends with a
+    /// cancellation, which leaves the job and its request as they are; a
+    /// served request hands the wait to its host; and a caller without a
+    /// host waits in place. A driver other than maintenance takes a claim
+    /// whose release requests a jobs turn for `shard` while the job runs.
     pub(crate) fn claim_namespace_job_step(
         &mut self,
         job_id: &str,
+        shard: Option<&crate::DfsMetadataShardConfig>,
     ) -> Result<crate::maintenance::job_claims::DfsJobStepClaim> {
         use crate::maintenance::job_claims;
+        // Only a park of the step this claim starts counts at its release.
+        self.namespace_job_step_parked = false;
+        if let Some(held) = self.namespace_execution.take_held_job_claim(job_id) {
+            return Ok(held);
+        }
         loop {
             if let Some(claim) = job_claims::try_claim(&self.node_id, job_id) {
-                return Ok(claim);
+                let root = self
+                    .publication_execution
+                    .current()
+                    .map(|owners| owners.data_root().to_path_buf())
+                    .or_else(|| {
+                        self.publication_provider
+                            .current()
+                            .map(|provider| provider.data_root().to_path_buf())
+                    });
+                return Ok(match (root, shard) {
+                    (Some(root), Some(shard)) if !self.read_handoff.maintenance_sends => {
+                        claim.due_on_release(root, crate::DfsMetadataShardId::new(&shard.shard_id))
+                    }
+                    (Some(root), Some(shard)) => claim.due_if_phase_unconsumed(
+                        root,
+                        crate::DfsMetadataShardId::new(&shard.shard_id),
+                    ),
+                    _ => claim,
+                });
             }
             if let Some(root) = self.handed_off_reads_root() {
                 let owner = match (
@@ -990,6 +1033,57 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 }));
             }
             job_claims::wait_for_release(&self.node_id, job_id, None);
+        }
+    }
+
+    /// End one run's hold on its job's step claim. A phase the run handed to
+    /// its host holds the claim until it completes. A job the run left
+    /// Running keeps it for the operation's next run of that job, and the
+    /// operation's end releases it with the job due. A job that ended
+    /// releases it with no jobs turn requested, as does a run whose step
+    /// parked on an event that wakes the job. A run that a shard's pending
+    /// membership handoff refused releases it with its job due once that
+    /// handoff ends; a run that failed otherwise releases it with its job
+    /// still due.
+    pub(crate) fn settle_job_step_claim(
+        &mut self,
+        mut claim: crate::maintenance::job_claims::DfsJobStepClaim,
+        outcome: &Result<DfsNamespaceJobRecord>,
+    ) {
+        let parked = std::mem::take(&mut self.namespace_job_step_parked);
+        if let Some(phase) = self.remote_namespace_phase.as_mut() {
+            match phase.carry_job_claim(claim) {
+                None => return,
+                Some(returned) => claim = returned,
+            }
+        }
+        match outcome {
+            Ok(job) if job.status == DfsNamespaceJobStatus::Running => {
+                self.namespace_execution.hold_job_claim(claim);
+            }
+            Ok(_) => claim.job_ended(),
+            Err(_) if parked => claim.job_waits_for_event(),
+            Err(error) => {
+                let handoff = self
+                    .namespace_job(claim.job_id())
+                    .ok()
+                    .flatten()
+                    .and_then(|job| {
+                        crate::maintenance::job_triggers::RefusingHandoff::in_refusal(
+                            &job.file_system_id,
+                            &error.to_string(),
+                        )
+                    });
+                if let Some(handoff) = handoff
+                    && let Some((root, shard)) = claim.take_due()
+                {
+                    crate::maintenance::job_triggers::request_jobs_turn_after_handoff(
+                        &root,
+                        handoff,
+                        [shard],
+                    );
+                }
+            }
         }
     }
 
@@ -1034,15 +1128,29 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
 
     fn run_clear_dir_recursive_job_batch(
         &mut self,
-        mut job: DfsNamespaceJobRecord,
+        job: DfsNamespaceJobRecord,
         max_steps: usize,
     ) -> Result<DfsNamespaceJobRecord> {
         let _namespace_plan = self.namespace_execution.begin_planning();
         if job.status == DfsNamespaceJobStatus::Completed {
             return Ok(job);
         }
-        self.namespace_job_primary_shard(&job)?;
-        let _claim = self.claim_namespace_job_step(&job.job_id)?;
+        let shard = self.namespace_job_primary_shard(&job)?;
+        // A caller that asks for no step does not make the job due.
+        let claim =
+            self.claim_namespace_job_step(&job.job_id, shard.as_ref().filter(|_| max_steps > 0))?;
+        let outcome = self.run_claimed_clear_dir_recursive_job_batch(job, max_steps);
+        self.settle_job_step_claim(claim, &outcome);
+        outcome
+    }
+
+    /// The steps of [`Self::run_clear_dir_recursive_job_batch`] under the
+    /// job's step claim.
+    fn run_claimed_clear_dir_recursive_job_batch(
+        &mut self,
+        mut job: DfsNamespaceJobRecord,
+        max_steps: usize,
+    ) -> Result<DfsNamespaceJobRecord> {
         // Another driver may have stepped the job before this one claimed it.
         if let Some(current) = self.namespace_job(&job.job_id)? {
             job = current;
@@ -1276,15 +1384,29 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
 
     fn run_rename_directory_job_batch(
         &mut self,
-        mut job: DfsNamespaceJobRecord,
+        job: DfsNamespaceJobRecord,
         max_steps: usize,
     ) -> Result<DfsNamespaceJobRecord> {
         let _namespace_plan = self.namespace_execution.begin_planning();
         if job.status == DfsNamespaceJobStatus::Completed {
             return Ok(job);
         }
-        self.namespace_job_primary_shard(&job)?;
-        let _claim = self.claim_namespace_job_step(&job.job_id)?;
+        let shard = self.namespace_job_primary_shard(&job)?;
+        // A caller that asks for no step does not make the job due.
+        let claim =
+            self.claim_namespace_job_step(&job.job_id, shard.as_ref().filter(|_| max_steps > 0))?;
+        let outcome = self.run_claimed_rename_directory_job_batch(job, max_steps);
+        self.settle_job_step_claim(claim, &outcome);
+        outcome
+    }
+
+    /// The steps of [`Self::run_rename_directory_job_batch`] under the job's
+    /// step claim.
+    fn run_claimed_rename_directory_job_batch(
+        &mut self,
+        mut job: DfsNamespaceJobRecord,
+        max_steps: usize,
+    ) -> Result<DfsNamespaceJobRecord> {
         // Another driver may have stepped the job before this one claimed it.
         if let Some(current) = self.namespace_job(&job.job_id)? {
             job = current;

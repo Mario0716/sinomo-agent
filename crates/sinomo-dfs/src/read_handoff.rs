@@ -287,10 +287,13 @@ impl<T> crate::NetworkedDfsService<T> {
                 _
             ))
         ) {
-            let phase = self
+            let mut phase = self
                 .remote_namespace_phase
                 .take()
                 .expect("handed-off read checked above");
+            // A read maintenance hands off leaves the job to any driver: its
+            // owner runs again with the answer.
+            phase.release_job_claim();
             self.read_handoff.reads.push((owner, phase));
             return (result, true);
         }

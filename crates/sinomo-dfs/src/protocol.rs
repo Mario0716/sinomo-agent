@@ -412,6 +412,9 @@ pub struct DfsDistributedWriteCommand {
     ///
     /// Native requests carry the complete assignment. Explicit null is reserved
     /// for an actual epoch-zero local execution; omitted stamps are invalid.
+    /// A receiver whose projection holds this shard at an older epoch waits
+    /// on its projection until it holds the stamped epoch, as for
+    /// `storage_revision`.
     #[serde(deserialize_with = "required_optional")]
     pub authority_shard: Option<DfsMetadataShardConfig>,
     pub touch_parent_on_create: bool,
@@ -546,7 +549,12 @@ pub struct DfsNamespaceCommand {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub metadata_journal_after_sequences: Vec<DfsNamespaceShardCursor>,
     /// Exact current metadata-shard configurations used to route this request.
-    /// Network receivers recompute and validate the complete stamp.
+    /// Network receivers recompute and validate the complete stamp. The
+    /// sender stamps only committed records, so a receiver whose projection
+    /// holds one of these shards at an older epoch waits on its projection
+    /// until it holds the stamped epoch, within the request's budget and
+    /// before the request takes admission; a stamp older than the receiver's
+    /// record, or another record at the same epoch, is refused.
     pub authority_shards: Vec<DfsMetadataShardConfig>,
     /// The revision at which the sender's configuration projection holds the
     /// storage records of the shards this request depends on: the highest

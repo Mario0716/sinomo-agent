@@ -1620,6 +1620,375 @@ fn native_hidden_parent_prepare_handoff_and_restart_preserve_one_logical_success
     cluster.close();
 }
 
+/// A move whose parent count on the root shard meets that shard frozen for a
+/// pending membership handoff waits for the handoff: its job is not stepped
+/// again while the handoff is pending, and once the handoff activates the job
+/// completes with no further request.
+#[test]
+fn a_move_refused_by_a_frozen_root_completes_once_the_handoff_activates() {
+    let mut cluster = foreign_parent_cluster("native-parent-frozen-root-wake");
+    cluster
+        .replica
+        .posix_rename("/services", "/users/old-services")
+        .unwrap();
+    cluster.replica.posix_mkdir("/users/frozen-source").unwrap();
+    let users = cluster.users_primary_node.clone();
+    let users_root = cluster._runtime.data_dir(&users).root();
+    let fs = sifs_file_system_id();
+    let actual = cluster
+        ._runtime
+        .metadata_shards()
+        .unwrap()
+        .into_iter()
+        .find(|scope| scope.shard_id == "root")
+        .unwrap();
+    assert_eq!(actual.primary_node_id, cluster.replica_node);
+    let mut desired = actual.clone();
+    desired.replica_node_ids = vec![cluster.services_primary_node.clone()];
+    desired.epoch += 1;
+    let bound = sinomo_core::network::DEFAULT_NETWORK_TIMEOUT;
+    // The root's primary freezes it and its members catch up; activation
+    // waits for this hold.
+    let activation = crate::service_sync::membership_handoff_activation_test::hold(
+        &fs,
+        "root",
+        cluster._runtime.data_dir(&cluster.replica_node).root(),
+    );
+    cluster
+        .shared_kv
+        .with_client(|kv| {
+            DfsControlPlaneStore::new(kv.as_mut())
+                .begin_metadata_shard_membership_handoff(&actual, &desired)
+        })
+        .unwrap()
+        .expect("the root assignment is unchanged");
+    assert!(
+        activation.wait_reached(bound),
+        "the root handoff reached activation"
+    );
+
+    let request = sinomo_core::Id::generate().to_string();
+    let operation = DfsNamespaceOperation::Rename {
+        from: "/users/frozen-source".into(),
+        to: "/services".into(),
+    };
+    cluster.replica.single_attempt_for_test(true);
+    let refused = cluster.replica.route_namespace_operation_with_request_id(
+        request.clone(),
+        users.clone(),
+        operation,
+    );
+    assert!(refused.is_err(), "the frozen root refuses: {refused:?}");
+    let job = original_parent_job(&cluster, &request);
+    let status = || {
+        hardlink_read_set_snapshot(&cluster._runtime, &users, "users")
+            .unwrap()
+            .tables
+            .namespace_jobs
+            .into_iter()
+            .find(|current| current.job_id == job.job_id)
+            .map(|current| current.status)
+    };
+    let refused_at = Instant::now();
+    while crate::maintenance::job_triggers::handoff_waits(&users_root) == 0 {
+        assert!(
+            refused_at.elapsed() < bound,
+            "the refused job waits for the root handoff: {:?}",
+            status()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(status(), Some(DfsNamespaceJobStatus::Running));
+
+    drop(activation);
+    let activated = Instant::now();
+    while status() != Some(DfsNamespaceJobStatus::Completed) {
+        assert!(
+            activated.elapsed() < bound,
+            "the handoff's activation alone runs the job within {bound:?}: {:?}",
+            status()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        crate::maintenance::job_triggers::handoff_waits(&users_root),
+        0
+    );
+    cluster.close();
+}
+
+/// The refused move again, whose root primary's own configuration
+/// projection is held where it was before the activation it commits: one
+/// epoch behind. The move's coordinator sees the activation and stamps the
+/// move's parent reservation with the activated root record. The root
+/// primary waits on its projection instead of refusing a stamp newer than its
+/// own record, and serves the reservation once its projection holds the
+/// activation: the move completes, with no refusal and no abort.
+#[test]
+fn a_move_stamped_ahead_of_its_roots_projection_is_served_once_the_projection_catches_up() {
+    let mut cluster = foreign_parent_cluster("native-parent-root-projection-behind");
+    cluster
+        .replica
+        .posix_rename("/services", "/users/old-services")
+        .unwrap();
+    cluster.replica.posix_mkdir("/users/behind-source").unwrap();
+    let users = cluster.users_primary_node.clone();
+    let users_root = cluster._runtime.data_dir(&users).root();
+    let root_node = cluster.replica_node.clone();
+    let root_data = cluster._runtime.data_dir(&root_node).root();
+    let fs = sifs_file_system_id();
+    let actual = cluster
+        ._runtime
+        .metadata_shards()
+        .unwrap()
+        .into_iter()
+        .find(|scope| scope.shard_id == "root")
+        .unwrap();
+    assert_eq!(actual.primary_node_id, root_node);
+    let mut desired = actual.clone();
+    desired.replica_node_ids = vec![cluster.services_primary_node.clone()];
+    desired.epoch += 1;
+    let bound = sinomo_core::network::DEFAULT_NETWORK_TIMEOUT;
+    let activation = crate::service_sync::membership_handoff_activation_test::hold(
+        &fs,
+        "root",
+        root_data.clone(),
+    );
+    cluster
+        .shared_kv
+        .with_client(|kv| {
+            DfsControlPlaneStore::new(kv.as_mut())
+                .begin_metadata_shard_membership_handoff(&actual, &desired)
+        })
+        .unwrap()
+        .expect("the root assignment is unchanged");
+    assert!(
+        activation.wait_reached(bound),
+        "the root handoff reached activation"
+    );
+    // The root primary's projection stays where it is: before the
+    // activation.
+    let held = cluster
+        ._runtime
+        .hold_configuration_projection(&root_node)
+        .unwrap();
+
+    let request = sinomo_core::Id::generate().to_string();
+    let operation = DfsNamespaceOperation::Rename {
+        from: "/users/behind-source".into(),
+        to: "/services".into(),
+    };
+    cluster.replica.single_attempt_for_test(true);
+    let refused = cluster.replica.route_namespace_operation_with_request_id(
+        request.clone(),
+        users.clone(),
+        operation,
+    );
+    assert!(refused.is_err(), "the frozen root refuses: {refused:?}");
+    let job = original_parent_job(&cluster, &request);
+    let status = || {
+        hardlink_read_set_snapshot(&cluster._runtime, &users, "users")
+            .unwrap()
+            .tables
+            .namespace_jobs
+            .into_iter()
+            .find(|current| current.job_id == job.job_id)
+            .map(|current| current.status)
+    };
+    let refused_at = Instant::now();
+    while crate::maintenance::job_triggers::handoff_waits(&users_root) == 0 {
+        assert!(
+            refused_at.elapsed() < bound,
+            "the refused job waits for the root handoff: {:?}",
+            status()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    drop(activation);
+    // The coordinator sees the activation and runs the job: its reservation
+    // reaches the root primary stamped with the activated record.
+    let stamps = &crate::service_routed_namespace::stamp_ahead_test::waits;
+    let waiting = Instant::now();
+    while stamps(&root_node) == 0 {
+        assert!(
+            waiting.elapsed() < bound,
+            "the root primary waits on its projection for the stamped epoch: {:?}",
+            status()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // The root primary's projection reaches the activation.
+    held.release_held_publication();
+    drop(held);
+
+    let released = Instant::now();
+    while status() != Some(DfsNamespaceJobStatus::Completed) {
+        assert_ne!(
+            status(),
+            Some(DfsNamespaceJobStatus::Failed),
+            "the stamped reservation is served, not refused"
+        );
+        assert!(
+            released.elapsed() < bound,
+            "the root primary serves the reservation once its projection holds the activation: {:?}",
+            status()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        crate::service_routed_namespace::stamp_ahead_test::refusals(&root_node),
+        0,
+        "the root primary refuses no stamp ahead of its record"
+    );
+    cluster.close();
+}
+
+/// The same refused move, whose root primary's own unfreeze lags the
+/// activation's publication: the move's woken jobs turn sends its step
+/// stamped with the activated assignment, and the root primary serves it by
+/// rebinding on that stamp rather than refusing it again. One jobs turn
+/// after the activation completes the job.
+#[test]
+fn a_move_stamped_after_activation_is_served_by_a_root_whose_unfreeze_lags() {
+    let mut cluster = foreign_parent_cluster("native-parent-lagging-unfreeze");
+    cluster
+        .replica
+        .posix_rename("/services", "/users/old-services")
+        .unwrap();
+    cluster
+        .replica
+        .posix_mkdir("/users/lagging-source")
+        .unwrap();
+    let users = cluster.users_primary_node.clone();
+    let users_root = cluster._runtime.data_dir(&users).root();
+    let root_primary = cluster.replica_node.clone();
+    let root_primary_root = cluster._runtime.data_dir(&root_primary).root();
+    let fs = sifs_file_system_id();
+    let actual = cluster
+        ._runtime
+        .metadata_shards()
+        .unwrap()
+        .into_iter()
+        .find(|scope| scope.shard_id == "root")
+        .unwrap();
+    assert_eq!(actual.primary_node_id, root_primary);
+    let mut desired = actual.clone();
+    desired.replica_node_ids = vec![cluster.services_primary_node.clone()];
+    desired.epoch += 1;
+    let bound = sinomo_core::network::DEFAULT_NETWORK_TIMEOUT;
+    let rebinds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let _rebinds = crate::runtime_host::install_daemon_dfs_pre_dispatch_test_hook(
+        cluster._runtime.data_dir(&root_primary),
+        Arc::new({
+            let rebinds = Arc::clone(&rebinds);
+            move |point, _, _| {
+                if matches!(point,
+                    crate::runtime_host::DaemonDfsPreDispatchTestPoint::BeforeCompletedPrimaryRebind { shard_id }
+                        if shard_id.0 == "root")
+                {
+                    rebinds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                Ok(())
+            }
+        }),
+    );
+    let _lagging_unfreeze = crate::service_sync::membership_handoff_activation_test::hold_unfreeze(
+        &fs,
+        "root",
+        root_primary_root.clone(),
+    );
+    let activation = crate::service_sync::membership_handoff_activation_test::hold(
+        &fs,
+        "root",
+        root_primary_root,
+    );
+    cluster
+        .shared_kv
+        .with_client(|kv| {
+            DfsControlPlaneStore::new(kv.as_mut())
+                .begin_metadata_shard_membership_handoff(&actual, &desired)
+        })
+        .unwrap()
+        .expect("the root assignment is unchanged");
+    assert!(
+        activation.wait_reached(bound),
+        "the root handoff reached activation"
+    );
+
+    let request = sinomo_core::Id::generate().to_string();
+    cluster.replica.single_attempt_for_test(true);
+    let refused = cluster.replica.route_namespace_operation_with_request_id(
+        request.clone(),
+        users.clone(),
+        DfsNamespaceOperation::Rename {
+            from: "/users/lagging-source".into(),
+            to: "/services".into(),
+        },
+    );
+    assert!(refused.is_err(), "the frozen root refuses: {refused:?}");
+    let job = original_parent_job(&cluster, &request);
+    let status = || {
+        hardlink_read_set_snapshot(&cluster._runtime, &users, "users")
+            .unwrap()
+            .tables
+            .namespace_jobs
+            .into_iter()
+            .find(|current| current.job_id == job.job_id)
+            .map(|current| current.status)
+    };
+    let refused_at = Instant::now();
+    while crate::maintenance::job_triggers::handoff_waits(&users_root) == 0 {
+        assert!(
+            refused_at.elapsed() < bound,
+            "the refused job waits for the root handoff: {:?}",
+            status()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let refusals = crate::maintenance::job_triggers::handoff_wait_records(&users_root);
+    let woken = crate::maintenance::job_triggers::handoff_turn_requests(&users_root);
+    let jobs_turns = || {
+        crate::maintenance::phase_runs::count(
+            &users_root,
+            crate::maintenance::phase_runs::JOBS_TURN_LAUNCH,
+        )
+    };
+    let turns_before = jobs_turns();
+    let rebinds_before = rebinds.load(std::sync::atomic::Ordering::SeqCst);
+
+    // The root activates, and its primary stays frozen on its own.
+    drop(activation);
+    let activated = Instant::now();
+    while status() != Some(DfsNamespaceJobStatus::Completed) {
+        assert!(
+            activated.elapsed() < bound,
+            "the activation alone runs the job within {bound:?}: {:?}",
+            status()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // The woken pass stops at the job's phase and its continuation asks for
+    // the pass again; nothing asks for a turn because of a refusal.
+    assert_eq!(
+        crate::maintenance::job_triggers::handoff_wait_records(&users_root),
+        refusals,
+        "no step after the activation is refused by the handoff ({} jobs turns)",
+        jobs_turns() - turns_before
+    );
+    assert_eq!(
+        crate::maintenance::job_triggers::handoff_turn_requests(&users_root) - woken,
+        1,
+        "the activation wakes the job once ({} jobs turns)",
+        jobs_turns() - turns_before
+    );
+    assert!(
+        rebinds.load(std::sync::atomic::Ordering::SeqCst) > rebinds_before,
+        "the root primary rebinds on the stamped step"
+    );
+    cluster.close();
+}
+
 #[test]
 fn native_parent_apply_records_directory_sync_generation() {
     let mut cluster = foreign_parent_cluster("native-parent-directory-sync-generation");

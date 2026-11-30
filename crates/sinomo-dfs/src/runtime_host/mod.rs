@@ -2321,7 +2321,9 @@ pub(crate) async fn publish_dfs_configuration_events(
 /// observation after the process starts requests no jobs turn: the startup
 /// maintenance pass resumes every Running job. The first publication after a
 /// jobs pass could not read the configuration requests a jobs turn for every
-/// shard it names this node primary of (see `maintenance/job_triggers.rs`).
+/// shard it names this node primary of, and each publication requests the
+/// jobs turns that wait for a membership handoff it no longer shows pending
+/// (see `maintenance/job_triggers.rs`).
 pub(crate) async fn watch_dfs_primary_assignments(
     data_dir: SinomoDataDir,
     authority: Arc<DaemonDfsMetadataAuthorityGeneration>,
@@ -2329,10 +2331,16 @@ pub(crate) async fn watch_dfs_primary_assignments(
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
     let data_root = data_dir.root();
+    let _publications = crate::maintenance::job_triggers::DfsPublicationWatch::new(&data_root);
     let mut published = authority.subscribe_configuration_snapshot();
     let mut observed: Option<BTreeMap<String, u64>> = None;
     loop {
         let current = Arc::clone(&published.borrow_and_update());
+        crate::maintenance::job_triggers::membership_handoffs_published(
+            &data_root,
+            &local_node_id,
+            &current,
+        );
         let unreadable =
             crate::maintenance::job_triggers::take_configuration_unreadable(&local_node_id);
         if let Ok(Some(shards)) = current.metadata_shards(&crate::sifs_file_system_id()) {

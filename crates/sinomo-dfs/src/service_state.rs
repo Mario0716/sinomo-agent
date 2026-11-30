@@ -834,6 +834,11 @@ pub struct NetworkedDfsService<T> {
     /// failure of that phase runs the job again.
     pub(crate) pending_namespace_job_continuation: Option<String>,
     pub(crate) completed_remote_namespace_phases: BTreeMap<String, PendingRoutedNamespaceResult>,
+    /// The job whose step claim this run's request waited for another
+    /// driver to release: its re-run answers from that job's final state.
+    pub(crate) awaited_namespace_job: Option<String>,
+    /// The job step this service runs parked on an event that wakes its job.
+    pub(crate) namespace_job_step_parked: bool,
     /// Answers to the reads a holder of admission sent to other nodes'
     /// primaries with its lanes and admission released, keyed by the request
     /// or job and the read; its re-run takes each in place of sending that

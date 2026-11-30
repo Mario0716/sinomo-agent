@@ -5173,12 +5173,14 @@ pub(crate) async fn handle_daemon_dfs_message_with_encoded_size_async(
     // its departure. Both reach the blocking mutation through `served`.
     let (served, _departure) = sinomo_dfs::DfsServedRequestScope::at_arrival(budget);
     let refusal = ClosedShardStorageRefusal::for_command(&command);
-    if let Some((revision, shards)) = requester_storage_revision(&command) {
+    let storage = requester_storage_revision(&command);
+    let stamps = requester_shard_stamps(&command);
+    if storage.is_some() || !stamps.is_empty() {
         // A budget that ends first leaves the request to run as it would
         // have: what it finds is its answer.
         let _ = served
-            .until_budget(await_daemon_dfs_projection_revision(
-                paths, revision, &shards, runtime,
+            .until_budget(await_daemon_dfs_projection_for_requester(
+                paths, storage, &stamps, runtime,
             ))
             .await;
     }
@@ -5230,19 +5232,54 @@ fn requester_storage_revision(
     }
 }
 
-/// Wait while this node's configuration projection holds, for one of
-/// `shards`, a closed storage record older than `revision`, the
-/// storage-record revision the request's sender saw. The sender's view is a
-/// lower bound on this node's, as for a requester that follows its shard's
-/// record: this node waits on its own projection, whose publication is a
-/// local event, and never on the sender. A node whose projection holds those
-/// records Active, or closed at or after that revision, answers as it is, as
-/// does a node with no projection to wait on. The caller bounds the wait by
-/// the request's budget and runs it before the request takes admission.
-async fn await_daemon_dfs_projection_revision(
+/// The shard records a request's sender stamped it with: the exact records
+/// it routed by, which the receiver validates against its own.
+fn requester_shard_stamps(command: &DfsMessageCommand) -> Vec<crate::DfsMetadataShardConfig> {
+    use crate::DfsNetworkMessage as Message;
+    match &command.routed_message.message {
+        Message::NamespaceRequest(request) => request.authority_shards.clone(),
+        Message::StableNamespaceReconciliationRequest(request) => request
+            .authority_shards
+            .iter()
+            .chain([&request.dispatch_authority_shard])
+            .cloned()
+            .collect(),
+        Message::DistributedWriteRequest(write)
+        | Message::ExclusiveCreateRequest(write)
+        | Message::RetainedWriteRequest(write) => write.authority_shard.iter().cloned().collect(),
+        Message::StableWriteReconciliationRequest(request) => {
+            vec![request.authority_shard.clone()]
+        }
+        Message::StageBlob(stage)
+        | Message::StageRetainedBlob(stage)
+        | Message::RepairRetainedBlob(stage) => stage.authority_shard.iter().cloned().collect(),
+        Message::StagePatch(stage) => stage.authority_shard.iter().cloned().collect(),
+        Message::CommitVersion(commit) => commit.authority_shard.iter().cloned().collect(),
+        Message::RepairReplica(repair) => repair.authority_shard.iter().cloned().collect(),
+        Message::FetchBlob(fetch) => fetch.authority_shard.iter().cloned().collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Wait while this node's configuration projection is behind what the
+/// request's sender saw: it holds, for one of `storage`'s shards, a closed
+/// storage record older than the storage-record revision the sender saw, or
+/// it holds one of the `stamps` shards at an older epoch than the stamped
+/// record. The sender saw only committed records, so its view is a lower
+/// bound on this node's, as for a requester that follows its shard's record:
+/// this node waits on its own projection, whose publication is a local event,
+/// and never on the sender. A node whose projection is not behind answers as
+/// it is, as does a node with no projection to wait on; a stamp behind this
+/// node's record, or another record at the same epoch, is refused as before.
+/// The caller bounds the wait by the request's budget and runs it before the
+/// request takes admission.
+async fn await_daemon_dfs_projection_for_requester(
     paths: &DaemonPaths,
-    revision: sinomo_core::kv::KvRevision,
-    shards: &[crate::DfsMetadataShardConfig],
+    storage: Option<(
+        sinomo_core::kv::KvRevision,
+        Vec<crate::DfsMetadataShardConfig>,
+    )>,
+    stamps: &[crate::DfsMetadataShardConfig],
     runtime: &tokio::runtime::Handle,
 ) {
     let Ok(data_dir) = daemon_data_dir(paths) else {
@@ -5264,20 +5301,40 @@ async fn await_daemon_dfs_projection_revision(
     };
     // Behind for a shard whose record here is closed and older than the
     // revision the sender saw: the sender has seen a later record.
-    let behind = |snapshot: &sinomo_dfs::DfsConfigurationSnapshot| {
-        shards.iter().any(|shard| {
-            let key = crate::metadata_shard_storage_key(&shard.file_system_id, &shard.shard_id);
-            let entry = snapshot.entry(&key).flatten();
-            let active = entry.is_some_and(|entry| {
-                entry
-                    .decode::<crate::DfsMetadataShardStorage>()
-                    .is_ok_and(|record| record.is_active())
-            });
-            !active && entry.is_none_or(|entry| entry.modify_revision < revision)
+    let storage_behind = |snapshot: &sinomo_dfs::DfsConfigurationSnapshot| {
+        storage.as_ref().is_some_and(|(revision, shards)| {
+            shards.iter().any(|shard| {
+                let key = crate::metadata_shard_storage_key(&shard.file_system_id, &shard.shard_id);
+                let entry = snapshot.entry(&key).flatten();
+                let active = entry.is_some_and(|entry| {
+                    entry
+                        .decode::<crate::DfsMetadataShardStorage>()
+                        .is_ok_and(|record| record.is_active())
+                });
+                !active && entry.is_none_or(|entry| entry.modify_revision < *revision)
+            })
         })
     };
+    // Behind for a shard whose record here is at an older epoch than the
+    // stamped one.
+    let epoch_behind = |snapshot: &sinomo_dfs::DfsConfigurationSnapshot| {
+        stamps
+            .iter()
+            .any(|stamp| snapshot.holds_older_epoch_of(stamp))
+    };
     let mut published = authority.subscribe_configuration_snapshot();
-    while behind(&published.borrow_and_update()) {
+    loop {
+        let (storage, epoch) = {
+            let snapshot = published.borrow_and_update();
+            (storage_behind(&snapshot), epoch_behind(&snapshot))
+        };
+        if !storage && !epoch {
+            return;
+        }
+        #[cfg(test)]
+        if epoch {
+            crate::service_routed_namespace::stamp_ahead_test::note_wait(&state.local_node_id);
+        }
         if published.changed().await.is_err() {
             return;
         }

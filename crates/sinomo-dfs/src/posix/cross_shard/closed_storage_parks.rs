@@ -169,6 +169,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             )
         };
         self.note_namespace_job_parked(job, frame, &shards);
+        self.namespace_job_step_parked = true;
         crate::maintenance::storage_waits::record_parked_on_shard_storage(
             &self.node_id,
             shards.iter().map(key),

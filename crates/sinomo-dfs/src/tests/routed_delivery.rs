@@ -556,13 +556,14 @@ fn native_late_commit_after_a_record_change_completes_with_its_result() {
     runtime.close().unwrap();
 }
 
-/// A refusal for the write's authority is followed only to a strictly newer
-/// record of the requester's own projection. While that projection shows
-/// none, the one call waits: it is not answered with the refusal, it does
-/// not go to another node, and only the re-send timer sends it again. Its
-/// budget ends the wait with the refusal.
+/// A real sender stamps a write only with committed records, so a receiver
+/// whose projection holds an older record waits on that projection, which
+/// reaches the stamped record. This sender fabricates a stamp one epoch
+/// ahead of every record, which no projection will reach: the primary holds
+/// the one send on its projection until the request's budget ends. The
+/// write goes to no node the record does not name and applies nothing.
 #[test]
-fn native_redirect_without_a_newer_record_waits_and_does_not_loop() {
+fn native_write_stamped_ahead_of_every_record_is_held_until_its_budget() {
     let nodes = DfsTestRuntime::ordered_node_ids("native-routed-redirect-wait", 3);
     let mut runtime = DfsTestRuntime::new("native-routed-redirect-wait", nodes[0].clone()).unwrap();
     for node in &nodes[1..] {
@@ -587,8 +588,6 @@ fn native_redirect_without_a_newer_record_waits_and_does_not_loop() {
         .unwrap()
         .unwrap();
     let mut client = runtime.client(&requester).unwrap();
-    // A stamp ahead of every record: the primary refuses it for its
-    // authority, and no projection will show a record newer than it.
     let mut ahead = shard.clone();
     ahead.epoch += 1;
     let operation = sinomo_core::Id::generate().to_string();
@@ -598,7 +597,7 @@ fn native_redirect_without_a_newer_record_waits_and_does_not_loop() {
     let started = Instant::now();
     client.set_transport_operation_deadline(Some(started + budget));
     client.writes.follow_write(&object.object_id, &target, true);
-    let pending = route(
+    let outcome = route(
         &mut client,
         &object,
         &ahead,
@@ -606,17 +605,16 @@ fn native_redirect_without_a_newer_record_waits_and_does_not_loop() {
         &operation,
         Body::Bytes,
     )
-    .unwrap();
-    let outcome = client.settle_ready_write_outcome(pending, false);
+    .and_then(|pending| client.settle_ready_write_outcome(pending, false));
     client.set_transport_operation_deadline(None);
     assert!(
         started.elapsed() >= budget,
-        "the call waited for a newer record for its whole budget: {:?} {outcome:?}",
+        "the primary held the send for the request's whole budget: {:?} {outcome:?}",
         started.elapsed()
     );
     assert!(
-        matches!(&outcome, Err(DfsError::Distributed { message }) if !message.contains("exceeded")),
-        "the budget ends the wait with the refusal: {outcome:?}"
+        outcome.is_err(),
+        "the budget ends the held send: {outcome:?}"
     );
     let sends = runtime
         .rpc_observations()
@@ -628,23 +626,168 @@ fn native_redirect_without_a_newer_record_waits_and_does_not_loop() {
         })
         .map(|call| call.target)
         .collect::<Vec<_>>();
-    assert!(
-        sends.iter().all(|target| target == &primary),
-        "the write never went to a node the record does not name: {sends:?}"
-    );
-    assert!(
-        (2..=6).contains(&sends.len()),
-        "only the re-send timer sent the write again: {} sends",
-        sends.len()
+    assert_eq!(
+        sends,
+        vec![primary.clone()],
+        "the write was sent once, to the node its record names"
     );
     assert_eq!(
         authority
             .posix_read_file_distributed("/redirect-wait")
             .unwrap(),
         b"original",
-        "a refused write applied nothing"
+        "a held write applied nothing"
     );
     drop((authority, client));
+    runtime.close().unwrap();
+}
+
+/// A refusal for the write's authority is followed only to a strictly newer
+/// record of the requester's own projection. The requester's projection is
+/// held at the record the root shard had before its primary moved, and the
+/// write is sent under that record: the former primary, which holds the
+/// newer record, refuses it. While the requester's projection shows no newer
+/// record, the call is not redirected and does not loop: only the re-send
+/// timer sends it again, to the same primary. Once the projection holds the
+/// newer record, the requester follows it, and the write applies once.
+#[test]
+fn native_refused_write_follows_only_a_newer_record_of_its_own_projection() {
+    let nodes = DfsTestRuntime::ordered_node_ids("native-routed-refused-follow", 3);
+    let mut runtime =
+        DfsTestRuntime::new("native-routed-refused-follow", nodes[0].clone()).unwrap();
+    for node in &nodes[1..] {
+        runtime.define_node(node.clone()).unwrap();
+    }
+    runtime.start_nodes().unwrap();
+    let shard = runtime.root_shard().unwrap();
+    let old_primary = shard.primary_node_id.clone();
+    let new_primary = nodes
+        .iter()
+        .find(|node| **node != old_primary)
+        .unwrap()
+        .clone();
+    let requester = nodes
+        .iter()
+        .find(|node| **node != old_primary && **node != new_primary)
+        .unwrap()
+        .clone();
+    // The requester is no member of the shard: holding its projection holds
+    // only its own view of the record.
+    let before = runtime
+        .reassign_metadata_shard(
+            &shard.file_system_id,
+            &shard.shard_id,
+            old_primary.clone(),
+            vec![new_primary.clone()],
+        )
+        .unwrap();
+    let mut authority = runtime.client(&old_primary).unwrap();
+    let original = authority
+        .posix_write_file(
+            "/refused-follow",
+            b"original",
+            DfsWriteOptions::replicated_eventual(vec![old_primary.clone()]),
+        )
+        .unwrap();
+    let object = runtime
+        .node_metadata(&old_primary)
+        .unwrap()
+        .get_object(&original.object_id)
+        .unwrap()
+        .unwrap();
+    drop(authority);
+    runtime
+        .wait_published_configuration_current(&requester)
+        .unwrap();
+    let held = runtime.hold_configuration_projection(&requester).unwrap();
+    let after = runtime
+        .reassign_metadata_shard(
+            &shard.file_system_id,
+            &shard.shard_id,
+            new_primary.clone(),
+            vec![old_primary.clone()],
+        )
+        .unwrap();
+    assert!(after.epoch > before.epoch);
+    for node in [&old_primary, &new_primary] {
+        runtime.wait_published_configuration_current(node).unwrap();
+    }
+
+    let mut client = runtime.client(&requester).unwrap();
+    let operation = sinomo_core::Id::generate().to_string();
+    let target = DfsVersion::generate();
+    runtime.checkpoint_rpc_observation_window().unwrap();
+    let observations = runtime.rpc_observation_reader();
+    let sends = move || {
+        observations()
+            .into_iter()
+            .filter(|call| {
+                call.source == requester
+                    && call.route == crate::DFS_DATA_DISTRIBUTED_WRITE_ROUTE
+                    && call.phase == RpcPhase::BeforeDispatch
+            })
+            .map(|call| call.target)
+            .collect::<Vec<_>>()
+    };
+    let budget = sinomo_core::network::DEFAULT_NETWORK_TIMEOUT * 4;
+    client.set_transport_operation_deadline(Some(Instant::now() + budget));
+    client.writes.follow_write(&object.object_id, &target, true);
+    let (outcome, held_sends) = std::thread::scope(|scope| {
+        // Release the requester's projection once the timer has sent the
+        // refused write again.
+        let release = scope.spawn(|| {
+            let deadline = Instant::now() + budget;
+            loop {
+                let sent = sends();
+                if sent.len() >= 2 {
+                    held.release_held_publication();
+                    return sent;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "the timer sends the refused write again: {sent:?}"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        let outcome = route(
+            &mut client,
+            &object,
+            &before,
+            &target,
+            &operation,
+            Body::Bytes,
+        )
+        .and_then(|pending| client.settle_ready_write_outcome(pending, false));
+        (outcome, release.join().unwrap())
+    });
+    client.set_transport_operation_deadline(None);
+    drop(held);
+    assert!(
+        held_sends.iter().all(|target| *target == old_primary),
+        "while the requester's projection holds the older record, the write goes only to its primary: {held_sends:?}"
+    );
+    assert!(
+        matches!(&outcome, Ok(NetworkedDfsWriteOutcome::Committed { version, .. }) if version == &target),
+        "the write follows the newer record and commits: {outcome:?}"
+    );
+    let all = sends();
+    assert!(
+        (2..=6).contains(&all.iter().filter(|target| **target == old_primary).count()),
+        "only the re-send timer sent the refused write again: {all:?}"
+    );
+    assert_eq!(
+        all.iter().filter(|target| **target == new_primary).count(),
+        1,
+        "the write applies once, at the newer record's primary: {all:?}"
+    );
+    assert_eq!(
+        client
+            .posix_read_file_distributed("/refused-follow")
+            .unwrap(),
+        PAYLOAD
+    );
+    drop(client);
     runtime.close().unwrap();
 }
 

@@ -1663,6 +1663,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                     plan,
                     // The requester's budget, if it set one, and nothing else.
                     deadline: self.transport.operation_deadline(),
+                    job_claim: None,
                 },
             ));
             return Err(DfsPosixError::Dfs(DfsError::Distributed {
@@ -2491,6 +2492,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                         command,
                         pending,
                         deadline: self.transport.operation_deadline(),
+                        job_claim: None,
                     },
                 ),
             ));
@@ -3122,8 +3124,22 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         // longer the source-side authority. Replicas retain the running job
         // as a failover reservation, but must never append a local failure
         // or otherwise advance its journal.
-        self.namespace_job_primary_shard(&job)?;
-        let _claim = self.claim_namespace_job_step(&job.job_id)?;
+        let shard = self.namespace_job_primary_shard(&job)?;
+        // A caller that asks for no step does not make the job due.
+        let claim =
+            self.claim_namespace_job_step(&job.job_id, shard.as_ref().filter(|_| max_steps > 0))?;
+        let outcome = self.run_claimed_cross_shard_namespace_job(job, max_steps);
+        self.settle_job_step_claim(claim, &outcome);
+        outcome
+    }
+
+    /// The steps of [`Self::run_cross_shard_namespace_job`] under the job's
+    /// step claim.
+    fn run_claimed_cross_shard_namespace_job(
+        &mut self,
+        mut job: DfsNamespaceJobRecord,
+        max_steps: usize,
+    ) -> Result<DfsNamespaceJobRecord> {
         // Another driver may have stepped the job before this one claimed it.
         if let Some(current) = self.namespace_job(&job.job_id)? {
             job = current;
@@ -4431,7 +4447,30 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             kinds,
         )?
         else {
-            return Ok(false);
+            // A request that waited for another driver's step on its job is
+            // answered by that job's final state.
+            let Some(awaited) = self.awaited_namespace_job.take() else {
+                return Ok(false);
+            };
+            let same_path = |actual: &str, expected: &str| {
+                normalize_posix_path(actual).ok() == normalize_posix_path(expected).ok()
+            };
+            return match self.namespace_job(&awaited)? {
+                Some(job)
+                    if job.status != DfsNamespaceJobStatus::Running
+                        && job.file_system_id == *file_system_id
+                        && kinds.contains(&job.kind)
+                        && same_path(&job.root_path, root_path)
+                        && job
+                            .target_path
+                            .as_deref()
+                            .is_some_and(|target| same_path(target, target_path)) =>
+                {
+                    self.drive_cross_shard_namespace_job(job)?;
+                    Ok(true)
+                }
+                _ => Ok(false),
+            };
         };
         self.drive_cross_shard_namespace_job(job)?;
         Ok(true)
