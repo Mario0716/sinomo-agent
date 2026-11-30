@@ -918,6 +918,7 @@ pub(super) async fn handle_daemon_dfs_inspection_async(
         admit_daemon_dfs_foreground_message(&scheduler, &DfsMessageExecutionScope::GlobalExclusive)
             .await?;
     let inspection_runtime = runtime.clone();
+    let cleanup_scheduler = Arc::clone(&scheduler);
     tokio::task::spawn_blocking(move || {
         let _admission = admission;
         let _data_owner_lock = data_owner_lock;
@@ -979,13 +980,13 @@ pub(super) async fn handle_daemon_dfs_inspection_async(
             .then(|| lane.service.release_resident_metadata_backend())
             .transpose();
         drop(lane);
-        let allocator_trim_started = Instant::now();
-        let allocator_trimmed = release_daemon_dfs_idle_allocator_pages(&data_dir);
-        tracing::trace!(
-            target: "sinomo.dfs.perf",
-            allocator_trimmed,
-            allocator_trim_ms = allocator_trim_started.elapsed().as_millis(),
-            "dfs inspection allocator trim"
+        // The pages of a generation this inspection evicted go back to the
+        // system once DFS traffic is quiet; a trim here would hold the node's
+        // admission against the next request.
+        schedule_daemon_dfs_allocator_cleanup_on_runtime(
+            data_dir.clone(),
+            &inspection_runtime,
+            cleanup_scheduler,
         );
         release_result?;
         result

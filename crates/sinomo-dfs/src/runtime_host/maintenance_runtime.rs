@@ -798,16 +798,15 @@ async fn run_daemon_dfs_maintenance_tick_kind_inner(
             .transpose()?
             .unwrap_or(false);
         // The cancellable broad generation has been collapsed or destroyed at
-        // this point. Return its freed pages while maintenance still owns message
-        // admission: trimming after releasing admission can contend on glibc
-        // arena locks with the foreground request this pass just admitted.
-        let allocator_trim_started = Instant::now();
-        let allocator_trimmed = release_daemon_dfs_idle_allocator_pages(&data_dir);
-        tracing::trace!(
-            target: "sinomo.dfs.perf",
-            allocator_trimmed,
-            allocator_trim_ms = allocator_trim_started.elapsed().as_millis(),
-            "dfs maintenance allocator trim"
+        // this point. Its freed pages go back to the system through the
+        // allocator cleanup owner, which trims once DFS traffic is quiet. A
+        // trim here would hold this turn's admission against the foreground
+        // request that preempted it, and one after the release would contend
+        // on glibc arena locks with that request.
+        schedule_daemon_dfs_allocator_cleanup_on_runtime(
+            data_dir.clone(),
+            runtime,
+            Arc::clone(&scheduler),
         );
         // The preemption helper has already completed or dropped the entire
         // maintenance future before global admission is released. Its return
