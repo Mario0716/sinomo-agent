@@ -1410,8 +1410,10 @@ history scan in `validate_namespace_prepare_does_not_overlap`:
   the same operation treated as an exact retry rather than a conflict;
 - a newly prepared row installs both owners atomically, while rejected object
   or path conflicts mutate neither history nor either index;
-- commit and abort retain their terminal prepare rows but release exactly their
-  active footprint, allowing another operation to reuse the same keys;
+- commit and abort retain the operation's terminal record, as its prepare row
+  or as the outcome a committed write leaves in that row's place, but release
+  exactly its active footprint, allowing another operation to reuse the same
+  keys;
 - identical object and path ids in different filesystems remain independent;
   same-filesystem disjoint footprints may also proceed concurrently; and
 - restart reconstructs both sparse maps from exactly the retained `Prepared`
@@ -2591,8 +2593,9 @@ The active namespace-prepare footprint-index refinement uses
 `QUINT_DFS_NAMESPACE_PREPARE_FOOTPRINT_INDEX_VERIFY_MAX_STEPS`, defaulting to
 4. It compares the retained-history overlap scan with filesystem-qualified
 object/path owner lookups across prepare acceptance and rejection, exact retry,
-commit, abort, and atomic restart reconstruction. Terminal prepare rows remain
-in history but release ownership. A fixed-seed 5,000-trace run reached all eight
+commit, abort, and atomic restart reconstruction. Terminal records remain in
+history, as a prepare row or as a committed write's outcome, but release
+ownership. A fixed-seed 5,000-trace run reached all eight
 registered non-overlap, object/path conflict, terminal-history, same-operation,
 full-equivalence, cross-filesystem, and recovery witnesses. The registered
 depth-4 Apalache check passed on this checkout in about 90 seconds.
