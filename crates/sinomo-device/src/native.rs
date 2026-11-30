@@ -452,6 +452,22 @@ impl NativeSpeakerPlayback {
         }
     }
 
+    /// Audio still queued in the process or scheduled in the device backend.
+    #[cfg(feature = "native-devices")]
+    pub fn pending_playback(&self) -> Result<Duration, NativeDeviceError> {
+        self.check_health()?;
+        let queue = self
+            .queue
+            .lock()
+            .map_err(|_| NativeDeviceError::AudioStream {
+                detail: "speaker queue lock poisoned".into(),
+            })?;
+        Ok(queue
+            .playback_until
+            .saturating_duration_since(Instant::now())
+            + queue.duration_for_bytes(queue.bytes.len()))
+    }
+
     /// Check for asynchronous failures reported by the output callback. This
     /// is useful after a one-shot speaker test that performs no later write.
     pub fn check_health(&self) -> Result<(), NativeDeviceError> {
@@ -1599,8 +1615,15 @@ where
     device
         .build_output_stream(
             *config,
-            move |data: &mut [T], _| {
+            move |data: &mut [T], info| {
                 if let Ok(mut queue) = queue.lock() {
+                    let delivered = queue.bytes.len().min(std::mem::size_of_val(data));
+                    if delivered > 0 {
+                        let stamp = info.timestamp();
+                        let latency = stamp.playback.duration_since(stamp.callback);
+                        queue.playback_until =
+                            Instant::now() + latency + queue.duration_for_bytes(delivered);
+                    }
                     queue.fill(data);
                 } else {
                     for sample in data.iter_mut() {
@@ -1745,6 +1768,7 @@ impl AudioCaptureState {
 
 #[cfg(feature = "native-devices")]
 struct SpeakerQueue {
+    playback_until: Instant,
     format: NativeRawAudioFormat,
     bytes: VecDeque<u8>,
 }
@@ -1753,9 +1777,15 @@ struct SpeakerQueue {
 impl SpeakerQueue {
     fn new(format: NativeRawAudioFormat) -> Self {
         Self {
+            playback_until: Instant::now(),
             format,
             bytes: VecDeque::new(),
         }
+    }
+
+    fn duration_for_bytes(&self, bytes: usize) -> Duration {
+        let frames = bytes / self.format.bytes_per_frame().max(1);
+        Duration::from_secs_f64(frames as f64 / f64::from(self.format.sample_rate_hz.max(1)))
     }
 
     fn push_bytes(&mut self, bytes: &[u8]) {
@@ -1783,8 +1813,11 @@ impl SpeakerQueue {
     fn fill<T: RawOutputSample>(&mut self, data: &mut [T]) {
         for sample in data {
             if self.bytes.len() >= T::BYTES {
-                let bytes: Vec<u8> = self.bytes.drain(0..T::BYTES).collect();
-                *sample = T::from_le_bytes(&bytes);
+                let mut bytes = [0; 4];
+                for dest in &mut bytes[..T::BYTES] {
+                    *dest = self.bytes.pop_front().expect("complete sample");
+                }
+                *sample = T::from_le_bytes(&bytes[..T::BYTES]);
             } else {
                 *sample = T::silence();
             }
@@ -2218,6 +2251,11 @@ fn start_platform_camera_capture(
                     let (data, meta) = match stream.next() {
                         Ok(frame) => frame,
                         Err(source) if source.kind() == std::io::ErrorKind::TimedOut => continue,
+                        Err(source) if source.kind() == std::io::ErrorKind::WouldBlock => {
+                            // A ready V4L2 descriptor may still have no completed buffer.
+                            thread::sleep(Duration::from_millis(5));
+                            continue;
+                        }
                         Err(source) => {
                             return Err(NativeDeviceError::Camera {
                                 detail: source.to_string(),
@@ -2228,6 +2266,14 @@ fn start_platform_camera_capture(
                         break;
                     }
                     let used = (meta.bytesused as usize).min(data.len());
+                    // Some V4L2 cameras dequeue empty buffers while their ISP starts.
+                    // Only real samples advance the sequence; a broken stream still fails.
+                    if used == 0
+                        && sequence == 0
+                        && stream_started.elapsed() < Duration::from_secs(5)
+                    {
+                        continue;
+                    }
                     let timestamp_ns = stream_started
                         .elapsed()
                         .as_nanos()
