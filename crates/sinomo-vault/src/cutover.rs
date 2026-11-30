@@ -455,6 +455,81 @@ impl VaultService {
             .map_err(|_| Error::SourceChanged)
     }
 
+    fn sign_writer_vote(
+        &self,
+        local: &Id,
+        digest: &[u8; 32],
+        key: &str,
+    ) -> Result<kv::VaultVoterAttestation> {
+        let identity = sinomo_core::node::load_or_create_main_node_identity(&self.data.root())
+            .map_err(|_| Error::Crypto)?;
+        if identity.public_key != key {
+            return Err(Error::Denied);
+        }
+        Ok(kv::VaultVoterAttestation {
+            voter: local.clone(),
+            signature: identity
+                .key_pair()
+                .map_err(|_| Error::Crypto)?
+                .sign(&kv::vault_voter_signing_message(digest))
+                .as_ref()
+                .to_vec(),
+        })
+    }
+    pub(crate) async fn confirm_writer_upgrade(
+        &self,
+        cluster: &dyn ClusterAccess,
+        peer: &Id,
+        key: &str,
+        query: vault::WriterApprovalRequest,
+    ) -> Result<kv::VaultVoterAttestation> {
+        let (id, local) = self.local_ids()?;
+        if query.cluster != id || query.voter != local {
+            return Err(Error::Denied);
+        }
+        let rows = cluster
+            .kv_get_authoritative_exact_set_async(vec![
+                cluster_member_key(peer),
+                cluster_member_key(&local),
+                kv::cluster_kv_raft_config_key(),
+            ])
+            .await
+            .map_err(|_| Error::Stale)?
+            .value;
+        let [Some(origin), Some(holder), Some(config)] = rows.as_slice() else {
+            return Err(Error::Denied);
+        };
+        let origin: ClusterMemberRecord = origin.decode().map_err(|_| Error::Denied)?;
+        let holder: ClusterMemberRecord = holder.decode().map_err(|_| Error::Denied)?;
+        let config: ClusterKvRaftConfigRecord = config.decode().map_err(|_| Error::Stale)?;
+        if origin.cluster_id != id
+            || &origin.node_id != peer
+            || origin.node_public_key != key
+            || !origin.state.is_authorized()
+            || holder.cluster_id != id
+            || holder.node_id != local
+            || !holder.state.is_authorized()
+            || config.cluster_id != id
+            || !config.voters.contains(&local)
+        {
+            return Err(Error::Denied);
+        }
+        let confirmed: bool = self
+            .protected_rpc(
+                peer,
+                vault::CONFIRM,
+                vault::ConfirmUse {
+                    operation_id: query.operation,
+                    digest: query.digest,
+                },
+                Duration::from_secs(4),
+            )
+            .await?;
+        if !confirmed {
+            return Err(Error::Denied);
+        }
+        self.sign_writer_vote(&local, &query.digest, &holder.node_public_key)
+    }
     pub(crate) async fn cutover(
         &self,
         cluster: &dyn ClusterAccess,
@@ -506,6 +581,7 @@ impl VaultService {
             return Err(Error::Stale);
         }
         let mut observed = BTreeMap::new();
+        let mut voters = BTreeMap::new();
         for voter in &configuration.voters {
             let key = cluster_member_key(voter);
             let row = current(cluster, &key).await?.ok_or(Error::Denied)?;
@@ -517,19 +593,7 @@ impl VaultService {
                 return Err(Error::Denied);
             }
             observed.insert(key, row.modify_revision);
-            if voter == &local {
-                continue;
-            }
-            let (actual_cluster, actual_node, protocol): (Id, Id, kv::RaftWriterProtocol) = self
-                .protected_rpc(voter, vault::WRITER_PROTOCOL, (), Duration::from_secs(5))
-                .await
-                .map_err(|_| Error::LegacyWriter)?;
-            if actual_cluster != cluster_id
-                || actual_node != *voter
-                || protocol != kv::RaftWriterProtocol::VaultV1
-            {
-                return Err(Error::LegacyWriter);
-            }
+            voters.insert(voter.clone(), member.node_public_key);
         }
         for binding in bindings {
             let member_key = cluster_member_key(&binding.holder);
@@ -571,7 +635,7 @@ impl VaultService {
                 return Err(Error::Invalid);
             }
         }
-        let txn = kv::vault_cutover_transaction(
+        let mut txn = kv::vault_cutover_transaction(
             config,
             source.as_ref(),
             kv::encode_kv_value(&clean).map_err(|_| Error::Invalid)?,
@@ -581,6 +645,37 @@ impl VaultService {
                 .collect(),
         )
         .map_err(|_| Error::Invalid)?;
+        let digest = kv::vault_cutover_digest(&cluster_id, &txn).map_err(|_| Error::Invalid)?;
+        let mut proofs = Vec::with_capacity(voters.len());
+        for (voter, key) in &voters {
+            if voter == &local {
+                proofs.push(self.sign_writer_vote(&local, &digest, key)?);
+            } else {
+                let operation = Id::generate();
+                self.arm_confirmation(
+                    operation.clone(),
+                    voter,
+                    key,
+                    digest,
+                    Duration::from_secs(8),
+                )?;
+                let query = vault::WriterApprovalRequest {
+                    cluster: cluster_id.clone(),
+                    voter: voter.clone(),
+                    operation: operation.clone(),
+                    digest,
+                };
+                let result = self
+                    .protected_rpc(voter, vault::WRITER_APPROVE, query, Duration::from_secs(7))
+                    .await;
+                self.pending
+                    .lock()
+                    .map_err(|_| Error::Storage)?
+                    .remove(&operation);
+                proofs.push(result.map_err(|_| Error::LegacyWriter)?);
+            }
+        }
+        kv::attach_vault_voter_attestations(&mut txn, proofs).map_err(|_| Error::Invalid)?;
         let encoded = kv::encode_kv_value(&txn).map_err(|_| Error::Invalid)?;
         let id = KvRequestId::derived("sinomo.vault.cutover.v1", blake3::hash(&encoded).as_bytes());
         let result = cluster

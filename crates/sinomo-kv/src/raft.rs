@@ -12446,6 +12446,18 @@ impl DurableRaftKvNode {
             .iter()
             .filter(|e| e.index > self.node.applied_index)
         {
+            // New proposals are authenticated against the voter set at leader
+            // admission. A follower can be applying those membership records
+            // in this very AppendEntries batch. Only previously chosen history
+            // can contain a cutover from an older, unsigned log format.
+            if entry.index > request.leader_commit
+                && crate::writer_protocol::requests_writer_floor(&entry.command)
+                && !matches!(&entry.command,KvCommand::Txn(txn) if matches!(txn.compares.first(),Some(KvCompare::VaultWriterFloorMissing{attestations}) if !attestations.is_empty()))
+            {
+                return Err(crate::writer_protocol::invalid_writer_request(
+                    "unattested vault cutover proposal",
+                ));
+            }
             crate::writer_protocol::validate_writer_command(&entry.command, protected)?;
             protected |= crate::writer_protocol::requests_writer_floor(&entry.command);
         }
@@ -12711,6 +12723,7 @@ impl DurableRaftKvNode {
         request: KvCommandRequest,
     ) -> Result<KvLogEntry, KvError> {
         self.ensure_healthy()?;
+        crate::writer_protocol::validate_cutover_admission(&self.node.store, &request.command)?;
         crate::writer_protocol::validate_writer_command(
             &request.command,
             self.node.hard_state.vault_writer_required,

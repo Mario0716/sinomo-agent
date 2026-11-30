@@ -92,6 +92,7 @@ pub fn component_factory(
         .with_route(vault::AUDIT_QUERY)
         .with_route(vault::FETCH_RENEWAL)
         .with_route(vault::FETCH)
+        .with_route(vault::WRITER_APPROVE)
         .with_route(vault::WRITER_PROTOCOL)
         .with_route(vault::VERIFY_PROVIDER);
     let offer = ServiceOffer::new("credential-vault", "sinomo.vault", "1.0.0")
@@ -944,6 +945,7 @@ impl Service for VaultService {
             vault::USE,
             vault::ACTIONS,
             vault::READY,
+            vault::WRITER_APPROVE,
             vault::WRITER_PROTOCOL,
             vault::VERIFY_PROVIDER,
             vault::AUDIT_QUERY,
@@ -1031,6 +1033,7 @@ impl Service for VaultService {
                 }
                 vault::AUDIT_QUERY
                 | vault::FETCH_RENEWAL
+                | vault::WRITER_APPROVE
                 | vault::WRITER_PROTOCOL
                 | vault::VERIFY_PROVIDER
                 | vault::FETCH
@@ -1050,6 +1053,13 @@ impl Service for VaultService {
                                 .peer_audit(cluster.as_ref(), audit, &peer, &key)
                                 .await?;
                             ctx.respond_value(&request.route, rows)?;
+                        }
+                        vault::WRITER_APPROVE => {
+                            let query = ctx.decode_request_body_bounded(&request, 4096).await?;
+                            let vote = self
+                                .confirm_writer_upgrade(cluster.as_ref(), &peer, &key, query)
+                                .await?;
+                            ctx.respond_value(&request.route, vote)?;
                         }
                         vault::WRITER_PROTOCOL => {
                             let (): () = ctx.decode_request_body_bounded(&request, 128).await?;

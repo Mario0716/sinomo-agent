@@ -63,16 +63,98 @@ fn cutover_is_revision_checked_and_a_downgrade_cannot_open_compacted_state_or_wi
     });
     let first = node.append_local_command(1, legacy.clone()).unwrap();
     node.commit_to(first.index).unwrap();
-    let config = KvCommand::Op(
-        KvOp::put_serde(cluster_kv_raft_config_key(), &"config fixture", None).unwrap(),
-    );
-    let c = node.append_local_command(1, config).unwrap();
-    node.commit_to(c.index).unwrap();
-    let config = node.store().get(&cluster_kv_raft_config_key()).unwrap();
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+    let cluster = id("vault-cluster");
+    let other = id("second-voter");
+    let voters = [local.clone(), other.clone()];
+    let mut keys = Vec::new();
+    let mut witnesses = Vec::new();
+    for (i, voter) in voters.iter().enumerate() {
+        let signer = Ed25519KeyPair::from_seed_unchecked(&[i as u8 + 1; 32]).unwrap();
+        let member = sinomo_base::ClusterMemberRecord::local_voter(
+            cluster.clone(),
+            voter.clone(),
+            "fixture",
+            URL_SAFE_NO_PAD.encode(signer.public_key().as_ref()),
+            time::OffsetDateTime::UNIX_EPOCH,
+        );
+        let key = sinomo_node::cluster_member_key(voter);
+        let entry = node
+            .append_local_command(
+                1,
+                KvCommand::Op(KvOp::put_serde(key.clone(), &member, None).unwrap()),
+            )
+            .unwrap();
+        node.commit_to(entry.index).unwrap();
+        witnesses.push(KvCompare::ModifyRevisionEquals {
+            key: key.clone(),
+            revision: node.store().get(&key).unwrap().modify_revision,
+        });
+        keys.push(signer);
+    }
+    let config_key = cluster_kv_raft_config_key();
+    let config = ClusterKvRaftConfigRecord {
+        cluster_id: cluster.clone(),
+        term: 1,
+        kv_revision: 0,
+        voters: voters.to_vec(),
+        learners: vec![],
+        non_voting: vec![],
+        updated_at: time::OffsetDateTime::UNIX_EPOCH,
+    };
+    let entry = node
+        .append_local_command(
+            1,
+            KvCommand::Op(KvOp::put_serde(config_key.clone(), &config, None).unwrap()),
+        )
+        .unwrap();
+    node.commit_to(entry.index).unwrap();
     let source = node.store().get(PROVIDERS).unwrap();
+    let mut cutover = vault_cutover_transaction(
+        node.store().get(&config_key).unwrap(),
+        Some(source),
+        document(false),
+        witnesses,
+    )
+    .unwrap();
+    let before = node.last_log_index();
+    assert!(
+        node.append_local_command(1, KvCommand::Txn(cutover.clone()))
+            .is_err()
+    );
+    let msg = vault_voter_signing_message(&vault_cutover_digest(&cluster, &cutover).unwrap());
+    let proofs: Vec<_> = voters
+        .iter()
+        .zip(&keys)
+        .map(|(voter, key)| VaultVoterAttestation {
+            voter: voter.clone(),
+            signature: key.sign(&msg).as_ref().to_vec(),
+        })
+        .collect();
+    attach_vault_voter_attestations(&mut cutover, vec![proofs[0].clone()]).unwrap();
+    assert!(
+        node.append_local_command(1, KvCommand::Txn(cutover.clone()))
+            .is_err()
+    );
+    let mut forged = proofs.clone();
+    forged[1].signature = keys[0].sign(&msg).as_ref().to_vec();
+    attach_vault_voter_attestations(&mut cutover, forged).unwrap();
+    assert!(
+        node.append_local_command(1, KvCommand::Txn(cutover.clone()))
+            .is_err()
+    );
+    attach_vault_voter_attestations(&mut cutover, proofs).unwrap();
+    let mut changed = cutover.clone();
+    if let KvOp::Put { value, .. } = &mut changed.success[0] {
+        *value = encode_kv_value(&json!({"key":"lm.providers","value":{"accounts":[]}})).unwrap();
+    }
+    assert!(
+        node.append_local_command(1, KvCommand::Txn(changed))
+            .is_err()
+    );
+    assert_eq!(node.last_log_index(), before);
     assert!(decode_kv_value::<LegacyHardState>(&std::fs::read(&wal.hard_state).unwrap()).is_ok());
-    let cutover =
-        vault_cutover_transaction(&config, Some(&source), document(false), vec![]).unwrap();
     let last = node
         .append_local_command(1, KvCommand::Txn(cutover))
         .unwrap();

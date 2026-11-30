@@ -200,8 +200,10 @@ supplying bindings.
 sinomo vault cutover-providers "openai/work=$HOLDER_NODE/$VAULT_REFERENCE"
 ```
 
-Publication checks the configuration revision, voter set, holder membership
-and vault item revisions. For a retained Sinomo-owned provider file, run
+Each current Raft voter confirms the pending operator request and signs the
+specific publication. The leader verifies every voter signature and the
+observed configuration, membership and item revisions before admitting the
+cutover. For a retained Sinomo-owned provider file, run
 `sinomo vault bind-provider-file PROVIDER ACCOUNT file REFERENCE` on its
 holder after publication. Select `legacy-file` for the older location.
 A shared file stays in place until every configured account for that provider

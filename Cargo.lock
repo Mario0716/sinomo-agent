@@ -11754,9 +11754,11 @@ dependencies = [
 name = "sinomo-kv"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "blake3",
  "fs2",
  "metrics",
+ "ring",
  "serde",
  "serde_bytes",
  "serde_json",

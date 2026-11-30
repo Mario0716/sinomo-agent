@@ -755,3 +755,12 @@ pub trait CredentialEffects: Send + Sync {
 pub const ACTIONS: &str = "/vault/v1/actions";
 
 pub const AUDIT_QUERY: &str = "/vault/v1/audit/read";
+
+pub const WRITER_APPROVE: &str = "/vault/v1/writer/approve";
+#[derive(Serialize, Deserialize)]
+pub struct WriterApprovalRequest {
+    pub cluster: Id,
+    pub voter: Id,
+    pub operation: Id,
+    pub digest: [u8; 32],
+}

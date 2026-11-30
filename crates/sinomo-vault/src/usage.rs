@@ -60,6 +60,31 @@ impl VaultService {
         response.decode_body().map_err(|_| Error::Unavailable)
     }
 
+    pub(crate) fn arm_confirmation(
+        &self,
+        operation: Id,
+        peer: &Id,
+        member_key: &str,
+        digest: [u8; 32],
+        timeout: Duration,
+    ) -> Result<()> {
+        let mut pending = self.pending.lock().map_err(|_| Error::Storage)?;
+        let now = Instant::now();
+        pending.retain(|_, entry| entry.expires > now);
+        if pending.contains_key(&operation) || pending.len() >= 128 {
+            return Err(Error::Unavailable);
+        }
+        pending.insert(
+            operation,
+            PendingUse {
+                peer: peer.clone(),
+                member_key: member_key.into(),
+                digest,
+                expires: now + timeout,
+            },
+        );
+        Ok(())
+    }
     pub(crate) fn confirm(&self, input: ConfirmUse, peer: &Id, key: &str) -> Result<bool> {
         let mut pending = self.pending.lock().map_err(|_| Error::Storage)?;
         let record = pending.get(&input.operation_id).ok_or(Error::Denied)?;
@@ -130,23 +155,13 @@ impl VaultService {
                 request,
             };
             let operation = command.operation_id.clone();
-            {
-                let mut pending = self.pending.lock().map_err(|_| Error::Storage)?;
-                let now = Instant::now();
-                pending.retain(|_, r| r.expires > now);
-                if pending.len() >= 128 {
-                    return Err(Error::Unavailable);
-                }
-                pending.insert(
-                    operation.clone(),
-                    PendingUse {
-                        digest: digest(&command)?,
-                        peer: target.clone(),
-                        member_key: holder.member_key.clone(),
-                        expires: now + USE_TIMEOUT,
-                    },
-                );
-            }
+            self.arm_confirmation(
+                operation.clone(),
+                target,
+                &holder.member_key,
+                digest(&command)?,
+                USE_TIMEOUT,
+            )?;
             let result: Result<Result<serde_json::Value>> = self
                 .protected_rpc(target, vault::FORWARD, command, USE_TIMEOUT)
                 .await;

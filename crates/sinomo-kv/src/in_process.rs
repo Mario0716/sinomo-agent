@@ -2120,7 +2120,7 @@ impl InProcessKvStore {
             &overlay.revoked_leases,
         );
         match compare {
-            KvCompare::VaultWriterFloorMissing {} => !state.present,
+            KvCompare::VaultWriterFloorMissing { .. } => !state.present,
             KvCompare::Exists { .. } => state.present,
             KvCompare::Missing { .. } => !state.present,
             KvCompare::ValueEquals { value, .. } => self.simulated_value_equals(
@@ -2169,7 +2169,7 @@ impl InProcessKvStore {
 
     fn compare(&self, compare: &KvCompare) -> bool {
         match compare {
-            KvCompare::VaultWriterFloorMissing {} => {
+            KvCompare::VaultWriterFloorMissing { .. } => {
                 !self.entries.contains_key(crate::VAULT_WRITER_FLOOR_KEY)
             }
             KvCompare::Exists { key } => self.entries.contains_key(key),
@@ -2553,6 +2553,10 @@ impl InProcessRaftKvCluster {
             });
         }
 
+        crate::writer_protocol::validate_cutover_admission(
+            &self.node(&self.leader_id)?.store,
+            &command,
+        )?;
         let index = self.next_log_index;
         self.next_log_index += 1;
         let entry = KvLogEntry {

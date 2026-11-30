@@ -140,7 +140,9 @@ pub(crate) fn try_clone_kv_compare(
     operation: &str,
 ) -> Result<KvCompare, KvError> {
     Ok(match compare {
-        KvCompare::VaultWriterFloorMissing {} => KvCompare::VaultWriterFloorMissing {},
+        KvCompare::VaultWriterFloorMissing { attestations } => KvCompare::VaultWriterFloorMissing {
+            attestations: try_clone_kv_bytes(attestations, operation)?,
+        },
         KvCompare::Exists { key } => KvCompare::Exists {
             key: try_clone_kv_string(key, operation)?,
         },
@@ -529,7 +531,10 @@ impl KvLease {
 #[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
 pub enum KvCompare {
     /// Required feature comparison used exclusively by a vault cutover.
-    VaultWriterFloorMissing {},
+    VaultWriterFloorMissing {
+        #[serde(default, skip_serializing_if = "Vec::is_empty", with = "serde_bytes")]
+        attestations: Vec<u8>,
+    },
     Exists {
         key: String,
     },
@@ -562,7 +567,7 @@ pub enum KvCompare {
 impl KvCompare {
     pub fn key(&self) -> &str {
         match self {
-            Self::VaultWriterFloorMissing {} => crate::VAULT_WRITER_FLOOR_KEY,
+            Self::VaultWriterFloorMissing { .. } => crate::VAULT_WRITER_FLOOR_KEY,
             Self::Exists { key }
             | Self::Missing { key }
             | Self::ValueEquals { key, .. }
@@ -642,7 +647,7 @@ pub(crate) fn kv_op_payload_bytes(op: &KvOp) -> usize {
 
 pub(crate) fn kv_compare_payload_bytes(compare: &KvCompare) -> usize {
     match compare {
-        KvCompare::VaultWriterFloorMissing {} => 0,
+        KvCompare::VaultWriterFloorMissing { attestations } => attestations.len(),
         KvCompare::Exists { key }
         | KvCompare::Missing { key }
         | KvCompare::VersionEquals { key, .. }

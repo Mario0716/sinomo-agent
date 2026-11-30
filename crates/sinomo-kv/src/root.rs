@@ -315,7 +315,10 @@ mod observations;
 mod paths;
 mod performance_metrics;
 mod writer_protocol;
-pub use writer_protocol::{RaftWriterProtocol, VAULT_WRITER_FLOOR_KEY, vault_cutover_transaction};
+pub use writer_protocol::{
+    RaftWriterProtocol, VAULT_WRITER_FLOOR_KEY, vault_cutover_transaction, VaultVoterAttestation,
+    vault_cutover_digest, vault_voter_signing_message, attach_vault_voter_attestations,
+};
 mod raft;
 mod request;
 mod rpc;
