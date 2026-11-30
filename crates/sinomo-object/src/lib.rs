@@ -9,11 +9,14 @@ use std::collections::HashSet;
 
 use thiserror::Error;
 
+mod key_table;
 #[cfg(feature = "serde")]
 pub mod serde_ext;
 #[cfg(feature = "serde")]
 mod stream_serde;
 pub mod text;
+
+pub use key_table::KeyTable;
 
 pub const MAGIC: &[u8; 4] = b"SOBJ";
 
@@ -122,6 +125,10 @@ impl Default for DecodeLimits {
 pub struct DecodeOptions {
     pub expected_version_id: Option<u16>,
     pub limits: DecodeLimits,
+    /// The table the document's writer shortened its names with. Only serde
+    /// decoding gives the names back; views and cursors show the document's
+    /// own strings.
+    pub key_table: Option<&'static KeyTable>,
 }
 
 impl DecodeOptions {
@@ -129,11 +136,17 @@ impl DecodeOptions {
         Self {
             expected_version_id: None,
             limits,
+            key_table: None,
         }
     }
 
     pub const fn with_expected_version_id(mut self, version_id: u16) -> Self {
         self.expected_version_id = Some(version_id);
+        self
+    }
+
+    pub const fn with_key_table(mut self, key_table: &'static KeyTable) -> Self {
+        self.key_table = Some(key_table);
         self
     }
 }
@@ -1524,6 +1537,7 @@ impl<'a> ElementCursor<'a> {
             mode: self.mode,
             limits: self.limits,
             nesting_depth: 0,
+            key_table: None,
         }
     }
 
@@ -1559,6 +1573,7 @@ impl<'a> ObjectCursor<'a> {
                 mode: self.mode,
                 limits: self.limits,
                 nesting_depth: 0,
+                key_table: None,
             },
             remaining: self.field_count,
             end_offset: self.end_offset,
@@ -1643,6 +1658,7 @@ impl<'a> ListCursor<'a> {
                 mode: self.mode,
                 limits: self.limits,
                 nesting_depth: 0,
+                key_table: None,
             },
             element_type: self.element_type.clone(),
             remaining: self.len,
@@ -1762,6 +1778,8 @@ pub(crate) struct Reader<'a> {
     mode: LengthMode,
     limits: DecodeLimits,
     nesting_depth: usize,
+    /// Set by serde decoding alone; see [`DecodeOptions::key_table`].
+    pub(crate) key_table: Option<&'static KeyTable>,
 }
 
 impl<'a> Reader<'a> {
@@ -1772,6 +1790,7 @@ impl<'a> Reader<'a> {
             mode,
             limits,
             nesting_depth: 0,
+            key_table: None,
         }
     }
 

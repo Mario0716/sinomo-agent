@@ -10,8 +10,8 @@ use serde::ser::{
 };
 
 use crate::{
-    AlignmentHint, Array, DecodeOptions, Document, ElementType, Error, Field, LengthMode, List,
-    MAGIC, Object, OptionalValue, Reader, Result, TypeId, Value, duplicate_key_error,
+    AlignmentHint, Array, DecodeOptions, Document, ElementType, Error, Field, KeyTable, LengthMode,
+    List, MAGIC, Object, OptionalValue, Reader, Result, TypeId, Value, duplicate_key_error,
     read_document_header, read_element_type, read_schema, try_box, try_extend_from_slice,
     try_hashset_with_capacity, try_push_vec, try_reserve_hashset, try_string_from_str,
     try_vec_with_capacity,
@@ -40,6 +40,13 @@ pub trait SobjOutput {
     fn patch(&mut self, offset: usize, bytes: &[u8]) -> Result<()>;
 
     fn truncate(&mut self, len: usize);
+
+    /// The table the encoder shortens names with while it writes to this
+    /// output. An output is given one by [`append_bytes_with_key_table`];
+    /// an implementation of its own has none.
+    fn key_table(&self) -> Option<&'static KeyTable> {
+        None
+    }
 }
 
 impl SobjOutput for Vec<u8> {
@@ -114,9 +121,52 @@ where
     T: Serialize + ?Sized,
     O: SobjOutput + ?Sized,
 {
+    append_document(out, value, version_id, length_mode, None)
+}
+
+/// Encodes like [`to_bytes`], writing the names `key_table` lists as its
+/// tokens. A decoder gives them back with [`DecodeOptions::with_key_table`].
+pub fn to_bytes_with_key_table<T: Serialize + ?Sized>(
+    value: &T,
+    version_id: u16,
+    length_mode: LengthMode,
+    key_table: &'static KeyTable,
+) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    append_bytes_with_key_table(&mut out, value, version_id, length_mode, key_table)?;
+    Ok(out)
+}
+
+/// Appends like [`append_bytes_to_output`], writing the names `key_table`
+/// lists as its tokens.
+pub fn append_bytes_with_key_table<T, O>(
+    out: &mut O,
+    value: &T,
+    version_id: u16,
+    length_mode: LengthMode,
+    key_table: &'static KeyTable,
+) -> Result<Range<usize>>
+where
+    T: Serialize + ?Sized,
+    O: SobjOutput + ?Sized,
+{
+    append_document(out, value, version_id, length_mode, Some(key_table))
+}
+
+fn append_document<T, O>(
+    out: &mut O,
+    value: &T,
+    version_id: u16,
+    length_mode: LengthMode,
+    key_table: Option<&'static KeyTable>,
+) -> Result<Range<usize>>
+where
+    T: Serialize + ?Sized,
+    O: SobjOutput + ?Sized,
+{
     // Erase the concrete output once, before it enters the serde type graph.
     // This stack adapter also accepts an already-unsized SobjOutput caller.
-    let mut output = BorrowedSobjOutput(out);
+    let mut output = BorrowedSobjOutput(out, key_table);
     let out: &mut dyn SobjOutput = &mut output;
     let start = out.len();
     if let Err(error) = append_bytes_inner(out, value, version_id, length_mode) {
@@ -126,8 +176,9 @@ where
     Ok(start..out.len())
 }
 
-/// Forward only output mechanics; serialization specializes for the value alone.
-struct BorrowedSobjOutput<'a, O: SobjOutput + ?Sized>(&'a mut O);
+/// Forward only output mechanics; serialization specializes for the value
+/// alone. It also carries the key table of the one document being written.
+struct BorrowedSobjOutput<'a, O: SobjOutput + ?Sized>(&'a mut O, Option<&'static KeyTable>);
 
 impl<O: SobjOutput + ?Sized> SobjOutput for BorrowedSobjOutput<'_, O> {
     fn len(&self) -> usize {
@@ -141,6 +192,9 @@ impl<O: SobjOutput + ?Sized> SobjOutput for BorrowedSobjOutput<'_, O> {
     }
     fn truncate(&mut self, len: usize) {
         self.0.truncate(len)
+    }
+    fn key_table(&self) -> Option<&'static KeyTable> {
+        self.1
     }
 }
 
@@ -241,6 +295,29 @@ fn output_write_string<O: SobjOutput + ?Sized>(
     output_write_bytes(out, mode, value.as_bytes(), "string payload")
 }
 
+/// One string of the document: a field name, a variant, a map key or a string
+/// value. Under a key table, text the table lists is written as its token, and
+/// text that begins like a token goes behind an escape byte, so that a decoder
+/// never takes it for one.
+fn output_write_text(out: &mut dyn SobjOutput, mode: LengthMode, text: &str) -> Result<()> {
+    let Some(table) = out.key_table() else {
+        return output_write_string(out, mode, text);
+    };
+    if let Some(token) = table.token(text) {
+        return output_write_string(out, mode, token);
+    }
+    if !KeyTable::needs_escape(text) {
+        return output_write_string(out, mode, text);
+    }
+    let length = u64::try_from(text.len())
+        .ok()
+        .and_then(|length| length.checked_add(1))
+        .ok_or(Error::LengthTooLarge)?;
+    output_write_length(out, mode, length)?;
+    out.append(KeyTable::ESCAPE_PREFIX.as_bytes(), "string payload")?;
+    out.append(text.as_bytes(), "string payload")
+}
+
 fn output_encode_element_type<O: SobjOutput + ?Sized>(
     out: &mut O,
     mode: LengthMode,
@@ -310,6 +387,7 @@ where
             "serde deserialization from raw schema payload is not implemented".to_owned(),
         ));
     }
+    reader.key_table = options.key_table;
     let value = T::deserialize(SobjDeserializer {
         reader: &mut reader,
         shape: Shape::Element,
@@ -644,7 +722,7 @@ impl<'a> ser::Serializer for ByteSerializer<'a> {
     }
 
     fn serialize_str(self, v: &str) -> Result<ElementType> {
-        output_write_string(self.out, self.mode, v)?;
+        output_write_text(self.out, self.mode, v)?;
         Ok(ElementType::Builtin(TypeId::String))
     }
 
@@ -698,7 +776,8 @@ impl<'a> ser::Serializer for ByteSerializer<'a> {
         _variant_index: u32,
         variant: &'static str,
     ) -> Result<ElementType> {
-        self.serialize_str(variant)
+        output_write_text(self.out, self.mode, variant)?;
+        Ok(ElementType::Builtin(TypeId::String))
     }
 
     fn serialize_newtype_struct<T: Serialize + ?Sized>(
@@ -718,7 +797,7 @@ impl<'a> ser::Serializer for ByteSerializer<'a> {
     ) -> Result<ElementType> {
         // Encoded as a single-field object `{ variant: value }`.
         output_write_length(self.out, self.mode, 1)?;
-        output_write_string(self.out, self.mode, variant)?;
+        output_write_text(self.out, self.mode, variant)?;
         serialize_element_into(self.out, self.mode, value)?;
         Ok(ElementType::Object)
     }
@@ -748,7 +827,7 @@ impl<'a> ser::Serializer for ByteSerializer<'a> {
     ) -> Result<ByteVariantSeqSerializer<'a>> {
         // `{ variant: [ .. ] }`: outer object header, then the list value.
         output_write_length(self.out, self.mode, 1)?;
-        output_write_string(self.out, self.mode, variant)?;
+        output_write_text(self.out, self.mode, variant)?;
         output_write_u8(self.out, TypeId::List.byte(), "tuple variant list type")?;
         Ok(ByteVariantSeqSerializer {
             inner: ByteSeqSerializer::new(self.out, self.mode, Some(_len)),
@@ -789,7 +868,7 @@ impl<'a> ser::Serializer for ByteSerializer<'a> {
     ) -> Result<ByteVariantStructSerializer<'a>> {
         // `{ variant: { .. } }`: outer object header, then the inner object value.
         output_write_length(self.out, self.mode, 1)?;
-        output_write_string(self.out, self.mode, variant)?;
+        output_write_text(self.out, self.mode, variant)?;
         output_write_u8(
             self.out,
             TypeId::Object.byte(),
@@ -967,7 +1046,7 @@ impl<'a> SerializeMap for ByteMapSerializer<'a> {
             return Err(Error::DuplicateKey(key));
         }
         try_reserve_hashset(&mut self.keys, 1, "serde map keys")?;
-        output_write_string(self.out, self.mode, &key)?;
+        output_write_text(self.out, self.mode, &key)?;
         self.keys.insert(key);
         serialize_element_into(self.out, self.mode, value)?;
         self.count = self.count.checked_add(1).ok_or(Error::SizeOverflow)?;
@@ -1051,7 +1130,7 @@ impl<'a> ByteStructSerializer<'a> {
         if !self.keys.insert(key, "serde struct keys")? {
             return duplicate_key_error(key);
         }
-        output_write_string(self.out, self.mode, key)
+        output_write_text(self.out, self.mode, key)
     }
 
     fn field<T: Serialize + ?Sized>(&mut self, key: &'static str, value: &T) -> Result<()> {
@@ -1172,7 +1251,14 @@ pub(super) use forward_input_numbers;
 impl<'de, 'a: 'de> SobjInput<'de> for Reader<'a> {
     forward_input_numbers!();
     fn read_text(&mut self) -> Result<SobjText<'de>> {
-        Reader::read_string(self).map(SobjText::Borrowed)
+        let text = Reader::read_string(self)?;
+        Ok(SobjText::Borrowed(match self.key_table {
+            None => text,
+            Some(table) => match table.resolve(text)? {
+                crate::key_table::KeyText::Name(name) => name,
+                crate::key_table::KeyText::Literal(literal) => literal,
+            },
+        }))
     }
     fn read_blob(&mut self) -> Result<SobjBytes<'de>> {
         Reader::read_bytes(self).map(SobjBytes::Borrowed)
@@ -3422,5 +3508,219 @@ mod streaming_tests {
         let slice_start = slice.as_ptr() as usize;
         let slice_end = slice_start + slice.len();
         slice_start >= source_start && slice_end <= source_end
+    }
+}
+
+#[cfg(test)]
+mod key_table_tests {
+    use super::*;
+    use serde::{Deserialize, Serialize};
+    use std::collections::BTreeMap;
+    use std::sync::OnceLock;
+
+    fn table() -> &'static KeyTable {
+        static TABLE: OnceLock<KeyTable> = OnceLock::new();
+        TABLE.get_or_init(|| {
+            KeyTable::new(&[
+                "kind", "label", "steps", "put", "remove", "path", "size", "idle", "moved", "from",
+                "to", "extra", "marks", "pair", "note",
+            ])
+            .expect("key table")
+        })
+    }
+
+    fn options() -> DecodeOptions {
+        DecodeOptions::default().with_key_table(table())
+    }
+
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    #[serde(tag = "kind", rename_all = "snake_case")]
+    enum Step {
+        Put { path: String, size: u64 },
+        Remove { path: String },
+        Idle,
+    }
+
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum Outcome {
+        Idle,
+        Note(String),
+        Pair(String, String),
+        Moved { from: String, to: String },
+    }
+
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    struct Extra {
+        extra: String,
+        unlisted_name: u32,
+    }
+
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    struct Record {
+        label: String,
+        steps: Vec<Step>,
+        // A list holds one element type, so each variant shape has its field.
+        idled: Outcome,
+        noted: Outcome,
+        paired: Outcome,
+        relocated: Outcome,
+        marks: BTreeMap<String, String>,
+        letter: char,
+        #[serde(flatten)]
+        flattened: Extra,
+    }
+
+    fn record() -> Record {
+        Record {
+            // A value equal to a listed name is written as that name's token.
+            label: "path".to_owned(),
+            steps: vec![
+                Step::Put {
+                    path: "\u{1}\u{4}".to_owned(),
+                    size: 7,
+                },
+                Step::Remove {
+                    path: "\u{3}escaped".to_owned(),
+                },
+                Step::Idle,
+            ],
+            idled: Outcome::Idle,
+            noted: Outcome::Note(String::new()),
+            paired: Outcome::Pair("\u{2}two".to_owned(), "from".to_owned()),
+            relocated: Outcome::Moved {
+                from: "a".to_owned(),
+                to: "b".to_owned(),
+            },
+            marks: BTreeMap::from([
+                ("\u{1}".to_owned(), "token byte key".to_owned()),
+                ("\u{3}\u{3}".to_owned(), "escape byte key".to_owned()),
+                ("size".to_owned(), "listed key".to_owned()),
+                ("plain".to_owned(), "\u{2}\u{4}\u{4}".to_owned()),
+            ]),
+            letter: '\u{1}',
+            flattened: Extra {
+                extra: "steps".to_owned(),
+                unlisted_name: 9,
+            },
+        }
+    }
+
+    #[test]
+    fn a_record_round_trips_through_the_table_and_is_shorter() {
+        let value = record();
+        for mode in [LengthMode::U16, LengthMode::U32, LengthMode::U64] {
+            let plain = to_bytes(&value, 1, mode).expect("plain encode");
+            let short = to_bytes_with_key_table(&value, 1, mode, table()).expect("table encode");
+            assert!(
+                short.len() < plain.len(),
+                "{} < {}",
+                short.len(),
+                plain.len()
+            );
+            for name in ["kind", "steps", "remove", "moved"] {
+                assert!(
+                    plain
+                        .windows(name.len())
+                        .any(|bytes| bytes == name.as_bytes())
+                );
+                assert!(
+                    !short
+                        .windows(name.len())
+                        .any(|bytes| bytes == name.as_bytes())
+                );
+            }
+            let decoded: Record = from_bytes_with_options(&short, options()).expect("decode");
+            assert_eq!(decoded, value, "mode {mode:?}");
+            let chunked: Record =
+                from_chunk_iter_with_options(short.chunks(3).map(Ok), short.len(), options())
+                    .expect("chunked decode");
+            assert_eq!(chunked, value, "chunked mode {mode:?}");
+
+            let mut output = b"prefix".to_vec();
+            let range =
+                append_bytes_with_key_table(&mut output, &value, 1, mode, table()).expect("append");
+            assert_eq!(&output[..6], b"prefix");
+            assert_eq!(&output[range], &short[..]);
+        }
+    }
+
+    #[test]
+    fn listed_text_is_borrowed_from_the_table_and_other_text_from_the_document() {
+        #[derive(Debug, PartialEq, Serialize, Deserialize)]
+        struct Borrowed<'a> {
+            label: &'a str,
+            note: &'a str,
+            path: &'a str,
+        }
+        let value = Borrowed {
+            label: "kind",
+            note: "\u{1}not a token",
+            path: "ordinary",
+        };
+        let bytes = to_bytes_with_key_table(&value, 1, LengthMode::U16, table()).expect("encode");
+        let decoded: Borrowed<'_> =
+            from_borrowed_bytes_with_options(&bytes, options()).expect("decode");
+        assert_eq!(decoded, value);
+        assert!(!bytes.windows(4).any(|window| window == b"kind"));
+    }
+
+    #[test]
+    fn a_document_written_without_the_table_reads_the_same_with_it() {
+        let mut value = record();
+        value.steps.truncate(0);
+        value.paired = Outcome::Idle;
+        value.marks = BTreeMap::from([("plain".to_owned(), "text".to_owned())]);
+        value.letter = 'x';
+        let plain = to_bytes(&value, 1, LengthMode::U32).expect("encode");
+        let decoded: Record = from_bytes_with_options(&plain, options()).expect("decode");
+        assert_eq!(decoded, value);
+    }
+
+    #[test]
+    fn the_plain_document_is_what_a_writer_without_the_table_writes() {
+        let value = record();
+        for mode in [LengthMode::U16, LengthMode::U32, LengthMode::U64] {
+            let plain = to_bytes(&value, 9, mode).expect("plain encode");
+            let short = to_bytes_with_key_table(&value, 9, mode, table()).expect("table encode");
+            assert_eq!(
+                table().plain_document(&short).expect("plain document"),
+                plain
+            );
+        }
+        // Names that fit 16-bit lengths only as tokens widen the lengths.
+        let many: Vec<BTreeMap<String, String>> = (0..4_000)
+            .map(|_| BTreeMap::from([("extra".to_owned(), "marks".to_owned())]))
+            .collect();
+        let short = to_bytes_with_key_table(&many, 9, LengthMode::U16, table()).expect("encode");
+        assert!(to_bytes(&many, 9, LengthMode::U16).is_err());
+        assert_eq!(
+            table().plain_document(&short).expect("plain document"),
+            to_bytes(&many, 9, LengthMode::U32).expect("wide encode"),
+        );
+    }
+
+    #[test]
+    fn a_reader_without_the_table_sees_the_tokens() {
+        let bytes = to_bytes_with_key_table(&vec!["kind", "other"], 1, LengthMode::U16, table())
+            .expect("encode");
+        let decoded: Vec<String> = from_bytes(&bytes).expect("decode");
+        assert_eq!(decoded, ["\u{1}\u{4}", "other"]);
+    }
+
+    #[test]
+    fn a_token_the_table_does_not_hold_is_refused() {
+        let unknown = to_bytes(&vec!["\u{1}\u{7f}"], 1, LengthMode::U16).expect("encode");
+        assert!(from_bytes_with_options::<Vec<String>>(&unknown, options()).is_err());
+        let malformed = to_bytes(&vec!["\u{2}\u{4}"], 1, LengthMode::U16).expect("encode");
+        assert!(from_bytes_with_options::<Vec<String>>(&malformed, options()).is_err());
+        assert!(
+            from_chunk_iter_with_options::<Vec<String>, _, _>(
+                malformed.chunks(2).map(Ok),
+                malformed.len(),
+                options(),
+            )
+            .is_err()
+        );
     }
 }

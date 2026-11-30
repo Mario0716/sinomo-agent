@@ -288,7 +288,19 @@ impl<'source> ChunkReader<'source> {
 impl<'de> crate::serde_ext::SobjInput<'de> for ChunkReader<'_> {
     crate::serde_ext::forward_input_numbers!();
     fn read_text(&mut self) -> Result<crate::serde_ext::SobjText<'de>> {
-        self.read_string().map(crate::serde_ext::SobjText::Owned)
+        let text = self.read_string()?;
+        Ok(crate::serde_ext::SobjText::Owned(
+            match self.options.key_table {
+                None => text,
+                Some(table) => match table.resolve(&text)? {
+                    crate::key_table::KeyText::Name(name) => name.to_owned(),
+                    crate::key_table::KeyText::Literal(literal) if literal.len() == text.len() => {
+                        text
+                    }
+                    crate::key_table::KeyText::Literal(literal) => literal.to_owned(),
+                },
+            },
+        ))
     }
     fn read_blob(&mut self) -> Result<crate::serde_ext::SobjBytes<'de>> {
         self.read_bytes().map(crate::serde_ext::SobjBytes::Owned)

@@ -141,6 +141,20 @@ String length is the number of UTF-8 payload bytes. Strings are not null-termina
 
 Bytes length is the number of raw payload bytes.
 
+### Key tables
+
+A dynamic object carries each field name with every instance, and a tagged enum carries its variant name as a string. An application whose records repeat a fixed set of names can give its serde writer and reader a key table: an ordered list of names. The writer then writes a short token in place of every string equal to a listed name, and the reader gives the name back wherever it reads a token. The document stays an ordinary document whose strings are shorter; a reader without the table sees the tokens as the strings they are.
+
+```text
+token   := 0x01 digit | 0x02 digit digit
+escaped := 0x03 utf8_bytes
+digit   := 0x04..0x7f
+```
+
+The first 124 names take the two-byte form and later names the three-byte form, with the position written in base 124, most significant digit first. A string that is not listed and begins with `0x01`, `0x02` or `0x03` is written behind one `0x03` byte, so a reader never takes text for a token. A token that names no entry of the reader's table is an error.
+
+The order of the names is the encoding. A new name is appended; moving or removing a name changes the meaning of every document already written. Writer and reader agree on the table outside the document, for example through the document's `version_id`.
+
 ## Dynamic Elements
 
 A dynamic element carries its type id inline.
