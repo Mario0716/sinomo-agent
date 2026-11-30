@@ -15,7 +15,7 @@ pub async fn protected_site<'a>(
 ) -> Result<Value, Failure> {
     protected_site_at(&Google::new(), action, credential, Some(guard)).await
 }
-pub(crate) async fn protected_site_at<'g>(
+pub async fn protected_site_at<'g>(
     google: &Google,
     request: &VaultAction,
     credential: &SecretValue,
@@ -90,7 +90,7 @@ pub async fn redeem_firebase(
 ) -> Result<SecretValue, Failure> {
     redeem_at(&Google::new(), proof, code, secret).await
 }
-pub(crate) async fn redeem_at(
+pub async fn redeem_at(
     google: &Google,
     proof: &sinomo_module_api::vault::FirebaseProof,
     code: &str,

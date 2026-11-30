@@ -1,13 +1,9 @@
 //! Desktop site publishing and resource management with optional node-local
 //! renewable grants for scoped, unattended Firebase Hosting operations.
 mod agents;
-mod google;
+use sinomo_firebase_hosting::{google,hosting};
 mod grants;
 mod google_client;
-mod google_broker;
-pub use google_broker::{protected_site, redeem_firebase};
-mod hosting;
-mod publish;
 use serde::Serialize;
 use sinomo_module_api::{app::*, host::InvocationHost, *};
 

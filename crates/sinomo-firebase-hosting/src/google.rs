@@ -4,10 +4,10 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::{fmt, path::Path, time::Duration};
 
-pub(crate) const FIREBASE_SCOPE: &str = "https://www.googleapis.com/auth/firebase";
+pub const FIREBASE_SCOPE: &str = "https://www.googleapis.com/auth/firebase";
 
 #[derive(Debug)]
-pub(crate) enum Error {
+pub enum Error {
     Message(String),
     Http(u16),
     InvalidGrant,
@@ -32,8 +32,8 @@ impl fmt::Display for Error {
         }
     }
 }
-pub(crate) type Result<T> = std::result::Result<T, Error>;
-pub(crate) fn require(ok: bool, detail: &'static str) -> Result<()> {
+pub type Result<T> = std::result::Result<T, Error>;
+pub fn require(ok: bool, detail: &'static str) -> Result<()> {
     if ok { Ok(()) } else { Err(detail.into()) }
 }
 impl Error {
@@ -42,12 +42,12 @@ impl Error {
     }
 }
 #[derive(Deserialize)]
-pub(crate) struct OAuthClient {
+pub struct OAuthClient {
     pub client_id: String,
     #[serde(default)]
     pub client_secret: Option<String>,
 }
-pub(crate) fn redirect_uri(raw: &str) -> Result<url::Url> {
+pub fn redirect_uri(raw: &str) -> Result<url::Url> {
     let url =
         url::Url::parse(raw).map_err(|_| Error::from("Expected a local desktop redirect."))?;
     require(
@@ -73,14 +73,14 @@ impl OAuthClient {
     }
 }
 #[derive(Deserialize)]
-pub(crate) struct Tokens {
+pub struct Tokens {
     pub access_token: String,
     pub refresh_token: Option<String>,
     #[serde(default)]
     pub expires_in: u64,
     scope: Option<String>,
 }
-pub(crate) struct Google {
+pub struct Google {
     client: std::sync::OnceLock<Client>,
     pub hosting: String,
     pub upload: String,
@@ -111,8 +111,8 @@ impl Google {
             .map_err(|_| Error::from("Cannot initialize the Google HTTPS client."))?;
         Ok(self.client.get_or_init(|| client))
     }
-    #[cfg(test)]
-    pub(crate) fn fixture(base: &str) -> Self {
+    #[cfg(any(test,feature="test-support"))]
+    pub fn fixture(base: &str) -> Self {
         let mut google = Self::new();
         google.hosting = format!("{base}/v1beta1");
         google.projects = format!("{base}/projects");

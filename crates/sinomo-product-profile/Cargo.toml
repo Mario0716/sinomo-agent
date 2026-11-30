@@ -17,7 +17,7 @@ default = ["native-workers"]
 native-workers = []
 
 [dependencies]
-sinomo-google-cloud = {path="../../modules/cloud/google-cloud"}
+sinomo-firebase-hosting.workspace = true
 sinomo-lm = {workspace=true,features=["vault-executor"]}
 tokio.workspace = true
 sinomo-actions.workspace = true

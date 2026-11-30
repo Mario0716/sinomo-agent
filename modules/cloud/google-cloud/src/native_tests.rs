@@ -119,7 +119,7 @@ fn fixture_broker(
                                 let w::InputValue::FirebaseProof(p) = input.value else {
                                     panic!("expected proof")
                                 };
-                                match crate::google_broker::redeem_at(
+                                match sinomo_firebase_hosting::testing::redeem_at(
                                     &google,
                                     &p,
                                     &code,
@@ -164,7 +164,7 @@ fn fixture_broker(
                         };
                         let mut refreshed = false;
                         loop {
-                            match crate::google_broker::protected_site_at(
+                            match sinomo_firebase_hosting::testing::protected_site_at(
                                 &google,
                                 &action,
                                 &SecretValue::new(token.to_string()),
@@ -603,9 +603,9 @@ fn attachment(dir: &Path) -> (std::path::PathBuf, Value, String) {
     let mut gz = GzEncoder::new(vec![], Compression::default());
     gz.write_all(b"<h1>reviewed</h1>").unwrap();
     let bytes = gz.finish().unwrap();
-    let hash = crate::publish::digest(&bytes);
+    let hash = sinomo_firebase_hosting::testing::digest(&bytes);
     let manifest = json!({"/index.html":hash}).to_string();
-    let revision = crate::publish::digest(manifest.as_bytes());
+    let revision = sinomo_firebase_hosting::testing::digest(manifest.as_bytes());
     let mut file = fs::File::create(dir.join("draft")).unwrap();
     for block in [manifest.as_bytes(), &bytes] {
         file.write_all(&(block.len() as u32).to_be_bytes()).unwrap();

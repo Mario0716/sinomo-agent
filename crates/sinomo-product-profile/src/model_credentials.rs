@@ -61,7 +61,7 @@ impl sinomo_runtime::api::vault::CredentialEffects for Effects {
         code: &'a str,
         client_secret: Option<&'a str>,
     ) -> sinomo_runtime::api::vault::CredentialRefreshFuture<'a> {
-        Box::pin(sinomo_google_cloud::redeem_firebase(
+        Box::pin(sinomo_firebase_hosting::redeem_firebase(
             proof,
             code,
             client_secret,
@@ -93,7 +93,7 @@ impl sinomo_runtime::api::vault::CredentialEffects for Effects {
             action,
             sinomo_runtime::api::vault::VaultAction::Firebase { .. }
         ) {
-            Box::pin(sinomo_google_cloud::protected_site(action, value, guard))
+            Box::pin(sinomo_firebase_hosting::protected_site(action, value, guard))
         } else {
             self.0.execute_checked(id, action, value, guard)
         }

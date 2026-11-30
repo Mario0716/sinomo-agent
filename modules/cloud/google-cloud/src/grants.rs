@@ -15,11 +15,7 @@ use std::{collections::BTreeMap, fs::OpenOptions, path::Path, time::Duration};
 use subtle::ConstantTimeEq;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
-pub(crate) fn field<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
-    v[k].as_str()
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| Error::Message(format!("Missing or invalid {k}.")))
-}
+pub(crate) use sinomo_firebase_hosting::field;
 pub(crate) fn now_ms() -> i64 {
     (OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64
 }

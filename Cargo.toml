@@ -160,6 +160,7 @@ wasmer-vm = { path = "modules/sandbox/wasix/vendor/wasmer-vm" }
 wasmer-wasix = { path = "modules/sandbox/wasix/vendor/wasmer-wasix" }
 
 [workspace.dependencies]
+sinomo-firebase-hosting = { path = "crates/sinomo-firebase-hosting" }
 age = { version = "0.12.1", default-features = false }
 argon2 = { version = "0.5.3", features = ["zeroize"] }
 chacha20poly1305 = "0.10.1"

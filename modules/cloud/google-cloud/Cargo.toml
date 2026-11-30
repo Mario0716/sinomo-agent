@@ -19,15 +19,14 @@ cache-key = "module/cloud/google-cloud"
 source = "rollout:modules/cloud/google-cloud"
 
 [dependencies]
+sinomo-firebase-hosting.workspace = true
 age.workspace = true
 zeroize.workspace = true
 sinomo-module-api.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 getrandom.workspace = true
-flate2.workspace = true
 base64.workspace = true
-reqwest = { workspace = true, features = ["rustls", "form", "json"] }
 rusqlite.workspace = true
 sha2.workspace = true
 subtle.workspace = true
@@ -37,5 +36,8 @@ url.workspace = true
 sinomo-runtime = { workspace = true, default-features = false, features = ["client"] }
 
 [dev-dependencies]
+sinomo-firebase-hosting = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
 tiny_http.workspace = true
+
+flate2.workspace = true

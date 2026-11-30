@@ -1,6 +1,6 @@
 use crate::{
     google::{Error, Result, require},
-    grants::field,
+    field,
     hosting::{Hosting, Site, expected, version_of},
 };
 use reqwest::Method;
@@ -13,7 +13,7 @@ use std::{
 };
 
 const MAX_RAW: u64 = 32 * 1024 * 1024;
-pub(crate) fn digest(bytes: &[u8]) -> String {
+pub fn digest(bytes: &[u8]) -> String {
     use std::fmt::Write;
     let mut result = String::with_capacity(64);
     for byte in Sha256::digest(bytes) {

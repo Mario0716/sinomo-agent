@@ -11667,6 +11667,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "sinomo-firebase-hosting"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "getrandom 0.4.3",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "sinomo-module-api",
+ "sinomo-runtime",
+ "time",
+ "url",
+]
+
+[[package]]
 name = "sinomo-fusion"
 version = "0.1.0"
 dependencies = [
@@ -11694,11 +11710,11 @@ dependencies = [
  "base64 0.22.1",
  "flate2",
  "getrandom 0.4.3",
- "reqwest",
  "rusqlite",
  "serde",
  "serde_json",
  "sha2 0.11.0",
+ "sinomo-firebase-hosting",
  "sinomo-module-api",
  "sinomo-runtime",
  "subtle",
@@ -11969,7 +11985,7 @@ name = "sinomo-product-profile"
 version = "0.1.0"
 dependencies = [
  "sinomo-actions",
- "sinomo-google-cloud",
+ "sinomo-firebase-hosting",
  "sinomo-lm",
  "sinomo-runtime",
  "tokio",

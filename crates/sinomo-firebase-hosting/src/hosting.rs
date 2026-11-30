@@ -1,7 +1,7 @@
 //! Firebase Hosting operations shared by manual and delegated callers.
 use crate::{
     google::{Error, Google, OAuthClient, Result, require},
-    grants::field,
+    field,
 };
 use reqwest::{Method, RequestBuilder};
 use serde::{Deserialize, Serialize};
@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use std::{collections::HashSet, path::Path};
 
 #[derive(Clone, Deserialize, Serialize, PartialEq)]
-pub(crate) struct Site {
+pub struct Site {
     pub project: String,
     pub site: String,
     pub identity: String,
@@ -54,7 +54,7 @@ fn project(v: &Value) -> Result<&str> {
     )?;
     Ok(s)
 }
-pub(crate) fn expected(v: &Value) -> Result<&Value> {
+pub fn expected(v: &Value) -> Result<&Value> {
     v.get("expectedRelease")
         .filter(|v| v.is_null() || v.as_str().is_some_and(|s| s.len() <= 512))
         .ok_or("Inspect the current release first.".into())
@@ -323,7 +323,7 @@ impl<'a, 'g> Hosting<'a, 'g> {
     }
 }
 
-pub(crate) async fn manual(
+pub async fn manual(
     google: &Google,
     owner: &str,
     v: &Value,
