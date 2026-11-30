@@ -211,6 +211,29 @@ pub struct Backend {
     _local_fallback_data_dir_cleanup: Option<Arc<LocalFallbackDataDirCleanup>>,
 }
 
+/// Start the single-node SIFS a headless test's backend lives on.
+///
+/// A node that starts while the rest of the suite keeps the machine busy can have its first
+/// read refused because local Raft admission is still occupied. That refusal is the node
+/// asking the caller to come back, so a fresh node is started instead of failing the test.
+#[cfg(test)]
+fn start_test_native_owner() -> sinomo_runtime::vfs::native_test_support::NativeMountedOwner {
+    const ATTEMPTS: usize = 5;
+    let mut refusal = String::new();
+    for attempt in 0..ATTEMPTS {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(200 * attempt as u64));
+        }
+        let name = format!("app-native-{}", sinomo_runtime::core::Id::generate());
+        match sinomo_runtime::vfs::native_test_support::NativeMountedOwner::start(&name) {
+            Ok(owner) => return owner,
+            Err(error) if error.contains("local Raft admission is busy") => refusal = error,
+            Err(error) => panic!("headless test native owner: {error:?}"),
+        }
+    }
+    panic!("headless test native owner stayed busy over {ATTEMPTS} starts: {refusal:?}");
+}
+
 impl Backend {
     /// Probe for a daemon and, failing that, start an app-owned daemon for this surface. This
     /// blocks during readiness, so it is meant to run off the UI thread; `progress` reports each
@@ -322,13 +345,7 @@ impl Backend {
     /// real daemon).
     pub fn local_fallback() -> Self {
         #[cfg(test)]
-        let owner = {
-            let name = format!("app-native-{}", sinomo_runtime::core::Id::generate());
-            Arc::new(
-                sinomo_runtime::vfs::native_test_support::NativeMountedOwner::start(&name)
-                    .expect("headless test native owner"),
-            )
-        };
+        let owner = Arc::new(start_test_native_owner());
         #[cfg(test)]
         let data_dir = owner.data_dir().clone();
         #[cfg(not(test))]

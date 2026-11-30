@@ -22218,7 +22218,7 @@ mod tests {
             Some("wait for this chat history to finish loading")
         );
 
-        wait_for(&mut state, Duration::from_secs(5), |state| {
+        wait_for(&mut state, STORE_WAIT, |state| {
             !state.transcript_load_pending() && state.messages.len() == 2
         });
 
@@ -22441,7 +22441,7 @@ mod tests {
             participant_names: Vec::new(),
         }];
         state.open_session(0);
-        wait_for(&mut state, Duration::from_secs(5), |state| {
+        wait_for(&mut state, STORE_WAIT, |state| {
             !state.transcript_load_pending()
                 && state
                     .messages
@@ -22470,7 +22470,7 @@ mod tests {
         store.save_channel(&remote).expect("save remote snapshot");
 
         state.reconcile_after_daemon_event();
-        wait_for(&mut state, Duration::from_secs(5), |state| {
+        wait_for(&mut state, STORE_WAIT, |state| {
             !state.transcript_load_pending()
                 && state
                     .messages
@@ -22514,7 +22514,7 @@ mod tests {
             participant_names: Vec::new(),
         }];
         state.open_session(0);
-        wait_for(&mut state, Duration::from_secs(5), |state| {
+        wait_for(&mut state, STORE_WAIT, |state| {
             !state.transcript_load_pending()
                 && state
                     .messages
@@ -22571,7 +22571,7 @@ mod tests {
         );
 
         state.reconcile_after_daemon_event();
-        wait_for(&mut state, Duration::from_secs(5), |state| {
+        wait_for(&mut state, STORE_WAIT, |state| {
             !state.transcript_load_pending()
                 && state.messages.iter().any(|message| {
                     message.message_id.as_deref() == Some(delayed_message_id.as_str())
@@ -22678,7 +22678,7 @@ mod tests {
             }),
         })
         .expect("queue older transcript page");
-        wait_for(&mut state, Duration::from_secs(5), |state| {
+        wait_for(&mut state, STORE_WAIT, |state| {
             !state.transcript_load_pending()
                 && state.messages.len() == VISIBLE_TRANSCRIPT_RECENT_LIMIT + 25
         });
@@ -23319,7 +23319,7 @@ mod tests {
         state.save_session_title();
         assert!(state.pending_session_rename.is_some());
         assert_eq!(state.session_title_draft, "Renamed chat");
-        wait_for(&mut state, Duration::from_secs(5), |state| {
+        wait_for(&mut state, STORE_WAIT, |state| {
             state.pending_session_rename.is_none()
         });
 
@@ -23478,7 +23478,7 @@ mod tests {
         state.agents[0].tool_runtime.sandbox_node_id = Some("main-node".to_string());
 
         state.new_channel(None);
-        wait_for(&mut state, Duration::from_secs(5), |state| {
+        wait_for(&mut state, STORE_WAIT, |state| {
             state.pending_session_reset.is_none() && state.channel_create_rx.is_none()
         });
 
@@ -23551,7 +23551,7 @@ mod tests {
         );
 
         state.new_channel(None);
-        wait_for(&mut state, Duration::from_secs(5), |state| {
+        wait_for(&mut state, STORE_WAIT, |state| {
             state.pending_session_reset.is_none() && state.channel_create_rx.is_none()
         });
 
@@ -23573,7 +23573,7 @@ mod tests {
         seed_test_agents(&mut state);
         state.agents[1].tool_runtime.sandbox_node_id = Some("coding-node".to_string());
         state.new_channel(None);
-        wait_for(&mut state, Duration::from_secs(5), |state| {
+        wait_for(&mut state, STORE_WAIT, |state| {
             state.pending_session_reset.is_none()
                 && state.channel_create_rx.is_none()
                 && !state.session_list_loading
@@ -23587,7 +23587,7 @@ mod tests {
         state.set_channel_agent_idx(1);
         state.add_selected_agent_to_channel();
         assert!(state.pending_channel_config.is_some());
-        wait_for(&mut state, Duration::from_secs(5), |state| {
+        wait_for(&mut state, STORE_WAIT, |state| {
             state.pending_channel_config.is_none() && !state.session_list_loading
         });
 
@@ -23636,7 +23636,7 @@ mod tests {
         let (backend, mut state) = isolated_chat_state("channel-remove-agent");
         seed_test_agents(&mut state);
         state.new_channel(None);
-        wait_for(&mut state, Duration::from_secs(5), |state| {
+        wait_for(&mut state, STORE_WAIT, |state| {
             state.pending_session_reset.is_none()
                 && state.channel_create_rx.is_none()
                 && !state.session_list_loading
@@ -23647,7 +23647,7 @@ mod tests {
         let channel_id = state.session_id.clone();
         state.set_channel_agent_idx(1);
         state.add_selected_agent_to_channel();
-        wait_for(&mut state, Duration::from_secs(5), |state| {
+        wait_for(&mut state, STORE_WAIT, |state| {
             state.pending_channel_config.is_none() && !state.session_list_loading
         });
 
@@ -23663,7 +23663,7 @@ mod tests {
             .expect("seal completed agent addition observations");
         state.remove_channel_agent(&channel_id, &coding_participant_id);
         assert!(state.pending_channel_config.is_some());
-        wait_for(&mut state, Duration::from_secs(5), |state| {
+        wait_for(&mut state, STORE_WAIT, |state| {
             state.pending_channel_config.is_none() && !state.session_list_loading
         });
 
@@ -23991,7 +23991,7 @@ mod tests {
             {
                 let mut chat = shared.chat_mut();
                 assert_eq!(chat.next_session_rename_request_id, 1);
-                wait_for(&mut chat, Duration::from_secs(5), |chat| {
+                wait_for(&mut chat, STORE_WAIT, |chat| {
                     chat.pending_session_rename.is_none()
                 });
                 assert!(chat.session_rename_error.is_none());
@@ -24527,7 +24527,11 @@ mod tests {
         }
 
         let runtime = crate::build_runtime(shared.clone())?;
-        let app = sui_testing::TestApp::from_runtime(runtime)?;
+        // While the rest of the suite runs, the shell with this dialog open can take longer to
+        // settle than the harness allows at startup. Take one frame, then wait with the
+        // store's bound.
+        let app = sui_testing::TestApp::from_runtime_with_frame_budget(runtime, 1)?;
+        app.set_default_timeout(STORE_WAIT.as_secs_f64())?;
         let window = app.main_window()?;
         app.run_until_idle()?;
         let snapshot = window.snapshot()?;
@@ -27364,7 +27368,7 @@ mod tests {
 
         assert!(state.session_list_loading);
         assert!(state.session_list_rx.is_some());
-        wait_for(&mut state, Duration::from_secs(5), |state| {
+        wait_for(&mut state, STORE_WAIT, |state| {
             !state.session_list_loading
         });
         assert!(state.session_list_started_at.is_none());
@@ -27399,7 +27403,7 @@ mod tests {
             "background completion should coalesce a follow-up worker refresh"
         );
 
-        wait_for(&mut state, Duration::from_secs(5), |state| {
+        wait_for(&mut state, STORE_WAIT, |state| {
             !state.session_list_loading && !state.session_list_refresh_queued
         });
         assert!(state.session_list_rx.is_none());
@@ -30806,7 +30810,7 @@ mod tests {
         );
 
         state.retry_chat_list_with_waker(None);
-        wait_for(&mut state, Duration::from_secs(5), |state| {
+        wait_for(&mut state, STORE_WAIT, |state| {
             !state.session_list_loading
         });
 
@@ -31566,7 +31570,7 @@ mod tests {
             state.attachment_operation_pending(),
             "path validation stays off the UI thread"
         );
-        wait_for(&mut state, Duration::from_secs(2), |state| {
+        wait_for(&mut state, STORE_WAIT, |state| {
             !state.attachment_operation_pending()
         });
         assert_eq!(state.attachments.len(), 1);
@@ -31600,7 +31604,7 @@ mod tests {
         state
             .queue_attachment_path(attachment.path.to_str().expect("utf8 path"))
             .expect("queue attachment");
-        wait_for(&mut state, Duration::from_secs(2), |state| {
+        wait_for(&mut state, STORE_WAIT, |state| {
             !state.attachment_operation_pending()
         });
 
@@ -31655,7 +31659,7 @@ mod tests {
 
         assert!(state.attachments.is_empty());
         assert_eq!(state.pending_attachment_validations.len(), 1);
-        wait_for(&mut state, Duration::from_secs(2), |state| {
+        wait_for(&mut state, STORE_WAIT, |state| {
             !state.attachment_operation_pending()
         });
         assert_eq!(state.attachments.len(), 2);
@@ -31689,7 +31693,7 @@ mod tests {
             Some("wait for selected files to finish attaching")
         );
 
-        wait_for(&mut state, Duration::from_secs(2), |state| {
+        wait_for(&mut state, STORE_WAIT, |state| {
             !state.attachment_operation_pending()
         });
         assert!(state.attachments.is_empty());
@@ -32732,6 +32736,12 @@ mod tests {
             "agent response persisted"
         );
     }
+
+    /// How long a test waits for conversation store work to finish. Each test has its own
+    /// single-node SIFS, where one channel save is about a second with the machine otherwise
+    /// idle and several times that while the rest of the suite runs beside it. The bound only
+    /// stops a save that never finishes; no test measures how fast one is.
+    const STORE_WAIT: Duration = Duration::from_secs(30);
 
     fn wait_for(state: &mut ChatState, timeout: Duration, predicate: impl Fn(&ChatState) -> bool) {
         let deadline = Instant::now() + timeout;

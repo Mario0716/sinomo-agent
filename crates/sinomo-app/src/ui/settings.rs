@@ -19392,7 +19392,8 @@ mod tests {
             .build()?;
         let app = sui_testing::TestApp::from_runtime(runtime)?;
         let window = app.main_window()?;
-        assert_agent_rows_in_view(&window, &["render-agent"])?;
+        // The custom agent's row is below the rows the list first shows.
+        scroll_agent_rows_into_view(&window, &["render-agent"])?;
 
         window.get_by_text("Agents").expect().to_be_visible()?;
         window
