@@ -599,3 +599,11 @@ Automation should:
 
 For system health and incident workflows, continue with
 [operations](operations.md).
+
+## Publish a static site
+
+With the Google Cloud module active, open **Google Cloud Publications** from
+the desktop command palette, review a site and publish it to a Firebase project
+you control. To review an agent-generated site directly from SIFS, select its
+`.sinomo-site.json` file in Files and run **Review selected site draft**.
+[Google Cloud Publications setup and sharing](../../modules/cloud/google-cloud/README.md)

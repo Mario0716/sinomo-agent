@@ -135,6 +135,16 @@ pub enum AppEffect {
     OpenFile { path: String },
     /// Open a conversation.
     OpenConversation { conversation_id: String },
+    /// Open a user-invoked module document at its own ephemeral loopback origin.
+    /// A requested site draft is selected and approved locally by the user.
+    OpenBrowserDocument {
+        html: String,
+        /// Exact HTTPS origins the browser document can call.
+        #[serde(default)]
+        connect_origins: Vec<String>,
+        #[serde(default)]
+        request_site_draft: bool,
+    },
     /// Show a short message.
     Notice { text: String },
 }
@@ -159,6 +169,40 @@ impl AppCommandResponse {
                 AppEffect::ShowPanel { contribution_id } => contribution_id,
                 AppEffect::OpenFile { path } => path,
                 AppEffect::OpenConversation { conversation_id } => conversation_id,
+                AppEffect::OpenBrowserDocument {
+                    html,
+                    connect_origins,
+                    ..
+                } => {
+                    if connect_origins.len() > 8
+                        || connect_origins.iter().any(|origin| {
+                            !origin.strip_prefix("https://").is_some_and(|host| {
+                                host.len() <= 253
+                                    && host.contains('.')
+                                    && host.split('.').all(|part| {
+                                        !part.is_empty()
+                                            && part.len() <= 63
+                                            && part.bytes().all(|c| {
+                                                c.is_ascii_lowercase()
+                                                    || c.is_ascii_digit()
+                                                    || c == b'-'
+                                            })
+                                    })
+                            })
+                        })
+                    {
+                        return Err("invalid browser document connection origin".into());
+                    }
+                    if self.effects.len() != 1 {
+                        return Err(
+                            "opening a browser document must be a standalone command effect".into(),
+                        );
+                    }
+                    if html.is_empty() || html.len() > 56 * 1024 {
+                        return Err("browser document exceeds its size limit".into());
+                    }
+                    continue;
+                }
                 AppEffect::Notice { text } => text,
             };
             if text.is_empty() || text.len() > MAX_EFFECT_TEXT_BYTES {
@@ -223,6 +267,25 @@ mod tests {
             .validate()
             .is_err()
         );
+    }
+
+    #[test]
+    fn browser_document_can_connect_only_to_exact_https_origins() {
+        for (origin, valid) in [
+            ("https://firebase.googleapis.com", true),
+            ("https://*.googleapis.com", false),
+            ("http://firebase.googleapis.com", false),
+            ("https://firebase.googleapis.com; script-src *", false),
+        ] {
+            let response = AppCommandResponse {
+                effects: vec![AppEffect::OpenBrowserDocument {
+                    html: "<title>Review</title>".into(),
+                    connect_origins: vec![origin.into()],
+                    request_site_draft: false,
+                }],
+            };
+            assert_eq!(response.validate().is_ok(), valid);
+        }
     }
 
     #[test]

@@ -52,6 +52,8 @@ pub(crate) type ModuleCommandResult = (String, Result<AppCommandResponse, String
 
 #[derive(Default)]
 pub(crate) struct ModuleCatalog {
+    #[cfg(all(feature = "desktop", not(target_os = "android")))]
+    browser_document: Option<crate::ui::browser_document::BrowserDocument>,
     /// Where a module command reports its result, once the shell is watching.
     pub command_results: Option<std::sync::mpsc::Sender<ModuleCommandResult>>,
     pub generation: u64,
@@ -145,6 +147,16 @@ impl ModuleCatalog {
                     entry,
                 });
             }
+        }
+        #[cfg(all(feature = "desktop", not(target_os = "android")))]
+        if self.browser_document.as_ref().is_some_and(|doc| {
+            !self
+                .commands
+                .iter()
+                .filter(|old| old.entry.module_id == doc.module)
+                .any(|old| commands.iter().any(|new| new.entry == old.entry))
+        }) {
+            self.browser_document.take();
         }
         let changed = self.generation != catalog.registry_generation
             || self.panels != panels
@@ -266,6 +278,54 @@ impl Shared {
                 }
                 AppEffect::OpenConversation { conversation_id } => {
                     self.open_conversation_in_new_tab(&conversation_id);
+                }
+                AppEffect::OpenBrowserDocument {
+                    html,
+                    connect_origins,
+                    request_site_draft,
+                } => {
+                    #[cfg(all(feature = "desktop", not(target_os = "android")))]
+                    {
+                        let result = (|| {
+                            if !self.is_ready()
+                                || !self
+                                    .state
+                                    .borrow()
+                                    .modules
+                                    .commands
+                                    .iter()
+                                    .any(|c| c.entry.module_id == module_id)
+                            {
+                                return Err("This module is no longer active.".to_string());
+                            }
+                            let scope = self.active_scope();
+                            let files = scope.files();
+                            let selected = request_site_draft
+                                .then(|| files.selected_site_draft())
+                                .transpose()?;
+                            let root = files.data_dir.module_runtime_dir();
+                            drop(files);
+                            crate::ui::browser_document::BrowserDocument::open(
+                                module_id,
+                                html,
+                                &connect_origins,
+                                &root,
+                                selected,
+                            )
+                        })();
+                        let mut state = self.state.borrow_mut();
+                        match result {
+                            Ok(document) => state.modules.browser_document = Some(document),
+                            Err(detail) => state.modules.notice = Some(detail),
+                        }
+                    }
+                    #[cfg(not(all(feature = "desktop", not(target_os = "android"))))]
+                    {
+                        let _ = (html, connect_origins, request_site_draft);
+                        self.state.borrow_mut().modules.notice =
+                            Some("Open this module command in the desktop app.".into());
+                    }
+                    self.bump_modules();
                 }
                 AppEffect::Notice { text } => {
                     self.state.borrow_mut().modules.notice = Some(text);

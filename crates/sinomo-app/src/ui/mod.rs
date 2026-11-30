@@ -29,3 +29,6 @@ pub mod widgets;
 mod workspace;
 
 pub use shell::Shell;
+
+#[cfg(all(feature = "desktop", not(target_os = "android")))]
+pub(crate) mod browser_document;

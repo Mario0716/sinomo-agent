@@ -375,7 +375,14 @@ which the app applies in order:
 | `show-panel` | Shows one of the same module's panels in the layout on screen. |
 | `open-file` | Opens a path in a file browser tab. |
 | `open-conversation` | Opens a conversation in a tab. |
+| `open-browser-document` | Opens a standalone module document in the system browser on desktop. An optional, locally confirmed site draft is read through SIFS at the selected immutable version. |
 | `notice` | Shows a short message until the user dismisses it. |
+
+A browser document is a single-effect response limited to 56 KiB. Its
+client-owned loopback origin serves the document, a small OAuth callback,
+module-scoped desktop OAuth client metadata and the approved draft. The
+browser receives no host command or arbitrary filesystem interface. Replacing
+the document or unloading its provider retires its local origin.
 
 Effects are applied only in answer to the user running the command, and one
 the app cannot carry out is skipped. A failed command shows its error as a

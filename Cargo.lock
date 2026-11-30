@@ -11241,6 +11241,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "sinomo-google-cloud"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "sinomo-module-api",
+]
+
+[[package]]
 name = "sinomo-installer"
 version = "0.1.0"
 dependencies = [

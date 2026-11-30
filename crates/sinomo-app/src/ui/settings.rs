@@ -17035,7 +17035,7 @@ fn open_provider_login_url(url: &str) {
     }
 }
 
-fn open_external_url(url: &str) -> Result<(), String> {
+pub(crate) fn open_external_url(url: &str) -> Result<(), String> {
     let url = validate_external_http_url(url)?;
     open_url_with_system_browser(url)
 }

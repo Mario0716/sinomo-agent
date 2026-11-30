@@ -1937,6 +1937,47 @@ impl FilesStructureKey {
 }
 
 impl FilesState {
+    #[cfg(all(feature = "desktop", not(target_os = "android")))]
+    pub(crate) fn selected_site_draft(
+        &self,
+    ) -> Result<super::browser_document::SelectedDraft, String> {
+        let entry = self
+            .selected
+            .and_then(|i| self.entries.get(i))
+            .ok_or("Select a .sinomo-site.json file in Files.")?;
+        if self.source != FilesSourceKind::Sifs
+            || entry.is_dir
+            || entry.is_link
+            || !entry.name.ends_with(".sinomo-site.json")
+        {
+            return Err("Select a regular .sinomo-site.json file in SIFS.".into());
+        }
+        let details = self
+            .selected_details
+            .as_ref()
+            .filter(|d| d.path == entry.path && d.kind == "file")
+            .ok_or("Wait for the selected file details to load.")?;
+        Ok(super::browser_document::SelectedDraft {
+            path: entry.path.clone(),
+            address: self
+                .daemon_address
+                .clone()
+                .ok_or("Connect to SIFS to review this draft.")?,
+            runtime: self.app_runtime.clone(),
+            request: sinomo_client::api::DaemonDfsBrowserReadObjectRangeRequest {
+                object_id: details.object_id.clone(),
+                version: details.version.clone(),
+                content_hash: details
+                    .content_hash
+                    .clone()
+                    .filter(|h| !h.is_empty())
+                    .ok_or("Draft has no content hash")?,
+                size_bytes: details.size_bytes.ok_or("Draft has no recorded size")?,
+                offset: 0,
+                length: 0,
+            },
+        })
+    }
     pub(crate) fn workspace_snapshot(&self) -> FilesWorkspaceSnapshot {
         FilesWorkspaceSnapshot {
             source: self.source,
