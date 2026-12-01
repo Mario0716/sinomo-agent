@@ -185,15 +185,13 @@ fn admit_settled_count_source(captured: &CapturedMetadataUnit) -> Result<()> {
 }
 
 /// An exact captured identity with no unfinished conversion: `unresolved`
-/// says whether original work without a proven outcome remains, and no
-/// original handoff may be in flight.
+/// says whether original work without a proven outcome remains.
 fn admit_count_source_identity(captured: &CapturedMetadataUnit, unresolved: bool) -> Result<()> {
     captured.validate()?;
     let cut = &captured.source;
     if cut.source_identity.is_empty()
         || cut.source_snapshot_fingerprint.is_empty()
         || unresolved
-        || cut.original_handoff.is_some()
     {
         return Err(invalid(
             "namespace-count source identity/catalog is incomplete or has unfinished conversion",
@@ -701,7 +699,6 @@ pub(crate) mod tests {
             })
             .unwrap();
         let source = CapturedMetadataSource {
-            retained_placement_reservations: Vec::new(),
             actual_source_root: root.to_owned(),
             source_identity: format!("original-{shard}"),
             source_format: Some(sinomo_dfs::METADATA_TABLE_SNAPSHOT_FORMAT_VERSION),
@@ -712,7 +709,6 @@ pub(crate) mod tests {
             file_system_ids: vec![first.file_system_id.clone()],
             physical_shard: DfsMetadataShardId::new(shard),
             projection_assignments: catalog.to_vec(),
-            original_handoff: None,
             evidence_root: root.to_owned(),
             planned_target_root: root.join("namespace-count-current-image"),
             event_ledger_cut: Default::default(),

@@ -109,9 +109,9 @@ pub struct DfsContentLocationObservation {
     pub max_dfs_bytes: Option<u64>,
     pub allocation_weight: u32,
     pub writable: bool,
-    #[serde(with = "time::serde::rfc3339::option")]
+    #[serde(with = "sinomo_core::timestamp::option")]
     pub last_success_at: Option<OffsetDateTime>,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_core::timestamp")]
     pub observed_at: OffsetDateTime,
 }
 
@@ -120,7 +120,7 @@ pub struct DfsNodeHealthSnapshot {
     pub schema_version: u32,
     pub node_id: NodeId,
     pub sequence: u64,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_core::timestamp")]
     pub observed_at: OffsetDateTime,
     pub summary: DfsHealthState,
     pub freshness: DfsObservationFreshness,

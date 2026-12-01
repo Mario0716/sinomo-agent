@@ -12,11 +12,11 @@ pub struct DfsHardlinkTargetFence {
     pub root_path: String,
     pub target_path: Option<String>,
     pub processed_object_count: u64,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_core::timestamp")]
     pub created_at: OffsetDateTime,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_core::timestamp")]
     pub updated_at: OffsetDateTime,
-    #[serde(with = "time::serde::rfc3339::option")]
+    #[serde(with = "sinomo_core::timestamp::option")]
     pub completed_at: Option<OffsetDateTime>,
     pub failure_reason: Option<String>,
     pub source_path: String,

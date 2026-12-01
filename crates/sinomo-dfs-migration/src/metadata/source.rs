@@ -49,7 +49,6 @@ pub(super) struct SourceCursor {
     pub last_record_relative: PathBuf,
     pub last_record_offset: u64,
     pub last_record_end: u64,
-    plain: Option<super::sobj_cursor::Cursor>,
     stream: Option<StreamCursor>,
     header_delivered: bool,
 }
@@ -271,47 +270,6 @@ pub(super) fn discover(root: &Path) -> Result<SourceInventory> {
     inventory.fingerprint = hash.finalize().to_hex().to_string();
     Ok(inventory)
 }
-/// An older open can leave a zero cursor or an empty head hint before its first frame.
-/// That bookkeeping is not an original metadata source. All real payload and
-/// acknowledgement evidence, unknown rows and nonzero cursors remain sources.
-pub(super) fn has_migration_source_data(root: &Path) -> Result<bool> {
-    if !root.exists() {
-        return Ok(false);
-    }
-    // A native writer may still be publishing the initial current generation.
-    // Probe only its stable, owned cut; temporary files are never filtered out.
-    let _source_fence = super::retain_source_fence(root)?;
-    if super::current_root(root)? {
-        return Ok(false);
-    }
-    let inventory = discover(root)?;
-    for file in &inventory.files {
-        if file.relative == Path::new("journal/head.sobj") {
-            let bytes = bounded_document(&root.join(&file.relative), file.len)?;
-            let row = super::source_document::decode_original_document(&bytes)?;
-            if row.as_object().is_some_and(|fields| fields.len() == 1
-                && fields.get("next_sequence").and_then(Value::as_u64) == Some(1))
-            {
-                continue;
-            }
-        }
-        if file.relative == Path::new("records/local-materialization/cursor.sobj") {
-            let bytes = bounded_document(&root.join(&file.relative), file.len)?;
-            let row = super::source_document::decode_original_document(&bytes)?;
-            if row.as_object().is_some_and(|fields| {
-                fields.len() == 2
-                    && fields.get("last_sequence").and_then(Value::as_u64) == Some(0)
-                    && fields.get("shard_id").and_then(Value::as_str)
-                        == root.file_name().and_then(|name| name.to_str())
-            }) {
-                continue;
-            }
-        }
-        return Ok(true);
-    }
-    Ok(false)
-}
-
 impl SourceCursor {
     pub(super) fn new(inventory: SourceInventory) -> Self {
         Self {
@@ -329,7 +287,6 @@ impl SourceCursor {
             last_record_relative: self.last_record_relative.clone(),
             last_record_offset: self.last_record_offset,
             last_record_end: self.last_record_end,
-            plain: self.plain.clone(),
             stream: self.stream.clone(),
             header_delivered: self.header_delivered,
         }
@@ -337,7 +294,6 @@ impl SourceCursor {
     fn advance(&mut self) {
         self.file_index += 1;
         self.offset = 0;
-        self.plain = None;
         self.stream = None;
         self.header_delivered = false;
     }
@@ -405,7 +361,6 @@ pub(super) fn next(root: &Path, cursor: &mut SourceCursor) -> Result<Option<Sour
     let saved = (
         cursor.file_index,
         cursor.offset,
-        cursor.plain.clone(),
         cursor.stream.clone(),
         cursor.header_delivered,
         cursor.last_record_relative.clone(),
@@ -417,7 +372,6 @@ pub(super) fn next(root: &Path, cursor: &mut SourceCursor) -> Result<Option<Sour
         (
             cursor.file_index,
             cursor.offset,
-            cursor.plain,
             cursor.stream,
             cursor.header_delivered,
             cursor.last_record_relative,
@@ -451,35 +405,9 @@ fn next_inner(root: &Path, cursor: &mut SourceCursor) -> Result<Option<SourceRec
         cursor.last_record_offset = cursor.offset;
         let record = match &source.kind {
             Kind::SnapshotPlain => {
-                if cursor.plain.is_none() {
-                    cursor.plain = Some(super::sobj_cursor::Cursor::open(&path)?);
-                }
-                cursor.last_record_offset = cursor.plain.as_ref().expect("plain cursor").position();
-                match cursor.plain.as_mut().expect("plain cursor").next(&path)? {
-                    Some(super::sobj_cursor::Item::Header(key, value)) => {
-                        SourceRecord::SnapshotHeader(Value::Object(
-                            [(key, value)].into_iter().collect(),
-                        ))
-                    }
-                    Some(super::sobj_cursor::Item::Row(table, row, raw_document)) => {
-                        SourceRecord::SnapshotRow {
-                            table,
-                            row,
-                            raw_document,
-                        }
-                    }
-                    Some(super::sobj_cursor::Item::Op(row, raw_document)) => {
-                        SourceRecord::SnapshotRow {
-                            table: "$ops".into(),
-                            row,
-                            raw_document,
-                        }
-                    }
-                    None => {
-                        cursor.advance();
-                        continue;
-                    }
-                }
+                return Err(invalid(
+                    "metadata snapshot is not a framed stream; no current copy writes one",
+                ));
             }
             Kind::SnapshotStream => {
                 let mut reader = if let Some(stream) = &cursor.stream {
@@ -499,7 +427,6 @@ fn next_inner(root: &Path, cursor: &mut SourceCursor) -> Result<Option<SourceRec
                         .map_err(|error| io(&path, error))?
                     {
                         Some(bytes) => {
-                            let bytes = super::source_document::evidence_document(bytes)?;
                             let value = decode(&bytes)?;
                             cursor.stream = Some(reader.cursor().clone());
                             let object = value.as_object().ok_or_else(|| {
@@ -530,8 +457,7 @@ fn next_inner(root: &Path, cursor: &mut SourceCursor) -> Result<Option<SourceRec
                                 }
                             } else if let Some(record) = object
                                 .get("ReceiptWithdrawal").and_then(|value| value.get("record")) {
-                                let generation = u16::from_le_bytes([bytes[4], bytes[5]]);
-                                if generation < 10 || object.len() != 1
+                                if object.len() != 1
                                     || object["ReceiptWithdrawal"].as_object().is_none_or(|row|row.len()!=1) {
                                     return Err(invalid("receipt withdrawal changed its original native envelope"));
                                 }
@@ -577,24 +503,13 @@ fn next_inner(root: &Path, cursor: &mut SourceCursor) -> Result<Option<SourceRec
                                         "prepared snapshot record changed its source envelope",
                                     ));
                                 }
-                                // Select an ORIGINAL serializer from the actual
-                                // record declaration. Current DFS never enters
-                                // this private SourceCursor. Keep raw old8/9
-                                // bodies/digests for later conversion or a typed
-                                // missing-custody rejection; do not current-
-                                // decode them before that boundary.
-                                let generation = u16::from_le_bytes([bytes[4], bytes[5]]);
-                                if matches!(generation, 8 | 9 | 11) {
-                                    crate::legacy_wire::validate_original_v7_record(record)?;
-                                } else {
-                                    let current: sinomo_dfs::DfsPreparedOperationRecord =
-                                        serde_json::from_value(record.clone()).map_err(invalid)?;
-                                    current.validate()?;
-                                    if serde_json::to_value(&current).map_err(invalid)? != *record {
-                                        return Err(invalid(
-                                            "current prepared snapshot record changed its source shape",
-                                        ));
-                                    }
+                                let current: sinomo_dfs::DfsPreparedOperationRecord =
+                                    serde_json::from_value(record.clone()).map_err(invalid)?;
+                                current.validate()?;
+                                if serde_json::to_value(&current).map_err(invalid)? != *record {
+                                    return Err(invalid(
+                                        "current prepared snapshot record changed its source shape",
+                                    ));
                                 }
                                 SourceRecord::SnapshotRow {
                                     table: "prepared_operations_v7".into(),
@@ -673,9 +588,7 @@ fn next_inner(root: &Path, cursor: &mut SourceCursor) -> Result<Option<SourceRec
                 match &source.kind {
                     Kind::TableLog => SourceRecord::TableBatch {
                         batch: value,
-                        raw_document: super::source_document::SourceRawDocument::row(
-                            super::source_document::evidence_document(bytes)?,
-                        ),
+                        raw_document: super::source_document::SourceRawDocument::row(bytes),
                     },
                     Kind::JournalSegment => SourceRecord::JournalFrame {
                         entry: value,
@@ -721,10 +634,6 @@ fn next_inner(root: &Path, cursor: &mut SourceCursor) -> Result<Option<SourceRec
             .stream
             .as_ref()
             .map_or(cursor.offset, |stream| stream.offset);
-        if let Some(plain) = &cursor.plain {
-            cursor.offset = plain.position();
-            cursor.last_record_end = cursor.offset;
-        }
         return Ok(Some(record));
     }
 }
@@ -820,31 +729,8 @@ mod tests {
         for row in records {
             let record: DfsPreparedOperationRecord = serde_json::from_value(row.clone()).unwrap();
             assert_eq!(serde_json::to_value(&record).unwrap(), row);
-            crate::legacy_wire::validate_original_v7_record(&row).unwrap();
-            for (pointer, replacement) in [
-                (
-                    "/digest/owner_epoch",
-                    serde_json::json!(record.digest.owner_epoch + 1),
-                ),
-                (
-                    "/payload/transaction/transaction_id",
-                    serde_json::json!("changed-original-transaction"),
-                ),
-                ("/digest/prepare_sequence", serde_json::json!(0)),
-            ] {
-                let mut changed = row.clone();
-                *changed.pointer_mut(pointer).unwrap() = replacement;
-                assert!(
-                    crate::legacy_wire::validate_original_v7_record(&changed).is_err(),
-                    "retained original changed at {pointer}"
-                );
-            }
-            let mut unknown = row.clone();
-            unknown["unrecognized_source_effect"] = serde_json::json!(true);
-            assert!(crate::legacy_wire::validate_original_v7_record(&unknown).is_err());
-            let mut unknown_body = row.clone();
-            unknown_body["payload"]["unrecognized_source_effect"] = serde_json::json!(true);
-            assert!(crate::legacy_wire::validate_original_v7_record(&unknown_body).is_err());
+            // The row read as JSON carries the payload its digest was taken over.
+            record.validate().unwrap();
             if let Some(reference) = record
                 .committed_entry
                 .as_deref()
@@ -856,23 +742,8 @@ mod tests {
                 let mut committed = record.clone();
                 committed.status = DfsPreparedOperationStatus::Committed;
                 committed.committed_entry = Some(Box::new(reference.clone()));
-                let terminal = serde_json::to_value(&committed).unwrap();
-                crate::legacy_wire::validate_original_v7_record(&terminal).unwrap();
+                committed.validate().unwrap();
                 exact_commits += 1;
-                let mut wrong_slot = terminal.clone();
-                wrong_slot["committed_entry"]["sequence"] =
-                    serde_json::json!(record.digest.prepare_sequence);
-                assert!(crate::legacy_wire::validate_original_v7_record(&wrong_slot).is_err());
-                let mut wrong_digest = terminal.clone();
-                wrong_digest["committed_entry"]["digest"]["owner_epoch"] =
-                    serde_json::json!(record.digest.owner_epoch + 1);
-                assert!(crate::legacy_wire::validate_original_v7_record(&wrong_digest).is_err());
-                let mut no_commit = terminal.clone();
-                no_commit.as_object_mut().unwrap().remove("committed_entry");
-                assert!(crate::legacy_wire::validate_original_v7_record(&no_commit).is_err());
-                let mut wrong_status = terminal;
-                wrong_status["status"] = serde_json::json!("prepared");
-                assert!(crate::legacy_wire::validate_original_v7_record(&wrong_status).is_err());
             }
         }
         assert!(
@@ -898,103 +769,25 @@ mod tests {
         frame
     }
     #[test]
-    fn plain_snapshot_keeps_original_payload_type_after_cursor_restart() {
-        #[derive(Serialize)]
-        struct Metadata<'a> {
-            schema_version: u32,
-            #[serde(with = "serde_bytes")]
-            payload: &'a [u8],
-        }
-        #[derive(Serialize)]
-        struct Row<'a> {
-            module_metadata: BTreeMap<&'a str, Metadata<'a>>,
-        }
-        #[derive(Serialize)]
-        struct Snapshot<'a> {
-            format_version: u32,
-            tables: BTreeMap<&'a str, Vec<Row<'a>>>,
-        }
-        let root = sinomo_testdir::TestDir::new("metadata-source-original-payload-kind");
-        let bytes = serde_ext::to_bytes(
-            &Snapshot {
-                format_version: 2,
-                tables: BTreeMap::from([(
-                    "versions",
-                    vec![Row {
-                        module_metadata: BTreeMap::from([(
-                            "module",
-                            Metadata {
-                                schema_version: 1,
-                                payload: b"null",
-                            },
-                        )]),
-                    }],
-                )]),
-            },
-            1,
-            LengthMode::U32,
-        )
-        .unwrap();
+    fn a_snapshot_that_is_not_a_framed_stream_is_refused_without_cursor_advance() {
+        let root = sinomo_testdir::TestDir::new("metadata-source-unframed-snapshot");
+        let bytes = document(&json!({"tables":{"objects":[{"object_id":"first"}]}}));
         write(root.path(), SNAPSHOT, &bytes);
-        let mut cursor = SourceCursor::new(discover(root.path()).unwrap());
-        while let Some(record) = next(root.path(), &mut cursor).unwrap() {
-            if let SourceRecord::SnapshotRow {
-                row, raw_document, ..
-            } = &record
-            {
-                let decoded: Value = raw_document.decoded_value().unwrap();
-                assert_eq!(&decoded, row);
-                assert!(matches!(raw_document.context().unwrap()
-                    .raw_payload_wire("/module_metadata/module/payload").unwrap(),
-                    super::super::source_document::SourcePayloadWire::CanonicalBytes(value) if value==b"null"));
-            }
-            cursor = serde_json::from_slice(&serde_json::to_vec(&cursor).unwrap()).unwrap();
-        }
-        assert_eq!(fs::read(root.join(SNAPSHOT)).unwrap(), bytes);
-    }
-    #[test]
-    fn plain_snapshot_cursor_restarts_and_obsolete_loose_rows_stay_evidence() {
-        let root = sinomo_testdir::TestDir::new("metadata-source-plain-cursor");
-        write(
-            root.path(),
-            SNAPSHOT,
-            &document(&json!({
-                "format_version":2,"tables":{"objects":[{"object_id":"first"},{"object_id":"second"}]}
-            })),
-        );
-        write(
-            root.path(),
-            "records/objects/stale.sobj",
-            &document(&json!({"object_id":"stale"})),
-        );
         let cut = discover(root.path()).unwrap();
         assert!(cut.authoritative_snapshot_present);
         let mut cursor = SourceCursor::new(cut.clone());
-        let mut rows = Vec::new();
-        while let Some(record) = next(root.path(), &mut cursor).unwrap() {
-            if let SourceRecord::SnapshotRow { table, row, .. } = record {
-                assert_eq!(table, "objects");
-                rows.push(row["object_id"].as_str().unwrap().to_owned());
-            } else {
-                assert!(!matches!(record, SourceRecord::LooseRow { .. }));
-            }
-            cursor = serde_json::from_slice(&serde_json::to_vec(&cursor).unwrap()).unwrap();
-        }
-        assert_eq!(rows, vec!["first", "second"]);
+        let before = serde_json::to_vec(&cursor).unwrap();
+        assert!(next(root.path(), &mut cursor).is_err());
+        assert_eq!(serde_json::to_vec(&cursor).unwrap(), before);
         cut.verify(root.path()).unwrap();
-        write(
-            root.path(),
-            "records/objects/stale.sobj",
-            &document(&json!({"object_id":"changed"})),
-        );
-        assert!(cut.verify(root.path()).is_err());
+        assert_eq!(fs::read(root.join(SNAPSHOT)).unwrap(), bytes);
     }
     #[test]
     fn framed_checkpoint_resumes_native_stream_cursor_and_validates_footer() {
         let root = sinomo_testdir::TestDir::new("metadata-source-framed-cursor");
         let path = root.join(SNAPSHOT);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let header = document(&json!({"format_version":3,"materialized_through_sequence":2}));
+        let header = document(&json!({"materialized_through_sequence":2}));
         let mut writer =
             MigrationStreamWriter::resume(&path, &header, &StreamCursor::default()).unwrap();
         writer

@@ -15970,7 +15970,7 @@ fn debug_sobj_command_prints_typed_text() {
 
     assert_eq!(captured.status, super::CliCommandStatus::Completed);
     let stdout = String::from_utf8_lossy(&captured.output.stdout);
-    assert!(stdout.contains("document(version=1,length=uint32"));
+    assert!(stdout.contains("sobj version 2, content version 1"));
     assert!(stdout.contains("\"node\": \"aarch64\""));
     assert!(stdout.contains("\"port\": uint16(21353)"));
     assert!(captured.output.stderr.is_empty());

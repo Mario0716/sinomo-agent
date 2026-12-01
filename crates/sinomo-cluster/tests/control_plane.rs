@@ -25175,10 +25175,13 @@ fn stable_status_and_network_info_sync_do_not_append_raft_log_entries() {
 }
 
 fn sobj_reported_len(bytes: &[u8]) -> usize {
-    assert!(bytes.len() >= 12);
-    assert_eq!(&bytes[..4], b"SOBJ");
-    assert_eq!(bytes[6], 4, "network objects use u32 lengths");
-    u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize
+    let header = sinomo_object::document_header(bytes).expect("object document header");
+    assert_eq!(
+        header.length_mode,
+        sinomo_object::LengthMode::U32,
+        "network objects use u32 lengths"
+    );
+    header.document_length as usize
 }
 
 #[test]

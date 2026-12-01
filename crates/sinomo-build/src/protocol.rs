@@ -547,18 +547,18 @@ pub struct BuildJobStatus {
     pub detail: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artifact_set: Option<BuildArtifactSetManifest>,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_core::timestamp")]
     pub created_at: OffsetDateTime,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        with = "time::serde::rfc3339::option"
+        with = "sinomo_core::timestamp::option"
     )]
     pub started_at: Option<OffsetDateTime>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        with = "time::serde::rfc3339::option"
+        with = "sinomo_core::timestamp::option"
     )]
     pub finished_at: Option<OffsetDateTime>,
 }

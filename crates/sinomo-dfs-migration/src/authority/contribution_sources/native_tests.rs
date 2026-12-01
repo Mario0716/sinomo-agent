@@ -227,7 +227,7 @@ fn capture(
     loop {
         let (progress, captured) = owner
             .metadata
-            .capture_shard_conversion_source(&root, &root, &id, fs, &[], 256)
+            .capture_shard_conversion_source(&root, &id, fs, 256)
             .unwrap();
         if let Some(captured) = captured {
             return captured;

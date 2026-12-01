@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Incremental conversion of retained DFS storage into the current native schema"
+description = "Per-shard adoption of current DFS storage and refusal of storage formats that have no conversion"
 
 [package.metadata.sinomo]
 ring = "r1"
@@ -20,14 +20,7 @@ blake3.workspace = true
 fs2.workspace = true
 time.workspace = true
 tokio.workspace = true
-thiserror.workspace = true
 tracing.workspace = true
-
-[target.'cfg(target_os = "linux")'.dependencies]
-libc.workspace = true
-
-[target.'cfg(windows)'.dependencies]
-same-file.workspace = true
 
 [dev-dependencies]
 sinomo-dfs = { workspace = true, features = ["test-support"] }

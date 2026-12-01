@@ -190,9 +190,9 @@ pub struct AgentChannelSummary {
     pub title: String,
     #[serde(default)]
     pub channel_kind: AgentChannelKind,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_runtime::core::timestamp")]
     pub updated_at: time::OffsetDateTime,
-    #[serde(with = "time::serde::rfc3339::option")]
+    #[serde(with = "sinomo_runtime::core::timestamp::option")]
     pub deleted_at: Option<time::OffsetDateTime>,
     #[serde(default)]
     pub enabled_participant_count: usize,
@@ -339,9 +339,9 @@ pub(crate) struct AgentChannelHistoryMetadata {
     pub channel_id: SessionId,
     pub title: String,
     pub channel_kind: AgentChannelKind,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_runtime::core::timestamp")]
     pub updated_at: time::OffsetDateTime,
-    #[serde(with = "time::serde::rfc3339::option")]
+    #[serde(with = "sinomo_runtime::core::timestamp::option")]
     pub deleted_at: Option<time::OffsetDateTime>,
     pub participants: Vec<AgentChannelHistoryParticipant>,
 }
@@ -3525,7 +3525,7 @@ struct SifsAgentSessionCheckpoint {
     /// an exact match so a membership change cannot silently widen access to an
     /// older model-session checkpoint.
     audience_user_ids: Vec<String>,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_runtime::core::timestamp")]
     created_at: time::OffsetDateTime,
     snapshot: AgentSessionSnapshot,
 }

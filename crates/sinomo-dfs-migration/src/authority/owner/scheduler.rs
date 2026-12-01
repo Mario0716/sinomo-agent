@@ -37,7 +37,6 @@ pub(super) struct Scheduler {
     // The re-send fallback of units parked on other shards' jobs, whose
     // events are best effort; it arms their re-checks in `retry_at`.
     source_job_rechecks: super::source_job_recheck::SourceJobRechecks,
-    content_verified: BTreeMap<String, (String, String)>,
 }
 impl Scheduler {
     pub fn new() -> Self {
@@ -57,7 +56,6 @@ impl Scheduler {
             verdict_watch_nodes: BTreeMap::new(),
             verdicts_changed_while_running: BTreeMap::new(),
             source_job_rechecks: Default::default(),
-            content_verified: BTreeMap::new(),
         }
     }
     /// Caller demand changes priority only; it cannot replace a durable job.
@@ -172,31 +170,6 @@ impl Scheduler {
         self.retry_at
             .insert(id.to_owned(), std::time::Instant::now() + *delay);
         *delay = (*delay * 2).min(std::time::Duration::from_secs(30));
-    }
-    pub fn content_verified(
-        &self,
-        key: &UnitKey,
-        inventory: &str,
-        incarnation: &str,
-    ) -> Result<bool> {
-        Ok(self
-            .content_verified
-            .get(&key.id()?)
-            .is_some_and(|(actual, root)| actual == inventory && root == incarnation))
-    }
-    pub fn mark_content_verified(
-        &mut self,
-        key: &UnitKey,
-        inventory: String,
-        incarnation: String,
-    ) -> Result<()> {
-        self.content_verified
-            .insert(key.id()?, (inventory, incarnation));
-        while self.content_verified.len() > 4096 {
-            let oldest = self.content_verified.keys().next().cloned().expect("nonempty cache");
-            self.content_verified.remove(&oldest);
-        }
-        Ok(())
     }
     pub fn next_retry(&self) -> Option<std::time::Instant> {
         self.retry_at.values().copied().min()
@@ -326,7 +299,6 @@ impl Scheduler {
             // a reason to revalidate the same live owner's settled unit forever.
             return Ok(());
         }
-        self.content_verified.remove(&id);
         self.units.insert(id.clone(), reference);
         // First recovery revalidates every retained observation, including a
         // prior hard failure. Ordinary background requests cannot repeat it.
@@ -374,7 +346,6 @@ pub(in crate::authority) struct OwnerWork {
     pub changed: tokio::sync::watch::Sender<u64>,
     pub attached: std::sync::atomic::AtomicBool,
     pub active: std::sync::atomic::AtomicUsize,
-    pub cancelled: std::sync::atomic::AtomicBool,
     pub drained: tokio::sync::Notify,
 }
 impl OwnerWork {
@@ -391,7 +362,6 @@ impl OwnerWork {
             changed,
             attached: Default::default(),
             active: Default::default(),
-            cancelled: Default::default(),
             drained: Default::default(),
         })
     }

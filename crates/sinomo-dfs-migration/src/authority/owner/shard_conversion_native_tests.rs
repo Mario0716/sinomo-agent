@@ -535,12 +535,6 @@ impl<C: ContributionSource> ShardConversionEnv for BeforeActivation<'_, C> {
     fn capture(&self, shard: &DfsMetadataShardConfig) -> Result<CaptureProgress> {
         self.inner.capture(shard)
     }
-    fn placement_evidence(
-        &self,
-        shard: &DfsMetadataShardConfig,
-    ) -> Result<Option<Vec<crate::metadata::RetainedPlacementReservation>>> {
-        self.inner.placement_evidence(shard)
-    }
     fn contribution_source(&self) -> &C {
         self.inner.contribution_source()
     }

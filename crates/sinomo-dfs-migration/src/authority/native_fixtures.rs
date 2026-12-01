@@ -1,7 +1,5 @@
 //! Test fixtures over a real native DFS runtime with the migration
 //! component mounted, shared by the migration owner's tests.
-use super::placement_job_source::OriginalPlacementJob;
-use super::placement_work::OriginalPlacementGoal;
 use super::*;
 use crate::authority::{shared_owner, storage_preparation_provider};
 
@@ -136,60 +134,6 @@ fn native_source_continuation_requires_actual_own_writer_release_and_keeps_other
         .is_err()
     );
     assert!(!attempted_after_deadline);
-}
-
-#[derive(Serialize)]
-struct OriginalV0Job<'a> {
-    job_id: &'a str,
-    file_system_id: &'a str,
-    path: &'a str,
-    scope: &'a str,
-    state: &'a str,
-    total_object_count: usize,
-    scanned_object_count: usize,
-    matched_object_count: usize,
-    updated_object_count: usize,
-    scheduled_repair_count: usize,
-    completed_repair_count: usize,
-    pending_repair_count: usize,
-    revision: u64,
-    created_at_unix_nanos: u64,
-    updated_at_unix_nanos: u64,
-}
-
-/// A pending original v0 placement goal captured over `assignments`, from
-/// its row as an in-process store holds it; no cluster is needed.
-pub(in crate::authority) fn pending_v0_goal_for_test(
-    job_id: &str,
-    assignments: &[DfsMetadataShardConfig],
-) -> OriginalPlacementGoal {
-    let fs = sinomo_dfs::sifs_file_system_id();
-    let source = OriginalV0Job {
-        job_id,
-        file_system_id: fs.as_str(),
-        path: "/users",
-        scope: "subtree",
-        state: "pending",
-        total_object_count: 0,
-        scanned_object_count: 0,
-        matched_object_count: 0,
-        updated_object_count: 0,
-        scheduled_repair_count: 0,
-        completed_repair_count: 0,
-        pending_repair_count: 0,
-        revision: 1,
-        created_at_unix_nanos: 1,
-        updated_at_unix_nanos: 1,
-    };
-    let key = format!("/dfs/filesystems/{fs}/placement-reconciliations/{job_id}");
-    let value =
-        sinomo_core::object::serde_ext::to_bytes(&source, 1, sinomo_core::object::LengthMode::U32)
-            .unwrap();
-    let mut store = sinomo_core::kv::InProcessKvStore::default();
-    store.put(key.clone(), value, None).unwrap();
-    let entry = store.get(&key).cloned().unwrap();
-    let job = OriginalPlacementJob::decode(&entry).unwrap();
-    OriginalPlacementGoal::for_test(job, assignments.to_vec())
 }
 
 /// Remove `shard`'s storage record, as a deployment that predates storage

@@ -173,8 +173,6 @@ struct Env {
     activated: RefCell<Vec<DfsMetadataShardStorage>>,
     watched_keys: RefCell<BTreeSet<String>>,
     watched_nodes: RefCell<BTreeSet<NodeId>>,
-    /// The shard's share of the original placement goals.
-    placement: RefCell<Vec<crate::metadata::RetainedPlacementReservation>>,
     captures: std::cell::Cell<usize>,
     runtime: tokio::runtime::Runtime,
 }
@@ -242,12 +240,6 @@ impl ShardConversionEnv for Env {
     fn capture(&self, _shard: &DfsMetadataShardConfig) -> Result<CaptureProgress> {
         self.captures.set(self.captures.get() + 1);
         Ok(CaptureProgress::Captured(Arc::clone(&self.captured)))
-    }
-    fn placement_evidence(
-        &self,
-        _shard: &DfsMetadataShardConfig,
-    ) -> Result<Option<Vec<crate::metadata::RetainedPlacementReservation>>> {
-        Ok(Some(self.placement.borrow().clone()))
     }
     fn contribution_source(&self) -> &ScriptedSource {
         &self.source
@@ -407,7 +399,6 @@ fn env(name: &str, local: &str, cluster: &Rc<RefCell<Cluster>>) -> Env {
         activated: RefCell::new(Vec::new()),
         watched_keys: RefCell::new(BTreeSet::new()),
         watched_nodes: RefCell::new(BTreeSet::new()),
-        placement: RefCell::new(Vec::new()),
         captures: std::cell::Cell::new(0),
         runtime: tokio::runtime::Builder::new_current_thread().build().unwrap(),
         root,
@@ -1032,51 +1023,4 @@ fn a_dangling_alias_stops_the_conversion_only_once_every_shard_answered() {
     assert!(storage.converting_attempt().unwrap().sealed().is_none(), "a stopped shard stays closed and unsealed");
     env.source.holds.lock().unwrap().insert("services".into(), [target.to_string()].into());
     assert_eq!(settle(&env).unwrap(), ConversionProgress::Ready);
-}
-
-/// The attempt binds the shard's share of the original placement goals: the
-/// capture carries it, the attempt's files record it, and a capture without
-/// it is refused.
-#[test]
-fn the_attempt_binds_the_shards_share_of_the_placement_goals() {
-    let cluster = cluster("placement", &["primary-p"], None);
-    let mut env = env("shard-conversion-placement", "primary-p", &cluster);
-    let catalog = env.catalog(&fs_id()).unwrap();
-    let goal = crate::authority::native_fixtures::pending_v0_goal_for_test("per-shard-goal", &catalog);
-    let evidence = crate::authority::placement_work::shard_placement_share(
-        std::slice::from_ref(&goal),
-        &fs_id(),
-        &DfsMetadataShardId::new("users"),
-    )
-    .unwrap();
-    assert_eq!(evidence.len(), 1);
-    *env.placement.borrow_mut() = evidence.clone();
-    let refused = settle(&env).unwrap_err().to_string();
-    assert!(refused.contains("share of the original placement goals"), "{refused}");
-    let mut facts = env.captured.source.clone();
-    facts.retained_placement_reservations = evidence.clone();
-    env.captured = Arc::new(
-        CapturedMetadataUnit::from_test_projection(
-            facts,
-            env.captured.projected_rows.clone(),
-            env.captured.proven_v7_terminals.clone(),
-        )
-        .unwrap(),
-    );
-    assert_eq!(settle(&env).unwrap(), ConversionProgress::Ready);
-    let attempt = attempt_dirs(&env).pop().unwrap();
-    let recorded = std::fs::read(
-        env.root
-            .path()
-            .join("dfs/migration-owner/shards")
-            .join(fs_id().to_string())
-            .join("users")
-            .join(attempt)
-            .join("placement-evidence.json"),
-    )
-    .unwrap();
-    assert_eq!(
-        serde_json::from_slice::<Vec<crate::metadata::RetainedPlacementReservation>>(&recorded).unwrap(),
-        evidence
-    );
 }

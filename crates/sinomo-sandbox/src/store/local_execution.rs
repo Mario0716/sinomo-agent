@@ -481,9 +481,9 @@ pub struct SandboxLocalExecutionJournal {
     pub audit_completed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cleanup_failure: Option<SandboxLocalExecutionCleanupFailure>,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_core::timestamp")]
     pub created_at: OffsetDateTime,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_core::timestamp")]
     pub updated_at: OffsetDateTime,
 }
 

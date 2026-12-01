@@ -133,14 +133,14 @@ pub use metadata_candidate::{
     DfsMetadataCandidateIdentity, DfsMetadataCandidateInspection, DfsMetadataCandidateState,
     DfsMetadataCandidateWriter, inspect_metadata_candidate, read_metadata_candidate,
     read_metadata_candidate_image, receive_metadata_candidate_image,
-    write_metadata_candidate_image, write_metadata_candidate_image_inspected,
+    write_metadata_candidate_image_inspected,
 };
 #[cfg(feature = "storage-conversion")]
 pub use metadata_cursor::read_current_metadata_acknowledgement_floors;
 #[cfg(feature = "storage-conversion")]
 pub use metadata_journal::original_metadata_journal_document;
 #[cfg(feature = "storage-conversion")]
-pub use metadata_record_codec::plain_metadata_record_document;
+pub use metadata_record_codec::{metadata_record_definitions, metadata_record_options};
 #[cfg(any(test, feature = "storage-conversion"))]
 pub use metadata_records::DfsMetadataTableOp as DfsMetadataCandidateRow;
 mod metadata_summary;
@@ -401,11 +401,6 @@ pub use content_store::{
     ContentStoreScrubReport, ContentStoreStagingGcOptions, ContentStoreStagingGcReport,
     ContentStoreStats, ContentStoreVersionGcOptions, ContentStoreVersionGcReport,
     ContentVersionIdentity, LocalContentStore, ObjectVersionReader,
-};
-#[cfg(feature = "storage-conversion")]
-pub use content_store::{
-    ContentImportBlobPublication, ContentImportBlobVerifier, ContentStoreStagingRow,
-    ContentStoreStagingWriter, ContentStoreVerifiedImportBlob,
 };
 pub use control_plane::{
     AsyncDfsControlPlaneKvClient, DFS_PLACEMENT_AUTHORITY_BREAK_GLASS_ACKNOWLEDGEMENT,

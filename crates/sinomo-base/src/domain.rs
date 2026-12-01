@@ -148,7 +148,7 @@ pub struct MemoryRecord {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub source_refs: Vec<MemorySourceRef>,
     pub visibility: TrustDomain,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "crate::timestamp")]
     pub created_at: OffsetDateTime,
 }
 
@@ -197,7 +197,7 @@ fn derive_memory_id(
         summary: &'a str,
         source_refs: &'a [MemorySourceRef],
         visibility: &'a TrustDomain,
-        #[serde(with = "time::serde::rfc3339")]
+        #[serde(with = "crate::timestamp")]
         created_at: OffsetDateTime,
     }
 

@@ -24,16 +24,12 @@ mod scheduler_tests;
 mod shard_conversion_tests;
 #[cfg(test)]
 mod shard_conversion_native_tests;
-#[cfg(test)]
-mod shard_conversion_legacy_tests;
 use scheduler::OwnerWork;
 
 pub(super) struct MigrationOwner {
     pub(super) work: OwnerWork,
     pub(super) authority: Arc<NativeImportAuthority>,
     pub(super) metadata: Arc<MetadataConverter>,
-    pub(super) content: Arc<crate::content::ContentConverter>,
-    pub(super) content_v3: Mutex<crate::content::OriginalV3Converter>,
     pub(super) local_state: crate::local_state::LocalStateConverter,
     pub(super) _owner: Arc<sinomo_dfs::runtime_host::DfsDataOwnerLock>,
     pub(super) metadata_root: PathBuf,
@@ -52,28 +48,21 @@ impl MigrationOwner {
     pub(in crate::authority) fn diagnostic_scheduler(&self) -> String {
         format!("{:?}", self.work.scheduler.lock().unwrap())
     }
-    fn current_content_initialization(&self, root: &Path) -> Result<bool> {
-        if !sinomo_dfs::LocalContentStore::has_current_initialization(root).map_err(error)? {
-            return Ok(false);
-        }
-        let mut original_job = self.content.existing_job_reference(root)?.is_some();
-        for scope in [DfsStoragePreparationScope::Content, DfsStoragePreparationScope::ContentInventory] {
-            let key = inventory::UnitKey::from_scope(&self.authority.data_root, root, &scope)?;
-            original_job |= self.work.inventory.read(&key)?.is_some_and(|reference| reference.job.is_some());
-        }
-        if original_job || content_exposure::retained_publication(&self.authority.data_root)?.is_some()
-            || content_exposure::has_retained_sources(&self.authority.data_root)? {
-            return Err(error("current content initialization conflicts with an original conversion owner"));
-        }
-        Ok(true)
-    }
 }
 
 pub(super) fn new_owner_work(root: &Path) -> Result<OwnerWork> { OwnerWork::new(root) }
 
+/// Content scopes have no unit work: their root is admitted or refused as it
+/// stands, and no step of this owner changes that answer.
+fn content_scope(scope: &DfsStoragePreparationScope) -> bool {
+    matches!(scope, DfsStoragePreparationScope::Content | DfsStoragePreparationScope::ContentVersion { .. }
+        | DfsStoragePreparationScope::ContentObject { .. } | DfsStoragePreparationScope::ContentBlob { .. }
+        | DfsStoragePreparationScope::ContentInventory)
+}
+
 impl MigrationOwner {
-    /// Worker-only adapter while the source-specific transforms retain their
-    /// established checkpoint formats. Never called by a foreground callback.
+    /// Worker-only preparation of the node-local state and of the routing
+    /// cache. Never called by a foreground callback.
     fn advance_transform(&self, root: &Path, scope: &DfsStoragePreparationScope, budget: usize) -> Result<sinomo_dfs::DfsStoragePreparation> {
         let runtime = self;
         if *runtime.lifecycle.borrow() || runtime.lifecycle.has_changed().is_err() {
@@ -106,30 +95,9 @@ impl MigrationOwner {
             ) {
                 return Ok(configuration);
             }
-            let prepared = if routing_cache::current(root)? {
-                sinomo_dfs::DfsStoragePreparation::Ready
-            } else { runtime
-                .authority
-                .prepare_routing_topology_cache(root, budget)? };
-            if prepared == sinomo_dfs::DfsStoragePreparation::Ready {
-                runtime.configuration_ready.store(true, std::sync::atomic::Ordering::Release);
-            }
-            return Ok(prepared);
-        }
-        if matches!(scope, DfsStoragePreparationScope::Content) {
-            let actual_dfs_root =
-                sinomo_core::local::SinomoDataDir::new(&runtime.authority.data_root).dfs_dir();
-            if root != actual_dfs_root.join("content") {
-                return Err(error("content preparation changed its actual owner root"));
-            }
-            let local = runtime.local_state.prepare(&actual_dfs_root, budget)?;
-            if matches!(local, sinomo_dfs::DfsStoragePreparation::Pending { .. }) {
-                return Ok(local);
-            }
-            // Content is a dependency of native metadata import. Its cold-open
-            // cannot re-enter that unfinished metadata/placement controller.
-            // Ready here certifies only the actual content representation.
-            return runtime.content.prepare(root, budget);
+            routing_cache::require_current(root)?;
+            runtime.configuration_ready.store(true, std::sync::atomic::Ordering::Release);
+            return Ok(sinomo_dfs::DfsStoragePreparation::Ready);
         }
         Err(error("scoped metadata and content work must use their owning unit continuation"))
     }
@@ -139,13 +107,6 @@ impl MigrationOwner {
 /// Core still validates activation/native authority after this representation gate.
 pub(super) fn inspect_current_unit(root: &Path, scope: &DfsStoragePreparationScope) -> Result<sinomo_dfs::DfsStoragePreparation> {
     use sinomo_dfs::{DfsMetadataGenerationState, DfsStoragePreparation as State};
-    if root.file_name().is_some_and(|name| name == "content")
-        && root.parent().and_then(|path| path.file_name()).is_some_and(|name| name == "dfs") {
-        let data_root = root.parent().and_then(Path::parent).ok_or_else(|| error("content role has no data owner"))?;
-        if content_exposure::frontend_target(data_root)? == Some(false) {
-            return Ok(State::Pending { processed_records: 0 });
-        }
-    }
     let ready = match scope {
         DfsStoragePreparationScope::Metadata(shard) => {
             sinomo_dfs::inspect_metadata_storage_generation(root).is_ok_and(|header|
@@ -156,13 +117,14 @@ pub(super) fn inspect_current_unit(root: &Path, scope: &DfsStoragePreparationSco
                 header.identity == *identity && matches!(header.state, DfsMetadataGenerationState::Active { .. }))
         }
         DfsStoragePreparationScope::MetadataRouting => routing_cache::current(root)?,
-        DfsStoragePreparationScope::Content => crate::content::current(root)?,
-        DfsStoragePreparationScope::ContentVersion { .. }
+        // A root of another content format is refused; one the store has yet
+        // to initialize is not current.
+        DfsStoragePreparationScope::Content
+        | DfsStoragePreparationScope::ContentVersion { .. }
         | DfsStoragePreparationScope::ContentObject { .. }
         | DfsStoragePreparationScope::ContentBlob { .. }
         | DfsStoragePreparationScope::ContentInventory => {
-            if !crate::content::current(root)? { false }
-            else { sinomo_dfs::LocalContentStore::open_for_inspection(root).inventory_import_pending().map_err(error)?.is_none() }
+            content_exposure::admit(root)? == crate::content::ContentRoot::Current
         }
         DfsStoragePreparationScope::LocalState => crate::local_state::current(root)?,
     };
@@ -183,17 +145,11 @@ impl MigrationOwner {
             return Err(error("migration owner lifecycle is closed"));
         }
         let key = inventory::UnitKey::from_scope(&self.authority.data_root, root, scope)?;
-        if matches!(scope, DfsStoragePreparationScope::Content) && self.current_content_initialization(root)? {
-            // Only the existing core initializer may finish this exact intent.
-            // Ready admits that initializer; it does not initialize or convert.
+        if content_scope(scope) {
+            // Ready admits the store's own initializer or its current root; it
+            // does not initialize. A refusal reaches the caller on every demand.
+            content_exposure::admit(root)?;
             return Ok(sinomo_dfs::DfsStoragePreparation::Ready);
-        }
-        if root == self.authority.data_root.join("dfs/content") {
-            if let Some(false) = content_exposure::frontend_target(&self.authority.data_root)? {
-                self.work.scheduler.lock().map_err(error)?.enqueue(key, true)?;
-                self.work.wake.notify_one();
-                return Ok(sinomo_dfs::DfsStoragePreparation::Pending { processed_records: 0 });
-            }
         }
         if let DfsStoragePreparationScope::Metadata(shard) = scope {
             if superseded_copy::awaits_snapshot(root, shard)? {
@@ -215,37 +171,6 @@ impl MigrationOwner {
                 });
             }
         }
-        if matches!(scope, DfsStoragePreparationScope::Content) && content_exposure::live_root_absent(root)? {
-            // Virgin current initialization belongs to core. An original job or
-            // retained source makes absence ambiguous and must keep its owner.
-            let inventory_key = inventory::UnitKey::from_scope(&self.authority.data_root, root, &DfsStoragePreparationScope::ContentInventory)?;
-            let has_job = [&key, &inventory_key].into_iter().map(|unit| self.work.inventory.read(unit))
-                .collect::<Result<Vec<_>>>()?.into_iter().flatten().any(|reference| reference.job.is_some());
-            let has_retained = content_exposure::has_retained_sources(&self.authority.data_root)?;
-            if !has_job && !has_retained && content_exposure::retained_publication(&self.authority.data_root)?.is_none() {
-                return Ok(sinomo_dfs::DfsStoragePreparation::Ready);
-            }
-        }
-        if root == self.authority.data_root.join("dfs/content")
-            && content_exposure::retained_publication(&self.authority.data_root)?.is_none() {
-            let actual = self.content.existing_job_reference(root)?.map(|job| inventory::JobReference {
-                checkpoint: Path::new("dfs/content").join(job.checkpoint), identity: job.identity,
-            });
-            let original_complete = actual.is_some() && self.content.existing_job_complete(root)?;
-            for role in [DfsStoragePreparationScope::Content, DfsStoragePreparationScope::ContentInventory] {
-                let unit = inventory::UnitKey::from_scope(&self.authority.data_root, root, &role)?;
-                if let Some(expected) = self.work.inventory.read(&unit)?.and_then(|reference| reference.job) {
-                    if actual.as_ref() != Some(&expected) { return Err(error("current content root lost or replaced its original historical job")); }
-                }
-                if actual.is_some() && self.work.scheduler.lock().map_err(error)?.state(&unit)? != Some(&inventory::ObservedState::VerifiedCurrent) {
-                    self.work.scheduler.lock().map_err(error)?.enqueue(unit, false)?;
-                    self.work.wake.notify_one();
-                }
-            }
-            if actual.is_some() && !original_complete && matches!(scope, DfsStoragePreparationScope::ContentInventory) {
-                return Ok(sinomo_dfs::DfsStoragePreparation::Pending { processed_records: 0 });
-            }
-        }
         if matches!(scope, DfsStoragePreparationScope::Metadata(_))
             && let Some(ObservedState::Blocked { evidence }) = self.work.scheduler.lock().map_err(error)?.state(&key)?
         {
@@ -258,21 +183,11 @@ impl MigrationOwner {
             return Ok(sinomo_dfs::DfsStoragePreparation::Ready);
         }
         // Fresh native bootstrap belongs to core. Its original commit changes
-        // the bounded header; no legacy converter is scheduled for that stage.
+        // the bounded header; no conversion is scheduled for that stage.
         if matches!(scope, DfsStoragePreparationScope::Metadata(_))
             && sinomo_dfs::inspect_metadata_storage_generation(root).is_ok_and(|header|
                 matches!(header.identity.origin, sinomo_dfs::DfsMetadataGenerationOrigin::NativeGenesis)) {
             return Ok(sinomo_dfs::DfsStoragePreparation::Pending { processed_records: 0 });
-        }
-        if matches!(scope, DfsStoragePreparationScope::ContentVersion { .. } | DfsStoragePreparationScope::ContentObject { .. } | DfsStoragePreparationScope::ContentBlob { .. })
-            && crate::content::current(root)? {
-            let store = sinomo_dfs::LocalContentStore::open_for_inspection(root);
-            if let Some(inventory) = store.inventory_import_pending().map_err(error)? {
-                let incarnation = store.store_incarnation().map_err(error)?;
-                if self.work.scheduler.lock().map_err(error)?.content_verified(&key, &inventory, &incarnation)? {
-                    return Ok(sinomo_dfs::DfsStoragePreparation::Ready);
-                }
-            }
         }
         let mut scheduler = self.work.scheduler.lock().map_err(error)?;
         if let Some(ObservedState::Blocked { evidence }) = scheduler.state(&key)? {
@@ -315,13 +230,10 @@ impl MigrationOwner {
         scope.on_task_drain("dfs-migration-owned-steps", move |deadline| {
             let owner = Arc::clone(&owner);
             async move {
-                owner.work.cancelled.store(true, Ordering::Release);
                 loop {
                     let changed = owner.work.drained.notified();
                     if owner.work.active.load(Ordering::Acquire) == 0 {
                         owner.metadata.release_checkpointed_sessions().map_err(|failure| failure.to_string())?;
-                        owner.content.release_checkpointed_sessions().map_err(|failure| failure.to_string())?;
-                        *owner.content_v3.lock().map_err(|failure| failure.to_string())? = Default::default();
                         return Ok(());
                     }
                     tokio::time::timeout_at(deadline, changed).await.map_err(|_| "migration source/effect owner has not drained".to_owned())?;
@@ -499,97 +411,6 @@ impl MigrationOwner {
         else { tracing::error!(unit=%id, error=%failure, "migration step blocked without discarding source ownership"); }
         if readiness_changed { self.work.notify(); }
     }
-    fn advance_content_unit(&self, scope: &DfsStoragePreparationScope, reference: &mut inventory::UnitReference, byte_progress: &mut bool) -> Result<sinomo_dfs::DfsStoragePreparation> {
-        use crate::content::{OriginalV3Budget, OriginalV3Selection, OriginalV3UnitResult};
-        use sinomo_dfs::DfsStoragePreparation as State;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(50);
-        let data_root = &self.authority.data_root;
-        let live = data_root.join("dfs/content");
-        let existing = content_exposure::retained_publication(data_root)?;
-        if self.current_content_initialization(&live)? {
-            return Ok(State::Ready);
-        }
-        if content_exposure::live_root_absent(&live)? && existing.is_none() {
-            if reference.job.is_some() || content_exposure::has_retained_sources(data_root)? {
-                return Err(error("missing live content root has retained source/job evidence; fresh initialization is forbidden"));
-            }
-            return Ok(State::Ready);
-        }
-        if existing.is_none() {
-            match crate::content::source_format(&live)? {
-                None | Some(1 | 2) => {
-                    // Historical codecs remain subordinate background work.
-                    // Their final catalog must be known before a missing key
-                    // can be reported; no foreground callback runs this path.
-                    if let Some(job) = self.content.enroll(&live)? {
-                        let original = inventory::JobReference { checkpoint: Path::new("dfs/content").join(job.checkpoint), identity: job.identity };
-                        if reference.job.as_ref().is_some_and(|retained| retained != &original) {
-                            return Err(error("historical content source changed its original conversion job"));
-                        }
-                        reference.job = Some(original);
-                        self.work.inventory.record(reference)?;
-                    }
-                    return self.content.prepare_bounded(&live, sinomo_dfs::DFS_STORAGE_PREPARATION_RECORD_BUDGET, 8 * 1024 * 1024, deadline);
-                }
-                Some(3) => {},
-                Some(version) if version == sinomo_dfs::LocalContentStore::FORMAT_VERSION => {
-                    if let Some(job) = self.content.existing_job_reference(&live)? {
-                        let expected = inventory::JobReference { checkpoint: Path::new("dfs/content").join(job.checkpoint), identity: job.identity };
-                        if reference.job.as_ref() != Some(&expected) { return Err(error("current content continuation changed its original historical job")); }
-                        return self.content.prepare_bounded(&live, sinomo_dfs::DFS_STORAGE_PREPARATION_RECORD_BUDGET, 8 * 1024 * 1024, deadline);
-                    }
-                    return Err(error("pending current content root has no original publication job"));
-                }
-                Some(_) => return Err(error("content source generation is unsupported; source preserved")),
-            }
-        }
-        let publication = content_exposure::prepare(data_root, |publication| {
-            let successor = inventory::JobReference { checkpoint: content_exposure::checkpoint_relative(), identity: publication.inventory_id.clone() };
-            if let Some(original) = reference.job.as_ref().filter(|original| *original != &successor) {
-                let source = content_exposure::retained_source_root(data_root, publication)?;
-                let proof = self.content.published_v3_successor(&source)?
-                    .ok_or_else(|| error("source3 exposure has no exact original historical handoff"))?;
-                if original.identity != proof.predecessor.identity
-                    || original.checkpoint != Path::new("dfs/content").join(&proof.predecessor.checkpoint)
-                    || !content_exposure::matches_source_identity(publication, &proof.source) {
-                    return Err(error("source3 exposure substitutes the original historical content job"));
-                }
-                // Keep the original logical checkpoint reference. The existing
-                // publication resolves its relocated physical source on restart.
-            } else { reference.job = Some(successor); }
-            self.work.inventory.record(reference)
-        })?;
-        if matches!(scope, DfsStoragePreparationScope::Content) { return Ok(State::Ready); }
-        #[cfg(test)]
-        if matches!(scope, DfsStoragePreparationScope::ContentInventory) {
-            content_exposure::observe(data_root, "before-inventory-step")?;
-        }
-        let selection = match scope {
-            DfsStoragePreparationScope::ContentVersion { object_id, version } => OriginalV3Selection::Version { object_id: object_id.clone(), version: version.clone() },
-            DfsStoragePreparationScope::ContentObject { object_id } => OriginalV3Selection::Object(object_id.clone()),
-            DfsStoragePreparationScope::ContentBlob { hash } => OriginalV3Selection::Blob(hash.clone()),
-            _ => OriginalV3Selection::All,
-        };
-        let step = self.content_v3.lock().map_err(error)?.step(&data_root.join(&publication.retained), &live,
-            &publication.inventory_id, &selection, &OriginalV3Budget { max_records: 256, max_bytes: 8 * 1024 * 1024,
-                deadline, cancelled: &self.work.cancelled })?;
-        // A durable copy/hash continuation can advance without completing a
-        // manifest record. Keep it runnable without inventing a record count.
-        *byte_progress = step.processed_bytes > 0;
-        if step.coverage_complete {
-            content_exposure::mark_covered(data_root, &publication)?;
-            return Ok(State::Ready);
-        }
-        match step.unit_result {
-            OriginalV3UnitResult::Covered | OriginalV3UnitResult::Absent => {
-                self.work.scheduler.lock().map_err(error)?.mark_content_verified(&reference.unit,
-                    publication.inventory_id, publication.target_incarnation)?;
-                Ok(State::Ready)
-            }
-            OriginalV3UnitResult::Blocked(reason) => Err(error(reason)),
-            OriginalV3UnitResult::Pending | OriginalV3UnitResult::PendingIndex => Ok(State::Pending { processed_records: step.processed_records }),
-        }
-    }
     fn advance_reference(&self, reference: inventory::UnitReference) -> Result<inventory::UnitReference> {
         use inventory::UnitRole;
         let phase = match &reference.unit.role {
@@ -620,39 +441,21 @@ impl MigrationOwner {
                 self.work.inventory.record(&reference)?;
                 return Ok(reference);
             }
-            if let Some(job) = content_exposure::completed_original_job(&self.authority.data_root, &reference.unit.relative_root)? {
-                if reference.job.as_ref().is_some_and(|original| original != &job) { return Err(error("retained archive changed its original job reference")); }
-                reference.job = Some(job);
-                reference.state = ObservedState::RetainedOriginal;
-                self.work.inventory.record(&reference)?;
-                return Ok(reference);
-            }
             reference.state = ObservedState::Waiting { evidence: "retained original job requires source codec reconciliation".into() };
             self.work.inventory.record(&reference)?;
             return Ok(reference);
         };
-        let mut retained_legacy_content = false;
-        if root == self.authority.data_root.join("dfs/content") && content_exposure::retained_publication(&self.authority.data_root)?.is_none() {
-            if let Some(job) = self.content.existing_job_reference(&root)? {
-                let expected = inventory::JobReference { checkpoint: Path::new("dfs/content").join(job.checkpoint), identity: job.identity };
-                if reference.job.as_ref().is_some_and(|original| original != &expected) { return Err(error("historical content continuation replaced its original job")); }
-                reference.job = Some(expected);
-                self.work.inventory.record(&reference)?;
-                retained_legacy_content = true;
-            }
-        }
         // A shard's storage record, not its copy's header, says whether the
         // copy is current: the shard's own unit reads the record.
-        let current = if retained_legacy_content || self.routing_configuration_pending(&scope)
+        let current = if self.routing_configuration_pending(&scope)
             || matches!(scope, DfsStoragePreparationScope::Metadata(_)) { Ok(sinomo_dfs::DfsStoragePreparation::Pending { processed_records: 0 }) }
             else { inspect_current_unit(&root, &scope) };
-        let mut byte_progress = false;
         let result = current.and_then(|current| {
             if current == sinomo_dfs::DfsStoragePreparation::Ready { Ok(current) }
-            else if matches!(scope, DfsStoragePreparationScope::Content | DfsStoragePreparationScope::ContentVersion { .. }
-                | DfsStoragePreparationScope::ContentObject { .. } | DfsStoragePreparationScope::ContentBlob { .. } | DfsStoragePreparationScope::ContentInventory) {
-                self.advance_content_unit(&scope, &mut reference, &mut byte_progress)
-            } else {
+            // The inspection refuses a content root of another format. One
+            // the store has yet to initialize is admitted as it stands.
+            else if content_scope(&scope) { Ok(sinomo_dfs::DfsStoragePreparation::Ready) }
+            else {
                 match &scope {
                     #[cfg(test)]
                     DfsStoragePreparationScope::Metadata(shard)
@@ -673,7 +476,7 @@ impl MigrationOwner {
         });
         reference.state = match result {
             Ok(sinomo_dfs::DfsStoragePreparation::Ready) => ObservedState::VerifiedCurrent,
-            Ok(sinomo_dfs::DfsStoragePreparation::Pending { processed_records }) if processed_records > 0 || byte_progress => ObservedState::Runnable,
+            Ok(sinomo_dfs::DfsStoragePreparation::Pending { processed_records }) if processed_records > 0 => ObservedState::Runnable,
             Ok(sinomo_dfs::DfsStoragePreparation::Pending { .. }) => ObservedState::Waiting { evidence: "source or native dependency pending at original checkpoint".into() },
             Err(failure) => return Err(failure),
         };

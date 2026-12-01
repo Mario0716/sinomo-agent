@@ -85,7 +85,7 @@ pub struct WarmMemoryEntry {
     pub record: MemoryRecord,
     pub session_id: Option<SessionId>,
     pub reason: PromotionReason,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_runtime::core::timestamp")]
     pub promoted_at: OffsetDateTime,
 }
 
@@ -352,7 +352,7 @@ pub struct MemoryLinkRecord {
     pub relation: MemoryLinkRelation,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub source_refs: Vec<MemorySourceRef>,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_runtime::core::timestamp")]
     pub created_at: OffsetDateTime,
 }
 
@@ -390,7 +390,7 @@ pub struct MemorySupersessionRecord {
     pub reason: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub source_refs: Vec<MemorySourceRef>,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_runtime::core::timestamp")]
     pub created_at: OffsetDateTime,
 }
 
@@ -428,7 +428,7 @@ pub struct MemoryConsolidationRecord {
     pub source_memory_ids: Vec<MemoryId>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub source_refs: Vec<MemorySourceRef>,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_runtime::core::timestamp")]
     pub created_at: OffsetDateTime,
 }
 
@@ -478,7 +478,7 @@ pub struct MemoryConsolidationJobRecord {
     pub source_memory_ids: Vec<MemoryId>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub source_refs: Vec<MemorySourceRef>,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_runtime::core::timestamp")]
     pub created_at: OffsetDateTime,
 }
 
@@ -535,7 +535,7 @@ pub struct MemoryConsolidationJobStatusRecord {
     pub consolidation_id: Option<MemoryConsolidationId>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub source_refs: Vec<MemorySourceRef>,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_runtime::core::timestamp")]
     pub recorded_at: OffsetDateTime,
 }
 
@@ -589,7 +589,7 @@ pub struct MemoryAccessRecord {
     pub reason: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub source_refs: Vec<MemorySourceRef>,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_runtime::core::timestamp")]
     pub created_at: OffsetDateTime,
 }
 
@@ -624,7 +624,7 @@ pub struct MemoryIndexEntry {
     pub sequence: u64,
     pub path: String,
     pub bytes: usize,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_runtime::core::timestamp")]
     pub indexed_at: OffsetDateTime,
 }
 
@@ -642,7 +642,7 @@ pub struct MemoryEmbeddingRecord {
     pub model: String,
     pub dimensions: usize,
     pub vector: Vec<i32>,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_runtime::core::timestamp")]
     pub created_at: OffsetDateTime,
 }
 
@@ -677,7 +677,7 @@ pub struct MemoryEmbeddingIndexSnapshot {
     pub provider: String,
     pub model: String,
     pub dimensions: usize,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_runtime::core::timestamp")]
     pub rebuilt_at: OffsetDateTime,
     pub embeddings: Vec<MemoryEmbeddingRecord>,
 }
@@ -996,7 +996,7 @@ pub struct MemoryDerivedIndexEntry {
     pub sequence: u64,
     pub path: String,
     pub bytes: usize,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_runtime::core::timestamp")]
     pub indexed_at: OffsetDateTime,
 }
 
@@ -2748,7 +2748,7 @@ struct MemoryLogEntry {
     schema_version: u32,
     #[serde(default)]
     sequence: u64,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_runtime::core::timestamp")]
     appended_at: OffsetDateTime,
     op: MemoryLogOperation,
 }
@@ -3051,7 +3051,7 @@ fn derive_memory_link_id(
         to_memory_id: &'a MemoryId,
         relation: &'a MemoryLinkRelation,
         source_refs: &'a [MemorySourceRef],
-        #[serde(with = "time::serde::rfc3339")]
+        #[serde(with = "sinomo_runtime::core::timestamp")]
         created_at: OffsetDateTime,
     }
 
@@ -3079,7 +3079,7 @@ fn derive_memory_supersession_id(
         replacement_memory_id: &'a MemoryId,
         reason: &'a str,
         source_refs: &'a [MemorySourceRef],
-        #[serde(with = "time::serde::rfc3339")]
+        #[serde(with = "sinomo_runtime::core::timestamp")]
         created_at: OffsetDateTime,
     }
 
@@ -3105,7 +3105,7 @@ fn derive_memory_consolidation_id(
         consolidated_memory_id: &'a MemoryId,
         source_memory_ids: &'a [MemoryId],
         source_refs: &'a [MemorySourceRef],
-        #[serde(with = "time::serde::rfc3339")]
+        #[serde(with = "sinomo_runtime::core::timestamp")]
         created_at: OffsetDateTime,
     }
 
@@ -3136,7 +3136,7 @@ fn derive_memory_consolidation_job_id(
         summary_hint: &'a str,
         source_memory_ids: &'a [MemoryId],
         source_refs: &'a [MemorySourceRef],
-        #[serde(with = "time::serde::rfc3339")]
+        #[serde(with = "sinomo_runtime::core::timestamp")]
         created_at: OffsetDateTime,
     }
 
@@ -3168,7 +3168,7 @@ fn derive_memory_consolidation_job_status_id(
         reason: &'a str,
         consolidation_id: Option<&'a MemoryConsolidationId>,
         source_refs: &'a [MemorySourceRef],
-        #[serde(with = "time::serde::rfc3339")]
+        #[serde(with = "sinomo_runtime::core::timestamp")]
         recorded_at: OffsetDateTime,
     }
 
@@ -3199,7 +3199,7 @@ fn derive_memory_embedding_id(
         model: &'a str,
         dimensions: usize,
         vector: &'a [i32],
-        #[serde(with = "time::serde::rfc3339")]
+        #[serde(with = "sinomo_runtime::core::timestamp")]
         created_at: OffsetDateTime,
     }
 
@@ -3228,7 +3228,7 @@ fn derive_memory_access_id(
         memory_ids: &'a [MemoryId],
         reason: &'a str,
         source_refs: &'a [MemorySourceRef],
-        #[serde(with = "time::serde::rfc3339")]
+        #[serde(with = "sinomo_runtime::core::timestamp")]
         created_at: OffsetDateTime,
     }
 

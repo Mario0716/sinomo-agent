@@ -243,7 +243,7 @@ pub struct DfsReplicaPlacementExplanation {
     pub snapshot_generation: Option<u64>,
     #[serde(
         default,
-        with = "time::serde::rfc3339::option",
+        with = "sinomo_core::timestamp::option",
         skip_serializing_if = "Option::is_none"
     )]
     pub snapshot_observed_at: Option<time::OffsetDateTime>,

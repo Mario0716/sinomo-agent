@@ -12,8 +12,6 @@ use sinomo_dfs::{
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct CapturedMetadataSource {
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub retained_placement_reservations: Vec<RetainedPlacementReservation>,
     pub actual_source_root: PathBuf,
     pub source_identity: String,
     pub source_format: Option<u16>,
@@ -24,7 +22,6 @@ pub(crate) struct CapturedMetadataSource {
     pub file_system_ids: Vec<DfsFileSystemId>,
     pub physical_shard: DfsMetadataShardId,
     pub projection_assignments: Vec<DfsMetadataShardConfig>,
-    pub original_handoff: Option<OriginalMetadataHandoffReservation>,
     pub evidence_root: PathBuf,
     pub planned_target_root: PathBuf,
     pub event_ledger_cut: sinomo_core::storage::migration::stream::StreamCursor,
@@ -68,8 +65,6 @@ impl CapturedMetadataUnit {
         &self.capture_fingerprint
     }
     pub fn validate(&self) -> Result<()> {
-        validate_placement_reservations(&self.source.retained_placement_reservations,
-            &self.source.file_system_ids, &self.source.physical_shard)?;
         let actual = fingerprint(&(
             &self.source,
             &self.projected_rows,
@@ -354,35 +349,12 @@ pub(super) fn capture_projected_source(
     shard: &DfsMetadataShardId,
 ) -> Result<CapturedMetadataUnit> {
     session.inventory.verify(&session.source_root)?;
-    let mut projected_rows = session.projection.current_tables()?;
-    let mut operations = session.projection.pending_operations()?;
-    let mut required_work = session.projection.required_native_work();
-    if super::combined_root::combined_source_capture(&session.destination_root, shard)? {
-        // A copy that can hold other shards' rows: only this shard's rows.
-        (projected_rows, operations, required_work) = super::combined_root::partition_capture(
-            projected_rows,
-            operations,
-            required_work,
-            &facts.projection_assignments,
-            &facts.file_system_ids,
-            shard,
-        )?;
-    }
-    let (original_outcomes, proven_v7_terminals, unresolved) = capture_outcomes(
-        &projected_rows,
-        &operations,
-        required_work,
-        &facts.projection_assignments,
-        &facts.file_system_ids,
-        shard,
-    )?;
-    // Settled bodies remain archived. Do not retain their decoded JSON while
-    // binding the capture and the small set of eligible original reservations.
-    operations.retain(|operation| operation["status"] == "prepared"
-        && operation["source_protocol_family"] == "prepared-operation-v7"
-        && operation["source_v7_payload_exact"] == true);
+    let projected_rows = session.projection.current_tables()?;
+    let operations = session.projection.pending_operations()?;
+    let required_work = session.projection.required_native_work();
+    let (original_outcomes, proven_v7_terminals, unresolved) =
+        collect_original_outcomes(&projected_rows, &operations, required_work)?;
     let source = CapturedMetadataSource {
-        retained_placement_reservations: read_placement_capture(&session.destination_root, shard)?,
         actual_source_root: session.source_root.clone(),
         source_identity: facts.source_identity.clone(),
         source_format: facts.source_format_version,
@@ -393,7 +365,6 @@ pub(super) fn capture_projected_source(
         file_system_ids: facts.file_system_ids.clone(),
         physical_shard: shard.clone(),
         projection_assignments: facts.projection_assignments.clone(),
-        original_handoff: facts.original_handoff.clone(),
         evidence_root: session.staged_root.clone(),
         planned_target_root: session.staged_root.join("namespace-count-current-image"),
         event_ledger_cut: session.progress.events.clone(),
@@ -536,75 +507,9 @@ pub(crate) fn decode_captured_unit(
 }
 
 /// The original outcomes, proven V7 terminals and unresolved work of a
-/// capture of `shard`. The shard's own retired advisory-lock preflights are
-/// outcomes, not work ([`super::scope_mapping::retire_preflights`]); every
-/// other original preparation without a proven outcome, native work item,
-/// non-Completed job, Pending request and staging intent stays unresolved.
-fn capture_outcomes(
-    rows: &DfsMetadataTableSnapshotTables,
-    operations: &[Value],
-    required: Vec<super::scope_mapping::RequiredNativeWork>,
-    assignments: &[DfsMetadataShardConfig],
-    file_system_ids: &[DfsFileSystemId],
-    shard: &DfsMetadataShardId,
-) -> Result<(
-    Vec<OpaqueOriginalOutcomeRef>,
-    Vec<DfsPreparedOperationEviction>,
-    Vec<OriginalWorkRef>,
-)> {
-    let target = assignments.iter().find(|config| {
-        config.shard_id == shard.0 && file_system_ids.contains(&config.file_system_id)
-    });
-    let (retired, required) = match target {
-        Some(target) => super::scope_mapping::retire_preflights(required, assignments, target),
-        None => (Vec::new(), required),
-    };
-    let (mut outcomes, terminals, unresolved) =
-        collect_original_outcomes(rows, operations, required)?;
-    for mapping in retired {
-        let row = &mapping["source_row"];
-        outcomes.push(OpaqueOriginalOutcomeRef {
-            family: "namespace_requests.retired_preflight".into(),
-            original_id: row["request_id"]
-                .as_str()
-                .ok_or_else(|| error("retired preflight has no request identity"))?
-                .to_owned(),
-            original_digest: mapping["capsule_digest"].as_str().map(str::to_owned),
-            original_status: row["status"]
-                .as_str()
-                .ok_or_else(|| error("retired preflight has no status"))?
-                .to_owned(),
-        });
-    }
-    Ok((outcomes, terminals, unresolved))
-}
-
-/// The original work a capture of `rows`, `operations` and `required` from
-/// `source` leaves unresolved beside its own recorded jobs: what stops a
-/// per-shard conversion before it settles those jobs. Empty when it goes on.
-#[cfg(test)]
-pub(super) fn unresolved_beside_recorded_jobs_for_test(
-    source: CapturedMetadataSource,
-    rows: DfsMetadataTableSnapshotTables,
-    operations: &[Value],
-    required: Vec<super::scope_mapping::RequiredNativeWork>,
-) -> Result<Vec<OriginalWorkRef>> {
-    let (outcomes, terminals, unresolved) = capture_outcomes(
-        &rows,
-        operations,
-        required,
-        &source.projection_assignments,
-        &source.file_system_ids,
-        &source.physical_shard,
-    )?;
-    let unit = CapturedMetadataUnit::bind_projection(source, rows, outcomes, terminals, unresolved)?;
-    Ok(if unit.has_unresolved_work_beside_recorded_jobs() {
-        unit.unresolved
-    } else {
-        Vec::new()
-    })
-}
-
+/// capture: every original preparation without a proven outcome, native work
+/// item, non-Completed job, Pending request and staging intent stays
+/// unresolved.
 fn collect_original_outcomes(
     projected_rows: &DfsMetadataTableSnapshotTables,
     operations: &[Value],
@@ -855,10 +760,9 @@ mod tests {
     use super::*;
     fn source(root: &Path) -> CapturedMetadataSource {
         CapturedMetadataSource {
-            retained_placement_reservations: Vec::new(),
             actual_source_root: root.to_owned(),
             source_identity: "source-data-only".into(),
-            source_format: Some(3),
+            source_format: Some(sinomo_dfs::METADATA_TABLE_SNAPSHOT_FORMAT_VERSION),
             source_snapshot_fingerprint: "source-snapshot-data-only".into(),
             exact_prefix: None,
             source_journal_sequence: 0,
@@ -866,7 +770,6 @@ mod tests {
             file_system_ids: vec![sinomo_dfs::sifs_file_system_id()],
             physical_shard: DfsMetadataShardId::new("root"),
             projection_assignments: Vec::new(),
-            original_handoff: None,
             evidence_root: root.to_owned(),
             planned_target_root: root.join("target-data"),
             event_ledger_cut: Default::default(),
@@ -899,31 +802,6 @@ mod tests {
         );
         assert!(decode_captured_unit(&bytes, bytes.len() - 1, 16).is_err());
         assert!(decode_captured_unit(&bytes, 64 * 1024, 0).is_err());
-    }
-    #[test]
-    fn old_terminal_digest_stays_opaque_and_is_never_relabelled_as_v7() {
-        let mut projection = super::super::legacy_projection::LegacyProjection::default();
-        let receipt = serde_json::json!({"operation_id":"old-original", "file_system_id":sinomo_dfs::sifs_file_system_id(),
-            "shard_id":"root","owner_epoch":4,"operation_digest":"original-v3-opaque-digest","transaction_id":"old-tx", "status":"committed",
-            "created_at":"1970-01-01T00:00:00Z","retained_at":"1970-01-01T00:00:01Z"});
-        projection
-            .push_snapshot_row("namespace_prepare_receipts", receipt.clone())
-            .unwrap();
-        let operations = projection.pending_operations().unwrap();
-        let rows = projection.current_tables().unwrap();
-        let (outcomes, terminals, unresolved) =
-            collect_original_outcomes(&rows, &operations, projection.required_native_work())
-                .unwrap();
-        assert_eq!(outcomes.len(), 1);
-        assert_eq!(outcomes[0].original_id, "old-original");
-        assert_eq!(
-            outcomes[0].original_digest.as_deref(),
-            Some("original-v3-opaque-digest")
-        );
-        assert_eq!(outcomes[0].original_status, "committed");
-        assert!(terminals.is_empty());
-        assert!(rows.prepared_operations_v7.is_empty());
-        assert!(unresolved.is_empty());
     }
     #[test]
     fn actual_v7_journal_terminal_keeps_original_commit_reference() {
@@ -970,9 +848,7 @@ mod tests {
         while let Some(record) = super::super::source::next(root.path(), &mut cursor).unwrap() {
             if let super::super::source::SourceRecord::JournalFrame { entry, exact_bytes } = record
             {
-                let document = super::super::source_document::SourceRawDocument::row(
-                    super::super::source_document::evidence_document(exact_bytes).unwrap(),
-                );
+                let document = super::super::source_document::SourceRawDocument::row(exact_bytes);
                 projection
                     .apply_journal_from_source(entry, &document.context().unwrap())
                     .unwrap();

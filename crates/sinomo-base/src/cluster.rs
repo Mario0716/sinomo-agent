@@ -17,7 +17,7 @@ pub struct ClusterIdentity {
     pub cluster_id: Id,
     pub cluster_name: String,
     pub cluster_epoch: ClusterEpoch,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "crate::timestamp")]
     pub created_at: OffsetDateTime,
 }
 
@@ -31,9 +31,9 @@ pub struct ClusterBootstrapState {
     pub kv_revision: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub members: Vec<ClusterMemberRecord>,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "crate::timestamp")]
     pub initialized_at: OffsetDateTime,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "crate::timestamp")]
     pub updated_at: OffsetDateTime,
 }
 
@@ -108,9 +108,9 @@ pub struct ClusterMigrationRecord {
     pub evidence_refs: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "crate::timestamp")]
     pub created_at: OffsetDateTime,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "crate::timestamp")]
     pub updated_at: OffsetDateTime,
 }
 
@@ -138,7 +138,7 @@ pub struct ClusterRolloutDesiredRecord {
     pub shadow_port: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requested_at: Option<String>,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "crate::timestamp")]
     pub updated_at: OffsetDateTime,
 }
 
@@ -165,7 +165,7 @@ pub struct ClusterModuleRolloutStatusRecord {
     pub telemetry_last_consumed_sequence: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_transition_record_id: Option<Id>,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "crate::timestamp")]
     pub updated_at: OffsetDateTime,
 }
 
@@ -183,7 +183,7 @@ pub struct ClusterModuleRolloutDesiredRecord {
     pub evidence_refs: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requested_at: Option<String>,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "crate::timestamp")]
     pub updated_at: OffsetDateTime,
 }
 
@@ -202,7 +202,7 @@ pub struct ClusterModuleRolloutReconciliationRecord {
     pub release_material_hash: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_runtime_stage: Option<String>,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "crate::timestamp")]
     pub updated_at: OffsetDateTime,
 }
 
@@ -349,7 +349,7 @@ pub struct ClusterJoinInvite {
     pub introducers: Vec<ClusterEndpointRecord>,
     #[serde(default)]
     pub token_id: String,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "crate::timestamp")]
     pub expires_at: OffsetDateTime,
     pub trust_domain: TrustDomain,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -386,9 +386,9 @@ pub struct ClusterMemberRecord {
     pub allowed_capabilities: Vec<CapabilityName>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub endpoints: Vec<ClusterEndpointRecord>,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "crate::timestamp")]
     pub joined_at: OffsetDateTime,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "crate::timestamp")]
     pub updated_at: OffsetDateTime,
 }
 
@@ -422,7 +422,7 @@ pub struct ClusterNodeStatusRecord {
     pub rollout: Option<ClusterNodeRolloutStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daemon_started_at: Option<String>,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "crate::timestamp")]
     pub observed_at: OffsetDateTime,
 }
 
@@ -699,9 +699,9 @@ pub struct ClusterCertificate {
     pub public_key: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub capability_scope: Vec<CapabilityName>,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "crate::timestamp")]
     pub issued_at: OffsetDateTime,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "crate::timestamp")]
     pub expires_at: OffsetDateTime,
     pub signature: String,
 }

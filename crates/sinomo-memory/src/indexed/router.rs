@@ -29,7 +29,7 @@ pub(super) struct LexicalRouterManifest {
     pub(super) schema_version: u32,
     pub(super) manifest_id: RouterManifestId,
     pub(super) shards: BTreeMap<String, RouterNodeRef>,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_runtime::core::timestamp")]
     pub(super) published_at: OffsetDateTime,
 }
 

@@ -26,6 +26,13 @@ pub(crate) fn prepared_payload_digest_count() -> usize {
     PREPARED_PAYLOAD_DIGEST_COUNT.with(|count| count.get())
 }
 
+thread_local! {
+    /// The document of the body whose digest a thread is taking, kept so that
+    /// a digest allocates nothing once the buffer has grown.
+    static PREPARED_PAYLOAD_DOCUMENT: std::cell::RefCell<Vec<u8>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 pub const DFS_PREPARED_OPERATION_PROTOCOL_VERSION: u8 = 7;
 const PREPARED_OPERATION_DIGEST_DOMAIN: &[u8] = b"sinomo.dfs.prepared-operation\0v7\0";
 
@@ -123,7 +130,7 @@ pub struct DfsPreparedOperationEviction {
 pub struct DfsPreparedOperationCommitReference {
     pub shard_id: DfsMetadataShardId,
     pub sequence: u64,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_core::timestamp")]
     pub created_at: time::OffsetDateTime,
     pub digest: DfsPreparedOperationDigest,
     /// The commit's unconfirmed named holders, exactly as its journal entry
@@ -544,8 +551,24 @@ impl DfsPreparedOperationPayload {
         PREPARED_PAYLOAD_DIGEST_COUNT.with(|count| count.set(count.get() + 1));
         let mut hasher = blake3::Hasher::new();
         hasher.update(PREPARED_OPERATION_DIGEST_DOMAIN);
-        serde_json::to_writer(&mut hasher, self)
+        // The identity of a body is the digest of its object document. The
+        // document is written without shared definitions, so that the digest
+        // of a body does not depend on a set of names that grows.
+        PREPARED_PAYLOAD_DOCUMENT.with(|document| {
+            let mut scratch = Vec::new();
+            let mut held = document.try_borrow_mut().ok();
+            let document = held.as_deref_mut().unwrap_or(&mut scratch);
+            document.clear();
+            sinomo_core::object::serde_ext::append_bytes(
+                document,
+                self,
+                u16::from(DFS_PREPARED_OPERATION_PROTOCOL_VERSION),
+                sinomo_core::object::LengthMode::U32,
+            )
             .map_err(|error| MetadataBackendError::Serde(error.to_string()))?;
+            hasher.update(document);
+            Ok::<_, MetadataBackendError>(())
+        })?;
         Ok(format!(
             "dfs-prepared-operation-v7:blake3:{}",
             hasher.finalize().to_hex()

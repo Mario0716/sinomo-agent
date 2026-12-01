@@ -203,7 +203,7 @@ pub struct BuildArtifactSetManifest {
     pub bundle_hash: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bundle_bytes: Option<u64>,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_core::timestamp")]
     pub created_at: OffsetDateTime,
 }
 

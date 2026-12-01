@@ -3720,7 +3720,7 @@ pub struct ClusterKvRaftConfigRecord {
         deserialize_with = "deserialize_fallible_vec"
     )]
     pub non_voting: Vec<NodeId>,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_base::timestamp")]
     pub updated_at: OffsetDateTime,
 }
 

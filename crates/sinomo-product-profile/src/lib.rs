@@ -683,13 +683,16 @@ mod tests {
 
         assert!(layout.owner_for("build/jobs/example/status.sobj").is_some());
         assert!(layout.owner_for("dfs/metadata").is_some());
+        for path in [
+            "dfs/content/blob-packs/index.sobj",
+            "dfs/content/legacy-readers.lock",
+            "dfs/content/content-reservations/ab/abcdef.sobj",
+        ] {
+            assert!(layout.owner_for(path).is_none(), "{path}");
+        }
         for (path, expected_owner) in [
-            ("dfs/content/blob-packs/index.sobj", "sinomo-dfs-migration"),
-            ("dfs/content/legacy-readers.lock", "sinomo-dfs-migration"),
-            (
-                "dfs/content/content-reservations/ab/abcdef.sobj",
-                "sinomo-dfs-migration",
-            ),
+            ("dfs/migration-owner/units/ab/abcdef.sobj", "sinomo-dfs-migration"),
+            ("dfs/local-state-converted-v8", "sinomo-dfs-migration"),
             ("dfs/content/file-readers-v2.lock", "sinomo-dfs"),
             ("dfs/content/content-reservations/write.lock", "sinomo-dfs"),
             (

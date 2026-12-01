@@ -428,14 +428,14 @@ pub trait EventStore {
 pub struct AppendReceipt {
     pub event_id: EventId,
     pub sequence: EventSequence,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_base::timestamp")]
     pub appended_at: OffsetDateTime,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct StoredEvent {
     pub sequence: EventSequence,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_base::timestamp")]
     pub appended_at: OffsetDateTime,
     pub event: EventEnvelope,
 }
@@ -465,10 +465,10 @@ pub struct ReplayQuery {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after_sequence: Option<EventSequence>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[serde(with = "time::serde::rfc3339::option")]
+    #[serde(with = "sinomo_base::timestamp::option")]
     pub start_time: Option<OffsetDateTime>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[serde(with = "time::serde::rfc3339::option")]
+    #[serde(with = "sinomo_base::timestamp::option")]
     pub end_time: Option<OffsetDateTime>,
     pub direction: ReplayDirection,
     #[serde(default, skip_serializing_if = "Option::is_none")]

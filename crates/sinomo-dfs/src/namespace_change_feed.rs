@@ -59,7 +59,7 @@ pub struct DfsNamespaceChangeProvenance {
     pub authority_epoch: u64,
     pub journal_sequence: u64,
     pub journal_ordinal: u64,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_core::timestamp")]
     pub journal_created_at: OffsetDateTime,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transaction_id: Option<String>,

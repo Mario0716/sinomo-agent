@@ -66,10 +66,10 @@ fn debug_print_sobj(options: DebugSobjOptions) -> Result<(), CliError> {
     let view = sinomo_runtime::object::DocumentView::parse(&bytes).map_err(|source| {
         debug_sobj_parse_error(&options.path, format!("invalid SOBJ document: {source}"))
     })?;
-    println!(
-        "{}",
-        sinomo_runtime::object::text::document_view_to_text(&view)
-    );
+    let text = sinomo_runtime::object::text::document_view_to_text(&view).map_err(|source| {
+        debug_sobj_parse_error(&options.path, format!("invalid SOBJ document: {source}"))
+    })?;
+    println!("{text}");
     Ok(())
 }
 

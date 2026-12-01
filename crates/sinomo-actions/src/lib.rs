@@ -56,9 +56,9 @@ pub struct ActionExecutionRecord {
     pub decision: ActionPolicyDecision,
     pub executing_node_id: NodeId,
     pub reason: String,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_runtime::core::timestamp")]
     pub started_at: OffsetDateTime,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_runtime::core::timestamp")]
     pub completed_at: OffsetDateTime,
 }
 

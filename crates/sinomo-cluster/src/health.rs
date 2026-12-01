@@ -370,7 +370,7 @@ pub struct ClusterNetworkPingResponse {
     pub request_attachment_bytes: u64,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub response_attachment_bytes: u64,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_base::timestamp")]
     pub observed_at: OffsetDateTime,
 }
 

@@ -56,9 +56,9 @@ pub enum SandboxInstanceLifecycleStatus {
 pub struct SandboxInstanceLifecycle {
     #[serde(default)]
     pub status: SandboxInstanceLifecycleStatus,
-    #[serde(default, with = "time::serde::rfc3339::option")]
+    #[serde(default, with = "sinomo_core::timestamp::option")]
     pub started_at: Option<OffsetDateTime>,
-    #[serde(default, with = "time::serde::rfc3339::option")]
+    #[serde(default, with = "sinomo_core::timestamp::option")]
     pub stopped_at: Option<OffsetDateTime>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
@@ -87,7 +87,7 @@ pub struct SandboxTrackedProcess {
     pub command: String,
     pub argv: Vec<String>,
     pub cwd: SandboxPath,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_core::timestamp")]
     pub started_at: OffsetDateTime,
     pub status: SandboxTrackedProcessStatus,
 }
@@ -187,9 +187,9 @@ pub struct SandboxInstanceManifest {
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub temp_epoch: u64,
     pub limits: SandboxResourceLimits,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_core::timestamp")]
     pub created_at: OffsetDateTime,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_core::timestamp")]
     pub updated_at: OffsetDateTime,
 }
 
@@ -395,11 +395,11 @@ pub struct SandboxCommandRecord {
     pub cwd: SandboxPath,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_core::timestamp")]
     pub started_at: OffsetDateTime,
     #[serde(
         default,
-        with = "time::serde::rfc3339::option",
+        with = "sinomo_core::timestamp::option",
         skip_serializing_if = "Option::is_none"
     )]
     pub completed_at: Option<OffsetDateTime>,

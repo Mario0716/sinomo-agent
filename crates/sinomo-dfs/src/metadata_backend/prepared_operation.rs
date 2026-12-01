@@ -2921,12 +2921,26 @@ mod committed_capture_race_tests {
             serde_json::from_str(include_str!("fixtures/committed-capture-r242.json")).unwrap();
         let prepared: crate::DfsMetadataJournalEntry =
             serde_json::from_value(data["prepare"].clone()).unwrap();
-        let committed: crate::DfsMetadataJournalEntry =
+        let mut committed: crate::DfsMetadataJournalEntry =
             serde_json::from_value(data["commit"].clone()).unwrap();
         let crate::DfsMetadataMutation::PrepareOperationV7 { mut record, .. } = prepared.mutation
         else {
             panic!("actual captured preparation");
         };
+        // The capture names the digest its writer took of the body. The body
+        // is bound here to the digest of its object document, which is its
+        // identity, in the preparation and in the commit that names it.
+        record.digest = crate::DfsPreparedOperationDigest::at_sequence(
+            &record.payload,
+            record.digest.prepare_sequence,
+        )
+        .unwrap();
+        let crate::DfsMetadataMutation::CommitPreparedOperationV7 { digest, .. } =
+            &mut committed.mutation
+        else {
+            panic!("actual captured commit");
+        };
+        *digest = record.digest.clone();
         record.status = DfsPreparedOperationStatus::Committed;
         record.committed_entry = Some(Box::new(
             crate::DfsPreparedOperationCommitReference::from_journal_entry(&committed).unwrap(),

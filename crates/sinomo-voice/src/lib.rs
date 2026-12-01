@@ -30,7 +30,7 @@ pub struct SpeechOutputRecord {
     pub request: SpeechOutputRequest,
     pub status: VoiceOutputStatus,
     pub reason: String,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_runtime::core::timestamp")]
     pub updated_at: OffsetDateTime,
 }
 

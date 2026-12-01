@@ -5,7 +5,7 @@ use parquet::{
     schema::types::Type,
 };
 use rusqlite::{Connection, OpenFlags, types::ValueRef};
-use sinomo_runtime::object::TypeId;
+use crate::ui::files::sobj::ScalarKind as TypeId;
 use std::io::{Read, Seek};
 
 // csv's growable record buffer must not expand to the size of an unterminated

@@ -39,9 +39,10 @@ use crate::metadata_tables::{
 /// Generation 11 requires maintained counts on authoritative live namespace rows.
 /// Prior format 10 is admitted only by the complete-cohort external converter;
 /// historical prepared bodies retain their original independently versioned codec.
-/// Format 13 writes journal entries, table-log batches and snapshot rows in the
-/// record encoding of `metadata_record_codec`.
-pub const METADATA_TABLE_SNAPSHOT_FORMAT_VERSION: u16 = 13;
+/// Journal entries, table-log batches and snapshot rows are written in the
+/// record encoding of `metadata_record_codec`. Format 14 writes them, and every
+/// other document of a shard, in version 2 of the object format.
+pub const METADATA_TABLE_SNAPSHOT_FORMAT_VERSION: u16 = 14;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct MetadataTableFileGeneration {
@@ -647,10 +648,7 @@ fn replay_metadata_table_batches_after_checkpoint_from(
 }
 
 fn decode_current_metadata_table_batch(bytes: &[u8], path: &Path) -> Result<DfsMetadataTableBatch> {
-    if bytes.len() < 6
-        || &bytes[..4] != sinomo_core::object::MAGIC
-        || u16::from_le_bytes([bytes[4], bytes[5]]) != METADATA_TABLE_SNAPSHOT_FORMAT_VERSION
-    {
+    if !crate::metadata_record_codec::declares_record_format(bytes) {
         return Err(MetadataBackendError::Serde(format!(
             "unsupported current metadata table-log format at {}",
             path.display()

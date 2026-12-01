@@ -463,18 +463,8 @@ pub fn read_metadata_candidate_image(root: &Path) -> Result<crate::DfsMetadataSn
 }
 
 /// Stage actual native image DATA with the ordinary candidate lock/parser and
-/// row invariants. Activation remains the existing certified native operation.
-pub fn write_metadata_candidate_image(
-    root: &Path,
-    image: &crate::DfsMetadataSnapshotImage,
-    fs: &crate::DfsFileSystemId,
-) -> Result<DfsMetadataCandidateIdentity> {
-    Ok(write_metadata_candidate_image_inspected(root, image, fs)?.identity)
-}
-
-/// Return the full decoder's private inspection of the completed copy. A
-/// receiver may retain this immutable DATA result, but every reuse must verify
-/// the entire actual candidate stream and bytes through `verify`.
+/// row invariants, and return the full decoder's inspection of the completed
+/// copy. Activation remains the existing certified native operation.
 pub fn write_metadata_candidate_image_inspected(
     root: &Path,
     image: &crate::DfsMetadataSnapshotImage,

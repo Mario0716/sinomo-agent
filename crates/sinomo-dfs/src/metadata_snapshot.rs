@@ -691,12 +691,14 @@ mod verified_copy_tests {
             .unwrap();
             let fresh = directory.join("fresh-candidate");
             assert!(!fresh.exists());
-            let identity = crate::write_metadata_candidate_image(
+            let identity = crate::write_metadata_candidate_image_inspected(
                 &fresh,
                 &image,
                 &native.file_system().file_system_id,
             )
-            .unwrap();
+            .unwrap()
+            .identity()
+            .clone();
             assert_eq!(
                 fs::read(metadata_table_snapshot_path(&fresh)).unwrap(),
                 original_bytes

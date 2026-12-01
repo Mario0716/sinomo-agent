@@ -2,444 +2,297 @@
 
 ## Overview
 
-Sinomo Object is a binary object format for efficient Sinomo communication and serialization. It represents ordered dict-like objects, homogeneous containers, rectangular arrays, and schema-defined document payloads.
+Sinomo Object is the binary format Sinomo uses to exchange and store structured data. It carries the data model of JSON, with ordered objects, lists, strings and numbers, and adds what a binary format can: typed numbers, binary identifiers and timestamps, raw bytes, and structures whose encoding is their memory.
 
-The format is designed around:
+Fast encoding and decoding come first. The format is designed around:
 
-- little-endian numeric encoding,
-- compact type identifiers,
-- ordered object fields,
-- a top-level document metadata prelude,
-- optional schemas that remove repeated field names and type tags from payloads,
-- padding that can be ignored by parsers,
-- alignment hints that allow serializers to choose padding without changing the logical document.
+- little-endian fixed-width numbers and fixed-width lengths, which are written and read without arithmetic,
+- one pass in each direction: a writer never needs to know a value before it writes it, and a reader never needs to read ahead,
+- a byte size on every container, so a reader steps over what it does not need,
+- templates that take field names out of repeated structures, defined by the first structure of a kind or agreed outside the document,
+- layouts that describe a structure's memory, so that structures are dumped and loaded without conversion,
+- padding and an alignment hint, so that values lie where a processor reads them directly.
 
-## Encoding Basics
+A document is self-describing: a reader that holds the shared definitions a document refers to needs nothing else to walk it.
 
-All fixed-width numbers are encoded in little endian.
+## Encoding basics
+
+Fixed-width numbers are little endian.
 
 ```text
-byte    := 1 unsigned byte
-bool    := byte(0x00 | 0x01)
-uint8   := 1 byte
-int8    := 1 byte, two's complement
-uint16  := 2 bytes
-int16   := 2 bytes, two's complement
-uint32  := 4 bytes
-int32   := 4 bytes, two's complement
-uint64  := 8 bytes
-int64   := 8 bytes, two's complement
-float   := 4 bytes, IEEE-754 binary32
-double  := 8 bytes, IEEE-754 binary64
+uint8   int8      1 byte
+uint16  int16     2 bytes
+uint32  int32     4 bytes
+uint64  int64     8 bytes
+float32           4 bytes, IEEE-754 binary32
+float64           8 bytes, IEEE-754 binary64
 ```
 
-Every length field in a document uses the document's selected length mode:
+Every length, count, size, offset and reference of a document is a `length`, whose width the document's length mode selects:
 
 ```text
 length_mode 2 := uint16
 length_mode 4 := uint32
 length_mode 8 := uint64
-length        := uint16 | uint32 | uint64, selected by metadata.length_mode
 ```
 
-`length_mode` values other than `2`, `4`, and `8` are invalid.
-
-## Type IDs
-
-Element type ids are one-byte values.
-
-```text
-0x00 padding
-0x01 boolean
-0x02 uint8
-0x03 int8
-0x04 uint16
-0x05 int16
-0x06 uint32
-0x07 int32
-0x08 uint64
-0x09 int64
-0x0A float
-0x0B double
-0x20 document
-0x21 object
-0x22 list
-0x23 array
-0x24 string
-0x25 bytes
-0x26 optional
-0x80-0xFF extension
-```
-
-Readers must reject unknown built-in type ids below `0x80`. Extension values should be length-delimited so readers can skip unsupported extensions.
-
-Padding bytes are encoded as `0x00` and are ignored only where this specification allows `padding*`.
+Other values of `length_mode` are invalid. A value that does not fit the width cannot be written in that mode.
 
 ## Document
 
-A document is the top-level unit.
-
 ```text
-document := magic metadata schema payload padding*
-magic    := byte[4] ; "SOBJ"
-payload  := element | schema_payload
-```
+document := magic metadata shared? element padding*
+magic    := "SOBJ"
 
-Metadata is a fixed prelude so readers can determine the length width before parsing later sections.
-
-When the schema section has `type_count == 0`, the payload is a dynamic `element`. When the schema section has one or more schema types, the payload is a `schema_payload`.
-
-```text
 metadata :=
-  version_id      uint16
-  length_mode     uint8
-  alignment_hint  uint8
-  document_length length
+  version_id       uint16   ; the version of this format: 2
+  length_mode      uint8    ; 2, 4 or 8
+  flags            uint8    ; bit 0: aligned; bit 1: shared definitions; other bits zero
+  content_version  uint16   ; the application's version of the content
+  document_length  length   ; the length of the whole document in bytes
 ```
 
-`version_id` identifies the Sinomo Object format version or negotiated application version.
+`version_id` is the version of the format. A reader refuses a version it does not implement.
 
-`length_mode` selects the integer width used by every `length` field in the document, including `document_length`.
+`content_version` belongs to the application. It says which revision of the application's content the document holds and takes no part in parsing.
 
-`alignment_hint` has these values:
+A document holds exactly one element.
+
+## Elements
+
+An element is a one-byte tag followed by a value.
 
 ```text
-0 := not aligned
-1 := aligned
+element := padding* tag value
+
+0x00 padding
+0x01 null
+0x02 false
+0x03 true
+0x04 uint8      0x05 int8
+0x06 uint16     0x07 int16
+0x08 uint32     0x09 int32
+0x0A uint64     0x0B int64
+0x0C float32    0x0D float64
+0x0E id                 16 bytes
+0x0F timestamp          int64, nanoseconds since 1970-01-01T00:00:00Z
+0x10 string             length utf8
+0x11 bytes              length byte*
+0x12 name               uint16, a shared name
+0x13 some               element
+0x14 variant            key element
+0x20 object             size count pair*
+0x21 list               size count element*
+0x22 typed list         type size count value*
+0x23 array              type element_size rank dimension* raw
+0x24 record             reference raw
+0x25 structure          size count pair*
+0x26 instance           reference size element*
+0x27 partial instance   reference size element* tail?
+0x28 layout             size layout_definition
+0x80..0xFF extension    size byte*
 ```
 
-When `alignment_hint` is `1`, all basic type values are guaranteed to begin at an offset aligned to their encoded size. Serializers should use schema layout and padding to achieve this. The document remains a standard Sinomo Object document because parsers ignore padding in allowed positions.
+`null`, `false` and `true` have no value bytes. Tags not listed and below `0x80` are an error. A reader steps over an extension it does not know by its size.
 
-`document_length` is the total encoded document length in bytes, including the magic bytes, metadata, schema, payload, and padding.
+`size` is the number of bytes that follow the size field and belong to the container.
 
-## Basic Values
+### Scalars
 
-Basic value encodings are the raw little-endian bytes of their type.
+An `id` is a 128-bit identifier in big-endian byte order, so that ids compare as their bytes do. Its text form is the 26-character lowercase Crockford base32 of that number.
+
+A `timestamp` is an instant. It carries no offset from UTC.
+
+A `string` is valid UTF-8 and is not terminated.
+
+A `name` is a string of the shared definitions. It stands wherever that string would, and a reader presents it as the string.
+
+### Optional values
+
+An absent value is `null`. A present optional value is `some` followed by the element. The wrapper keeps an absent value apart from a present one that is itself absent, which a value nested twice needs.
+
+### Object
 
 ```text
-boolean := bool
-uint8   := uint8
-int8    := int8
-uint16  := uint16
-int16   := int16
-uint32  := uint32
-int32   := int32
-uint64  := uint64
-int64   := int64
-float   := float
-double  := double
+pair := key element
+key  := length          ; high bit clear: that many UTF-8 bytes follow
+                        ; high bit set: the remaining bits are the id of a shared name
 ```
 
-## Strings and Bytes
+An object is an ordered map from keys to elements. Its order is part of its value. Keys are distinct within an object.
+
+A `variant` is an object of one pair without the object's size and count. An enum variant that has content is written this way; one without content is its name.
+
+### Structure
+
+A structure is an object whose keys later objects of the document may share. The first object of a kind is written as a `structure`, with its keys. A later object with the same keys is written as an `instance`: it names the structure it takes its keys from and carries one element for each of them, in order.
 
 ```text
-string := length utf8_bytes
-bytes  := length byte*
+reference := length     ; high bit clear: the offset, from the start of the document,
+                        ;   of the tag of an earlier element that defines keys
+                        ; high bit set: the remaining bits are the id of a shared template
+tail      := 0x29 pair*
 ```
 
-String length is the number of UTF-8 payload bytes. Strings are not null-terminated. String payloads must be valid UTF-8.
+An `instance` has exactly as many elements as the referenced key list has keys.
 
-Bytes length is the number of raw payload bytes.
+A `partial instance` takes the first keys of the referenced list for the elements it has, and may add pairs of its own after them. Its keys are that prefix followed by the keys of its tail.
 
-### Key tables
+A reference by offset names a `structure` or a `partial instance` that begins before the element that refers to it.
 
-A dynamic object carries each field name with every instance, and a tagged enum carries its variant name as a string. An application whose records repeat a fixed set of names can give its serde writer and reader a key table: an ordered list of names. The writer then writes a short token in place of every string equal to a listed name, and the reader gives the name back wherever it reads a token. The document stays an ordinary document whose strings are shorter; a reader without the table sees the tokens as the strings they are.
+A reader presents structures, instances and partial instances as objects. A reader that decodes into a known type compares an instance's key list with the type's fields once and then takes the elements by position.
 
-```text
-token   := 0x01 digit | 0x02 digit digit
-escaped := 0x03 utf8_bytes
-digit   := 0x04..0x7f
-```
+### List
 
-The first 124 names take the two-byte form and later names the three-byte form, with the position written in base 124, most significant digit first. A string that is not listed and begins with `0x01`, `0x02` or `0x03` is written behind one `0x03` byte, so a reader never takes text for a token. A token that names no entry of the reader's table is an error.
+A list holds elements of any types, each with its tag.
 
-The order of the names is the encoding. A new name is appended; moving or removing a name changes the meaning of every document already written. Writer and reader agree on the table outside the document, for example through the document's `version_id`.
+### Typed list
 
-## Dynamic Elements
+A typed list holds values of one type. The type is written once and the values carry no tags.
 
-A dynamic element carries its type id inline.
+### Array
 
 ```text
-element := padding* type_id value padding*
-```
-
-The value format is determined by `type_id`.
-
-## Object
-
-An object is an ordered map from string keys to dynamic elements.
-
-```text
-object := length pair*
-pair   := padding* key element
-key    := string
-```
-
-`length` is the number of key/value pairs.
-
-Object order is semantically significant and must be preserved by readers and writers. Keys must be unique within one object. Readers should reject duplicate keys unless a higher-level compatibility mode explicitly permits them.
-
-## List
-
-A list is a homogeneous container.
-
-```text
-list := element_type length list_value*
-```
-
-The element type appears once. Individual values do not repeat the type id. `element_type` uses the schema element type encoding defined below.
-
-For built-in element types, `list_value` is the raw value for that type. For schema-defined object types, `list_value` is the schema payload for that type.
-
-## Array
-
-An array is a rectangular multi-dimensional homogeneous container.
-
-```text
-array :=
-  element_type
-  element_size
-  rank
-  dimensions
-  raw_data
-
 element_size := length
 rank         := uint8
-dimensions   := length[rank]
-raw_data     := byte[element_size * product(dimensions)]
+dimension    := length
+raw          := byte[element_size * product(dimensions)]
 ```
 
-`element_size` is the encoded byte size of one array element. It must be nonzero.
+An array is a rectangular block of fixed-size values in row-major order. `element_size` is the size of one value and equals the size of the element type.
 
-Arrays may contain fixed-size basic values or fixed-size schema-defined structures. Variable-size values such as `string`, `bytes`, dynamic `object`, dynamic `list`, and schema types with size `0` are not valid array element types.
+### Record
 
-Elements are stored in row-major order.
+A record is an instance of a layout: `raw` is the bytes of the layout's size.
 
-For built-in fixed-size types, `element_size` must equal the canonical encoded size of the type. For schema-defined structures, `element_size` must equal the declared schema payload size for that schema type, and each array element is the fixed-size schema payload bytes for one object.
+## Types
 
-## Optional
-
-Optional fields are first-class values.
+A type describes values that carry no tag: the values of a typed list, the elements of an array, the fields of a layout.
 
 ```text
-optional<T> := present value?
-present     := bool
+type :=
+    0x02                boolean, one byte, 0 or 1
+  | 0x04 .. 0x0F        the scalar with that tag
+  | 0x10                string
+  | 0x11                bytes
+  | 0x12                name
+  | 0x13 type           optional: uint8 0, or uint8 1 and the value
+  | 0x20                object: size count pair*
+  | 0x21                list: size count element*
+  | 0x22 type           typed list: size count value*
+  | 0x23 type           array: element_size rank dimension* raw
+  | 0x24 reference      record: the bytes of the layout
+  | 0x30                any: an element
+  | 0x31 length         fixed bytes: that many bytes
+  | 0x32 type length    inline array: that many values of the type, one after another
 ```
 
-When `present` is `0x00`, no value bytes follow. When `present` is `0x01`, the value is encoded according to `T`.
+A type has a fixed size when it is a boolean, a number, an id, a timestamp, fixed bytes, a record, or an inline array of a type with a fixed size. Only such a type is the element type of an array or the type of a layout's field.
 
-In dynamic objects, an optional value is encoded with type id `0x26`, followed by the optional element type and the optional payload:
+The alignment of a number is its size. The alignment of a record is its layout's, that of an inline array is its element type's, and every other type has alignment 1.
+
+## Layouts
+
+A layout describes the memory of a structure: its size, its alignment, and each field's type and offset.
 
 ```text
-dynamic_optional := optional_type present value?
-optional_type    := element_type
+layout_definition :=
+  key                   ; the layout's name
+  layout_size           ; length
+  alignment             ; length, a power of two
+  field_count           ; length
+  field*
+
+field := key type offset
+offset := length        ; from the start of the structure
 ```
 
-In schema-defined payloads, the schema already provides `T`, so only `present` and the value bytes are encoded.
+Fields are in order of increasing offset and do not overlap. Each lies inside `layout_size`. The bytes no field covers are the structure's padding.
 
-## Schema
+A field's type has a fixed size. A field that is itself a structure is a record of an earlier layout, and a field that is a fixed number of values is an inline array, so that a structure of structures and arrays has one layout whose bytes are its memory.
 
-The schema section defines compact object layouts that can be used by the document payload, lists, arrays, and nested fields.
+A `layout` element defines a layout and is not a value. It stands where padding may and is defined before the first record or type that refers to it; a reference to a layout is the offset of its `layout` tag.
+
+## Shared definitions
+
+Names and templates that many documents repeat are agreed outside the documents as a shared set. A document that is written with a set says so in its flags and names the set after the metadata:
 
 ```text
-schema :=
-  type_count schema_type*
-
-type_count := length
-
-schema_type :=
-  schema_type_id
-  schema_type_name
-  schema_payload_size
-  field_count
-  schema_field*
-
-schema_type_id       := uint16
-schema_type_name     := string
-schema_payload_size  := length
-field_count          := length
-
-schema_field :=
-  field_name
-  schema_element_type
-
-field_name := string
+shared :=
+  shared_id        uint16
+  name_count       uint16
+  template_count   uint16
+  fingerprint      uint32
 ```
 
-`schema_payload_size` is the calculated encoded byte size of one schema payload instance. A value of `0` means the schema type is dynamically sized.
+A shared set is an ordered list of names and an ordered list of templates, known by its `shared_id`. A template is the name of a kind of structure and its keys in order. The set only grows at its end: a name's position is its id in every document written with the set, and so is a template's. A set lists at most 32768 names and as many templates.
 
-A schema type can declare a nonzero `schema_payload_size` only when every field has a fixed encoded size. Because absent optional values omit their value bytes, schema types containing optional fields are dynamically sized and must declare size `0`.
+A document states how many of the set's names and templates its writer knew, and a reader that knows at least as many reads it. `fingerprint` is the 32-bit FNV-1a hash of those names, each followed by the byte `0xFF`, and then of those templates, each as its name and its keys, every string followed by `0xFF` and every template by `0xFE`. A reader refuses a document whose fingerprint differs from its own set's.
 
-Schema ids are document-local `uint16` identifiers.
+The ways to write a structure differ in what its writer and reader share:
 
-## Schema Element Types
+| A structure is written as | Each one carries | Writer and reader agree on |
+|---|---|---|
+| an object or the first structure of a kind | keys and tags | nothing |
+| an instance of an earlier structure | tags | nothing; the document carries the keys once |
+| an instance of a shared template | tags | the template |
+| a record | bytes only | nothing; the document carries the layout |
 
-Schema element types describe field layouts and container element layouts.
+## Alignment and padding
+
+Padding is one or more `0x00` bytes before the tag of an element. A reader ignores it there. It also may follow the document's element.
+
+Padding does not appear anywhere else: a length may begin with a zero byte, and the content of strings, bytes, typed lists, arrays and records is not searched for it.
+
+When the `aligned` flag is set, every value with an alignment begins at an offset from the start of the document that is a multiple of that alignment:
 
 ```text
-schema_element_type :=
-    builtin_type
-  | schema_ref
-  | list_type
-  | array_type
-  | object_type
-  | optional_type
-  | extension_type
-
-builtin_type   := byte(0x01..0x0B | 0x24 | 0x25)
-schema_ref     := byte(0x40) schema_type_id
-list_type      := byte(0x41) schema_element_type
-array_type     := byte(0x42) schema_element_type
-object_type    := byte(0x43)
-optional_type  := byte(0x44) schema_element_type
-extension_type := byte(0x80..0xFF) length byte*
+uint16, int16                       2
+uint32, int32, float32              4
+uint64, int64, float64, timestamp   8
+the values of a typed list          the alignment of its type
+the raw data of an array            the alignment of its element type
+the bytes of a record               the alignment of its layout
 ```
 
-`object_type` means a normal dynamic object.
+A writer of an aligned document places padding before an element's tag so that the element's value lands there. A reader of a document that lies at an aligned address then takes numbers, typed lists, arrays and records in place.
 
-`array_type` must resolve to a fixed-size built-in type or a schema type with nonzero `schema_payload_size`.
+## One encoding of a value
 
-## Schema Payload
+A writer is deterministic: the same value written the same way gives the same bytes, and a digest of a value is taken over them.
 
-When a payload uses a schema-defined object type, field names and field type ids are omitted. Fields are encoded in schema declaration order.
+- A list whose elements all have the same tag, when that tag is `false`/`true` taken as boolean, a number, an id or a timestamp, is written as a typed list of that type. Every other list, the empty one included, is a list.
+- A string equal to a name of the shared set the document is written with is written as that name, as a key and as a value.
+- A document that is not aligned has no padding, and an aligned one has the least that aligns its values.
+- A structure is an instance of the first earlier structure of the same kind and the same keys, or of the shared template with them, when there is one.
 
-```text
-schema_payload :=
-  root_schema_type_id
-  root_count
-  schema_object*
+What counts as the same kind is the writer's: a writer of typed data takes the type's name.
 
-root_schema_type_id := uint16
-root_count          := length
+## Reading in place
 
-schema_object := field_value*
-```
+A document is usable from a contiguous immutable region such as a receive buffer or a mapped file. Strings, bytes, arrays and records are borrowed from the region. A container's size lets a reader step over it, so finding one field of an object costs the keys before it and not their values.
 
-Each `field_value` is encoded according to its `schema_element_type`.
+Large byte sequences, tensors and structures belong in `bytes`, `array` and `record` values, whose content is already in its final form. A sender can emit the document's small head and such a region as separate slices.
 
-Example schema:
+A document arrives in order: everything an element refers to precedes it. A reader that takes a document in pieces keeps the keys of the structures and the layouts it has passed and nothing else.
 
-```text
-"object_type_1" id_1 size 0 {
-  "key_1": int32,
-  "key_2": string,
-  "key_3": list<"object_type_2" id_2 size 0 {
-    "key_1": int32,
-    "key_2": array<double>
-  }>,
-  "key_4": object,
-  "key_5": optional<uint64>
-}
-```
+A document's sizes are known before its content is complete only to a writer that holds the whole value. A producer of unknown length is represented as a typed value plus an object-RPC attachment, not as a document of indefinite length; see the [network architecture](network-architecture.md#payload-invariants).
 
-The schema payload layout is:
+## Validation
 
-```text
-uint16 id_1
-length root_count
+A reader that checks a document checks:
 
-repeated root_count:
-  int32 key_1
-  string key_2
-  length key_3_count
-    repeated key_3_count:
-      int32 key_1
-      array<double> key_2
-  object key_4
-  bool key_5_present
-  uint64 key_5_value, only when present
-```
+- the magic, the format version, the length mode, that the reserved flag bits are zero, and that `document_length` is the document's length,
+- every tag and type,
+- that every size, length and count stays inside the container that holds it, and that a container's content ends exactly at its size,
+- that strings and keys are valid UTF-8 and that an object's keys are distinct,
+- that shared names and templates are defined and the shared fingerprint matches,
+- that a reference names a definition of the right kind that begins before it,
+- that an instance has one element for every key and a partial instance no more elements than keys,
+- that a layout's fields have fixed sizes, lie inside it in increasing order and do not overlap,
+- that an array's `element_size` is the size of its type and `raw` has the length its dimensions give,
+- that booleans and presence bytes are 0 or 1.
 
-For a fixed-size schema type usable as an array element:
+A reader that decodes into a type checks what it reads. What the type does not take is stepped over by its size and not examined.
 
-```text
-"vector3" id_10 size 12 {
-  "x": float,
-  "y": float,
-  "z": float
-}
-```
-
-An `array<"vector3" id_10>` stores:
-
-```text
-schema_ref(id_10)
-element_size 12
-rank
-dimensions
-byte[12 * product(dimensions)]
-```
-
-## Alignment and Padding
-
-Padding is represented by one or more `0x00` bytes in positions where `padding*` is allowed.
-
-Parsers must ignore padding in those positions. Parsers must not treat `0x00` as padding inside raw payloads such as strings, bytes, or array raw data.
-
-Padding is not allowed before length-prefixed sections such as the schema section, object keys, strings, bytes, or array dimensions because a valid little-endian length may begin with zero bytes.
-
-When `alignment_hint` is `1`, serializers should insert padding so each basic type begins at an offset divisible by its encoded size:
-
-```text
-uint16, int16              := 2-byte aligned
-uint32, int32, float       := 4-byte aligned
-uint64, int64, double      := 8-byte aligned
-uint8, int8, boolean       := 1-byte aligned
-```
-
-Containers may contain padding before nested values as needed. Schema-defined payloads should account for padding when declaring nonzero `schema_payload_size`.
-
-## Zero-Copy Operation
-
-Sinomo Object documents should be usable directly from a contiguous immutable byte region, such as a memory-mapped file, receive buffer, shared memory segment, or network send buffer. Parsers should prefer borrowed views into the original region for strings, bytes, arrays, lists, and schema payloads instead of copying payload bytes into owned allocations.
-
-Large byte sequences, tensors, and file-like payloads should be encoded as `bytes` or `array` values whose raw payload is already in final wire format. For numeric tensors, prefer `array` with a fixed-size element type, declared rank, and dimensions. For arbitrary files, prefer `bytes`. When the source data is already contiguous and little-endian, a serializer can write the document header and container descriptors, then reference or append the existing payload region without transforming the data.
-
-Implementations should support a builder mode that reserves space for `document_length` and other length fields, streams or appends raw payload regions, then patches the reserved length fields at finalization. This allows one-pass serialization into a preallocated buffer or memory-mapped output file. With `length_mode 8`, the same strategy supports very large payloads without changing the layout.
-
-For network transmission, implementations should expose scatter/gather output where possible. A sender can emit the small document header, metadata, schema, and container descriptors as one or more buffers, followed by existing tensor or file buffers as additional slices. If the transport requires a single contiguous region, implementations can still build the final document in a memory-mapped or preallocated buffer and copy only the small descriptors around the large payload.
-
-Canonical SOBJ documents retain their up-front document and container lengths.
-An unknown-length network producer is therefore represented as a typed SOBJ
-value plus an object-RPC semantic attachment, not as an indefinite-length SOBJ
-value. Object RPC streams that attachment incrementally; when its length is not
-known in advance, the body's finish record supplies the observed final length.
-Object RPC adds no content digest or per-call authentication; applications that
-need content identity carry and verify their own digest, as described in the
-[network architecture](network-architecture.md#payload-invariants).
-Known-length contiguous values may still use the scatter/gather document path
-above when doing so avoids a payload copy.
-
-For in-memory reads, implementations should maintain offsets instead of decoded owned values:
-
-- an object view stores ordered field offsets and borrowed key slices,
-- a list view stores the element type, count, and the offset of the first element,
-- an array view stores element type, element size, rank, dimensions, and a borrowed raw data slice,
-- a schema payload view stores the schema id, count, and base offset.
-
-Indexes for fast lookup are implementation artifacts and should be built lazily. For ordered objects, a reader can scan fields sequentially without allocation, then optionally build a key-to-offset index only when random lookup is needed.
-
-Schemas should be preferred for high-volume records because fixed field order and known field types let readers calculate offsets without materializing intermediate objects. Fixed-size schema types are especially useful inside arrays because each element can be addressed as `base + index * element_size`.
-
-Alignment-aware writers should use `alignment_hint 1` for documents intended for memory-mapped numeric access. Aligned arrays and fixed-size schema payloads allow readers on compatible platforms to reinterpret borrowed bytes as typed slices after validating magic, length mode, endianness, element type, element size, dimensions, and alignment.
-
-Writers should avoid compression or encryption inside the core document when zero-copy access is required. Those transforms are better applied at a transport or storage layer that can advertise that the resulting bytes must be decoded before direct Sinomo Object access.
-
-## Validation Rules
-
-Readers must validate:
-
-- magic is `SOBJ`,
-- `length_mode` is `2`, `4`, or `8`,
-- `alignment_hint` is `0` or `1`,
-- `document_length` matches the available document bytes,
-- strings contain valid UTF-8,
-- list values match the declared element type,
-- arrays have nonzero `element_size`,
-- array byte length equals `element_size * product(dimensions)`,
-- fixed-size array element types have the expected declared size,
-- schema ids are unique within the document,
-- schema references resolve to declared schema ids,
-- nonzero `schema_payload_size` values are consistent with the schema layout.
-
-Readers should reject malformed optional values where the presence byte is not `0x00` or `0x01`.
+A reader bounds what an untrusted document may make it do: the size of the document, the depth of nesting, the number of items in a container, and the length of a string or of bytes.

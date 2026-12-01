@@ -68,7 +68,7 @@ pub struct ObserveNetworkTimelineResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_id: Option<String>,
     pub process_id: u32,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_core::timestamp")]
     pub captured_at: OffsetDateTime,
     pub started_monotonic_ns: u64,
     pub captured_monotonic_ns: u64,

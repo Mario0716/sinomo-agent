@@ -986,9 +986,9 @@ struct TuiSessionRecord {
     /// agent session's compatibility shadow.
     #[serde(default)]
     workspace_projection_version: u32,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_runtime::core::timestamp")]
     created_at: OffsetDateTime,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_runtime::core::timestamp")]
     updated_at: OffsetDateTime,
     title: String,
     message_count: usize,

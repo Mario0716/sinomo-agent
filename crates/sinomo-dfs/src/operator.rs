@@ -814,7 +814,7 @@ pub struct DfsPinRecord {
     pub object_id: Option<DfsObjectId>,
     pub pinned_by_node_id: NodeId,
     pub mode: DfsPinMode,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_core::timestamp")]
     pub created_at: OffsetDateTime,
 }
 
@@ -902,7 +902,7 @@ impl LocalDfsPinStore {
             let record: DfsPinRecord = read_object(&path)?;
             if path != self.pin_path(&record) {
                 return Err(DfsPinStoreError::Serde(
-                    "pin storage requires conversion before opening".into(),
+                    "pin storage is not in the current layout and must be recreated".into(),
                 ));
             }
             if file_system_id.is_none_or(|expected| &record.file_system_id == expected) {

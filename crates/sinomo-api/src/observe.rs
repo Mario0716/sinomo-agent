@@ -19,7 +19,7 @@ pub struct ObserveMetricsResponse {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        with = "time::serde::rfc3339::option"
+        with = "sinomo_core::timestamp::option"
     )]
     pub observed_at: Option<OffsetDateTime>,
     /// Start time of the process that owns the cumulative counters. A change
@@ -27,7 +27,7 @@ pub struct ObserveMetricsResponse {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        with = "time::serde::rfc3339::option"
+        with = "sinomo_core::timestamp::option"
     )]
     pub process_started_at: Option<OffsetDateTime>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -52,7 +52,7 @@ pub struct ObserveMetricsResponse {
 #[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
 pub struct ObserveMetricExporterStatus {
     pub name: String,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_core::timestamp")]
     pub observed_at: OffsetDateTime,
     pub duration_us: u64,
     #[serde(default)]
@@ -113,7 +113,7 @@ pub enum ObserveLogSource {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct OperationalLogRecord {
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_core::timestamp")]
     pub timestamp: OffsetDateTime,
     pub severity: OperationalSeverity,
     pub component: String,
@@ -182,9 +182,9 @@ impl ObserveLogsRequest {
 pub struct ObserveLogsResponse {
     /// Oldest first within this bounded tail. Node clocks are not a cluster ordering guarantee.
     pub records: Vec<OperationalLogRecord>,
-    #[serde(default, with = "time::serde::rfc3339::option")]
+    #[serde(default, with = "sinomo_core::timestamp::option")]
     pub observed_at: Option<OffsetDateTime>,
-    #[serde(default, with = "time::serde::rfc3339::option")]
+    #[serde(default, with = "sinomo_core::timestamp::option")]
     pub process_started_at: Option<OffsetDateTime>,
     #[serde(default)]
     pub process_role: Option<String>,

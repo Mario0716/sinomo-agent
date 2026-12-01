@@ -149,7 +149,7 @@ fn operational_salience(severity: OperationalSeverity) -> Salience {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct OperationalEventRecord {
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_core::timestamp")]
     pub appended_at: OffsetDateTime,
     pub severity: OperationalSeverity,
     pub component: String,

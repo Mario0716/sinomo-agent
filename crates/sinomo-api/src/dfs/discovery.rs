@@ -36,11 +36,11 @@ pub struct DfsNodeAdvertisement {
     pub resource_pressure: crate::dfs::DfsResourcePressure,
     #[serde(default)]
     pub advertisement_generation: u64,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_core::timestamp")]
     pub updated_at: OffsetDateTime,
     #[serde(
         default,
-        with = "time::serde::rfc3339::option",
+        with = "sinomo_core::timestamp::option",
         skip_serializing_if = "Option::is_none"
     )]
     pub expires_at: Option<OffsetDateTime>,

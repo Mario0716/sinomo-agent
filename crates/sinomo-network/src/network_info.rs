@@ -30,9 +30,9 @@ pub struct ClusterNetworkInfoRecord {
         deserialize_with = "crate::fallible_serde::deserialize_vec"
     )]
     pub endpoints: Vec<ClusterEndpointRecord>,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_base::timestamp")]
     pub observed_at: OffsetDateTime,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_base::timestamp")]
     pub expires_at: OffsetDateTime,
 }
 

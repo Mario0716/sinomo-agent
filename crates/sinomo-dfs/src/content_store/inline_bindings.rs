@@ -10,8 +10,6 @@ mod compaction;
 mod completion;
 mod operations;
 pub(super) use operations::open_verified_inline_payload;
-#[cfg(feature = "storage-conversion")]
-pub use operations::{ContentStoreStagingRow, ContentStoreStagingWriter};
 mod read_snapshot;
 mod root_identity;
 #[cfg(test)]

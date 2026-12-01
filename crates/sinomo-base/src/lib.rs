@@ -9,6 +9,7 @@ pub mod domain;
 pub mod event;
 pub mod id;
 pub mod scalar;
+pub mod timestamp;
 
 pub use cluster::*;
 pub use domain::*;

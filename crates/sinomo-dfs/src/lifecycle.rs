@@ -248,7 +248,7 @@ pub struct DfsAtomicContribution {
     pub operation_id: String,
     /// UTC millisecond timestamp encoded by the generated operation ULID.
     /// Retrying the same ID cannot acquire a fresh retention window.
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_core::timestamp")]
     pub created_at: time::OffsetDateTime,
     /// Current object heads observed when this immutable request was authored.
     /// These are independent of the historical revisions being annotated.

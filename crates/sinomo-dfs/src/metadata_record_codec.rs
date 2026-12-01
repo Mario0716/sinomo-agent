@@ -1,71 +1,67 @@
 //! The encoding of the records a metadata shard stores and replicates.
 //!
 //! Journal entries, table-log batches and snapshot rows are object documents
-//! of one format. Their strings are written through [`RECORD_NAMES`], which
-//! turns the field and variant names every record repeats into short tokens,
-//! and a record that fits uses 16-bit lengths. File headers and the generation
-//! envelope stay plain documents: a reader learns the format from them before
-//! it needs the names.
+//! of one format, written with the shared definitions of [`RECORD_NAMES`]: a
+//! field or variant name every record repeats is written as its id, and a
+//! record that fits uses 16-bit lengths. File headers and the generation
+//! envelope are documents without shared definitions: a reader learns the
+//! format from them before it needs the names.
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use sinomo_core::object::{DecodeOptions, Error, KeyTable, LengthMode, serde_ext};
+use sinomo_core::object::{
+    DecodeOptions, Error, LengthMode, SharedDefinitions, document_header, serde_ext,
+};
 use std::sync::OnceLock;
 
-/// The format number every record document declares.
+/// The format number every record document declares as its content version.
 pub(crate) const RECORD_FORMAT: u16 =
     crate::metadata_table_store::METADATA_TABLE_SNAPSHOT_FORMAT_VERSION;
 
-/// The names of [`RECORD_NAMES`] as the table the record encoding uses.
-fn record_key_table() -> &'static KeyTable {
-    static TABLE: OnceLock<KeyTable> = OnceLock::new();
-    TABLE.get_or_init(|| KeyTable::new(RECORD_NAMES).expect("metadata record names are distinct"))
+/// The id records name their shared definitions by.
+const RECORD_DEFINITIONS_ID: u16 = 1;
+
+/// The shared definitions records are written with.
+pub fn metadata_record_definitions() -> &'static SharedDefinitions {
+    static DEFINITIONS: OnceLock<SharedDefinitions> = OnceLock::new();
+    DEFINITIONS.get_or_init(|| {
+        SharedDefinitions::new(RECORD_DEFINITIONS_ID, RECORD_NAMES)
+            .expect("metadata record names are distinct")
+    })
 }
 
-/// Whether `bytes` is a document that declares the record format.
+/// Whether `bytes` begin a document that declares the record format.
 pub(crate) fn declares_record_format(bytes: &[u8]) -> bool {
-    bytes.len() >= 6
-        && &bytes[..4] == sinomo_core::object::MAGIC
-        && u16::from_le_bytes([bytes[4], bytes[5]]) == RECORD_FORMAT
-}
-
-/// A record document as a plain document of the same value, with the names
-/// its tokens stand for; a document of another format is returned as it is.
-/// The storage converter walks documents without a type to decode into and
-/// reads a record through this.
-#[cfg(feature = "storage-conversion")]
-pub fn plain_metadata_record_document(bytes: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>, Error> {
-    if !declares_record_format(bytes) {
-        return Ok(std::borrow::Cow::Borrowed(bytes));
-    }
-    record_key_table()
-        .plain_document(bytes)
-        .map(std::borrow::Cow::Owned)
+    document_header(bytes)
+        .is_ok_and(|header| header.shared && header.content_version == RECORD_FORMAT)
 }
 
 /// One record document. The length mode follows from the value alone, so every
 /// writer produces the same bytes for the same record.
 pub(crate) fn encode_metadata_record<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>, Error> {
-    let table = record_key_table();
-    match serde_ext::to_bytes_with_key_table(value, RECORD_FORMAT, LengthMode::U16, table) {
+    let definitions = metadata_record_definitions();
+    match serde_ext::to_bytes_with_definitions(value, RECORD_FORMAT, LengthMode::U16, definitions)
+    {
         Err(Error::LengthOverflow(_)) => {
-            serde_ext::to_bytes_with_key_table(value, RECORD_FORMAT, LengthMode::U32, table)
+            serde_ext::to_bytes_with_definitions(value, RECORD_FORMAT, LengthMode::U32, definitions)
         }
         result => result,
     }
 }
 
 pub(crate) fn decode_metadata_record<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, Error> {
-    serde_ext::from_bytes_with_options(
-        bytes,
-        DecodeOptions::default()
-            .with_expected_version_id(RECORD_FORMAT)
-            .with_key_table(record_key_table()),
-    )
+    serde_ext::from_bytes_with_options(bytes, metadata_record_options())
+}
+
+/// How a record document is read.
+pub fn metadata_record_options() -> DecodeOptions {
+    DecodeOptions::default()
+        .with_expected_version_id(RECORD_FORMAT)
+        .with_definitions(metadata_record_definitions())
 }
 
 /// The names metadata records repeat, most frequent first: the position of a
-/// name is its token, so a new name is appended and no name moves or leaves.
+/// name is its id, so a new name is appended and no name moves or leaves.
 const RECORD_NAMES: &[&str] = &[
     "file_system_id",
     "object_id",
@@ -566,8 +562,7 @@ mod tests {
                     version: 3,
                 },
                 Row::PutReceipt {
-                    // Text that begins like a token stays the text it is.
-                    content_hash: "\u{1}\u{4}".into(),
+                    content_hash: "sha".into(),
                 },
             ],
             payload: vec![0xa5; payload],
@@ -581,11 +576,13 @@ mod tests {
     }
 
     #[test]
-    fn a_record_carries_tokens_for_its_names_and_reads_back() {
+    fn a_record_carries_ids_for_its_names_and_reads_back() {
         let value = record(16);
         let bytes = encode_metadata_record(&value).unwrap();
-        assert_eq!(u16::from_le_bytes([bytes[4], bytes[5]]), RECORD_FORMAT);
-        assert_eq!(bytes[6], LengthMode::U16.code());
+        let header = document_header(&bytes).unwrap();
+        assert_eq!(header.content_version, RECORD_FORMAT);
+        assert_eq!(header.length_mode, LengthMode::U16);
+        assert!(declares_record_format(&bytes));
         for name in ["shard_id", "sequence", "ops", "put-version", "content_hash"] {
             assert!(!contains(&bytes, name), "{name} is written in full");
         }
@@ -598,19 +595,29 @@ mod tests {
     fn a_record_too_large_for_short_lengths_uses_wide_ones() {
         let value = record(usize::from(u16::MAX) + 1);
         let bytes = encode_metadata_record(&value).unwrap();
-        assert_eq!(bytes[6], LengthMode::U32.code());
+        assert_eq!(document_header(&bytes).unwrap().length_mode, LengthMode::U32);
         assert_eq!(decode_metadata_record::<Record>(&bytes).unwrap(), value);
     }
 
     #[test]
     fn a_document_of_another_format_is_not_a_record() {
         let value = record(16);
-        let plain = serde_ext::to_bytes(&value, RECORD_FORMAT - 1, LengthMode::U32).unwrap();
-        let refused = decode_metadata_record::<Record>(&plain).unwrap_err();
+        let other = serde_ext::to_bytes_with_definitions(
+            &value,
+            RECORD_FORMAT - 1,
+            LengthMode::U32,
+            metadata_record_definitions(),
+        )
+        .unwrap();
+        assert!(!declares_record_format(&other));
+        let refused = decode_metadata_record::<Record>(&other).unwrap_err();
         assert!(refused.to_string().contains("version"), "{refused}");
+        // A document without the shared definitions is none either.
+        let plain = serde_ext::to_bytes(&value, RECORD_FORMAT, LengthMode::U32).unwrap();
+        assert!(!declares_record_format(&plain));
     }
 
-    /// The position of a name is its token in every stored record. A name is
+    /// The position of a name is its id in every stored record. A name is
     /// appended; this digest of the existing names then stays as it is.
     #[test]
     fn the_names_keep_their_positions() {
@@ -625,6 +632,9 @@ mod tests {
             hasher.finalize().to_hex().as_str(),
             "6823ba3d3ea8bee560d33961289452bf4b9480a2c447f87852fb96b23bb2983d"
         );
-        assert_eq!(record_key_table().len(), RECORD_NAMES.len());
+        assert_eq!(
+            metadata_record_definitions().names().len(),
+            RECORD_NAMES.len()
+        );
     }
 }

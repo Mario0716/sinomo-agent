@@ -32,7 +32,7 @@ pub struct DeliberationJobRecord {
     pub cancellation: Option<JobCancellation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<DeliberationSummary>,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_runtime::core::timestamp")]
     pub created_at: OffsetDateTime,
 }
 
