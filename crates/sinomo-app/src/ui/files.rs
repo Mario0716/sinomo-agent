@@ -20269,6 +20269,53 @@ pub(crate) fn places_panel(shared: Shared) -> impl Widget {
     Background::new(Color::TRANSPARENT, scroll).brush_when(move || palette(&shared).sidebar)
 }
 
+/// How many of a file browser's tasks are still going and how many failed.
+pub(crate) struct TaskTotals {
+    pub active: usize,
+    pub failed: usize,
+}
+
+pub(crate) fn task_totals(files: &FilesState) -> TaskTotals {
+    let count = |states: &[FilesTaskState]| {
+        files
+            .tasks
+            .iter()
+            .filter(|task| states.contains(&task.state))
+            .count()
+    };
+    TaskTotals {
+        active: count(&[FilesTaskState::Running, FilesTaskState::CancelRequested]),
+        failed: count(&[FilesTaskState::Failed]),
+    }
+}
+
+/// Give a file browser running and failed tasks, in addition to those it has.
+#[cfg(test)]
+pub(crate) fn seed_tasks_for_test(shared: &Shared, running: usize, failed: usize) {
+    let mut files = shared.files_mut();
+    let states = std::iter::repeat_n(FilesTaskState::Running, running)
+        .chain(std::iter::repeat_n(FilesTaskState::Failed, failed));
+    for state in states {
+        let id = files.tasks.len() as u64 + 1;
+        files.tasks.push(FilesTask {
+            id,
+            source: FilesSourceKind::Sifs,
+            title: format!("Task {id}"),
+            detail: String::new(),
+            state,
+            progress: None,
+        });
+    }
+}
+
+/// The task queue of one file browser, as a panel of the docked workspace.
+pub(crate) fn tasks_panel(shared: Shared) -> impl Widget {
+    let reader = crate::ui::kit::shared_reader(&shared);
+    let scroll = ScrollView::vertical(FilesTaskQueue::new(shared.clone(), &reader))
+        .theme_when(clone_gray_scrollbar_reader(&reader));
+    Background::new(Color::TRANSPARENT, scroll).brush_when(move || palette(&shared).sidebar)
+}
+
 /// The Selection info pane of one file browser, as a panel of the docked workspace.
 pub(crate) fn inspector_panel(shared: Shared) -> impl Widget {
     let reader = crate::ui::kit::shared_reader(&shared);

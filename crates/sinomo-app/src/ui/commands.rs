@@ -418,10 +418,7 @@ impl CommandRegistry {
                     format!("cluster.{}", slug(subview.title())),
                     "Cluster",
                     subview.title(),
-                    move |shared| {
-                        shared.set_active_tab(Tab::Cluster);
-                        cluster::show_subview(shared, subview);
-                    },
+                    move |shared| cluster::show_section(shared, subview),
                 )
                 .enabled_when(Shared::is_ready),
             );

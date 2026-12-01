@@ -335,7 +335,7 @@ real network-vtable instance twice.
 
 ## Application UI
 
-The app shell has three module slots. Their contributions are declarative
+The app shell has four module slots. Their contributions are declarative
 `ui_contributions` whose payload names a logical service of the contributing
 module; `sinomo-module-api` defines the definitions, requests and responses in
 its `panels` and `app` modules.
@@ -345,6 +345,7 @@ its `panels` and `app` modules.
 | `sinomo.app.conversation.panels` | `SessionPanelDefinition` (`sinomo.ui.session-panel/v1`) | `ui.session-panel.render` on `sinomo.ui.session-panel` | That conversation's sessions |
 | `sinomo.app.workspace.panels` | `WorkspacePanelDefinition` (`sinomo.ui.workspace-panel/v1`) | `ui.workspace-panel.render` on `sinomo.ui.workspace-panel` | The module's own |
 | `sinomo.app.commands` | `AppCommandDefinition` (`sinomo.ui.command/v1`) | `ui.command.run` on `sinomo.ui.command` | The module's own |
+| `sinomo.app.status-items` | `StatusItemDefinition` (`sinomo.ui.status-item/v1`) | `ui.status-item.read` on `sinomo.ui.status-item` | The module's own |
 
 Both panel slots share one render contract: the provider receives a viewport,
 theme, input event and its own saved state, and returns a validated drawing
@@ -413,10 +414,27 @@ keys, and it binds neither command when two modules suggest the same keys. The
 user can rebind or clear a module command like any other, and that choice is
 kept while the module is not active.
 
+A status item is a short report in the top bar, beside the app's own status
+items and its health control. The app reads each item of an active module
+every few seconds and after the catalog changes, and the provider answers
+with:
+
+| Field | Meaning |
+|---|---|
+| `text` | One line of at most 48 bytes. An empty text hides the item until the module has something to report. |
+| `tone` | `neutral`, `accent`, `success`, `warning` or `danger`. The app maps it to its theme. |
+| `detail` | Optional explanation of at most 512 bytes, shown in the item's tooltip after the definition's `label`. |
+| `command` | Optional contribution id of one of the same module's commands. Pressing the item runs it, as the palette would. |
+
+An item whose read fails shows nothing. The slot holds at most 8 items.
+The top bar gives the items at most three tenths of its width and hides them in
+a compact window, so an item must not be the only place a module reports
+something the user has to act on.
+
 These read-only drawing documents are bounded to 2 MiB and cannot contain host
 effect requests. They are data contributions, distinct from executable isolated
-Wasm widgets. Discovery, refresh, render and command requests stay off the UI
-thread. Catalog generation changes retire the rendered view, and invocation
+Wasm widgets. Discovery, refresh, render, command and status requests stay off
+the UI thread. Catalog generation changes retire the rendered view, and invocation
 checks reject stale or missing providers.
 
 

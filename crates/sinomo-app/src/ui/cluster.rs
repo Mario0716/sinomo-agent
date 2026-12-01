@@ -29,7 +29,8 @@ use crate::metrics::{
     MetricCatalogEntry, MetricCatalogSummary, MetricQueryResult, MetricSelection, MetricSeries,
     MetricStore, MetricTransform, metric_process_identity_matches, strict_metrics_interval_delta,
 };
-use crate::state::{Shared, Tab};
+use crate::state::{LayoutId, Shared, Tab};
+use crate::ui::dock::{self, ToolPanel};
 use crate::ui::kit::{ThemeReader, clone_reader, shared_reader};
 use crate::ui::offline::{DaemonOfflinePanel, daemon_gate};
 use crate::ui::settings::SettingsSection;
@@ -583,10 +584,8 @@ impl ClusterState {
         self.touch_explorer();
     }
 
-    pub(crate) fn navigate_back(&mut self) -> bool {
-        if self.subview == ClusterSubview::Explore
-            && self.explorer_navigation.route() == sui::MasterDetailRoute::Detail
-        {
+    fn navigate_back(&mut self) -> bool {
+        if self.explorer_navigation.route() == sui::MasterDetailRoute::Detail {
             self.explorer_navigation.show_master();
             self.touch_explorer();
             true
@@ -773,19 +772,44 @@ pub fn pump_refresh(shared: &Shared) -> bool {
     shared.cluster_mut().pump_refresh()
 }
 
+/// Whether a Cluster section is on screen: its panel in the docked workspace, or the section
+/// the Cluster surface shows in the tabbed one.
+pub(crate) fn section_visible(shared: &Shared, section: ClusterSubview) -> bool {
+    shared.is_ready()
+        && (shared.tool_visible(ToolPanel::Cluster(section))
+            || (shared.tab_visible(Tab::Cluster) && shared.cluster().subview == section))
+}
+
+fn any_section_visible(shared: &Shared, sections: &[ClusterSubview]) -> bool {
+    sections
+        .iter()
+        .any(|section| section_visible(shared, *section))
+}
+
+/// Whether any part of Cluster is on screen.
+pub(crate) fn visible(shared: &Shared) -> bool {
+    any_section_visible(shared, &ClusterSubview::ALL)
+}
+
+/// The sections that chart live metrics.
+const METRIC_SECTIONS: [ClusterSubview; 2] = [ClusterSubview::Overview, ClusterSubview::Explore];
+/// The sections that draw the cluster's nodes, which the metric observation keeps current.
+const NODE_SECTIONS: [ClusterSubview; 4] = [
+    ClusterSubview::Overview,
+    ClusterSubview::Explore,
+    ClusterSubview::Topology,
+    ClusterSubview::Activity,
+];
+
 pub fn request_observation(shared: &Shared) -> bool {
-    // The logs panel of the docked workspace is on screen beside whichever section Cluster
-    // shows, or without Cluster at all.
-    let panel_logs =
-        shared.is_ready() && logs::panel_visible(shared) && logs::request(shared, false);
-    if usage::visible(shared) {
-        return usage::request(shared, false) || panel_logs;
-    }
-    if shared.is_ready() && shared.cluster().subview == ClusterSubview::Logs {
-        return logs::request(shared, false) || panel_logs;
-    }
-    if shared.is_ready() && logs::panel_visible(shared) && !shared.tab_visible(Tab::Cluster) {
-        return panel_logs;
+    // Sections can be on screen side by side, so each one that is loads what it shows.
+    let usage = usage::visible(shared) && usage::request(shared, false);
+    let logs = logs::visible(shared) && logs::request(shared, false);
+    let other_sections =
+        any_section_visible(shared, &[ClusterSubview::Usage, ClusterSubview::Logs]);
+    if other_sections && !any_section_visible(shared, &NODE_SECTIONS) {
+        // Only logs or usage are on screen; nothing shows the metrics.
+        return usage || logs;
     }
     let (backend, waker) = {
         let app = shared.borrow();
@@ -802,7 +826,7 @@ pub fn request_observation(shared: &Shared) -> bool {
     {
         cluster.begin_refresh(backend.clone(), waker.clone());
     }
-    cluster.begin_observation(backend, waker)
+    cluster.begin_observation(backend, waker) || usage || logs
 }
 
 pub fn pump_observation(shared: &Shared) -> bool {
@@ -822,13 +846,8 @@ pub fn observation_visible(shared: &Shared) -> bool {
     if logs::live(shared) {
         return true;
     }
-    shared.is_ready()
-        && shared.tab_visible(Tab::Cluster)
+    any_section_visible(shared, &METRIC_SECTIONS)
         && shared.cluster().observation.paused_at.is_none()
-        && matches!(
-            shared.cluster().subview,
-            ClusterSubview::Overview | ClusterSubview::Explore
-        )
 }
 
 fn apply_observation_batch(state: &mut ClusterObservationState, batch: ObserveSampleBatch) {
@@ -1203,16 +1222,62 @@ pub fn view(shared: Shared) -> impl Widget {
     daemon_gate(&shared, cluster, offline)
 }
 
-/// Cluster logs as a panel of the docked workspace, beside any other surface.
-pub(crate) fn logs_panel(shared: Shared) -> impl Widget {
+/// One Cluster section as a panel of the docked workspace, beside any other panel. It is the
+/// view the Cluster surface shows for that section, so both read the same state.
+pub(crate) fn section_panel(shared: Shared, section: ClusterSubview) -> impl Widget {
     let reader = shared_reader(&shared);
     let offline =
         DaemonOfflinePanel::new(&shared, &reader, "Cluster offline", CLUSTER_OFFLINE_SUMMARY)
             .build();
-    let logs = Surface::window(logs::view(&shared, &reader))
-        .fill()
-        .theme_when(clone_reader(&reader));
-    daemon_gate(&shared, logs, offline)
+    let body = match section {
+        // The cluster's summary line and health stay with the overview.
+        ClusterSubview::Overview => Surface::window(
+            Dock::new(cluster_overview_host(&shared, &reader))
+                .top(HEADER_H, cluster_header(&shared, &reader)),
+        ),
+        ClusterSubview::Explore => Surface::window(cluster_explorer_view(&shared, &reader)),
+        ClusterSubview::Topology => Surface::window(ClusterView::new(shared.clone())),
+        ClusterSubview::Activity => Surface::window(cluster_activity_host(&shared, &reader)),
+        ClusterSubview::Logs => Surface::window(logs::view(&shared, &reader)),
+        ClusterSubview::Usage => Surface::window(usage::view(&shared, &reader)),
+    };
+    daemon_gate(
+        &shared,
+        body.fill().theme_when(clone_reader(&reader)),
+        offline,
+    )
+}
+
+/// Go to a Cluster section: its panel in Cluster's layout in the docked workspace, or that
+/// section of the Cluster surface in the tabbed one.
+pub(crate) fn show_section(shared: &Shared, section: ClusterSubview) {
+    if shared.borrow().dock.is_some() {
+        dock::show_tool_in(
+            shared,
+            LayoutId::Builtin(Tab::Cluster),
+            ToolPanel::Cluster(section),
+        );
+        return;
+    }
+    shared.set_active_tab(Tab::Cluster);
+    show_subview(shared, section);
+}
+
+/// Bring the metric explorer forward after a metric was picked in another section. The
+/// tabbed Cluster surface follows its own section instead.
+fn reveal_explorer(shared: &Shared) {
+    if shared.borrow().dock.is_some() {
+        dock::show_panel(
+            shared,
+            dock::DrawerPanel::Tool(ToolPanel::Cluster(ClusterSubview::Explore)),
+        );
+    }
+}
+
+/// Step back inside Cluster: from a metric's detail to the metric list.
+pub(crate) fn navigate_back(shared: &Shared) -> bool {
+    let explorer = section_visible(shared, ClusterSubview::Explore);
+    explorer && shared.cluster_mut().navigate_back()
 }
 
 /// What the cluster tab needs the daemon for, shown on the offline panel.

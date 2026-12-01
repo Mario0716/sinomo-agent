@@ -24,9 +24,7 @@ pub(super) struct UsageState {
     cursors: Vec<Option<sinomo_client::usage_contract::UsageCursor>>,
 }
 pub(super) fn visible(shared: &Shared) -> bool {
-    shared.is_ready()
-        && shared.tab_visible(Tab::Cluster)
-        && shared.cluster().subview == ClusterSubview::Usage
+    super::section_visible(shared, ClusterSubview::Usage)
 }
 pub(super) fn request(shared: &Shared, explicit: bool) -> bool {
     if !visible(shared) {

@@ -867,6 +867,7 @@ fn inspect_button(shared: &Shared, metric: DashboardMetric) -> IconButton {
                 .iter()
                 .map(|(key, value)| ((*key).into(), (*value).into())),
         );
+        super::reveal_explorer(&action);
         request_observation(&action);
         request_metric_explorer_relayout(ctx);
     })

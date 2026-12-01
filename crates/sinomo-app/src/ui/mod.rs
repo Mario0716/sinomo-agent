@@ -10,6 +10,7 @@ mod markdown_attachments;
 mod module_panels;
 mod module_widget;
 mod session_panels;
+pub(crate) mod status_strip;
 mod tool_output;
 #[cfg(all(feature="desktop", any(target_os="linux",target_os="windows",target_os="macos")))]
 pub(crate) mod reports;
@@ -29,6 +30,7 @@ pub mod widgets;
 mod workspace;
 
 pub use shell::Shell;
+pub(crate) use status_strip::StatusItem;
 
 #[cfg(all(feature = "desktop", not(target_os = "android")))]
 pub(crate) mod browser_document;

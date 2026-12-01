@@ -1,10 +1,12 @@
 //! Application shell slots: panels that belong to the workspace rather than
-//! to a conversation, and commands in the app's command palette.
+//! to a conversation, commands in the app's command palette, and status items
+//! in its top bar.
 //!
 //! Providers are daemon-hosted module services. A workspace panel returns
-//! bounded paint data; a command returns bounded app effects. No provider
-//! code executes in the graphical process, and neither slot grants the
-//! provider anything beyond the module's own authority.
+//! bounded paint data; a command returns bounded app effects; a status item
+//! returns a short text and a tone. No provider code executes in the
+//! graphical process, and no slot grants the provider anything beyond the
+//! module's own authority.
 use crate::panels::{PanelRenderRequest, PanelRenderResponse};
 use crate::*;
 use serde::{Deserialize, Serialize};
@@ -61,6 +63,15 @@ pub const APP_COMMAND_INTERFACE: &str = "sinomo.ui.command";
 pub const APP_COMMAND_RUN: &str = "ui.command.run";
 pub const APP_COMMAND_ROUTE: &str = "/module/ui/command";
 
+pub const STATUS_ITEMS: &str = "sinomo.app.status-items";
+pub const STATUS_ITEM_SCHEMA: &str = "sinomo.ui.status-item/v1";
+pub const STATUS_ITEM_INTERFACE: &str = "sinomo.ui.status-item";
+pub const STATUS_ITEM_READ: &str = "ui.status-item.read";
+pub const STATUS_ITEM_ROUTE: &str = "/module/ui/status-item";
+
+pub const MAX_STATUS_ITEMS: u32 = 8;
+pub const MAX_STATUS_TEXT_BYTES: usize = 48;
+pub const MAX_STATUS_DETAIL_BYTES: usize = 512;
 pub const MAX_APP_COMMAND_EFFECTS: usize = 16;
 pub const MAX_APP_COMMAND_RESPONSE_BYTES: usize = 64 * 1024;
 const MAX_LABEL_BYTES: usize = 128;
@@ -271,6 +282,100 @@ fn validate_document(html: &str, connect_origins: &[String]) -> Result<(), Strin
     Ok(())
 }
 
+/// A short status in the app's top bar.
+#[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
+pub struct StatusItemDefinition {
+    /// What the item reports, for assistive technology and the item's tooltip.
+    pub label: String,
+    pub service_id: String,
+}
+
+impl StatusItemDefinition {
+    pub fn validate(&self) -> Result<(), String> {
+        validate_label(&self.label, "status item label")?;
+        validate_service(&self.service_id)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StatusItemRequest {
+    pub module_id: String,
+    pub contribution_id: String,
+    #[serde(default)]
+    pub expected_generation: Option<u64>,
+}
+
+/// The body a provider receives for [`STATUS_ITEM_READ`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StatusItemInvocation {
+    pub contribution_id: String,
+}
+
+/// How much attention a status asks for. The app maps it to its own colors.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "kebab-case")]
+pub enum StatusTone {
+    #[default]
+    Neutral,
+    Accent,
+    Success,
+    Warning,
+    Danger,
+}
+
+/// What a status item shows now.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Eq, PartialEq)]
+pub struct StatusItemResponse {
+    /// The text in the top bar. An empty text hides the item until it has
+    /// something to report.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub text: String,
+    #[serde(default)]
+    pub tone: StatusTone,
+    /// A longer explanation, shown as the item's tooltip.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// The contribution id of one of the same module's commands. Clicking
+    /// the item runs it; without one the item only reports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+}
+
+impl StatusItemResponse {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.text.len() > MAX_STATUS_TEXT_BYTES || self.text.contains(['\n', '\r']) {
+            return Err("status text exceeds limit or spans lines".into());
+        }
+        if self
+            .detail
+            .as_ref()
+            .is_some_and(|detail| detail.len() > MAX_STATUS_DETAIL_BYTES)
+        {
+            return Err("status detail exceeds limit".into());
+        }
+        if self
+            .command
+            .as_ref()
+            .is_some_and(|command| command.is_empty() || command.len() > 256)
+        {
+            return Err("status command is empty or exceeds limit".into());
+        }
+        Ok(())
+    }
+}
+
+pub fn status_items_extension_point() -> ExtensionPointDefinition {
+    ExtensionPointDefinition::new(
+        STATUS_ITEMS,
+        "1.0.0",
+        UI_EXTENSION_CONTEXT_SCHEMA_ID,
+        UI_EXTENSION_PAYLOAD_SCHEMA_ID,
+        UI_EXTENSION_RESOLVED_SCHEMA_ID,
+        ExtensionCompositionPolicy::ManyOrdered,
+    )
+    .with_limits(MAX_STATUS_ITEMS, 16 * 1024, 4 * 1024, 5000)
+}
+
 fn validate_label(label: &str, what: &str) -> Result<(), String> {
     if label.trim().is_empty() || label.len() > MAX_LABEL_BYTES {
         return Err(format!("{what} is empty or exceeds limit"));
@@ -333,6 +438,41 @@ mod tests {
             };
             assert_eq!(response.validate().is_ok(), valid);
         }
+    }
+
+    #[test]
+    fn status_responses_are_one_short_line() {
+        let status = |text: &str| StatusItemResponse {
+            text: text.into(),
+            ..Default::default()
+        };
+        assert!(
+            status("").validate().is_ok(),
+            "an empty text hides the item"
+        );
+        assert!(status("3 queued").validate().is_ok());
+        assert!(status("two\nlines").validate().is_err());
+        assert!(
+            status(&"x".repeat(MAX_STATUS_TEXT_BYTES + 1))
+                .validate()
+                .is_err()
+        );
+        assert!(
+            StatusItemResponse {
+                command: Some(String::new()),
+                ..status("ok")
+            }
+            .validate()
+            .is_err()
+        );
+        assert_eq!(
+            serde_json::to_value(StatusItemResponse {
+                tone: StatusTone::Warning,
+                ..status("1 failed")
+            })
+            .unwrap(),
+            serde_json::json!({ "text": "1 failed", "tone": "warning" })
+        );
     }
 
     #[test]

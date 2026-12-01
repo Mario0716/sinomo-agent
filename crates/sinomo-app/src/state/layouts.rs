@@ -671,6 +671,7 @@ impl Shared {
             .custom
             .into_iter()
             .map(|layout| {
+                let layout = dock::upgrade_saved(layout);
                 let restored = dock::layout_from_saved(layout.clone(), tabs);
                 if dock::emptied_by(&layout, &restored) {
                     DockWorkspaceSnapshot::default()
@@ -682,7 +683,10 @@ impl Shared {
         let builtin: Vec<(Tab, DockWorkspaceSnapshot)> = saved
             .builtin
             .into_iter()
-            .map(|(tab, arrangement)| (tab, dock::layout_from_saved(arrangement, tabs)))
+            .map(|(tab, arrangement)| {
+                let arrangement = dock::upgrade_saved(arrangement);
+                (tab, dock::layout_from_saved(arrangement, tabs))
+            })
             .collect();
         // A tab a saved layout holds, a destination's layout included, needs no layout of
         // its own.

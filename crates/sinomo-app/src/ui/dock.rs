@@ -14,9 +14,13 @@
 //! visible; background work that only matters while a surface is on screen follows that.
 //!
 //! Besides surfaces there are *tool panels*: parts of a surface that stand on their own. Chat has
-//! Conversations (its agents and conversation list); the file browser has Locations and
-//! Selection info; Cluster has its logs. A tool panel follows the chat or file browser that was
-//! selected last, so one set serves every layout. Tool panels are never the selected surface.
+//! Agents and Conversations; the file browser has Locations, Selection info and File tasks. A
+//! tool panel of a chat or file browser follows the one that was selected last, so one set
+//! serves every layout. Tool panels are never the selected surface.
+//!
+//! Cluster is tool panels only. Each of its sections is a panel, and the Cluster destination's
+//! layout is those panels in one group, so two sections can be put side by side or a section
+//! can be shown beside a chat. The tabbed workspace still shows Cluster as one surface.
 //!
 //! A layout that shows a single panel gives it the whole workspace without a tab header: the
 //! layout's own tab or destination button already names it.
@@ -38,6 +42,7 @@ use sui::{
     WidgetPodVisitor,
 };
 
+use super::cluster::ClusterSubview;
 use super::{chat, cluster, evolution, files, settings};
 use crate::state::{
     LayoutId, MODULE_PANEL_BASE, MODULE_PANEL_END, Shared, Tab, WorkspaceSelection, WorkspaceTabId,
@@ -58,26 +63,57 @@ pub(crate) enum ToolPanel {
     Places,
     /// The file browser's Selection info.
     Inspector,
-    /// A chat's agents and conversation list.
+    /// A chat's conversation list.
     Conversations,
-    /// The cluster's logs.
-    Logs,
+    /// A chat's agents.
+    Agents,
+    /// The file browser's task queue.
+    Tasks,
+    /// One section of the cluster.
+    Cluster(ClusterSubview),
 }
 
 impl ToolPanel {
-    pub(crate) const ALL: [Self; 4] = [
+    #[cfg(test)]
+    pub(crate) const LOGS: Self = Self::Cluster(ClusterSubview::Logs);
+
+    pub(crate) const ALL: [Self; 11] = [
+        Self::Agents,
         Self::Conversations,
         Self::Places,
         Self::Inspector,
-        Self::Logs,
+        Self::Tasks,
+        Self::Cluster(ClusterSubview::Overview),
+        Self::Cluster(ClusterSubview::Explore),
+        Self::Cluster(ClusterSubview::Topology),
+        Self::Cluster(ClusterSubview::Activity),
+        Self::Cluster(ClusterSubview::Logs),
+        Self::Cluster(ClusterSubview::Usage),
     ];
 
+    /// The name the panel drawer and the command palette list the panel under.
     pub(crate) fn title(self) -> &'static str {
         match self {
             Self::Places => "Locations",
             Self::Inspector => "Selection info",
             Self::Conversations => "Conversations",
-            Self::Logs => "Cluster logs",
+            Self::Agents => "Agents",
+            Self::Tasks => "File tasks",
+            Self::Cluster(ClusterSubview::Overview) => "Cluster overview",
+            Self::Cluster(ClusterSubview::Explore) => "Metric explorer",
+            Self::Cluster(ClusterSubview::Topology) => "Cluster topology",
+            Self::Cluster(ClusterSubview::Activity) => "Cluster activity",
+            Self::Cluster(ClusterSubview::Logs) => "Cluster logs",
+            Self::Cluster(ClusterSubview::Usage) => "Cluster usage",
+        }
+    }
+
+    /// The name on the panel's own tab. A Cluster section keeps the short name it has in
+    /// Cluster's section bar, since the sections usually sit side by side.
+    fn tab_title(self) -> &'static str {
+        match self {
+            Self::Cluster(section) => section.title(),
+            _ => self.title(),
         }
     }
 
@@ -88,14 +124,26 @@ impl ToolPanel {
                     Self::Places => 0,
                     Self::Inspector => 1,
                     Self::Conversations => 2,
-                    Self::Logs => 3,
+                    Self::Cluster(ClusterSubview::Logs) => 3,
+                    Self::Agents => 4,
+                    Self::Tasks => 5,
+                    Self::Cluster(ClusterSubview::Overview) => 6,
+                    Self::Cluster(ClusterSubview::Explore) => 7,
+                    Self::Cluster(ClusterSubview::Topology) => 8,
+                    Self::Cluster(ClusterSubview::Activity) => 9,
+                    Self::Cluster(ClusterSubview::Usage) => 10,
                 },
         )
     }
 
-    /// Whether the panel describes a chat rather than a file browser.
-    fn follows_chat(self) -> bool {
-        self == Self::Conversations
+    /// What the panel describes: the chat or the file browser that was selected last, or
+    /// nothing that changes with the selection.
+    fn follows(self) -> Option<WorkspaceTabKind> {
+        match self {
+            Self::Conversations | Self::Agents => Some(WorkspaceTabKind::Chat),
+            Self::Places | Self::Inspector | Self::Tasks => Some(WorkspaceTabKind::Files),
+            Self::Cluster(_) => None,
+        }
     }
 
     fn of(panel: DockPanelId) -> Option<Self> {
@@ -105,31 +153,59 @@ impl ToolPanel {
     /// The side of the workspace the panel docks to when it is shown.
     fn zone(self) -> DockZone {
         match self {
-            Self::Places | Self::Conversations => DockZone::Left,
-            Self::Inspector => DockZone::Right,
-            Self::Logs => DockZone::Bottom,
+            Self::Places | Self::Conversations | Self::Agents => DockZone::Left,
+            Self::Inspector | Self::Tasks => DockZone::Right,
+            Self::Cluster(ClusterSubview::Logs) => DockZone::Bottom,
+            Self::Cluster(_) => DockZone::Right,
         }
     }
 
     /// The share of the workspace the panel takes when it is first docked to its side.
     fn share(self) -> f32 {
         match self {
-            Self::Logs => 0.34,
+            Self::Cluster(ClusterSubview::Logs) => 0.34,
+            Self::Cluster(_) => 0.45,
             _ => TOOL_PANEL_SHARE,
         }
     }
 
+    /// The panels this one joins as a tab when one of them is already docked: the others on
+    /// its side. Cluster's sections keep to themselves.
+    fn neighbors(self) -> Vec<DockPanelId> {
+        let cluster = |tool: Self| matches!(tool, Self::Cluster(_));
+        Self::ALL
+            .into_iter()
+            .filter(|other| {
+                *other != self && other.zone() == self.zone() && cluster(*other) == cluster(self)
+            })
+            .map(Self::panel)
+            .collect()
+    }
+
     fn options(self) -> DockPanelOptions {
-        DockPanelOptions::new(self.title())
+        DockPanelOptions::new(self.tab_title())
             .icon(match self {
                 Self::Places => IconGlyph::Storage,
                 Self::Inspector => IconGlyph::FileText,
                 Self::Conversations => IconGlyph::History,
-                Self::Logs => IconGlyph::Newspaper,
+                Self::Agents => IconGlyph::Sparkles,
+                Self::Tasks => IconGlyph::Hourglass,
+                Self::Cluster(ClusterSubview::Overview) => IconGlyph::LayoutDashboard,
+                Self::Cluster(ClusterSubview::Explore) => IconGlyph::Search,
+                Self::Cluster(ClusterSubview::Topology) => IconGlyph::Workflow,
+                Self::Cluster(ClusterSubview::Activity) => IconGlyph::Monitor,
+                Self::Cluster(ClusterSubview::Logs) => IconGlyph::Newspaper,
+                Self::Cluster(ClusterSubview::Usage) => IconGlyph::Storage,
             })
             .closable(true)
             .min_size(Size::new(180.0, 160.0))
     }
+}
+
+/// Whether a destination is a panel of the docked workspace. Chat is its layout's chat tabs
+/// and Cluster is its section panels, so neither has a surface of its own there.
+pub(crate) fn has_surface(tab: Tab) -> bool {
+    !matches!(tab, Tab::Sinomo | Tab::Cluster)
 }
 
 fn module_options(title: String) -> DockPanelOptions {
@@ -151,15 +227,16 @@ pub(crate) fn places(arrangement: &DockWorkspaceSnapshot, panel: u64) -> bool {
     placed_on_screen(arrangement, DockPanelId::new(panel))
 }
 
-/// Whether a panel identity below the open tabs names a destination or a tool panel. Chat is
-/// not one: a layout saved when it had a surface of its own drops that panel, and the Chat
-/// layout takes a chat tab in its place.
+/// Whether a panel identity below the open tabs names a destination or a tool panel. Chat and
+/// Cluster are not destinations with a surface: a layout saved when they had one drops that
+/// panel. The Chat layout takes a chat tab in its place, and [`upgrade_saved`] puts Cluster's
+/// sections where its surface was.
 fn fixed_panel(panel: DockPanelId) -> bool {
     ToolPanel::of(panel).is_some()
         || module_panel(panel).is_some()
         || matches!(
             selection_of(panel),
-            Some(WorkspaceSelection::Pinned(tab)) if tab != Tab::Sinomo
+            Some(WorkspaceSelection::Pinned(tab)) if has_surface(tab)
         )
 }
 /// The smallest area a surface is given before its neighbors shrink instead.
@@ -283,9 +360,12 @@ fn build_tool(
     focus: &Signal<WorkspaceSelection>,
 ) -> Option<WidgetPod> {
     let shared = shared.clone();
-    if tool == ToolPanel::Logs {
-        // The cluster has one log view; it follows no tab.
-        return Some(WidgetPod::new(cluster::logs_panel(shared.root_scope())));
+    if let ToolPanel::Cluster(section) = tool {
+        // The cluster has one of each section; they follow no tab.
+        return Some(WidgetPod::new(cluster::section_panel(
+            shared.root_scope(),
+            section,
+        )));
     }
     Some(WidgetPod::new(sui::RebuildOnChange::key_from(
         focus.clone(),
@@ -294,8 +374,12 @@ fn build_tool(
             match tool {
                 ToolPanel::Places => WidgetPod::new(files::places_panel(scope)),
                 ToolPanel::Inspector => WidgetPod::new(files::inspector_panel(scope)),
+                ToolPanel::Tasks => WidgetPod::new(files::tasks_panel(scope)),
                 ToolPanel::Conversations => WidgetPod::new(chat::sidebar_panel(scope)),
-                ToolPanel::Logs => WidgetPod::new(cluster::logs_panel(scope)),
+                ToolPanel::Agents => WidgetPod::new(chat::agents_panel(scope)),
+                ToolPanel::Cluster(section) => {
+                    WidgetPod::new(cluster::section_panel(scope, section))
+                }
             }
         },
     )))
@@ -443,6 +527,87 @@ fn rewrite_layout(
     layout
 }
 
+/// Put `with` in the place of `panel` among a group's tabs.
+fn replace_tab(
+    panels: &mut Vec<DockPanelId>,
+    active: &mut DockPanelId,
+    panel: DockPanelId,
+    with: &[DockPanelId],
+) {
+    let Some(at) = panels.iter().position(|other| *other == panel) else {
+        return;
+    };
+    if with.is_empty() {
+        // The group keeps the panel until `rewrite_layout` drops it with the rest it does
+        // not know.
+        return;
+    }
+    panels.splice(at..=at, with.iter().copied());
+    if *active == panel {
+        *active = with[0];
+    }
+}
+
+fn replace_in_node(node: &mut DockNode, panel: DockPanelId, with: &[DockPanelId]) {
+    match node {
+        DockNode::Empty => {}
+        DockNode::Tabs { panels, active } => replace_tab(panels, active, panel, with),
+        DockNode::Split { first, second, .. } => {
+            replace_in_node(first, panel, with);
+            replace_in_node(second, panel, with);
+        }
+    }
+}
+
+/// Split the group that holds `neighbor` so that `panel` sits above it.
+fn stack_above(node: DockNode, neighbor: DockPanelId, panel: DockPanelId) -> DockNode {
+    match node {
+        DockNode::Tabs { panels, active } if panels.contains(&neighbor) => DockNode::split(
+            sui::Axis::Vertical,
+            AGENTS_SHARE,
+            single(panel),
+            DockNode::Tabs { panels, active },
+        ),
+        DockNode::Split {
+            axis,
+            fraction,
+            first,
+            second,
+        } => DockNode::Split {
+            axis,
+            fraction,
+            first: Box::new(stack_above(*first, neighbor, panel)),
+            second: Box::new(stack_above(*second, neighbor, panel)),
+        },
+        other => other,
+    }
+}
+
+/// Bring a saved arrangement up to the panels there are now. Where it placed Cluster as one
+/// surface it gets Cluster's sections. Where it docked Conversations and knows nothing of an
+/// Agents panel, it was saved when Conversations held the agents, so Agents goes above it.
+pub(crate) fn upgrade_saved(mut saved: DockWorkspaceSnapshot) -> DockWorkspaceSnapshot {
+    let cluster = panel_id(WorkspaceSelection::Pinned(Tab::Cluster));
+    if placed_on_screen(&saved, cluster) {
+        let sections: Vec<DockPanelId> = ClusterSubview::ALL
+            .into_iter()
+            .map(|section| ToolPanel::Cluster(section).panel())
+            .filter(|section| !placed_on_screen(&saved, *section))
+            .collect();
+        saved.hidden.retain(|hidden| !sections.contains(hidden));
+        replace_in_node(&mut saved.root, cluster, &sections);
+        for group in &mut saved.floating {
+            replace_tab(&mut group.panels, &mut group.active, cluster, &sections);
+        }
+    }
+    let agents = ToolPanel::Agents.panel();
+    let conversations = ToolPanel::Conversations.panel();
+    if !placed(&saved, agents) && layout_panels(&saved).0.contains(&conversations) {
+        saved.root = stack_above(std::mem::take(&mut saved.root), conversations, agents);
+    }
+    saved
+}
+
 /// The layout as it is saved: open tabs are named by their position among the open tabs.
 pub(crate) fn layout_to_saved(
     layout: &DockWorkspaceSnapshot,
@@ -521,12 +686,13 @@ fn show_surface(state: &DockWorkspaceState, panel: DockPanelId) {
 /// Dock a tool panel to its side of the workspace at its starting width, or beside a tool
 /// panel that is already docked on that side.
 fn dock_tool(state: &DockWorkspaceState, tool: ToolPanel) {
-    let neighbors = ToolPanel::ALL
-        .into_iter()
-        .filter(|other| *other != tool && other.zone() == tool.zone())
-        .map(ToolPanel::panel)
-        .collect::<Vec<_>>();
-    dock_side(state, tool.panel(), tool.zone(), tool.share(), &neighbors);
+    dock_side(
+        state,
+        tool.panel(),
+        tool.zone(),
+        tool.share(),
+        &tool.neighbors(),
+    );
 }
 
 /// Where a module panel docks when it is first shown: a chat's panel under the chat, a
@@ -605,8 +771,8 @@ fn place_default(shared: &Shared, state: &DockWorkspaceState, panel: DockPanelId
     }
 }
 
-/// The surfaces a layout's arrangement shows or keeps behind another tab, in layout order.
-pub(crate) fn surfaces_in(arrangement: &DockWorkspaceSnapshot) -> Vec<WorkspaceSelection> {
+/// The panels an arrangement shows or keeps behind another tab, docked then floating.
+fn panels_in(arrangement: &DockWorkspaceSnapshot) -> Vec<DockPanelId> {
     let mut panels = layout_panels(arrangement).0;
     panels.extend(
         arrangement
@@ -614,19 +780,23 @@ pub(crate) fn surfaces_in(arrangement: &DockWorkspaceSnapshot) -> Vec<WorkspaceS
             .iter()
             .flat_map(|group| group.panels.iter().copied()),
     );
-    panels.into_iter().filter_map(selection_of).collect()
+    panels
+}
+
+/// The surfaces a layout's arrangement shows or keeps behind another tab, in layout order.
+pub(crate) fn surfaces_in(arrangement: &DockWorkspaceSnapshot) -> Vec<WorkspaceSelection> {
+    panels_in(arrangement)
+        .into_iter()
+        .filter_map(selection_of)
+        .collect()
 }
 
 /// The tool panels in a layout's arrangement.
 pub(crate) fn tools_in(arrangement: &DockWorkspaceSnapshot) -> Vec<ToolPanel> {
-    let mut panels = layout_panels(arrangement).0;
-    panels.extend(
-        arrangement
-            .floating
-            .iter()
-            .flat_map(|group| group.panels.iter().copied()),
-    );
-    panels.into_iter().filter_map(ToolPanel::of).collect()
+    panels_in(arrangement)
+        .into_iter()
+        .filter_map(ToolPanel::of)
+        .collect()
 }
 
 /// Add a surface to an arrangement that is not on screen: beside its first surface, or at
@@ -688,14 +858,33 @@ fn single(panel: DockPanelId) -> DockNode {
     DockNode::tabs([panel], panel)
 }
 
-/// A chat with its Conversations at the left, or a file browser between its Locations and
-/// Selection info. Anything else stands alone.
+/// The share of a chat's side column its Agents take, above Conversations.
+const AGENTS_SHARE: f32 = 0.3;
+
+/// Agents above Conversations, as they stand beside a chat.
+fn chat_side(conversations: DockNode) -> DockNode {
+    DockNode::split(
+        sui::Axis::Vertical,
+        AGENTS_SHARE,
+        single(ToolPanel::Agents.panel()),
+        conversations,
+    )
+}
+
+/// Cluster's sections in one group, Overview in front.
+fn cluster_arrangement() -> DockWorkspaceSnapshot {
+    let sections = ClusterSubview::ALL.map(|section| ToolPanel::Cluster(section).panel());
+    DockWorkspaceSnapshot::new(DockNode::tabs(sections, sections[0]))
+}
+
+/// A chat with its Agents and Conversations at the left, or a file browser between its
+/// Locations and Selection info. Anything else stands alone.
 fn arrangement_around(surface: DockPanelId, chat: bool, files: bool) -> DockWorkspaceSnapshot {
     let root = if chat {
         DockNode::split(
             sui::Axis::Horizontal,
             TOOL_PANEL_SHARE,
-            single(ToolPanel::Conversations.panel()),
+            chat_side(single(ToolPanel::Conversations.panel())),
             single(surface),
         )
     } else if files {
@@ -722,6 +911,9 @@ pub(crate) fn default_builtin_arrangement(tab: Tab) -> DockWorkspaceSnapshot {
     // `Shared::ensure_chat_layout` arranges.
     if tab == Tab::Sinomo {
         return DockWorkspaceSnapshot::default();
+    }
+    if tab == Tab::Cluster {
+        return cluster_arrangement();
     }
     arrangement_around(
         panel_id(WorkspaceSelection::Pinned(tab)),
@@ -775,8 +967,9 @@ impl DrawerPanel {
     fn builtin() -> Vec<Self> {
         Tab::ALL
             .into_iter()
-            // Chats are opened from the Conversations panel and the New tab menu.
-            .filter(|tab| *tab != Tab::Sinomo)
+            // Chats are opened from the Conversations panel and the New tab menu, and
+            // Cluster is listed by its sections.
+            .filter(|tab| has_surface(*tab))
             .map(Self::Surface)
             .chain(ToolPanel::ALL.into_iter().map(Self::Tool))
             .collect()
@@ -903,6 +1096,31 @@ pub(crate) fn drop_panel_on_layout(shared: &Shared, layout: LayoutId, drag: &sui
     };
     shared.open_layout(layout);
     shared.borrow_mut().pending_panel_drop = Some(panel);
+}
+
+/// Show a tool panel in a layout and bring it forward, opening that layout if another is on
+/// screen.
+pub(crate) fn show_tool_in(shared: &Shared, layout: LayoutId, tool: ToolPanel) {
+    if shared.active_layout() == layout {
+        show_panel(shared, DrawerPanel::Tool(tool));
+        return;
+    }
+    shared.open_layout(layout);
+    // The workspace places it once it shows the layout.
+    shared.borrow_mut().pending_panel_drop = Some(tool.panel());
+}
+
+/// Show a tool panel in the active layout after a navigation that began in `before`. A
+/// layout the navigation just opened places the panel once the workspace shows it.
+pub(crate) fn show_tool_after(shared: &Shared, before: LayoutId, tool: ToolPanel) {
+    if shared.borrow().dock.is_none() {
+        return;
+    }
+    if shared.active_layout() == before {
+        show_panel(shared, DrawerPanel::Tool(tool));
+    } else {
+        shared.borrow_mut().pending_panel_drop = Some(tool.panel());
+    }
 }
 
 /// Show a tool panel, or hide it when it is already on screen.
@@ -1097,7 +1315,7 @@ impl DockHost {
                 ctx.request_measure();
             })
             .theme_when(move || theme.theme());
-        for tab in Tab::ALL.into_iter().filter(|tab| *tab != Tab::Sinomo) {
+        for tab in Tab::ALL.into_iter().filter(|tab| has_surface(*tab)) {
             let selection = WorkspaceSelection::Pinned(tab);
             dock = dock.with_panel(
                 panel_id(selection),
@@ -1120,7 +1338,7 @@ impl DockHost {
                 LazySurface::tool(
                     &shared,
                     tool,
-                    if tool.follows_chat() {
+                    if tool.follows() == Some(WorkspaceTabKind::Chat) {
                         &chat_focus
                     } else {
                         &files_focus
@@ -1167,7 +1385,15 @@ impl DockHost {
                         DockCloseAction::Hide
                     }
                 }
-                None => DockCloseAction::Hide,
+                None => {
+                    let cluster = close.active_layout() == LayoutId::Builtin(Tab::Cluster);
+                    if cluster && panels_in(&close_state.snapshot()) == [panel] {
+                        // Cluster's layout always shows something.
+                        DockCloseAction::Keep
+                    } else {
+                        DockCloseAction::Hide
+                    }
+                }
             });
         let dock = WidgetPod::new(dock);
         let hint_shared = shared.clone();
@@ -1205,7 +1431,7 @@ impl DockHost {
     fn panels(open: &[(WorkspaceTabId, String)], modules: &[(u64, String)]) -> Vec<DockPanelId> {
         Tab::ALL
             .into_iter()
-            .filter(|tab| *tab != Tab::Sinomo)
+            .filter(|tab| has_surface(*tab))
             .map(|tab| panel_id(WorkspaceSelection::Pinned(tab)))
             .chain(ToolPanel::ALL.into_iter().map(ToolPanel::panel))
             .chain(modules.iter().map(|(panel, _)| DockPanelId::new(*panel)))
@@ -1293,9 +1519,12 @@ impl DockHost {
             // A destination's layout always holds its own surface, unless it is the panel
             // being carried through.
             let home = match layout.0 {
-                // The Chat layout's chat is kept by `Shared::ensure_chat_layout`.
-                LayoutId::Builtin(Tab::Sinomo) | LayoutId::Custom(_) => None,
-                LayoutId::Builtin(tab) => Some(panel_id(WorkspaceSelection::Pinned(tab))),
+                LayoutId::Builtin(tab) if has_surface(tab) => {
+                    Some(panel_id(WorkspaceSelection::Pinned(tab)))
+                }
+                // The Chat layout's chat is kept by `Shared::ensure_chat_layout`, and
+                // Cluster's layout holds its sections.
+                LayoutId::Builtin(_) | LayoutId::Custom(_) => None,
             }
             .filter(|home| !placed_on_screen(&arrangement, *home) && dragged != Some(*home));
             if let Err(error) = self.state.apply_snapshot(arrangement) {
@@ -1314,7 +1543,9 @@ impl DockHost {
             let panel = panel_id(selection);
             if placed_on_screen(&self.state.snapshot(), panel) {
                 let _ = self.state.activate(panel);
-            } else if layout.0 == Self::home_layout(selection) {
+            } else if layout.0 == Self::home_layout(selection)
+                && !matches!(selection, WorkspaceSelection::Pinned(tab) if !has_surface(tab))
+            {
                 // A destination's own layout always holds its surface.
                 show_surface(&self.state, panel);
             }
@@ -1405,10 +1636,12 @@ impl DockHost {
                 if ended { app.panel_drag.take() } else { None },
             )
         };
-        if let Some(panel) = dropped
-            && !placed_on_screen(&self.state.snapshot(), panel)
-        {
-            place_default(&self.shared, &self.state, panel);
+        if let Some(panel) = dropped {
+            if placed_on_screen(&self.state.snapshot(), panel) {
+                let _ = self.state.activate(panel);
+            } else {
+                place_default(&self.shared, &self.state, panel);
+            }
         }
         if let Some(drag) = drag
             && self.shown.0 != drag.origin
@@ -1694,6 +1927,23 @@ mod tests {
         tool.panel()
     }
 
+    /// The Chat layout as it starts: Agents above Conversations, beside the chat.
+    fn chat_default(shared: &Shared) -> [DockPanelId; 3] {
+        [
+            tool(ToolPanel::Agents),
+            tool(ToolPanel::Conversations),
+            home_chat(shared),
+        ]
+    }
+
+    /// Cluster's sections, in the order its layout groups them.
+    fn cluster_sections() -> Vec<DockPanelId> {
+        ClusterSubview::ALL
+            .into_iter()
+            .map(|section| tool(ToolPanel::Cluster(section)))
+            .collect()
+    }
+
     /// The panel of the Chat destination's chat tab.
     fn home_chat(shared: &Shared) -> DockPanelId {
         panel_id(WorkspaceSelection::Open(
@@ -1708,10 +1958,7 @@ mod tests {
         let shared = docked_shared();
         let app = shell_app(&shared)?;
         assert_eq!(shared.active_layout(), LayoutId::Builtin(Tab::Sinomo));
-        assert_eq!(
-            docked(&shared),
-            [tool(ToolPanel::Conversations), home_chat(&shared)]
-        );
+        assert_eq!(docked(&shared), chat_default(&shared));
 
         shared.set_active_tab(Tab::Files);
         app.run_until_idle()?;
@@ -1738,25 +1985,26 @@ mod tests {
     fn a_layout_is_found_as_it_was_left_and_reset_restores_its_default() -> sui::Result<()> {
         let shared = docked_shared();
         let app = shell_app(&shared)?;
-        show_panel(&shared, DrawerPanel::Tool(ToolPanel::Logs));
+        show_panel(&shared, DrawerPanel::Tool(ToolPanel::LOGS));
         toggle_tool(&shared, ToolPanel::Conversations);
         app.run_until_idle()?;
-        let changed = [home_chat(&shared), tool(ToolPanel::Logs)];
+        let changed = [
+            tool(ToolPanel::Agents),
+            home_chat(&shared),
+            tool(ToolPanel::LOGS),
+        ];
         assert_eq!(docked(&shared), changed);
 
         shared.set_active_tab(Tab::Cluster);
         app.run_until_idle()?;
-        assert_eq!(docked(&shared), [pinned(Tab::Cluster)]);
+        assert_eq!(docked(&shared), cluster_sections());
         shared.set_active_tab(Tab::Sinomo);
         app.run_until_idle()?;
         assert_eq!(docked(&shared), changed, "Chat is as it was left");
 
         shared.reset_layout(LayoutId::Builtin(Tab::Sinomo));
         app.run_until_idle()?;
-        assert_eq!(
-            docked(&shared),
-            [tool(ToolPanel::Conversations), home_chat(&shared)]
-        );
+        assert_eq!(docked(&shared), chat_default(&shared));
         Ok(())
     }
 
@@ -1851,10 +2099,10 @@ mod tests {
             .new_workspace_tab(WorkspaceTabKind::Chat)
             .expect("open a chat tab");
         app.run_until_idle()?;
-        show_panel(&shared, DrawerPanel::Tool(ToolPanel::Logs));
+        show_panel(&shared, DrawerPanel::Tool(ToolPanel::LOGS));
         app.run_until_idle()?;
         let arranged = docked(&shared);
-        assert!(arranged.contains(&tool(ToolPanel::Logs)));
+        assert!(arranged.contains(&tool(ToolPanel::LOGS)));
 
         let (_, snapshot) = crate::restoration::capture(&shared).expect("capture");
         let bytes = serde_json::to_vec(&snapshot).expect("serialize");
@@ -2015,23 +2263,164 @@ mod tests {
     fn the_logs_panel_keeps_cluster_logs_on_screen_beside_another_surface() -> sui::Result<()> {
         let shared = docked_shared();
         let app = shell_app(&shared)?;
-        assert!(!shared.tool_visible(ToolPanel::Logs));
+        assert!(!shared.tool_visible(ToolPanel::LOGS));
         assert!(!crate::ui::cluster::observation_visible(&shared));
 
-        toggle_tool(&shared, ToolPanel::Logs);
+        toggle_tool(&shared, ToolPanel::LOGS);
         app.run_until_idle()?;
-        assert!(shared.tool_visible(ToolPanel::Logs));
+        assert!(shared.tool_visible(ToolPanel::LOGS));
         assert_eq!(shared.active_tab(), Tab::Sinomo, "Chat stays selected");
         assert!(
             crate::ui::cluster::observation_visible(&shared),
             "live logs keep refreshing while their panel is on screen"
         );
 
-        toggle_tool(&shared, ToolPanel::Logs);
+        toggle_tool(&shared, ToolPanel::LOGS);
         app.run_until_idle()?;
-        assert!(!shared.tool_visible(ToolPanel::Logs));
+        assert!(!shared.tool_visible(ToolPanel::LOGS));
         assert!(!crate::ui::cluster::observation_visible(&shared));
         Ok(())
+    }
+
+    #[test]
+    fn the_cluster_destination_is_a_group_of_its_sections() -> sui::Result<()> {
+        let shared = docked_shared();
+        let app = shell_app(&shared)?;
+        let overview = ToolPanel::Cluster(ClusterSubview::Overview);
+        let topology = ToolPanel::Cluster(ClusterSubview::Topology);
+
+        shared.set_active_tab(Tab::Cluster);
+        app.run_until_idle()?;
+        assert_eq!(shared.active_layout(), LayoutId::Builtin(Tab::Cluster));
+        assert_eq!(docked(&shared), cluster_sections());
+        assert!(visible(&shared).is_empty(), "Cluster has no surface here");
+        assert!(shared.tool_visible(overview));
+        assert!(!shared.tool_visible(topology));
+        assert!(
+            crate::ui::cluster::observation_visible(&shared),
+            "the overview charts live metrics"
+        );
+
+        // A section's command brings its panel forward, from another layout too.
+        shared.set_active_tab(Tab::Settings);
+        app.run_until_idle()?;
+        crate::ui::cluster::show_section(&shared, ClusterSubview::Topology);
+        app.run_until_idle()?;
+        assert_eq!(shared.active_layout(), LayoutId::Builtin(Tab::Cluster));
+        assert!(shared.tool_visible(topology));
+        assert!(!shared.tool_visible(overview));
+        assert!(!crate::ui::cluster::observation_visible(&shared));
+
+        // A section closed in Cluster's layout comes back beside the others.
+        toggle_tool(&shared, ToolPanel::LOGS);
+        app.run_until_idle()?;
+        assert!(!docked(&shared).contains(&tool(ToolPanel::LOGS)));
+        crate::ui::cluster::show_section(&shared, ClusterSubview::Usage);
+        app.run_until_idle()?;
+        assert!(shared.tool_visible(ToolPanel::Cluster(ClusterSubview::Usage)));
+        Ok(())
+    }
+
+    #[test]
+    fn two_cluster_sections_side_by_side_are_both_on_screen() -> sui::Result<()> {
+        let shared = docked_shared();
+        let app = shell_app(&shared)?;
+        // Beside a chat, the overview docks at the right and the logs along the bottom.
+        show_panel(
+            &shared,
+            DrawerPanel::Tool(ToolPanel::Cluster(ClusterSubview::Overview)),
+        );
+        show_panel(&shared, DrawerPanel::Tool(ToolPanel::LOGS));
+        app.run_until_idle()?;
+        assert_eq!(shared.active_tab(), Tab::Sinomo, "Chat stays selected");
+        for section in [ClusterSubview::Overview, ClusterSubview::Logs] {
+            assert!(crate::ui::cluster::section_visible(&shared, section));
+        }
+        assert!(!crate::ui::cluster::section_visible(
+            &shared,
+            ClusterSubview::Usage
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn the_file_tasks_status_item_goes_to_the_browser_and_shows_its_queue() -> sui::Result<()> {
+        let shared = docked_shared();
+        let app = shell_app(&shared)?;
+        let window = app.main_window()?;
+        crate::ui::files::seed_tasks_for_test(&shared.root_scope(), 1, 0);
+        // The shell publishes the items when it is next woken.
+        crate::ui::status_strip::publish(&shared);
+        app.run_until_idle()?;
+
+        window
+            .get_by_role(SemanticsRole::Button)
+            .with_name("1 file task")
+            .click()?;
+        app.run_until_idle()?;
+        assert_eq!(shared.active_layout(), LayoutId::Builtin(Tab::Files));
+        assert!(docked(&shared).contains(&tool(ToolPanel::Tasks)));
+        assert!(shared.tool_visible(ToolPanel::Tasks));
+        Ok(())
+    }
+
+    #[test]
+    fn a_saved_arrangement_gets_the_panels_added_since() {
+        let cluster = pinned(Tab::Cluster);
+        let conversations = tool(ToolPanel::Conversations);
+        let agents = tool(ToolPanel::Agents);
+        let logs = tool(ToolPanel::LOGS);
+
+        // Cluster as one surface, with its logs already a panel below it.
+        let saved = DockWorkspaceSnapshot::new(DockNode::split(
+            Axis::Vertical,
+            0.66,
+            DockNode::tabs([cluster], cluster),
+            DockNode::tabs([logs], logs),
+        ));
+        let upgraded = upgrade_saved(saved);
+        let sections: Vec<DockPanelId> = cluster_sections()
+            .into_iter()
+            .filter(|section| *section != logs)
+            .collect();
+        assert_eq!(
+            upgraded.root,
+            DockNode::split(
+                Axis::Vertical,
+                0.66,
+                DockNode::tabs(sections.clone(), sections[0]),
+                DockNode::tabs([logs], logs),
+            )
+        );
+
+        // Conversations saved when it held the agents gets Agents above it.
+        let chat = open(0);
+        let saved = DockWorkspaceSnapshot::new(DockNode::split(
+            Axis::Horizontal,
+            0.24,
+            DockNode::tabs([conversations], conversations),
+            DockNode::tabs([chat], chat),
+        ));
+        let upgraded = upgrade_saved(saved);
+        assert_eq!(
+            upgraded.root,
+            DockNode::split(
+                Axis::Horizontal,
+                0.24,
+                DockNode::split(
+                    Axis::Vertical,
+                    AGENTS_SHARE,
+                    DockNode::tabs([agents], agents),
+                    DockNode::tabs([conversations], conversations),
+                ),
+                DockNode::tabs([chat], chat),
+            )
+        );
+
+        // An arrangement that already knows Agents, here as closed, is left as it is.
+        let closed = DockWorkspaceSnapshot::new(DockNode::tabs([conversations], conversations))
+            .with_hidden(agents);
+        assert_eq!(upgrade_saved(closed.clone()), closed);
     }
 
     #[test]
@@ -2081,7 +2470,7 @@ mod tests {
             .with_name("Cluster logs")
             .click()?;
         app.run_until_idle()?;
-        assert!(docked(&shared).contains(&tool(ToolPanel::Logs)));
+        assert!(docked(&shared).contains(&tool(ToolPanel::LOGS)));
 
         // A destination's context menu puts its layout back.
         let chat = window
@@ -2109,10 +2498,7 @@ mod tests {
             .with_name("Reset layout")
             .click()?;
         app.run_until_idle()?;
-        assert_eq!(
-            docked(&shared),
-            [tool(ToolPanel::Conversations), home_chat(&shared)]
-        );
+        assert_eq!(docked(&shared), chat_default(&shared));
 
         // A layout's title-bar tab closes the layout and the tab opened in it.
         shared.new_workspace_tab(WorkspaceTabKind::Chat);
@@ -2173,16 +2559,22 @@ mod tests {
 
     /// The tab of a docked panel, by its title.
     fn dock_tab(window: &sui_testing::TestWindow, title: &str) -> sui::Result<Rect> {
-        let bar = node_bounds(window, "the docked panel tabs", |node| {
-            node.name.as_deref() == Some("Docked panel tabs")
-        })?;
+        let bars: Vec<Rect> = window
+            .snapshot()?
+            .accessibility
+            .nodes
+            .iter()
+            .filter(|node| node.name.as_deref() == Some("Docked panel tabs"))
+            .map(|node| node.bounds)
+            .collect();
         node_bounds(window, title, |node| {
-            // In the band the tab bars share, so a button of the same name inside a panel
-            // is not taken for the tab.
+            // Inside a tab bar, so a button of the same name inside a panel is not taken
+            // for the tab.
             node.role == SemanticsRole::Button
                 && node.name.as_deref() == Some(title)
-                && node.bounds.y() >= bar.y() - 0.5
-                && node.bounds.max_y() <= bar.max_y() + 0.5
+                && bars.iter().any(|bar| {
+                    node.bounds.y() >= bar.y() - 0.5 && node.bounds.max_y() <= bar.max_y() + 0.5
+                })
         })
     }
 
@@ -2210,7 +2602,7 @@ mod tests {
         assert_eq!(dock_tab_bars(&window)?, 0);
 
         // A second panel brings the tabs back.
-        show_panel(&shared, DrawerPanel::Tool(ToolPanel::Logs));
+        show_panel(&shared, DrawerPanel::Tool(ToolPanel::LOGS));
         app.run_until_idle()?;
         assert!(dock_tab_bars(&window)? > 0);
         Ok(())
@@ -2295,7 +2687,7 @@ mod tests {
         let left = shared
             .layout_arrangement(LayoutId::Builtin(Tab::Sinomo))
             .expect("the Chat layout was rearranged");
-        assert!(tools_in(&left).is_empty());
+        assert_eq!(tools_in(&left), [ToolPanel::Agents]);
         Ok(())
     }
 
@@ -2326,7 +2718,7 @@ mod tests {
         pointer(&window, sui::PointerEventKind::Move, bottom)?;
         pointer(&window, sui::PointerEventKind::Up, bottom)?;
         app.run_until_idle()?;
-        assert!(docked(&shared).contains(&tool(ToolPanel::Logs)));
+        assert!(docked(&shared).contains(&tool(ToolPanel::LOGS)));
 
         // A drag that never reaches the workspace leaves the panel in the drawer.
         window
@@ -2450,7 +2842,7 @@ mod tests {
         app.run_until_idle()?;
         key("End")?;
         key("Enter")?;
-        assert!(docked(&shared).contains(&tool(ToolPanel::Logs)));
+        assert!(docked(&shared).contains(&tool(ToolPanel::Cluster(ClusterSubview::Usage))));
         assert!(!shared.signals().panel_drawer_open.get());
 
         shared.signals().panel_drawer_open.set(true);
@@ -2462,7 +2854,7 @@ mod tests {
             key("ArrowDown")?;
         }
         key(" ")?;
-        assert!(docked(&shared).contains(&pinned(Tab::Evolution)));
+        assert!(docked(&shared).contains(&pinned(Tab::Files)));
         Ok(())
     }
 
@@ -2542,9 +2934,9 @@ mod tests {
         assert!(window.get_by_text(hint).count()? > 0);
 
         // It is filled from the drawer, and a tool panel alone is enough to keep it.
-        show_panel(&shared, DrawerPanel::Tool(ToolPanel::Logs));
+        show_panel(&shared, DrawerPanel::Tool(ToolPanel::LOGS));
         app.run_until_idle()?;
-        assert_eq!(docked(&shared), [tool(ToolPanel::Logs)]);
+        assert_eq!(docked(&shared), [tool(ToolPanel::LOGS)]);
         assert_eq!(shared.layout_tabs()[0].1, "Cluster logs");
         assert_eq!(window.get_by_text(hint).count()?, 0);
 
@@ -2554,10 +2946,10 @@ mod tests {
         shared.open_layout(layout);
         app.run_until_idle()?;
         assert_eq!(shared.active_layout(), layout);
-        assert_eq!(docked(&shared), [tool(ToolPanel::Logs)]);
+        assert_eq!(docked(&shared), [tool(ToolPanel::LOGS)]);
 
         // Closing its last panel closes it.
-        toggle_tool(&shared, ToolPanel::Logs);
+        toggle_tool(&shared, ToolPanel::LOGS);
         app.run_until_idle()?;
         assert!(shared.layout_tabs().is_empty());
         assert!(matches!(shared.active_layout(), LayoutId::Builtin(_)));
@@ -2569,7 +2961,11 @@ mod tests {
         let shared = docked_shared();
         let app = shell_app(&shared)?;
         let home = home_chat(&shared);
-        assert_eq!(docked(&shared), [tool(ToolPanel::Conversations), home]);
+        let agents = tool(ToolPanel::Agents);
+        assert_eq!(
+            docked(&shared),
+            [agents, tool(ToolPanel::Conversations), home]
+        );
 
         let opened = shared
             .open_conversation_in_new_tab("another-conversation")
@@ -2580,7 +2976,7 @@ mod tests {
         let panel = panel_id(WorkspaceSelection::Open(opened));
         assert_eq!(
             docked(&shared),
-            [tool(ToolPanel::Conversations), home, panel]
+            [agents, tool(ToolPanel::Conversations), home, panel]
         );
         assert_eq!(shared.active_layout(), LayoutId::Builtin(Tab::Sinomo));
         assert!(shared.layout_tabs().is_empty());
@@ -2590,7 +2986,10 @@ mod tests {
         // With two chats in the Chat layout either can be closed, but not the last.
         assert!(shared.close_workspace_tab(opened));
         app.run_until_idle()?;
-        assert_eq!(docked(&shared), [tool(ToolPanel::Conversations), home]);
+        assert_eq!(
+            docked(&shared),
+            [agents, tool(ToolPanel::Conversations), home]
+        );
         let last = shared
             .chat_layout_chat()
             .expect("the Chat layout keeps a chat");
@@ -2641,7 +3040,7 @@ mod tests {
         }
         key("Enter")?;
         assert!(!shared.signals().panel_drawer_open.get());
-        assert!(docked(&shared).contains(&pinned(Tab::Cluster)));
+        assert!(docked(&shared).contains(&pinned(Tab::Evolution)));
         Ok(())
     }
 
@@ -2682,7 +3081,7 @@ mod tests {
         let window = app.main_window()?;
         shared.new_empty_layout();
         app.run_until_idle()?;
-        show_panel(&shared, DrawerPanel::Tool(ToolPanel::Logs));
+        show_panel(&shared, DrawerPanel::Tool(ToolPanel::LOGS));
         app.run_until_idle()?;
         let LayoutId::Custom(id) = shared.active_layout() else {
             panic!("a custom layout is on screen");
@@ -2730,7 +3129,7 @@ mod tests {
         let window = app.main_window()?;
         shared.new_empty_layout();
         app.run_until_idle()?;
-        show_panel(&shared, DrawerPanel::Tool(ToolPanel::Logs));
+        show_panel(&shared, DrawerPanel::Tool(ToolPanel::LOGS));
         app.run_until_idle()?;
         let LayoutId::Custom(first) = shared.active_layout() else {
             panic!("a custom layout is on screen");
@@ -2805,7 +3204,7 @@ mod tests {
             app.run_until_idle()?;
             if name.starts_with("Settings") {
                 // The panel joins once the workspace shows the layout.
-                show_panel(&shared, DrawerPanel::Tool(ToolPanel::Logs));
+                show_panel(&shared, DrawerPanel::Tool(ToolPanel::LOGS));
                 app.run_until_idle()?;
             }
             let divider = node_bounds(&window, "a divider", |node| {
@@ -2896,6 +3295,46 @@ mod tests {
         let shared = docked_shared();
         shared.set_theme_mode(crate::theme::AppThemeMode::Dark);
         capture(&shared, "chat")?;
+
+        let shared = docked_shared();
+        shared.set_theme_mode(crate::theme::AppThemeMode::Dark);
+        shared.set_active_tab(Tab::Cluster);
+        capture(&shared, "cluster")?;
+
+        // The top bar's status items: a module's report and the file tasks.
+        let shared = docked_shared();
+        shared.set_theme_mode(crate::theme::AppThemeMode::Dark);
+        shared.adopt_module_catalog(crate::state::modules_fixtures::catalog(
+            1,
+            vec![crate::state::modules_fixtures::status_item(
+                "module.a",
+                "queue",
+                "Build queue",
+            )],
+        ));
+        shared.adopt_module_statuses(vec![(
+            "module.a/queue".into(),
+            Ok(sinomo_runtime::module_api::app::StatusItemResponse {
+                text: "Builds ok".into(),
+                tone: sinomo_runtime::module_api::app::StatusTone::Success,
+                ..Default::default()
+            }),
+        )]);
+        crate::ui::files::seed_tasks_for_test(&shared.root_scope(), 2, 1);
+        capture(&shared, "status-items")?;
+
+        let shared = docked_shared();
+        shared.set_theme_mode(crate::theme::AppThemeMode::Light);
+        let app = shell_app(&shared)?;
+        show_panel(
+            &shared,
+            DrawerPanel::Tool(ToolPanel::Cluster(ClusterSubview::Overview)),
+        );
+        show_panel(&shared, DrawerPanel::Tool(ToolPanel::Tasks));
+        app.run_until_idle()?;
+        let path = dir.join("sinomo-app-layout-chat-with-cluster.png");
+        app.main_window()?.capture_screenshot()?.write_png(&path)?;
+        println!("wrote {}", path.display());
 
         let shared = docked_shared();
         shared.set_theme_mode(crate::theme::AppThemeMode::Light);

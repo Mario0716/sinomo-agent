@@ -37,7 +37,7 @@ mod modules;
 mod tabs;
 pub(crate) use modules::{
     MODULE_COMMAND_PREFIX, MODULE_PANEL_BASE, MODULE_PANEL_END, ModuleCatalog, ModuleCommandResult,
-    ModulePanel,
+    ModulePanel, ModuleStatusResult,
 };
 #[cfg(test)]
 pub(crate) use modules::fixtures as modules_fixtures;
@@ -645,6 +645,8 @@ pub struct AppSignals {
     pub(crate) layout_rename: Signal<Option<u64>>,
     /// Changes when the modules' panels, commands, or notice do.
     pub(crate) modules: Signal<u64>,
+    /// The status items the top bar shows.
+    pub(crate) status_items: Signal<Vec<crate::ui::StatusItem>>,
     pub ready: Signal<bool>,
     pub status_text: Signal<String>,
     pub connection: Signal<ConnectionHealthView>,
@@ -682,6 +684,7 @@ impl AppSignals {
             panel_drawer_open: Signal::named("panel drawer open", false),
             layout_rename: Signal::named("layout being renamed", None),
             modules: Signal::named("module contributions", 0),
+            status_items: Signal::named("top bar status items", Vec::new()),
             shortcut_editor: Signal::named("shortcut editor", (0, None)),
             ready: Signal::named("app ready", state.is_ready()),
             status_text: Signal::named("app status text", status_text_for(state)),

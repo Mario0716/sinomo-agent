@@ -12542,10 +12542,28 @@ fn session_row_content(
 /// The sidebar column: AGENTS heading + list, then conversations. The column is built once; the
 /// agent list is the only part replaced when the agent catalog changes, and conversation rows
 /// are keyed, so filtering and streaming keep the search field's focus and the list's scroll.
+/// Which of a chat's side lists a sidebar holds. The docked workspace shows each as a panel
+/// of its own; everywhere else they share one column.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SidebarPart {
+    Both,
+    Agents,
+    Conversations,
+}
+
 fn sidebar(
     shared: &Shared,
     reader: &ThemeReader,
     scroll_state: &ScrollState,
+) -> impl Widget + use<> {
+    sidebar_part(shared, reader, scroll_state, SidebarPart::Both)
+}
+
+fn sidebar_part(
+    shared: &Shared,
+    reader: &ThemeReader,
+    scroll_state: &ScrollState,
+    part: SidebarPart,
 ) -> impl Widget + use<> {
     let agents = {
         let source = chat_projection(shared, "chat sidebar agents", |snapshot| {
@@ -12557,18 +12575,34 @@ fn sidebar(
     };
     let column = Flex::vertical()
         .main_gap(4.0)
-        .align_items(Alignment::Stretch)
-        .with_child(SizedBox::new().height(18.0))
-        .with_child(
-            WidgetPadding::horizontal(
-                18.0,
-                SectionLabel::new("AGENTS").theme_when(clone_reader(reader)),
+        .align_items(Alignment::Stretch);
+    if part == SidebarPart::Agents {
+        // The panel's tab names the list, and the list takes the panel.
+        let column = column.with_child(SizedBox::new().height(8.0)).with_item(
+            WidgetPadding::horizontal(8.0, agents).fill_child_height(true),
+            FlexItem::flex(1.0).min_height(0.0),
+        );
+        return Surface::sidebar(column)
+            .fill()
+            .theme_when(clone_reader(reader));
+    }
+    let column = if part == SidebarPart::Both {
+        column
+            .with_child(SizedBox::new().height(18.0))
+            .with_child(
+                WidgetPadding::horizontal(
+                    18.0,
+                    SectionLabel::new("AGENTS").theme_when(clone_reader(reader)),
+                )
+                .fill_child_height(true),
             )
-            .fill_child_height(true),
-        )
-        .with_child(SizedBox::new().height(2.0))
-        .with_child(WidgetPadding::horizontal(8.0, agents).fill_child_height(true))
-        .with_child(SizedBox::new().height(16.0))
+            .with_child(SizedBox::new().height(2.0))
+            .with_child(WidgetPadding::horizontal(8.0, agents).fill_child_height(true))
+            .with_child(SizedBox::new().height(16.0))
+    } else {
+        column.with_child(SizedBox::new().height(18.0))
+    };
+    let column = column
         .with_child(
             WidgetPadding::horizontal(18.0, chats_heading(shared, reader)).fill_child_height(true),
         )
@@ -20350,8 +20384,20 @@ fn detached_pod(shared: &Shared, reader: &ThemeReader, selection: &SelectionScop
     )
 }
 
-/// The agents and conversation list of one chat, as a panel of the docked workspace. It shows
-/// the chat's dialogs itself only while the conversation is not on screen to show them.
+/// The agents of one chat, as a panel of the docked workspace.
+pub(crate) fn agents_panel(shared: Shared) -> impl Widget {
+    let reader = shared_reader(&shared);
+    let offline =
+        DaemonOfflinePanel::new(&shared, &reader, "Chat offline", CHAT_OFFLINE_SUMMARY).build();
+    daemon_gate(
+        &shared,
+        sidebar_part(&shared, &reader, &ScrollState::new(), SidebarPart::Agents),
+        offline,
+    )
+}
+
+/// The conversation list of one chat, as a panel of the docked workspace. It shows the chat's
+/// dialogs itself only while the conversation is not on screen to show them.
 pub(crate) fn sidebar_panel(shared: Shared) -> impl Widget {
     use crate::state::WorkspaceSelection;
     let reader = shared_reader(&shared);
@@ -20363,7 +20409,12 @@ pub(crate) fn sidebar_panel(shared: Shared) -> impl Widget {
         .unwrap_or(WorkspaceSelection::Pinned(Tab::Sinomo));
     let conversation = shared.clone();
     let host = ChatDialogHost::new(
-        sidebar(&shared, &reader, &ScrollState::new()),
+        sidebar_part(
+            &shared,
+            &reader,
+            &ScrollState::new(),
+            SidebarPart::Conversations,
+        ),
         shared.clone(),
         Rc::clone(&reader),
     )
@@ -22329,7 +22380,7 @@ mod tests {
             Some("wait for this chat history to finish loading")
         );
 
-        wait_for(&mut state, Duration::from_secs(5), |state| {
+        wait_for(&mut state, STORE_WAIT, |state| {
             !state.transcript_load_pending() && state.messages.len() == 2
         });
 
@@ -22552,7 +22603,7 @@ mod tests {
             participant_names: Vec::new(),
         }];
         state.open_session(0);
-        wait_for(&mut state, Duration::from_secs(5), |state| {
+        wait_for(&mut state, STORE_WAIT, |state| {
             !state.transcript_load_pending()
                 && state
                     .messages
@@ -22581,7 +22632,7 @@ mod tests {
         store.save_channel(&remote).expect("save remote snapshot");
 
         state.reconcile_after_daemon_event();
-        wait_for(&mut state, Duration::from_secs(5), |state| {
+        wait_for(&mut state, STORE_WAIT, |state| {
             !state.transcript_load_pending()
                 && state
                     .messages
@@ -22625,7 +22676,7 @@ mod tests {
             participant_names: Vec::new(),
         }];
         state.open_session(0);
-        wait_for(&mut state, Duration::from_secs(5), |state| {
+        wait_for(&mut state, STORE_WAIT, |state| {
             !state.transcript_load_pending()
                 && state
                     .messages
@@ -22682,7 +22733,7 @@ mod tests {
         );
 
         state.reconcile_after_daemon_event();
-        wait_for(&mut state, Duration::from_secs(5), |state| {
+        wait_for(&mut state, STORE_WAIT, |state| {
             !state.transcript_load_pending()
                 && state.messages.iter().any(|message| {
                     message.message_id.as_deref() == Some(delayed_message_id.as_str())
@@ -22789,7 +22840,7 @@ mod tests {
             }),
         })
         .expect("queue older transcript page");
-        wait_for(&mut state, Duration::from_secs(5), |state| {
+        wait_for(&mut state, STORE_WAIT, |state| {
             !state.transcript_load_pending()
                 && state.messages.len() == VISIBLE_TRANSCRIPT_RECENT_LIMIT + 25
         });
@@ -23430,7 +23481,7 @@ mod tests {
         state.save_session_title();
         assert!(state.pending_session_rename.is_some());
         assert_eq!(state.session_title_draft, "Renamed chat");
-        wait_for(&mut state, Duration::from_secs(5), |state| {
+        wait_for(&mut state, STORE_WAIT, |state| {
             state.pending_session_rename.is_none()
         });
 
@@ -23589,7 +23640,7 @@ mod tests {
         state.agents[0].tool_runtime.sandbox_node_id = Some("main-node".to_string());
 
         state.new_channel(None);
-        wait_for(&mut state, Duration::from_secs(5), |state| {
+        wait_for(&mut state, STORE_WAIT, |state| {
             state.pending_session_reset.is_none() && state.channel_create_rx.is_none()
         });
 
@@ -23662,7 +23713,7 @@ mod tests {
         );
 
         state.new_channel(None);
-        wait_for(&mut state, Duration::from_secs(5), |state| {
+        wait_for(&mut state, STORE_WAIT, |state| {
             state.pending_session_reset.is_none() && state.channel_create_rx.is_none()
         });
 
@@ -23684,7 +23735,7 @@ mod tests {
         seed_test_agents(&mut state);
         state.agents[1].tool_runtime.sandbox_node_id = Some("coding-node".to_string());
         state.new_channel(None);
-        wait_for(&mut state, Duration::from_secs(5), |state| {
+        wait_for(&mut state, STORE_WAIT, |state| {
             state.pending_session_reset.is_none()
                 && state.channel_create_rx.is_none()
                 && !state.session_list_loading
@@ -23698,7 +23749,7 @@ mod tests {
         state.set_channel_agent_idx(1);
         state.add_selected_agent_to_channel();
         assert!(state.pending_channel_config.is_some());
-        wait_for(&mut state, Duration::from_secs(5), |state| {
+        wait_for(&mut state, STORE_WAIT, |state| {
             state.pending_channel_config.is_none() && !state.session_list_loading
         });
 
@@ -23747,7 +23798,7 @@ mod tests {
         let (backend, mut state) = isolated_chat_state("channel-remove-agent");
         seed_test_agents(&mut state);
         state.new_channel(None);
-        wait_for(&mut state, Duration::from_secs(5), |state| {
+        wait_for(&mut state, STORE_WAIT, |state| {
             state.pending_session_reset.is_none()
                 && state.channel_create_rx.is_none()
                 && !state.session_list_loading
@@ -23758,7 +23809,7 @@ mod tests {
         let channel_id = state.session_id.clone();
         state.set_channel_agent_idx(1);
         state.add_selected_agent_to_channel();
-        wait_for(&mut state, Duration::from_secs(5), |state| {
+        wait_for(&mut state, STORE_WAIT, |state| {
             state.pending_channel_config.is_none() && !state.session_list_loading
         });
 
@@ -23774,7 +23825,7 @@ mod tests {
             .expect("seal completed agent addition observations");
         state.remove_channel_agent(&channel_id, &coding_participant_id);
         assert!(state.pending_channel_config.is_some());
-        wait_for(&mut state, Duration::from_secs(5), |state| {
+        wait_for(&mut state, STORE_WAIT, |state| {
             state.pending_channel_config.is_none() && !state.session_list_loading
         });
 
@@ -24102,7 +24153,7 @@ mod tests {
             {
                 let mut chat = shared.chat_mut();
                 assert_eq!(chat.next_session_rename_request_id, 1);
-                wait_for(&mut chat, Duration::from_secs(5), |chat| {
+                wait_for(&mut chat, STORE_WAIT, |chat| {
                     chat.pending_session_rename.is_none()
                 });
                 assert!(chat.session_rename_error.is_none());
@@ -24638,7 +24689,11 @@ mod tests {
         }
 
         let runtime = crate::build_runtime(shared.clone())?;
-        let app = sui_testing::TestApp::from_runtime(runtime)?;
+        // While the rest of the suite runs, the shell with this dialog open can take longer to
+        // settle than the harness allows at startup. Take one frame, then wait with the
+        // store's bound.
+        let app = sui_testing::TestApp::from_runtime_with_frame_budget(runtime, 1)?;
+        app.set_default_timeout(STORE_WAIT.as_secs_f64())?;
         let window = app.main_window()?;
         app.run_until_idle()?;
         let snapshot = window.snapshot()?;
@@ -27475,7 +27530,7 @@ mod tests {
 
         assert!(state.session_list_loading);
         assert!(state.session_list_rx.is_some());
-        wait_for(&mut state, Duration::from_secs(5), |state| {
+        wait_for(&mut state, STORE_WAIT, |state| {
             !state.session_list_loading
         });
         assert!(state.session_list_started_at.is_none());
@@ -27510,7 +27565,7 @@ mod tests {
             "background completion should coalesce a follow-up worker refresh"
         );
 
-        wait_for(&mut state, Duration::from_secs(5), |state| {
+        wait_for(&mut state, STORE_WAIT, |state| {
             !state.session_list_loading && !state.session_list_refresh_queued
         });
         assert!(state.session_list_rx.is_none());
@@ -30924,7 +30979,7 @@ mod tests {
         );
 
         state.retry_chat_list_with_waker(None);
-        wait_for(&mut state, Duration::from_secs(5), |state| {
+        wait_for(&mut state, STORE_WAIT, |state| {
             !state.session_list_loading
         });
 
@@ -31684,7 +31739,7 @@ mod tests {
             state.attachment_operation_pending(),
             "path validation stays off the UI thread"
         );
-        wait_for(&mut state, Duration::from_secs(2), |state| {
+        wait_for(&mut state, STORE_WAIT, |state| {
             !state.attachment_operation_pending()
         });
         assert_eq!(state.attachments.len(), 1);
@@ -31718,7 +31773,7 @@ mod tests {
         state
             .queue_attachment_path(attachment.path.to_str().expect("utf8 path"))
             .expect("queue attachment");
-        wait_for(&mut state, Duration::from_secs(2), |state| {
+        wait_for(&mut state, STORE_WAIT, |state| {
             !state.attachment_operation_pending()
         });
 
@@ -31773,7 +31828,7 @@ mod tests {
 
         assert!(state.attachments.is_empty());
         assert_eq!(state.pending_attachment_validations.len(), 1);
-        wait_for(&mut state, Duration::from_secs(2), |state| {
+        wait_for(&mut state, STORE_WAIT, |state| {
             !state.attachment_operation_pending()
         });
         assert_eq!(state.attachments.len(), 2);
@@ -31807,7 +31862,7 @@ mod tests {
             Some("wait for selected files to finish attaching")
         );
 
-        wait_for(&mut state, Duration::from_secs(2), |state| {
+        wait_for(&mut state, STORE_WAIT, |state| {
             !state.attachment_operation_pending()
         });
         assert!(state.attachments.is_empty());
@@ -32850,6 +32905,12 @@ mod tests {
             "agent response persisted"
         );
     }
+
+    /// How long a test waits for conversation store work to finish. Each test has its own
+    /// single-node SIFS, where one channel save is about a second with the machine otherwise
+    /// idle and several times that while the rest of the suite runs beside it. The bound only
+    /// stops a save that never finishes; no test measures how fast one is.
+    const STORE_WAIT: Duration = Duration::from_secs(30);
 
     fn wait_for(state: &mut ChatState, timeout: Duration, predicate: impl Fn(&ChatState) -> bool) {
         let deadline = Instant::now() + timeout;
