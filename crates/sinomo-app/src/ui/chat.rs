@@ -29094,6 +29094,7 @@ mod tests {
         state.messages = vec![
             ChatMessage::user("check the build"),
             ChatMessage::model(String::new()).with_work_trace(tool_trace(vec![ChatToolActivity {
+                credential_request: None,
                 tool_call_id: None,
                 step_index: 0,
                 call_index: Some(0),
@@ -29896,6 +29897,7 @@ mod tests {
             seed_default_provider(&mut chat);
             chat.models_loading = false;
             let call = |call_id: &str, tool: &str| ChatToolActivity {
+                credential_request: None,
                 tool_call_id: None,
                 step_index: 0,
                 call_index: Some(0),
@@ -29971,6 +29973,7 @@ mod tests {
         .expect("serialize input");
         let trace = tool_trace(vec![
             ChatToolActivity {
+                credential_request: None,
                 tool_call_id: None,
                 step_index: 0,
                 call_index: Some(0),
@@ -29988,6 +29991,7 @@ mod tests {
                 output_files: Vec::new(),
             },
             ChatToolActivity {
+                credential_request: None,
                 tool_call_id: None,
                 step_index: 1,
                 call_index: Some(0),
@@ -30174,6 +30178,7 @@ mod tests {
             chat.apply_event(ChatEvent::ToolOutput {
                 session_id,
                 output: sinomo_client::chat_contract::ChatToolOutputSnapshot {
+                    credential_request: None,
                     tool_call_id: None,
                     call: ChatToolCallSnapshot {
                         step_index: 0,
@@ -30264,6 +30269,7 @@ mod tests {
                 .expect("serialize patch input");
             chat.messages[1].work_trace = Some(tool_trace(vec![
                 ChatToolActivity {
+                    credential_request: None,
                     tool_call_id: None,
                     step_index: 0,
                     call_index: Some(0),
@@ -30281,6 +30287,7 @@ mod tests {
                     output_files: Vec::new(),
                 },
                 ChatToolActivity {
+                    credential_request: None,
                     tool_call_id: None,
                     step_index: 1,
                     call_index: Some(0),

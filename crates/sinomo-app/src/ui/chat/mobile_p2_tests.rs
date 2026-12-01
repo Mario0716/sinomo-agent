@@ -148,6 +148,7 @@ fn mobile_p2_expanded_tool_reserves_all_code_lines_at_extra_large_text() -> sui:
             ChatMessage::model("Finished"),
         ];
         chat.messages[1].work_trace = Some(tool_trace(vec![ChatToolActivity {
+            credential_request: None,
             tool_call_id: None,
             step_index: 0,
             call_index: Some(0),

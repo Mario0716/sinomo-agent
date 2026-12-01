@@ -708,6 +708,14 @@ impl AgentToolRegistry {
                 )
             });
 
+        if result.status == AgentToolStatus::Succeeded
+            && let Some(request) = result
+                .evidence
+                .as_ref()
+                .and_then(|e| e.credential_request(&call.tool, &call_id))
+        {
+            progress_sink.credential_review(request, step_index, call_index, call.call_id.clone());
+        }
         if let Some(evidence) = &result.evidence
             && !evidence.artifacts.is_empty()
         {

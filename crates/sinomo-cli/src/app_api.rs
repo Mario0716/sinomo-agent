@@ -7311,6 +7311,27 @@ fn decode_json_string_prefix(text: &str) -> Option<String> {
 
 fn forward_tool_event(event: AgentToolProgressEvent, on_event: &mut dyn FnMut(ChatStreamEvent)) {
     match event {
+        AgentToolProgressEvent::CredentialReview {
+            tool,
+            request,
+            step_index,
+            call_index,
+            native_call_id,
+        } => {
+            on_event(ChatStreamEvent::ToolOutput(ChatToolOutputSnapshot {
+                tool_call_id: Some(request.call.to_string()),
+                credential_request: Some(request),
+                call: ChatToolCallSnapshot {
+                    step_index,
+                    call_index: Some(call_index),
+                    call_id: native_call_id,
+                    tool,
+                    ..Default::default()
+                },
+                status: "completed".into(),
+                files: vec![],
+            }));
+        }
         event @ AgentToolProgressEvent::Artifacts { .. } => {
             on_event(ChatStreamEvent::ToolArtifacts(event))
         }
@@ -7334,6 +7355,7 @@ fn forward_tool_event(event: AgentToolProgressEvent, on_event: &mut dyn FnMut(Ch
         } => {
             if let Some(call) = call {
                 on_event(ChatStreamEvent::ToolOutput(ChatToolOutputSnapshot {
+                    credential_request: None,
                     tool_call_id: Some(tool_call_id.to_string()),
                     call: ChatToolCallSnapshot {
                         step_index: call.step_index,

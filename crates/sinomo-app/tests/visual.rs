@@ -1770,6 +1770,7 @@ fn capture_chat_composed() {
             chat.messages[1].work_trace = Some(ChatWorkTrace::from_entries(
                 [
                     ChatToolActivity {
+                        credential_request: None,
                         tool_call_id: None,
                         step_index: 0,
                         call_index: Some(0),
@@ -1787,6 +1788,7 @@ fn capture_chat_composed() {
                         output_files: Vec::new(),
                     },
                     ChatToolActivity {
+                        credential_request: None,
                         tool_call_id: None,
                         step_index: 1,
                         call_index: Some(0),
@@ -2123,6 +2125,7 @@ fn capture_chat_runtime_activity() {
         chat.messages[1].work_trace = Some(ChatWorkTrace::from_entries(
             [
                 ChatToolActivity {
+                    credential_request: None,
                     tool_call_id: None,
                     step_index: 4,
                     call_index: Some(0),
@@ -2142,6 +2145,7 @@ fn capture_chat_runtime_activity() {
                     output_files: Vec::new(),
                 },
                 ChatToolActivity {
+                    credential_request: None,
                     tool_call_id: None,
                     step_index: 5,
                     call_index: Some(0),

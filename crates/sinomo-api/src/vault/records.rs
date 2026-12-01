@@ -64,6 +64,57 @@ impl RecordOperation {
         }
     }
 }
+/// A public proposal. The credential and grant lifetime are chosen on the operator surface.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RequestedAccess {
+    pub operation: String,
+    pub destination: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field: Option<String>,
+}
+
+pub const REQUEST_ACCESS_TOOL: &str = "request_credential_access";
+
+impl RequestedAccess {
+    pub fn valid(&self) -> bool {
+        approved_endpoint(&self.destination)
+            && !self
+                .destination
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace())
+            && match RecordOperation::parse(&self.operation) {
+                Some(RecordOperation::Invoice) => self.field.is_none(),
+                Some(RecordOperation::Submit) => self.field.as_deref().is_none_or(valid_field),
+                None => false,
+            }
+    }
+}
+
+pub fn approved_endpoint(raw: &str) -> bool {
+    raw.len() <= 2048
+        && url::Url::parse(raw).is_ok_and(|url| {
+            url.scheme() == "https"
+                && url.host().is_some()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.fragment().is_none()
+                && url.query().is_none()
+        })
+}
+
+/// Host-produced identity of a proposal. It conveys no authority to use a credential.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChatGrantRequest {
+    pub call: Id,
+    pub conversation: Id,
+    pub participant: Id,
+    pub session: Id,
+    pub node: Id,
+    pub member_key: String,
+    pub scope: RequestedAccess,
+}
+
 #[derive(Clone, Serialize, Deserialize, Eq, PartialEq)]
 pub struct RecordBinding {
     pub reference: ItemRef,

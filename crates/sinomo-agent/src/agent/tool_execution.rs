@@ -578,6 +578,8 @@ impl<'a> AgentToolOrchestrator<'a> {
         let cancellation = progress_sink.detached_tools()?.child_token();
         let tool_call_id = progress_sink.tool_call_id()?.clone();
         if !call.r#async
+            // A review request completes immediately and belongs to this conversation operation.
+            || call.tool == sinomo_runtime::api::vault::records::REQUEST_ACCESS_TOOL
             || is_tool_disclosure_bridge_name(&call.tool)
             || !tool_plan.is_executable(&call.tool)
         {

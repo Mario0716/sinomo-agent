@@ -35,6 +35,8 @@ pub struct ChatToolCallRef {
 /// One tool call as it was requested, executed, and observed.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, Eq, PartialEq)]
 pub struct ChatToolActivity {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_request: Option<crate::vault::records::ChatGrantRequest>,
     /// Stable id of the call in the agent session's activity log, once an
     /// execution event has revealed it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -85,6 +87,20 @@ impl ChatToolActivity {
         if self.call_id.is_none() {
             self.call_id = call_id.map(str::to_string);
         }
+    }
+
+    pub fn set_credential_request(
+        &mut self,
+        request: Option<crate::vault::records::ChatGrantRequest>,
+    ) {
+        self.credential_request = request.filter(|r| {
+            matches!(
+                self.tool.as_str(),
+                crate::vault::records::REQUEST_ACCESS_TOOL | "tool_call"
+            ) && self.tool_call_id.as_deref() == Some(r.call.as_str())
+                && self.status == "completed"
+                && r.scope.valid()
+        });
     }
 
     /// Stable key for this call within its turn.
@@ -267,6 +283,7 @@ impl ChatWorkTrace {
             call.tool_call_id = output.tool_call_id.clone();
         }
         call.output_files = output.files.clone();
+        call.set_credential_request(output.credential_request.clone());
     }
 
     /// Fold process progress into the call that ran it. Progress carries

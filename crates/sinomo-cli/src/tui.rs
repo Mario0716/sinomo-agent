@@ -3101,7 +3101,8 @@ impl TuiState {
                     ),
                 );
             }
-            AgentToolProgressEvent::Artifacts { .. } => {}
+            AgentToolProgressEvent::CredentialReview { .. }
+            | AgentToolProgressEvent::Artifacts { .. } => {}
             AgentToolProgressEvent::Message { summary, .. } => {
                 self.push_message(TuiMessageKind::System, summary);
             }

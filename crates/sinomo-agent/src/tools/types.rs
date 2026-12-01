@@ -1524,11 +1524,40 @@ impl AgentToolProgressSink {
         self.call.as_ref().map(|call| &call.tool_call_id)
     }
 
+    /// Only the registry can publish a request from a completed host tool result.
+    pub(super) fn credential_review(
+        &self,
+        request: sinomo_runtime::api::vault::records::ChatGrantRequest,
+        step_index: usize,
+        call_index: usize,
+        native_call_id: Option<String>,
+    ) {
+        if let Some(callback) = &self.callback {
+            let (tool, native_call_id) = self.call.as_ref().map_or_else(
+                || {
+                    (
+                        sinomo_runtime::api::vault::records::REQUEST_ACCESS_TOOL.to_string(),
+                        native_call_id,
+                    )
+                },
+                |scope| (scope.tool.clone(), scope.native_call_id.clone()),
+            );
+            callback(AgentToolProgressEvent::CredentialReview {
+                tool,
+                request,
+                step_index,
+                call_index,
+                native_call_id,
+            });
+        }
+    }
+
     pub fn emit(&self, mut event: AgentToolProgressEvent) {
         let Some(callback) = &self.callback else {
             return;
         };
         match &mut event {
+            AgentToolProgressEvent::CredentialReview { .. } => return,
             AgentToolProgressEvent::ProcessStarted { call, .. }
             | AgentToolProgressEvent::ProcessOutput { call, .. }
             | AgentToolProgressEvent::ProcessCompleted { call, .. }
@@ -1566,6 +1595,13 @@ pub struct AgentToolCallScope {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum AgentToolProgressEvent {
+    CredentialReview {
+        tool: String,
+        request: sinomo_runtime::api::vault::records::ChatGrantRequest,
+        step_index: usize,
+        call_index: usize,
+        native_call_id: Option<String>,
+    },
     Artifacts {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tool_call_id: Option<TaskId>,

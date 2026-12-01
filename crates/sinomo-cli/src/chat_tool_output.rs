@@ -51,6 +51,7 @@ pub(super) fn snapshot(
         })
         .collect();
     Some(ChatToolOutputSnapshot {
+        credential_request: None,
         tool_call_id: tool_call_id.map(|id| id.to_string()),
         call: sinomo_runtime::api::app::chat::ChatToolCallSnapshot {
             step_index,

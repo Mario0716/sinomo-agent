@@ -101,10 +101,17 @@ pub(crate) fn work_trace_from_records<'a>(
                 call_id,
                 status,
                 output,
+                evidence,
+                tool_name,
                 ..
             } => {
                 if let Some(call) = trace.tool_call_mut(&call_id.to_string()) {
                     apply_tool_result(call, status, output);
+                    let request = tool_name
+                        .as_deref()
+                        .and_then(|name| evidence.credential_request(name, call_id))
+                        .filter(|r| r.session == record.session_id);
+                    call.set_credential_request(request);
                 }
             }
             _ => {}
@@ -204,6 +211,90 @@ fn visible_text(content: &str) -> String {
 mod tests {
     use super::*;
     use sinomo_agent::{AgentItemOrigin, AgentToolCall, AgentToolEvidence, TaskId};
+
+    #[test]
+    fn credential_review_is_restored_only_from_a_successful_request_tools_host_evidence() {
+        use sinomo_runtime::api::vault::records::{
+            ChatGrantRequest, RequestedAccess, REQUEST_ACCESS_TOOL,
+        };
+        let root = sinomo_testdir::TestDir::new("chat-grant-journal");
+        let data = SinomoDataDir::new(&root);
+        let store = FileAgentSessionStore::for_data_dir(&data);
+        let id = TaskId::generate();
+        let req = ChatGrantRequest {
+            call: id.clone(),
+            conversation: TaskId::generate(),
+            participant: TaskId::generate(),
+            session: TaskId::generate(),
+            node: TaskId::generate(),
+            member_key: "fixture".into(),
+            scope: RequestedAccess {
+                operation: "record.field.submit".into(),
+                destination: "https://billing.example.test/submit".into(),
+                field: Some("customer_id".into()),
+            },
+        };
+        let mut call = tool_call(&id, 1);
+        if let AgentItem::ToolCall { call, .. } = &mut call {
+            call.tool = REQUEST_ACCESS_TOOL.into();
+        }
+        let mut result = tool_result(&id, 1);
+        if let AgentItem::ToolResult {
+            tool_name,
+            evidence,
+            output,
+            ..
+        } = &mut result
+        {
+            *tool_name = Some(REQUEST_ACCESS_TOOL.into());
+            *output = serde_json::json!({"status":"awaiting_user_review"});
+            evidence.metadata = serde_json::json!({"credential_request":req});
+        }
+        for (input, expect) in [
+            (result.clone(), true),
+            (
+                {
+                    let mut r = result.clone();
+                    if let AgentItem::ToolResult { status, .. } = &mut r {
+                        *status = AgentToolStatus::Failed;
+                    }
+                    r
+                },
+                false,
+            ),
+            (
+                {
+                    let mut r = result;
+                    if let AgentItem::ToolResult {
+                        output, evidence, ..
+                    } = &mut r
+                    {
+                        *output = evidence.metadata.take();
+                    }
+                    r
+                },
+                false,
+            ),
+        ] {
+            let session = req.session.clone();
+            let op = TaskId::generate();
+            store
+                .append_items(
+                    &session,
+                    &AgentItemOrigin::for_op(op.clone(), []),
+                    &[call.clone(), input],
+                )
+                .unwrap();
+            let records = store.load_item_records(&session).unwrap();
+            let trace = work_trace_from_records(
+                records
+                    .iter()
+                    .filter(|record| record.op_id.as_ref() == Some(&op)),
+            );
+            let recorded = trace.tool_calls().next().unwrap();
+            assert_eq!(recorded.credential_request.as_ref(), expect.then_some(&req));
+        }
+    }
 
     fn tool_call(tool_call_id: &TaskId, step_index: usize) -> AgentItem {
         AgentItem::ToolCall {

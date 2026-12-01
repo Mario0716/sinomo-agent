@@ -11,17 +11,7 @@ use sinomo_api::vault::{
 };
 use sinomo_core::{Id, kv::KvEntry, service::ClusterAccess};
 
-pub(crate) fn approved_endpoint(raw: &str) -> bool {
-    raw.len() <= 2048
-        && url::Url::parse(raw).is_ok_and(|url| {
-            url.scheme() == "https"
-                && url.host().is_some()
-                && url.username().is_empty()
-                && url.password().is_none()
-                && url.fragment().is_none()
-                && url.query().is_none()
-        })
-}
+pub(crate) use sinomo_api::vault::records::approved_endpoint;
 pub(crate) fn library_kind(item: &Item) -> Result<vault::LibraryKind> {
     use vault::LibraryKind;
     if item.module_owner.is_some() {

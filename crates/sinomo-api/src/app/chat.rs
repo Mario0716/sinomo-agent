@@ -496,6 +496,8 @@ pub struct ChatToolOutputFile {
 
 #[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
 pub struct ChatToolOutputSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_request: Option<crate::vault::records::ChatGrantRequest>,
     /// Stable id of the call in the agent session's activity log.
     pub tool_call_id: Option<String>,
     pub call: ChatToolCallSnapshot,

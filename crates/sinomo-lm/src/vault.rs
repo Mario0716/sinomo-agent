@@ -1121,6 +1121,13 @@ mod effect_grant_tests {
     }
 }
 
+pub fn record_host_available(data: &SinomoDataDir) -> bool {
+    HOSTS
+        .get()
+        .and_then(|all| all.lock().ok()?.get(&data.root())?.upgrade())
+        .is_some_and(|host| host.catalog.is_some())
+}
+
 pub fn approved_record_actions(data: &SinomoDataDir, actor: AgentActions) -> Vec<RecordBinding> {
     let host = HOSTS
         .get()

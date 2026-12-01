@@ -2931,6 +2931,7 @@ pub fn run_agent_simple_sandbox_active_cancellation_readiness() -> AgentReadines
             AgentToolProgressEvent::ProcessStarted { process, .. }
             | AgentToolProgressEvent::ProcessCompleted { process, .. } => Some(process),
             AgentToolProgressEvent::ProcessOutput { .. }
+            | AgentToolProgressEvent::CredentialReview { .. }
             | AgentToolProgressEvent::Artifacts { .. }
             | AgentToolProgressEvent::DetachedStarted { .. }
             | AgentToolProgressEvent::DetachedCompleted { .. }
