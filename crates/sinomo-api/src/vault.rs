@@ -151,6 +151,22 @@ pub struct OperatorRequest {
     pub command: OperatorCommand,
 }
 
+/// Private recovery metadata returned to an authenticated operator.
+#[derive(Clone, Serialize, Deserialize, Eq, PartialEq)]
+pub struct RestorePreview {
+    pub node: Id,
+    pub items: Vec<RestorePreviewItem>,
+    pub review: [u8; 32],
+}
+
+#[derive(Clone, Serialize, Deserialize, Eq, PartialEq)]
+pub struct RestorePreviewItem {
+    pub label: String,
+    pub source: ItemRef,
+    pub replacement: ItemRef,
+    pub already_restored: bool,
+}
+
 #[derive(Serialize, Deserialize)]
 pub enum OperatorCommand {
     PrepareWithdrawalDevice {
@@ -281,10 +297,23 @@ pub enum OperatorCommand {
         credential: provider::ProviderCredential,
         scopes: Vec<(String, String)>,
     },
+    PreviewRestore {
+        archive: String,
+        recovery: SecretValue,
+        approve_node: Id,
+    },
+    ConfirmRestore {
+        archive: String,
+        recovery: SecretValue,
+        approve_node: Id,
+        review: [u8; 32],
+    },
 }
 
 #[derive(Default, Serialize, Deserialize)]
 pub struct OperatorReply {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore_preview: Option<RestorePreview>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub directories: Vec<withdrawal::Directory>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

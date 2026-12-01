@@ -23,6 +23,7 @@ enum Command {
         refs: Vec<ItemRef>,
     },
     Restore {
+        preview_only: bool,
         file: std::path::PathBuf,
         identity: std::path::PathBuf,
         approved: Id,
@@ -95,7 +96,7 @@ fn spec() -> CliCommandSpec {
             CliCommandSpec::new("backup","export selected owned items, or all owned items, to a new encrypted archive").with_positionals([
                 positional("archive-path"),positional("public-recovery-recipient"),CliPositionalSpec::optional(CliValueSpec::new("item","VAULT_REFERENCE")).repeatable()]),
             CliCommandSpec::new("restore","retire archived source bindings and restore them on the approved node with fresh grants").with_positionals([
-                positional("archive-path"),positional("private-recovery-key-path"),positional("approved-destination-node")]),
+                positional("archive-path"),positional("private-recovery-key-path"),positional("approved-destination-node")]).with_options([CliOptionSpec::flag("--preview","show the references and destination without restoring")]),
             CliCommandSpec::new("set-field","add or replace a private named field").with_positionals([positional("reference"),positional("field")]),
             CliCommandSpec::new("set-login","replace the username and password").with_positionals([positional("reference")]),
             CliCommandSpec::new("add-login","save a login for a protected billing endpoint").with_positionals([positional("label"),positional("https-endpoint")]),
@@ -233,6 +234,7 @@ fn parse(m: &CliCommandMatches) -> Result<Command, CliParseError> {
                 .collect::<Result<_, _>>()?,
         },
         "restore" => Command::Restore {
+            preview_only: m.contains("--preview"),
             file: args.first().ok_or_else(invalid)?.into(),
             identity: args.get(1).ok_or_else(invalid)?.into(),
             approved: Id::new(args.get(2).ok_or_else(invalid)?).map_err(|_| invalid())?,
@@ -457,11 +459,36 @@ fn run(command: Command) -> Result<(), CliCommandError> {
             file,
             identity,
             approved,
+            preview_only,
         } => {
-            let key = sinomo_client::vault::recovery::read_identity(&data, &identity)
-                .map_err(CliCommandError::new)?;
+            use sinomo_client::vault::recovery;
+            let key = recovery::read_identity(&data, &identity).map_err(CliCommandError::new)?;
+            let preview = recovery::preview_restore(
+                &data,
+                SecretValue::new(passphrase.expose_secret().into()),
+                &file,
+                key,
+                approved.clone(),
+            )
+            .map_err(CliCommandError::new)?;
+            if preview_only {
+                write_restore_preview(&mut std::io::stdout().lock(), &preview)?;
+                return Ok(());
+            }
+            write_restore_preview(&mut private_terminal()?, &preview)?;
+            if preview.items.iter().all(|item| item.already_restored) {
+                for item in preview.items {
+                    println!("{} -> {}", item.source.encode(), item.replacement.encode());
+                }
+                return Ok(());
+            }
+            if prompt("Type RESTORE to approve: ")?.expose_secret() != "RESTORE" {
+                println!("Restore cancelled.");
+                return Ok(());
+            }
+            let key = recovery::read_identity(&data, &identity).map_err(CliCommandError::new)?;
             let reply =
-                sinomo_client::vault::recovery::restore(&data, passphrase, &file, key, approved)
+                recovery::confirm_restore(&data, passphrase, &file, key, approved, preview.review)
                     .map_err(CliCommandError::new)?;
             for (prior, new) in reply.restored {
                 println!("{} -> {}", prior.encode(), new.encode());
@@ -893,13 +920,48 @@ fn prepare_provider(
     })
 }
 
-fn show_private(value: SecretValue) -> Result<(), CliCommandError> {
-    use std::io::Write;
+fn private_terminal() -> Result<std::fs::File, CliCommandError> {
     let terminal = if cfg!(windows) { "CONOUT$" } else { "/dev/tty" };
-    let mut out = std::fs::OpenOptions::new()
+    std::fs::OpenOptions::new()
         .write(true)
         .open(terminal)
-        .map_err(|_| CliCommandError::new("An interactive terminal is required for reveal."))?;
+        .map_err(|_| CliCommandError::new("An interactive terminal is required."))
+}
+
+fn write_restore_preview(
+    out: &mut impl std::io::Write,
+    preview: &sinomo_runtime::api::vault::RestorePreview,
+) -> Result<(), CliCommandError> {
+    let mut write = || -> std::io::Result<()> {
+        writeln!(out, "Restore preview for node {}", preview.node)?;
+        for item in &preview.items {
+            writeln!(
+                out,
+                "{} {:?}\n  {} -> {}",
+                if item.already_restored {
+                    "Already restored"
+                } else {
+                    "Retire"
+                },
+                item.label,
+                item.source.encode(),
+                item.replacement.encode()
+            )?;
+        }
+        if preview.items.iter().any(|item| !item.already_restored) {
+            writeln!(
+                out,
+                "New replacements are held on this node with no use grants."
+            )?;
+        }
+        out.flush()
+    };
+    write().map_err(|_| CliCommandError::new("Cannot display the restore preview."))
+}
+
+fn show_private(value: SecretValue) -> Result<(), CliCommandError> {
+    use std::io::Write;
+    let mut out = private_terminal()?;
     let displayed = zeroize::Zeroizing::new(
         serde_json::to_string(value.expose_secret())
             .map_err(|_| CliCommandError::new("Invalid private record."))?,

@@ -48,6 +48,8 @@ pub enum Error {
     BackupLimit,
     #[error("restore requires a fresh destination binding")]
     RecoveryTarget,
+    #[error("The restore changed. Preview the archive again before approving.")]
+    RestoreReviewChanged,
     #[error("credential vault is locked")]
     Locked,
     #[error("credential vault has already been initialized")]
@@ -82,7 +84,7 @@ pub enum Error {
     UnknownOutcome,
     #[error("credential destination returned HTTP {0}")]
     Upstream(u16),
-    #[error("the source or approved recipients changed during credential migration")]
+    #[error("the source credential or its approved recipients changed")]
     SourceChanged,
     #[error(
         "every Raft voter must be reachable and support the vault writer protocol before cutover"

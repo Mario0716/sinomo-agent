@@ -790,3 +790,127 @@ fn private_withdrawal_review_selects_an_exact_permit_without_a_local_item() -> s
     );
     Ok(())
 }
+
+#[test]
+fn restore_review_shows_exact_refs_and_discards_approval_on_cancel_or_failure() -> sui::Result<()> {
+    use sinomo_runtime::api::vault::{RestorePreview, RestorePreviewItem};
+    let shared = Shared::new(AppState::ready(Backend::local_fallback()));
+    shared.borrow_mut().active_tab = Tab::Settings;
+    let (_, source) = fixture();
+    let replacement = ItemRef {
+        item: Id::generate(),
+        owner_key: [8; 32],
+    };
+    let preview = RestorePreview {
+        node: Id::generate(),
+        review: [3; 32],
+        items: vec![RestorePreviewItem {
+            label: "Private recovery label".into(),
+            source: source.clone(),
+            replacement: replacement.clone(),
+            already_restored: false,
+        }],
+    };
+    let open_review = || {
+        let mut st = shared.settings_mut();
+        st.open(SettingsSection::Credentials);
+        let f = &mut st.credentials;
+        f.navigate(Page::Settings, None, Detail::Edit);
+        f.approved_node = preview.node.to_string();
+        f.backup_path = "/fixture/archive".into();
+        f.identity_path = "/fixture/recovery".into();
+        assert!(management(f, Action::Restore).is_err());
+        f.pending = Some(Action::PreviewRestore);
+        f.complete(Ok(Output::Managed {
+            reply: OperatorReply {
+                restore_preview: Some(preview.clone()),
+                ..Default::default()
+            },
+            refreshed: None,
+        }));
+    };
+    open_review();
+    let reader: ThemeReader = {
+        let s = shared.clone();
+        Rc::new(move || settings_control_theme(&s, ControlSize::Small))
+    };
+    let runtime = sui::Application::new()
+        .window(
+            sui::WindowBuilder::new()
+                .initial_size(Size::new(600., 850.))
+                .root(view::section(&shared, &reader)),
+        )
+        .build()?;
+    let app = sui_testing::TestApp::from_runtime(runtime)?;
+    let window = app.main_window()?;
+    for value in [
+        preview.node.to_string(),
+        source.encode(),
+        replacement.encode(),
+        "Private recovery label".into(),
+    ] {
+        window.get_by_text(&value).expect().to_be_visible()?;
+    }
+    assert!(!format!("{:?}", settings_structure_key(&shared)).contains("Private recovery label"));
+    window
+        .get_by_role(sui::SemanticsRole::Button)
+        .with_name("Approve restore")
+        .click()?;
+    window
+        .get_by_text("Enter your local vault passphrase.")
+        .expect()
+        .to_be_visible()?;
+    assert!(matches!(
+        management(&mut shared.settings_mut().credentials, Action::Restore),
+        Ok(Management::Restore {
+            review: Some(review),
+            ..
+        }) if review == preview.review
+    ));
+    window
+        .get_by_role(sui::SemanticsRole::Button)
+        .with_name("Cancel")
+        .click()?;
+    assert!(shared.settings().credentials.restore_preview.is_none());
+    assert!(management(&mut shared.settings_mut().credentials, Action::Restore).is_err());
+    open_review();
+    {
+        let mut st = shared.settings_mut();
+        st.credentials.pending = Some(Action::Restore);
+        st.credentials.complete(Err("Archive changed".into()));
+        assert!(st.credentials.restore_preview.is_none());
+    }
+    window
+        .get_by_role(sui::SemanticsRole::Button)
+        .with_name("Preview restore")
+        .expect()
+        .to_be_visible()?;
+    let mut completed = preview.clone();
+    completed.items[0].already_restored = true;
+    {
+        let mut st = shared.settings_mut();
+        st.credentials.pending = Some(Action::PreviewRestore);
+        st.credentials.complete(Ok(Output::Managed {
+            reply: OperatorReply {
+                restore_preview: Some(completed),
+                ..Default::default()
+            },
+            refreshed: None,
+        }));
+        assert!(management(&mut st.credentials, Action::Restore).is_err());
+    }
+    app.run_until_idle()?;
+    assert_eq!(
+        window
+            .get_by_role(sui::SemanticsRole::Button)
+            .with_name("Approve restore")
+            .count()?,
+        0
+    );
+    window
+        .get_by_role(sui::SemanticsRole::Button)
+        .with_name("Done")
+        .expect()
+        .to_be_visible()?;
+    Ok(())
+}

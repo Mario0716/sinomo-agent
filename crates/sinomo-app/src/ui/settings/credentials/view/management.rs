@@ -270,15 +270,11 @@ pub(super) fn settings(s: &Shared, r: &ThemeReader, f: &CredentialForm) -> impl 
             &f.approved_node,
             |f, v| f.approved_node = v,
         ))
-        .with_child(muted_label(
-            s,
-            "Restore retires the archived source references and clears their grants.",
-        ))
         .with_child(bar(vec![action(
             s,
             r,
-            "Approve restore on this node",
-            Action::Restore,
+            "Preview restore",
+            Action::PreviewRestore,
         )]));
     column()
         .gap(14.0)
@@ -293,4 +289,77 @@ pub(super) fn settings(s: &Shared, r: &ThemeReader, f: &CredentialForm) -> impl 
         .with_child(heading(s, "Vault settings"))
         .with_child(section_panel(r, device))
         .with_child(section_panel(r, recovery))
+}
+
+pub(super) fn restore_review(
+    s: &Shared,
+    r: &ThemeReader,
+    preview: &sinomo_runtime::api::vault::RestorePreview,
+) -> impl Widget + use<> {
+    let pending = preview
+        .items
+        .iter()
+        .filter(|row| !row.already_restored)
+        .count();
+    let mut details = column()
+        .gap(12.)
+        .with_child(heading(s, "Restore preview"))
+        .with_child(field(
+            s,
+            "Destination node",
+            primary_label(s, preview.node.to_string()),
+        ));
+    if pending > 0 {
+        let noun = if pending == 1 {
+            "source reference will be retired"
+        } else {
+            "source references will be retired"
+        };
+        let impact = format!(
+            "{pending} {noun}. New replacements will be held on this node and require fresh use grants."
+        );
+        details = details.with_child(primary_label(s, impact));
+    } else {
+        details = details.with_child(primary_label(
+            s,
+            "All credentials in this archive have already been restored on this node.",
+        ));
+    }
+    for row in &preview.items {
+        let source = if row.already_restored {
+            "Previously retired reference"
+        } else {
+            "Reference to retire"
+        };
+        let mut item = column()
+            .gap(6.)
+            .with_child(emphasis(s, &row.label, TextSize::Base));
+        if row.already_restored {
+            item = item.with_child(muted_label(s, "Already restored"));
+        }
+        item = item
+            .with_child(field(s, source, primary_label(s, row.source.encode())))
+            .with_child(field(
+                s,
+                "Replacement reference",
+                primary_label(s, row.replacement.encode()),
+            ));
+        details = details.with_child(inset(r, item));
+    }
+    let back = btn(s, r, if pending == 0 { "Done" } else { "Cancel" }, |s| {
+        change(s, |f| {
+            f.navigate(Page::Settings, f.selected.clone(), Detail::Edit)
+        })
+    });
+    if pending > 0 {
+        details = details.with_child(pass(s, r)).with_child(bar(vec![
+            back,
+            action(s, r, "Approve restore", Action::Restore),
+        ]));
+    } else {
+        details = details.with_child(bar(vec![back]));
+    }
+    column()
+        .max_width(680.)
+        .with_child(section_panel(r, details))
 }

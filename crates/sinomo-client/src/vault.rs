@@ -44,7 +44,10 @@ pub fn manage(
         .map_err(|e| e.to_string())?;
     let timeout = if matches!(
         &command,
-        OperatorCommand::Backup { .. } | OperatorCommand::Restore { .. }
+        OperatorCommand::Backup { .. }
+            | OperatorCommand::Restore { .. }
+            | OperatorCommand::PreviewRestore { .. }
+            | OperatorCommand::ConfirmRestore { .. }
     ) {
         Duration::from_secs(180)
     } else {

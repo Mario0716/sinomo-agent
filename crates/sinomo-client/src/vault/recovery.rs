@@ -85,15 +85,56 @@ pub fn restore(
     key: SecretValue,
     node: Id,
 ) -> Result<OperatorReply, String> {
-    let _lease = private_entry(data)?;
-    let archive = read_regular(path, MAX)?;
-    manage(
-        data,
-        passphrase,
-        OperatorCommand::Restore {
-            archive: STANDARD.encode(&archive),
+    restore_command(data, passphrase, path, |archive| OperatorCommand::Restore {
+        archive,
+        recovery: key,
+        approve_node: node,
+    })
+}
+
+pub fn preview_restore(
+    data: &SinomoDataDir,
+    passphrase: SecretValue,
+    path: &Path,
+    key: SecretValue,
+    node: Id,
+) -> Result<vault::RestorePreview, String> {
+    restore_command(data, passphrase, path, |archive| {
+        OperatorCommand::PreviewRestore {
+            archive,
             recovery: key,
             approve_node: node,
-        },
-    )
+        }
+    })?
+    .restore_preview
+    .ok_or("The vault did not return a restore preview.".into())
+}
+
+pub fn confirm_restore(
+    data: &SinomoDataDir,
+    passphrase: SecretValue,
+    path: &Path,
+    key: SecretValue,
+    node: Id,
+    review: [u8; 32],
+) -> Result<OperatorReply, String> {
+    restore_command(data, passphrase, path, |archive| {
+        OperatorCommand::ConfirmRestore {
+            archive,
+            recovery: key,
+            approve_node: node,
+            review,
+        }
+    })
+}
+
+fn restore_command(
+    data: &SinomoDataDir,
+    passphrase: SecretValue,
+    path: &Path,
+    command: impl FnOnce(String) -> OperatorCommand,
+) -> Result<OperatorReply, String> {
+    let _lease = private_entry(data)?;
+    let archive = read_regular(path, MAX)?;
+    manage(data, passphrase, command(STANDARD.encode(&archive)))
 }

@@ -1,6 +1,7 @@
 //! Private, authenticated mappings from an operator-approved module to the item
 //! references it created. Neither a label nor a caller-supplied item ID is authority.
 use crate::{crypto, Error, ItemRef, ReplicaStore, Result, authority::ItemRefExt};
+use ring::signature::KeyPair;
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sinomo_core::Id;
@@ -17,6 +18,11 @@ impl Permit {
     pub(crate) fn principal(&self) -> String {
         format!("module-vault/{}/{}", self.module, self.namespace)
     }
+}
+
+pub(crate) struct RestoreTarget {
+    tag: [u8; 32],
+    pub reference: ItemRef,
 }
 
 impl ReplicaStore {
@@ -42,15 +48,7 @@ impl ReplicaStore {
     }
     pub(crate) fn module_permit(&self, module: &str) -> Result<Permit> {
         let tag = self.module_tag(&("permit", module))?;
-        let data: Vec<u8> = self
-            .module_index()?
-            .query_row(
-                "SELECT sealed FROM module_index WHERE tag=?1",
-                [tag.as_slice()],
-                |row| row.get(0),
-            )
-            .optional()?
-            .ok_or(Error::Denied)?;
+        let data = self.read_index(&tag)?.ok_or(Error::Denied)?;
         self.module_decode(&tag, &data)
     }
     pub(crate) fn approve_module(
@@ -124,11 +122,71 @@ impl ReplicaStore {
         let tag = self.module_tag(&("item", namespace, name))?;
         self.indexed_reference(tag, create)
     }
-    pub(crate) fn restore_reference(&self, backup: &Id, original: &ItemRef) -> Result<ItemRef> {
-        let tag = self.module_tag(&("restored-item", backup, original))?;
-        self.indexed_reference(tag, true)
+    fn read_index(&self, tag: &[u8; 32]) -> Result<Option<Vec<u8>>> {
+        let db = self.connect(false)?;
+        if !db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='module_index')",
+            [],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Ok(None);
+        }
+        Ok(db
+            .query_row(
+                "SELECT sealed FROM module_index WHERE tag=?1",
+                [tag.as_slice()],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    pub(crate) fn restore_target(
+        &self,
+        backup: &Id,
+        source: &ItemRef,
+        module: Option<(&Id, &str)>,
+    ) -> Result<RestoreTarget> {
+        let tag = match module {
+            Some((namespace, name)) => {
+                if name.is_empty() || name.len() > 512 {
+                    return Err(Error::Invalid);
+                }
+                self.module_tag(&("item", namespace, name))?
+            }
+            None => self.module_tag(&("restored-item", backup, source))?,
+        };
+        // Respect mappings created by previous releases. A new recovery address is
+        // reproducible on this vault without reserving a local or cluster entry.
+        let reference = match self.read_index(&tag)? {
+            Some(raw) => self.module_decode(&tag, &raw)?,
+            None => ItemRef {
+                item: Id::derived("sinomo.vault.restore-target.v1", tag),
+                owner_key: self
+                    .signer()?
+                    .public_key()
+                    .as_ref()
+                    .try_into()
+                    .map_err(|_| Error::Crypto)?,
+            },
+        };
+        Ok(RestoreTarget { tag, reference })
+    }
+    pub(crate) fn bind_restore_target(&self, target: &RestoreTarget) -> Result<()> {
+        if self.insert_reference(target.tag, &target.reference)? != target.reference {
+            return Err(Error::RestoreReviewChanged);
+        }
+        Ok(())
     }
     fn indexed_reference(&self, tag: [u8; 32], create: bool) -> Result<ItemRef> {
+        if let Some(raw) = self.read_index(&tag)? {
+            return self.module_decode(&tag, &raw);
+        }
+        if !create {
+            return Err(Error::Denied);
+        }
+        self.insert_reference(tag, &ItemRef::new(self)?)
+    }
+    fn insert_reference(&self, tag: [u8; 32], reference: &ItemRef) -> Result<ItemRef> {
         let mut db = self.module_index()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if let Some(raw) = tx
@@ -141,17 +199,14 @@ impl ReplicaStore {
         {
             return self.module_decode(&tag, &raw);
         }
-        if !create {
-            return Err(Error::Denied);
-        }
-        let reference = ItemRef::new(self)?;
         tx.execute(
             "INSERT INTO module_index VALUES(?1,?2)",
-            params![tag.as_slice(), self.module_encode(&tag, &reference)?],
+            params![tag.as_slice(), self.module_encode(&tag, reference)?],
         )?;
         tx.commit()?;
-        Ok(reference)
+        Ok(reference.clone())
     }
+
     pub(crate) fn consume_module_challenge(&self, namespace: &Id, name: &str) -> Result<()> {
         let tag = self.module_tag(&("redeemed", namespace, name))?;
         let installed = self.module_index()?.execute(

@@ -488,6 +488,44 @@ impl VaultService {
                                 .await?,
                         )
                     }
+                    OperatorCommand::PreviewRestore {
+                        archive,
+                        recovery,
+                        approve_node,
+                    } => {
+                        reply.restore_preview = Some(
+                            self.plan_restore(
+                                cluster,
+                                &store,
+                                &approve_node,
+                                local.clone(),
+                                &archive,
+                                &recovery,
+                            )
+                            .await?
+                            .preview,
+                        );
+                    }
+                    OperatorCommand::ConfirmRestore {
+                        archive,
+                        recovery,
+                        approve_node,
+                        review,
+                    } => {
+                        let plan = self
+                            .plan_restore(
+                                cluster,
+                                &store,
+                                &approve_node,
+                                local.clone(),
+                                &archive,
+                                &recovery,
+                            )
+                            .await?;
+                        reply.restored = self
+                            .apply_restore(cluster, &store, plan, Some(review))
+                            .await?;
+                    }
                     OperatorCommand::Restore {
                         archive,
                         recovery,

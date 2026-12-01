@@ -251,6 +251,11 @@ fn page(s: &Shared, r: &ThemeReader) -> impl Widget + use<> {
     if f.page == Page::Withdrawals {
         return body.with_child(withdrawals::directory(s, r, f));
     }
+    if f.page == Page::RestoreReview
+        && let Some(preview) = &f.restore_preview
+    {
+        return body.with_child(management::restore_review(s, r, preview));
+    }
     if f.page == Page::Settings {
         return body.with_child(settings(s, r, f));
     }

@@ -13,6 +13,7 @@ use sinomo_runtime::api::{
 use sinomo_runtime::core::Id;
 #[derive(Default, Copy, Clone, Eq, PartialEq)]
 enum Page {
+    RestoreReview,
     Withdrawals,
     #[default]
     Library,
@@ -50,6 +51,7 @@ pub(super) struct CredentialForm {
     rekey_pending: bool,
     withdraw_permit: Option<Id>,
     passphrase: Zeroizing<String>,
+    restore_preview: Option<sinomo_runtime::api::vault::RestorePreview>,
     backup_path: String,
     identity_path: String,
     recovery_recipient: String,
@@ -99,6 +101,7 @@ enum Action {
     DisableDevice,
     GenerateRecovery,
     Backup,
+    PreviewRestore,
     Restore,
     Enroll,
     List,
@@ -316,6 +319,7 @@ pub(super) enum Management {
         refs: Vec<ItemRef>,
     },
     Restore {
+        review: Option<[u8; 32]>,
         path: std::path::PathBuf,
         identity: std::path::PathBuf,
         node: sinomo_runtime::core::Id,
@@ -381,7 +385,10 @@ impl Management {
                     | OperatorCommand::Delete { .. }
                     | OperatorCommand::Edit { .. }
                     | OperatorCommand::ReviewGrant { .. }
-            ) | Self::Restore { .. }
+            ) | Self::Restore {
+                review: Some(_),
+                ..
+            }
         );
         let auth = refresh.then(|| SecretValue::new(pass.expose_secret().to_owned()));
         let reply = command.run(data, pass)?;
@@ -417,13 +424,22 @@ impl Management {
                 path,
                 identity,
                 node,
-            } => recovery::restore(
-                data,
-                passphrase,
-                &path,
-                recovery::read_identity(data, &identity)?,
-                node,
-            ),
+                review,
+            } => {
+                let _private = vault::private_entry(data)?;
+                let key = recovery::read_identity(data, &identity)?;
+                match review {
+                    Some(review) => {
+                        recovery::confirm_restore(data, passphrase, &path, key, node, review)
+                    }
+                    None => Ok(OperatorReply {
+                        restore_preview: Some(recovery::preview_restore(
+                            data, passphrase, &path, key, node,
+                        )?),
+                        ..Default::default()
+                    }),
+                }
+            }
         }
     }
 }
@@ -453,7 +469,20 @@ fn management(form: &mut CredentialForm, action: Action) -> Result<Management, S
             recipient: form.recovery_recipient.trim().into(),
             refs: form.selected.iter().cloned().collect(),
         },
-        Action::Restore => Management::Restore {
+        Action::Restore | Action::PreviewRestore => Management::Restore {
+            review: if matches!(action, Action::Restore) {
+                let preview = form
+                    .restore_preview
+                    .as_ref()
+                    .filter(|p| {
+                        form.page == Page::RestoreReview
+                            && p.items.iter().any(|i| !i.already_restored)
+                    })
+                    .ok_or("Preview the archive before approving a restore.")?;
+                Some(preview.review)
+            } else {
+                None
+            },
             path: form.backup_path.trim().into(),
             identity: form.identity_path.trim().into(),
             node: sinomo_runtime::core::Id::new(form.approved_node.trim())
@@ -496,6 +525,7 @@ impl CredentialForm {
         self.library.as_ref()?.item(self.selected.as_ref()?)
     }
     fn navigate(&mut self, page: Page, item: Option<ItemRef>, detail: Detail) {
+        self.restore_preview = None;
         self.page = page;
         self.selected = item;
         self.detail = detail;
@@ -526,6 +556,10 @@ impl CredentialForm {
         self.reset = self.reset.wrapping_add(1);
     }
     pub(super) fn back(&mut self) -> bool {
+        if self.page == Page::RestoreReview {
+            self.navigate(Page::Settings, self.selected.clone(), Detail::Edit);
+            return true;
+        }
         if self.review.take().is_some() || self.draft.take().is_some() {
             self.passphrase.clear();
             self.pending = None;
@@ -573,6 +607,9 @@ impl CredentialForm {
         let output = match result {
             Ok(out) => out,
             Err(e) => {
+                if matches!(action, Action::Restore | Action::PreviewRestore) {
+                    self.navigate(Page::Settings, self.selected.clone(), Detail::Edit);
+                }
                 if matches!(action, Action::List | Action::ConfirmGrant) {
                     let request = self.chat_request.take();
                     let requested_item = self.requested_item.take();
@@ -746,6 +783,16 @@ impl CredentialForm {
                         .zip(reply.recipient)
                         .and_then(|r| serde_json::to_string(&r).ok())
                         .unwrap_or_else(|| "Device enrolled.".into()),
+                    Action::PreviewRestore => {
+                        let selected = self.selected.clone();
+                        if let Some(preview) = reply.restore_preview {
+                            self.navigate(Page::RestoreReview, selected, Detail::Edit);
+                            self.restore_preview = Some(preview);
+                            String::new()
+                        } else {
+                            "The vault did not return a restore preview.".into()
+                        }
+                    }
                     Action::Restore => reply
                         .restored
                         .into_iter()

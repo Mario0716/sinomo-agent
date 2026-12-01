@@ -346,8 +346,15 @@ archived credentials independently of device unlock and the local passphrase.
 An isolated module's private values also require its own recipient key.
 Keep backups current after changes to items, placement and OAuth tokens.
 
-On the replacement, initialize and enroll the vault. Review the target node ID
-and authorize the transfer in **Credentials** or at the terminal.
+On the replacement device, initialize and enroll the vault. In **Credentials →
+Vault settings**, enter the archive path, recovery identity path, and destination
+node ID. Choose **Preview restore** to see each credential's name, the exact
+reference to retire, and its replacement on that node. Entries already restored
+on this device are marked separately. To proceed, enter the local vault
+passphrase and choose **Approve restore**.
+
+At the terminal, add `--preview` to inspect the same mappings. Running the
+command below displays the review and prompts for `RESTORE` before applying it.
 
 ```sh
 sinomo vault restore /backups/credentials.age /secure/recovery/vault.agekey "$NEW_NODE_ID"
