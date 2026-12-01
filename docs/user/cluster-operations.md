@@ -221,6 +221,16 @@ at the upstream provider.
 
 ## Delegated logins and private fields
 
+In **Settings → Credentials**, enter the local vault passphrase and choose
+**Open library**. Search by name or type and select an item held on this
+device. On the owner node, **Access → Grant use** lets you choose a requesting
+node, workload, permitted action and duration. Choose a conversation to grant
+access to an enabled agent participant. Review the exact destination and any
+selected field, then reauthenticate to approve. A changed item requires a
+fresh review. **Replicas** shows custody separately. Check a candidate node’s
+enrollment before approving an encrypted copy. **Activity** shows receipts
+from reachable holders and identifies gaps in the history.
+
 Use **Settings → Credentials** on an approved node or enter a value at a private
 terminal. The login adapter supports HTTPS billing services that accept Basic
 authentication, an invoice lookup request, and a bounded status response. The

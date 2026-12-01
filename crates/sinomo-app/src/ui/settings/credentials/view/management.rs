@@ -1,0 +1,256 @@
+use super::*;
+
+fn value(s: &Shared, r: &ThemeReader, label: &str) -> impl Widget + use<> {
+    password(
+        s,
+        r,
+        "vault-value",
+        label,
+        |f| &f.value,
+        |f, v| f.value = Zeroizing::new(v),
+    )
+}
+fn username(s: &Shared, r: &ThemeReader) -> impl Widget + use<> {
+    password(
+        s,
+        r,
+        "vault-username",
+        "Username",
+        |f| &f.username,
+        |f, v| f.username = Zeroizing::new(v),
+    )
+}
+pub(super) fn create(s: &Shared, r: &ThemeReader, f: &CredentialForm) -> impl Widget + use<> {
+    let kinds = [
+        (NewKind::Login, "Login"),
+        (NewKind::Fields, "Private fields"),
+        (NewKind::Note, "Private note"),
+        (NewKind::Secret, "Secret"),
+    ];
+    let mut body = column()
+        .with_child(heading(s, "New credential"))
+        .with_child(picker(
+            s,
+            r,
+            "vault-kind",
+            "Type",
+            kinds.iter().map(|v| v.1.into()).collect(),
+            kinds.iter().position(|v| v.0 == f.new_kind),
+            move |f, i| {
+                if let Some(k) = kinds.get(i) {
+                    f.new_kind = k.0;
+                    f.value.clear();
+                    f.username.clear();
+                    f.endpoint.clear();
+                    f.field.clear();
+                }
+            },
+        ))
+        .with_child(text(s, r, "vault-label", "Name", &f.label, |f, v| {
+            f.label = v
+        }));
+    let save = match f.new_kind {
+        NewKind::Login => {
+            body = body
+                .with_child(text(
+                    s,
+                    r,
+                    "vault-destination",
+                    "Billing HTTPS endpoint",
+                    &f.endpoint,
+                    |f, v| f.endpoint = v,
+                ))
+                .with_child(username(s, r))
+                .with_child(value(s, r, "Password"));
+            Action::Login
+        }
+        NewKind::Fields => {
+            body = body
+                .with_child(text(s, r, "vault-field", "Field name", &f.field, |f, v| {
+                    f.field = v
+                }))
+                .with_child(value(s, r, "Private value"));
+            Action::Fields
+        }
+        NewKind::Note => {
+            body = body.with_child(value(s, r, "Private note"));
+            Action::Note
+        }
+        NewKind::Secret => {
+            body = body.with_child(value(s, r, "Private value"));
+            Action::Create
+        }
+    };
+    body.with_child(pass(s, r))
+        .with_child(bar(vec![
+            btn(s, r, "Cancel", |s| {
+                change(s, |f| f.navigate(Page::Library, None, Detail::Access))
+            }),
+            action(s, r, "Save credential", save),
+        ]))
+        .with_child(btn(s, r, "Add a provider account in Providers", |s| {
+            s.settings_mut().open_provider_add()
+        }))
+}
+pub(super) fn edit_panel(
+    s: &Shared,
+    r: &ThemeReader,
+    f: &CredentialForm,
+    item: &ItemSummary,
+) -> impl Widget + use<> {
+    let mut body = column().with_child(copyable_text_row(
+        r,
+        "vault-item-reference",
+        "Vault reference",
+        item.reference.encode(),
+    ));
+    if !item.owned_here {
+        return body.with_child(primary_label(
+            s,
+            "Manage this credential on its owner node.",
+        ));
+    }
+    body = body
+        .with_child(btn(s, r, "Back up this item…", |s| {
+            change(s, |f| {
+                f.navigate(Page::Settings, f.selected.clone(), Detail::Edit)
+            })
+        }))
+        .with_child(pass(s, r));
+    if f.confirm_delete {
+        return body
+            .with_child(primary_label(
+                s,
+                "Delete this item and revoke its grants across the cluster?",
+            ))
+            .with_child(bar(vec![
+                btn(s, r, "Cancel", |s| change(s, |f| f.confirm_delete = false)),
+                action(s, r, "Confirm deletion", Action::Delete),
+            ]));
+    }
+    body = body
+        .with_child(text(s, r, "vault-label", "New name", &f.label, |f, v| {
+            f.label = v
+        }))
+        .with_child(action(s, r, "Rename", Action::Rename));
+    match item.kind {
+        LibraryKind::Login { .. } => {
+            body = body
+                .with_child(username(s, r))
+                .with_child(value(s, r, "New password"))
+                .with_child(action(s, r, "Replace login", Action::ReplaceLogin))
+        }
+        LibraryKind::Fields { .. } => {
+            body = body
+                .with_child(text(s, r, "vault-field", "Field name", &f.field, |f, v| {
+                    f.field = v
+                }))
+                .with_child(value(s, r, "Private value"))
+                .with_child(action(s, r, "Save field", Action::SetField))
+        }
+        LibraryKind::Module => {
+            body = body.with_child(primary_label(
+                s,
+                "Deleting this credential withdraws access from its owning module.",
+            ))
+        }
+        LibraryKind::Subscription { .. } => {
+            body = body.with_child(primary_label(s, "Reconnect this account in Providers."))
+        }
+        _ => {
+            body = body
+                .with_child(value(s, r, "Replacement value"))
+                .with_child(action(s, r, "Replace value", Action::Rotate))
+        }
+    }
+    if !matches!(
+        item.kind,
+        LibraryKind::Subscription { .. } | LibraryKind::Module
+    ) {
+        if let Some(secret) = &f.revealed {
+            body = body
+                .with_child(primary_label(s, secret.expose_secret().to_owned()))
+                .with_child(action(s, r, "Hide value", Action::Hide));
+        } else {
+            body = body.with_child(action(s, r, "Reveal value", Action::Reveal));
+        }
+    }
+    body.with_child(btn(s, r, "Delete item…", |s| {
+        change(s, |f| f.confirm_delete = true)
+    }))
+}
+pub(super) fn settings(s: &Shared, r: &ThemeReader, f: &CredentialForm) -> impl Widget + use<> {
+    column()
+        .with_child(btn(s, r, "Back to library", |s| {
+            change(s, |f| f.navigate(Page::Library, None, Detail::Access))
+        }))
+        .with_child(heading(s, "Vault settings"))
+        .with_child(pass(s, r))
+        .with_child(bar(vec![
+            action(s, r, "Refresh library", Action::List),
+            action(s, r, "Enroll this device", Action::Enroll),
+            action(s, r, "Unlock execution", Action::Unlock),
+            action(s, r, "Lock this device", Action::Lock),
+        ]))
+        .with_child(bar(vec![
+            action(s, r, "Enable device unlock", Action::EnableDevice),
+            action(s, r, "Unlock with device", Action::DeviceUnlock),
+            action(s, r, "Disable device unlock", Action::DisableDevice),
+        ]))
+        .with_child(heading(s, "Recovery"))
+        .with_child(text(
+            s,
+            r,
+            "vault-backup-path",
+            "Encrypted archive",
+            &f.backup_path,
+            |f, v| f.backup_path = v,
+        ))
+        .with_child(text(
+            s,
+            r,
+            "vault-recovery-file",
+            "Recovery identity file",
+            &f.identity_path,
+            |f, v| f.identity_path = v,
+        ))
+        .with_child(text(
+            s,
+            r,
+            "vault-recovery-recipient",
+            "Public recovery recipient",
+            &f.recovery_recipient,
+            |f, v| f.recovery_recipient = v,
+        ))
+        .with_child(bar(vec![
+            action(s, r, "Create recovery key", Action::GenerateRecovery),
+            action(
+                s,
+                r,
+                if f.selected.is_some() {
+                    "Back up selected item"
+                } else {
+                    "Back up all owned items"
+                },
+                Action::Backup,
+            ),
+        ]))
+        .with_child(text(
+            s,
+            r,
+            "vault-restore-node",
+            "Approved destination node ID",
+            &f.approved_node,
+            |f, v| f.approved_node = v,
+        ))
+        .with_child(primary_label(
+            s,
+            "Restore retires the archived source references and clears their grants.",
+        ))
+        .with_child(action(
+            s,
+            r,
+            "Approve restore on this node",
+            Action::Restore,
+        ))
+}

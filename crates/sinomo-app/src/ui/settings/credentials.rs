@@ -1,4 +1,37 @@
 use super::*;
+mod library;
+mod view;
+pub(super) use view::section;
+use library::{Library, Draft, Review, Subject};
+use sinomo_runtime::api::{
+    app::chat::ChatHistorySessionSummary,
+    vault::{ItemSummary, ReplicaState, records::AuditEvent},
+};
+use sinomo_runtime::core::Id;
+#[derive(Default, Copy, Clone, Eq, PartialEq)]
+enum Page {
+    #[default]
+    Library,
+    Create,
+    Settings,
+}
+#[derive(Default, Copy, Clone, Eq, PartialEq)]
+enum Detail {
+    #[default]
+    Access,
+    Replicas,
+    Activity,
+    Edit,
+}
+#[derive(Default, Copy, Clone, Eq, PartialEq)]
+enum NewKind {
+    #[default]
+    Login,
+    Fields,
+    Note,
+    Secret,
+}
+
 use sinomo_runtime::api::vault::{
     Item, ItemEdit, ItemRef, OperatorCommand, OperatorReply, Recipient, SecretValue, UseGrant,
 };
@@ -7,6 +40,7 @@ use zeroize::Zeroizing;
 
 #[derive(Default)]
 pub(super) struct CredentialForm {
+    private_entry: Option<std::fs::File>,
     passphrase: Zeroizing<String>,
     backup_path: String,
     identity_path: String,
@@ -14,15 +48,29 @@ pub(super) struct CredentialForm {
     approved_node: String,
     username: Zeroizing<String>,
     field: String,
-    lifetime: String,
+    library: Option<Library>,
+    selected: Option<ItemRef>,
+    page: Page,
+    detail: Detail,
+    new_kind: NewKind,
+    search: String,
+    pub(super) filter_version: u64,
+    draft: Option<Draft>,
+    review: Option<Review>,
+    pending: Option<Action>,
+    replicas: Option<BTreeMap<Id, ReplicaState>>,
+    activity: Option<(Vec<AuditEvent>, Vec<Id>)>,
+    confirm_delete: bool,
     pub(super) revealed: Option<SecretValue>,
     value: Zeroizing<String>,
     label: String,
-    reference: String,
+
     recipient: String,
-    workload: String,
+    candidate: Option<Id>,
+    checked: Option<(Id, Recipient)>,
+
     endpoint: String,
-    operation: String,
+
     pub(super) feedback: String,
     pub(super) reset: u64,
 }
@@ -45,8 +93,10 @@ enum Action {
     Delete,
     Approve,
     Remove,
-    Grant,
-    Revoke,
+    ConfirmGrant,
+    CheckEnrollment,
+    Conversations,
+    Participants,
     Rename,
     Login,
     Fields,
@@ -61,8 +111,9 @@ enum Action {
 impl CredentialForm {
     fn action(&mut self, action: Action) -> Result<OperatorCommand, String> {
         let reference = || {
-            ItemRef::parse(self.reference.trim())
-                .ok_or_else(|| "Choose a valid vault reference.".to_string())
+            self.selected
+                .clone()
+                .ok_or_else(|| "Select a credential.".to_owned())
         };
         let target = || {
             serde_json::from_str::<(sinomo_runtime::core::Id, Recipient)>(self.recipient.trim())
@@ -140,7 +191,10 @@ impl CredentialForm {
             Action::Enroll => OperatorCommand::Enroll,
             Action::Lock => OperatorCommand::Lock,
             Action::Unlock => OperatorCommand::Unlock,
-            Action::List => OperatorCommand::List,
+            Action::List => OperatorCommand::Library,
+            Action::CheckEnrollment => OperatorCommand::CheckEnrollment {
+                node: self.candidate.clone().ok_or("Choose a node.")?,
+            },
             Action::Status => OperatorCommand::PlacementStatus {
                 reference: reference()?,
             },
@@ -163,46 +217,31 @@ impl CredentialForm {
             Action::Delete => OperatorCommand::Delete {
                 reference: reference()?,
             },
-            Action::Grant | Action::Revoke => {
-                let (source_node, recipient) = target()?;
-                if self.workload.is_empty() || self.endpoint.is_empty() {
-                    return Err("Enter a workload and its approved HTTPS endpoint.".into());
+            Action::ConfirmGrant => {
+                let review = self.review.as_ref().ok_or("Review the grant first.")?;
+                if Some(&review.reference) != self.selected.as_ref() {
+                    return Err("Select the credential again.".into());
                 }
-                let grant = UseGrant {
-                    lifetime: sinomo_runtime::api::vault::records::GrantLifetime::from_choice(
-                        self.lifetime.trim(),
-                    )
-                    .ok_or("Choose once, session or ongoing access.")?,
-                    source_node,
-                    source_member_key: recipient.member_key,
-                    workload: self.workload.clone(),
-                    operation: if self.operation.is_empty() {
-                        "provider.deepseek.chat".into()
-                    } else {
-                        self.operation.clone()
-                    },
-                    destination: self.endpoint.clone(),
-                };
-                if matches!(action, Action::Grant) {
-                    OperatorCommand::Grant {
-                        reference: reference()?,
-                        grant,
-                    }
-                } else {
-                    OperatorCommand::Edit {
-                        reference: reference()?,
-                        change: ItemEdit::Revoke(grant),
-                    }
+                OperatorCommand::ReviewGrant {
+                    reference: review.reference.clone(),
+                    revision: review.revision,
+                    grant: review.grant.clone(),
+                    revoke: review.revoke,
                 }
             }
             _ => {
                 let reference = reference()?;
                 let change = match action {
                     Action::Approve => {
-                        let (node, recipient) = target()?;
+                        let (node, recipient) = match &self.checked {
+                            Some(pair) if Some(&pair.0) == self.candidate.as_ref() => pair.clone(),
+                            _ => target()?,
+                        };
                         ItemEdit::Approve { node, recipient }
                     }
-                    Action::Remove => ItemEdit::Remove { node: target()?.0 },
+                    Action::Remove => ItemEdit::Remove {
+                        node: Id::new(self.recipient.trim()).map_err(|_| "Select a replica.")?,
+                    },
                     Action::Rename if !self.label.trim().is_empty() => {
                         ItemEdit::Rename(self.label.clone())
                     }
@@ -219,6 +258,13 @@ impl CredentialForm {
 
 pub(super) enum Management {
     Command(OperatorCommand),
+    Browse,
+    Conversations,
+    Participants(String),
+    Reviewed {
+        command: OperatorCommand,
+        actor: Option<(String, Subject)>,
+    },
     DeviceUnlock,
     EnableDevice,
     DisableDevice,
@@ -235,13 +281,68 @@ pub(super) enum Management {
     },
 }
 impl Management {
-    pub(super) fn execute(
-        self,
-        data: &sinomo_runtime::local::SinomoDataDir,
-        passphrase: SecretValue,
-    ) -> Result<OperatorReply, String> {
+    pub(super) fn execute(self, data: &SinomoDataDir, pass: SecretValue) -> Result<Output, String> {
+        use sinomo_runtime::api::{DaemonApiClient, DaemonPaths};
+        let history = || {
+            let daemon = DaemonApiClient::connect_for_paths(&DaemonPaths::new(data))
+                .map_err(|_| "Local conversation service unavailable.")?;
+            Ok::<_, String>(sinomo_client::ChatHistoryClient::at_address(
+                daemon.address(),
+            ))
+        };
+        let command = match self {
+            Self::Browse => return Library::load(data, pass).map(Output::Library),
+            Self::Conversations => {
+                return history()?
+                    .list()
+                    .map(Output::Conversations)
+                    .map_err(|_| "Could not read the conversation catalog.".into());
+            }
+            Self::Participants(id) => {
+                let c = history()?
+                    .channel(&id)
+                    .map_err(|_| "Could not load conversation participants.")?
+                    .filter(|c| c.id == id)
+                    .ok_or("Conversation is unavailable.")?;
+                return Ok(Output::Participants(Subject::from_channel(c)));
+            }
+            Self::Reviewed { command, actor } => {
+                if let Some((id, expected)) = actor {
+                    let c = history()?
+                        .channel(&id)
+                        .map_err(|_| "Cannot verify the reviewed agent session.")?
+                        .filter(|c| c.id == id)
+                        .ok_or("Conversation no longer available.")?;
+                    if !Subject::from_channel(c).contains(&expected) {
+                        return Err("The workload changed. Review a current participant.".into());
+                    }
+                }
+                Self::Command(command)
+            }
+            other => other,
+        };
+        let refresh = matches!(
+            &command,
+            Self::Command(
+                OperatorCommand::Create { .. }
+                    | OperatorCommand::Delete { .. }
+                    | OperatorCommand::Edit { .. }
+                    | OperatorCommand::ReviewGrant { .. }
+            ) | Self::Restore { .. }
+        );
+        let auth = refresh.then(|| SecretValue::new(pass.expose_secret().to_owned()));
+        let reply = command.run(data, pass)?;
+        Ok(Output::Managed {
+            reply,
+            refreshed: auth.map(|p| Library::load(data, p)),
+        })
+    }
+    fn run(self, data: &SinomoDataDir, passphrase: SecretValue) -> Result<OperatorReply, String> {
         use sinomo_client::vault::{self, platform, recovery};
         match self {
+            Self::Browse | Self::Conversations | Self::Participants(_) | Self::Reviewed { .. } => {
+                unreachable!()
+            }
             Self::Command(c) => vault::manage(data, passphrase, c),
             Self::DeviceUnlock => platform::unlock(data),
             Self::EnableDevice => platform::configure(data, passphrase, None, false),
@@ -271,6 +372,18 @@ impl Management {
 }
 fn management(form: &mut CredentialForm, action: Action) -> Result<Management, String> {
     Ok(match action {
+        Action::List => Management::Browse,
+        Action::ConfirmGrant => Management::Reviewed {
+            command: form.action(action)?,
+            actor: form.review.as_ref().and_then(|r| r.actor.clone()),
+        },
+        Action::Conversations => Management::Conversations,
+        Action::Participants => Management::Participants(
+            form.draft
+                .as_ref()
+                .and_then(|d| d.conversation.clone())
+                .ok_or("Choose a conversation.")?,
+        ),
         Action::DeviceUnlock => Management::DeviceUnlock,
         Action::EnableDevice => Management::EnableDevice,
         Action::DisableDevice => Management::DisableDevice,
@@ -278,11 +391,7 @@ fn management(form: &mut CredentialForm, action: Action) -> Result<Management, S
         Action::Backup => Management::Backup {
             path: form.backup_path.trim().into(),
             recipient: form.recovery_recipient.trim().into(),
-            refs: if form.reference.trim().is_empty() {
-                vec![]
-            } else {
-                vec![ItemRef::parse(form.reference.trim()).ok_or("Invalid selected item")?]
-            },
+            refs: form.selected.iter().cloned().collect(),
         },
         Action::Restore => Management::Restore {
             path: form.backup_path.trim().into(),
@@ -293,31 +402,266 @@ fn management(form: &mut CredentialForm, action: Action) -> Result<Management, S
         _ => Management::Command(form.action(action)?),
     })
 }
+
+pub(super) enum Output {
+    Library(Library),
+    Conversations(Vec<ChatHistorySessionSummary>),
+    Participants(Vec<Subject>),
+    Managed {
+        reply: OperatorReply,
+        refreshed: Option<Result<Library, String>>,
+    },
+}
+
+impl CredentialForm {
+    fn item(&self) -> Option<&ItemSummary> {
+        self.library.as_ref()?.item(self.selected.as_ref()?)
+    }
+    fn navigate(&mut self, page: Page, item: Option<ItemRef>, detail: Detail) {
+        self.page = page;
+        self.selected = item;
+        self.detail = detail;
+        self.draft = None;
+        self.review = None;
+        self.pending = None;
+        self.replicas = None;
+        self.activity = None;
+        self.candidate = None;
+        self.checked = None;
+        self.confirm_delete = false;
+        self.passphrase.clear();
+        self.value.clear();
+        self.username.clear();
+        self.field.clear();
+        self.endpoint.clear();
+        self.label.clear();
+        self.recipient.clear();
+        self.revealed = None;
+        self.feedback.clear();
+        self.touch();
+    }
+    fn touch(&mut self) {
+        self.reset = self.reset.wrapping_add(1);
+    }
+    pub(super) fn back(&mut self) -> bool {
+        if self.review.take().is_some() || self.draft.take().is_some() {
+            self.passphrase.clear();
+            self.pending = None;
+            self.feedback.clear();
+            self.touch();
+            return true;
+        }
+        if self.page != Page::Library || self.selected.is_some() {
+            self.navigate(Page::Library, None, Detail::Access);
+            return true;
+        }
+        false
+    }
+    pub(super) fn protect(&mut self, data: &SinomoDataDir) {
+        if self.private_entry.is_none() {
+            self.private_entry = sinomo_client::vault::private_entry(data).ok();
+            self.touch();
+        }
+    }
+    pub(super) fn leave(&mut self) {
+        self.close();
+        self.private_entry = None;
+    }
+    pub(super) fn close(&mut self) {
+        let reset = self.reset.wrapping_add(1);
+        let private_entry = self.private_entry.take();
+        *self = Self {
+            reset,
+            private_entry,
+            ..Default::default()
+        };
+    }
+    fn install(&mut self, library: Library, select: Option<ItemRef>) {
+        let selected = select
+            .or_else(|| self.selected.clone())
+            .filter(|r| library.item(r).is_some());
+        self.library = Some(library);
+        self.navigate(Page::Library, selected, Detail::Access);
+    }
+    pub(super) fn complete(&mut self, result: Result<Output, String>) {
+        let Some(action) = self.pending.take() else {
+            return;
+        };
+        self.touch();
+        let output = match result {
+            Ok(out) => out,
+            Err(e) => {
+                if matches!(action, Action::List | Action::ConfirmGrant) {
+                    self.close();
+                }
+                self.feedback = if matches!(action, Action::CheckEnrollment) {
+                    format!(
+                        "Enrollment unavailable. Check that the target is enrolled and unlocked. {e}"
+                    )
+                } else {
+                    e
+                };
+                return;
+            }
+        };
+        match output {
+            Output::Library(lib) => self.install(lib, None),
+            Output::Conversations(rows) => {
+                if let Some(d) = self.draft.as_mut() {
+                    d.conversations = rows;
+                    if d.conversations.is_empty() {
+                        self.feedback = "No conversations available.".into();
+                    }
+                }
+            }
+            Output::Participants(agents) => {
+                if let Some(d) = self.draft.as_mut() {
+                    d.agents = agents;
+                    d.subject = (d.agents.len() == 1).then(|| d.agents[0].clone());
+                    if d.agents.is_empty() {
+                        self.feedback =
+                            "No enabled agent participants in this conversation.".into();
+                    }
+                }
+            }
+            Output::Managed {
+                mut reply,
+                refreshed,
+            } => {
+                if let Some(lib) = refreshed {
+                    let select = reply.reference.clone();
+                    let detail = self.detail;
+                    let same = self.page == Page::Library
+                        && self.selected.is_some()
+                        && self.selected == select;
+                    match lib {
+                        Ok(lib) => {
+                            self.install(lib, select);
+                            if same && self.selected.is_some() {
+                                self.detail = detail;
+                            }
+                        }
+                        Err(_) => {
+                            self.close();
+                            self.feedback =
+                                "Change saved. Reopen the library to refresh it.".into();
+                            return;
+                        }
+                    }
+                }
+                self.feedback = match action {
+                    Action::CheckEnrollment => {
+                        self.checked = reply.node.zip(reply.recipient).filter(|(n, key)| {
+                            Some(n) == self.candidate.as_ref()
+                                && self.library.as_ref().is_some_and(|l| {
+                                    l.nodes.iter().any(|known| {
+                                        &known.node == n && known.member_key == key.member_key
+                                    })
+                                })
+                        });
+                        if self.checked.is_some() {
+                            "Enrollment verified. Review the recipient before approving custody."
+                                .into()
+                        } else {
+                            "No matching enrollment.".into()
+                        }
+                    }
+                    Action::Status => {
+                        self.replicas = Some(reply.replicas);
+                        String::new()
+                    }
+                    Action::Recent => {
+                        self.activity = Some((reply.recent, reply.missing_audit_nodes));
+                        String::new()
+                    }
+                    Action::Reveal => {
+                        self.revealed = reply.revealed.take();
+                        String::new()
+                    }
+                    Action::Lock => {
+                        self.close();
+                        "This device is locked.".into()
+                    }
+                    Action::Unlock | Action::DeviceUnlock => {
+                        if let Some(lib) = &mut self.library {
+                            lib.unlocked = true;
+                        }
+                        "Execution unlocked on this device.".into()
+                    }
+                    Action::GenerateRecovery => reply
+                        .recovery_recipient
+                        .map(|r| format!("Public recovery recipient  {r}"))
+                        .unwrap_or_default(),
+                    Action::Enroll => reply
+                        .node
+                        .zip(reply.recipient)
+                        .and_then(|r| serde_json::to_string(&r).ok())
+                        .unwrap_or_else(|| "Device enrolled.".into()),
+                    Action::Restore => reply
+                        .restored
+                        .into_iter()
+                        .map(|(a, b)| format!("{} → {}", a.encode(), b.encode()))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                    _ => "Saved.".into(),
+                }
+            }
+        }
+    }
+}
 fn submit(shared: &Shared, action: Action) {
     let operation = {
         let mut settings = shared.settings_mut();
+        if settings.operation_pending(&SettingsOperationScope::Vault) {
+            return;
+        }
         let form = &mut settings.credentials;
+        if form.private_entry.is_none() {
+            return;
+        }
         form.revealed = None;
         if matches!(action, Action::Hide) {
-            form.reset = form.reset.wrapping_add(1);
+            form.touch();
             return;
         }
         if form.passphrase.is_empty()
-            && !matches!(action, Action::DeviceUnlock | Action::GenerateRecovery)
+            && !matches!(
+                action,
+                Action::DeviceUnlock
+                    | Action::GenerateRecovery
+                    | Action::Conversations
+                    | Action::Participants
+            )
         {
-            form.feedback = "Enter the local vault passphrase.".into();
+            form.feedback = "Enter your local vault passphrase.".into();
+            form.touch();
             return;
         }
         let command = match management(form, action) {
-            Ok(c) => c,
+            Ok(command) => command,
             Err(e) => {
                 form.feedback = e;
+                form.touch();
                 return;
             }
         };
         let passphrase = SecretValue::new(std::mem::take(&mut *form.passphrase));
-        form.reset = form.reset.wrapping_add(1);
-        form.feedback.clear();
+        if matches!(action, Action::Lock | Action::List) {
+            form.close();
+        }
+        if matches!(action, Action::Conversations | Action::Participants)
+            && let Some(d) = &mut form.draft
+        {
+            d.agents.clear();
+            d.subject = None;
+            if matches!(action, Action::Conversations) {
+                d.conversations.clear();
+                d.conversation = None;
+            }
+        }
+        form.pending = Some(action);
+        form.feedback = "Working…".into();
+        form.touch();
         SettingsOperation::Vault {
             passphrase,
             command,
@@ -326,302 +670,5 @@ fn submit(shared: &Shared, action: Action) {
     queue_settings_operation(shared, SettingsOperationScope::Vault, operation);
 }
 
-pub(super) fn feedback(reply: OperatorReply) -> String {
-    if let Some(key) = reply.recovery_recipient {
-        return format!("Recovery recipient  {key}");
-    }
-    if !reply.restored.is_empty() {
-        return reply
-            .restored
-            .into_iter()
-            .map(|(old, new)| format!("{} → {}", old.encode(), new.encode()))
-            .collect::<Vec<_>>()
-            .join("\n");
-    }
-
-    if !reply.recent.is_empty() || !reply.missing_audit_nodes.is_empty() {
-        let mut rows:Vec<_>=reply.recent.into_iter().map(|e|format!("{}  {}  {} on {}  {}",e.time,e.operation,e.workload,e.executor,e.outcome)).collect();
-        rows.extend(reply.missing_audit_nodes.into_iter().map(|node|format!("Audit unavailable on {node}")));
-        return rows.join("\n");
-    }
-    if !reply.replicas.is_empty() {
-        return reply
-            .replicas
-            .into_iter()
-            .map(|(node, state)| {
-                format!(
-                    "{}  {}",
-                    node,
-                    match state {
-                        sinomo_runtime::api::vault::ReplicaState::Current(_) => "Current",
-                        sinomo_runtime::api::vault::ReplicaState::Pending => "Pending sync",
-                        sinomo_runtime::api::vault::ReplicaState::Locked => "Locked",
-                        sinomo_runtime::api::vault::ReplicaState::Unavailable => "Unavailable",
-                    }
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-    }
-    if let Some(reference) = reply.reference {
-        return format!("Vault reference  {}", reference.encode());
-    }
-    if !reply.items.is_empty() {
-        return reply
-            .items
-            .into_iter()
-            .map(|i| {
-                let recipients = i
-                    .holders
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let grants = i
-                    .grants
-                    .iter()
-                    .map(|g| {
-                        format!(
-                            "{} on {} can use {} at {} ({})",
-                            g.workload,
-                            g.source_node,
-                            g.operation,
-                            g.destination,
-                            match g.lifetime {
-                                sinomo_runtime::api::vault::records::GrantLifetime::Once(_) =>
-                                    "one use",
-                                sinomo_runtime::api::vault::records::GrantLifetime::Session =>
-                                    "this session",
-                                _ => "ongoing",
-                            }
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                format!(
-                    "{}{}\n{}\nApproved nodes  {}\n{}",
-                    i.label,
-                    i.module_workload.as_ref().map(|w|format!("\nModule owner  {w}\nDeleting this item withdraws its module credential.")).unwrap_or_default(),
-                    i.reference.encode(),
-                    recipients,
-                    grants
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n\n");
-    }
-    if let (Some(node), Some(recipient)) = (reply.node, reply.recipient) {
-        return serde_json::to_string(&(node, recipient)).unwrap_or_default();
-    }
-    "Done".into()
-}
-
-pub(super) fn section(shared: &Shared, reader: &ThemeReader) -> impl Widget + use<> {
-    let Ok(private) = sinomo_client::vault::private_entry(&shared.settings().data_dir) else {
-        return widgets::Boxed::new(Label::new(
-            "Open Credentials on a node without administrator-equivalent agent access.",
-        ));
-    };
-    let protected = std::sync::Arc::new(private);
-    let resets = settings_projection(shared, "credential entry cleared", |s| s.credential_reset);
-    let entry = |name: &str, label: &str, write: fn(&mut CredentialForm, String), secret: bool| {
-        let s = shared.clone();
-        let field = if secret {
-            let s2 = s.clone();
-            let theme = reader.clone();
-            let name = name.to_owned();
-            widgets::Boxed::new(RebuildOnChange::key_from(resets.clone(), move |_| {
-                let s = s2.clone();
-                WidgetPod::new(
-                    PasswordInput::new(&name)
-                        .theme_when(clone_reader(&theme))
-                        .on_change(move |v| write(&mut s.settings_mut().credentials, v)),
-                )
-            }))
-        } else {
-            widgets::Boxed::new(
-                TextInput::new(name)
-                    .theme_when(clone_reader(reader))
-                    .on_change(move |v| write(&mut s.settings_mut().credentials, v)),
-            )
-        };
-        inline_row(label, field).theme_when(clone_reader(reader))
-    };
-    let buttons = |list: &[(&str, Action)]| {
-        let mut row = Stack::horizontal().gap(6.0);
-        for &(label, action) in list {
-            let s = shared.clone();
-            row = row.with_child(
-                sui::Button::new(label)
-                    .theme_when(clone_reader(reader))
-                    .on_press(move || submit(&s, action)),
-            );
-        }
-        row
-    };
-    let feedback = settings_projection(shared, "credential management status", |s| {
-        s.credential_feedback.clone()
-    });
-    widgets::Boxed::new(
-        FieldGroup::new()
-            .gap(10.0)
-            .fill_width(true)
-            .with_child(entry(
-                "vault-passphrase",
-                "Vault passphrase",
-                |f, v| f.passphrase = Zeroizing::new(v),
-                true,
-            ))
-            .with_child(buttons(&[
-                ("Enroll this node", Action::Enroll),
-                ("Unlock", Action::Unlock),
-                ("Lock", Action::Lock),
-                ("List items", Action::List),
-            ]))
-            .with_child(buttons(&[
-                ("Enable device unlock", Action::EnableDevice),
-                ("Unlock with device", Action::DeviceUnlock),
-                ("Disable device unlock", Action::DisableDevice),
-            ]))
-            .with_child(entry(
-                "vault-label",
-                "Item label",
-                |f, v| f.label = v,
-                false,
-            ))
-            .with_child(entry(
-                "vault-value",
-                "Private value",
-                |f, v| f.value = Zeroizing::new(v),
-                true,
-            ))
-            .with_child(entry(
-                "vault-reference",
-                "Vault reference",
-                |f, v| f.reference = v,
-                false,
-            ))
-            .with_child(buttons(&[
-                ("Create", Action::Create),
-                ("Rename", Action::Rename),
-                ("Replace value", Action::Rotate),
-                ("Delete item", Action::Delete),
-            ]))
-            .with_child(entry(
-                "vault-username",
-                "Login username",
-                |f, v| f.username = Zeroizing::new(v),
-                true,
-            ))
-            .with_child(entry(
-                "vault-field",
-                "Private field name",
-                |f, v| f.field = v,
-                false,
-            ))
-            .with_child(buttons(&[
-                ("Save login", Action::Login),
-                ("Save private field", Action::Fields),
-                ("Save note", Action::Note),
-            ]))
-            .with_child(buttons(&[
-                ("Update named field", Action::SetField),
-                ("Replace login", Action::ReplaceLogin),
-            ]))
-            .with_child(buttons(&[
-                ("Reveal record", Action::Reveal),
-                ("Hide", Action::Hide),
-                ("Recent use", Action::Recent),
-            ]))
-            .with_child(RebuildOnChange::key_from(resets.clone(), {
-                let shared = shared.clone();
-                move |_| {
-                    let _lease = &protected;
-                    let state = shared.settings();
-                    WidgetPod::new(Label::new(
-                        state
-                            .credentials
-                            .revealed
-                            .as_ref()
-                            .map_or("", SecretValue::expose_secret)
-                            .to_owned(),
-                    ))
-                }
-            }))
-            .with_child(entry(
-                "vault-recipient",
-                "Public recipient details",
-                |f, v| f.recipient = v,
-                false,
-            ))
-            .with_child(buttons(&[
-                ("Replica status", Action::Status),
-                ("Approve replica", Action::Approve),
-                ("Remove replica", Action::Remove),
-            ]))
-            .with_child(entry(
-                "vault-workload",
-                "Agent session or component",
-                |f, v| f.workload = v,
-                false,
-            ))
-            .with_child(entry(
-                "vault-operation",
-                "Operation (default: provider.deepseek.chat)",
-                |f, v| f.operation = v,
-                false,
-            ))
-            .with_child(entry(
-                "vault-destination",
-                "Approved HTTPS endpoint",
-                |f, v| f.endpoint = v,
-                false,
-            ))
-            .with_child(entry(
-                "vault-lifetime",
-                "Access duration (once, session, ongoing)",
-                |f, v| f.lifetime = v,
-                false,
-            ))
-            .with_child(buttons(&[
-                ("Grant use", Action::Grant),
-                ("Revoke use", Action::Revoke),
-            ]))
-            .with_child(entry(
-                "vault-backup-path",
-                "Encrypted backup path",
-                |f, v| f.backup_path = v,
-                false,
-            ))
-            .with_child(entry(
-                "vault-recovery-file",
-                "Separate recovery identity path",
-                |f, v| f.identity_path = v,
-                false,
-            ))
-            .with_child(entry(
-                "vault-recovery-recipient",
-                "Public recovery recipient",
-                |f, v| f.recovery_recipient = v,
-                false,
-            ))
-            .with_child(buttons(&[
-                ("Create recovery key", Action::GenerateRecovery),
-                ("Export encrypted backup", Action::Backup),
-            ]))
-            .with_child(entry(
-                "vault-restore-node",
-                "Destination node ID",
-                |f, v| f.approved_node = v,
-                false,
-            ))
-            .with_child(Label::new(
-                "Restoring retires the archived source references and clears their grants.",
-            ))
-            .with_child(buttons(&[(
-                "Approve restore on this node",
-                Action::Restore,
-            )]))
-            .with_child(Label::new(feedback.get()).text_from(feedback)),
-    )
-}
+#[cfg(test)]
+mod tests;

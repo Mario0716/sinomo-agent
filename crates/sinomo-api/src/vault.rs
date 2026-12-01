@@ -218,6 +218,17 @@ pub enum OperatorCommand {
         model: String,
     },
     List,
+    /// Private operator projection for the local credential library.
+    Library,
+    ReviewGrant {
+        reference: ItemRef,
+        revision: u64,
+        grant: UseGrant,
+        revoke: bool,
+    },
+    CheckEnrollment {
+        node: Id,
+    },
     PlacementStatus {
         reference: ItemRef,
     },
@@ -253,6 +264,10 @@ pub enum OperatorCommand {
 
 #[derive(Default, Serialize, Deserialize)]
 pub struct OperatorReply {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub grant_nodes: Vec<GrantNode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_unlocked: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery_recipient: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -288,6 +303,7 @@ pub struct Transfer {
 pub const FETCH: &str = "/vault/v1/fetch";
 pub const WRITER_PROTOCOL: &str = "/vault/v1/writer/protocol";
 pub const VERIFY_PROVIDER: &str = "/vault/v1/provider/verify-import";
+pub const ENROLLMENT: &str = "/vault/v1/replica/enrollment";
 pub const READY: &str = "/vault/v1/ready";
 pub const FORWARD: &str = "/vault/v1/use/forward";
 pub const CONFIRM: &str = "/vault/v1/use/confirm";
@@ -506,8 +522,38 @@ pub enum ItemEdit {
     Remove { node: Id },
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
+pub struct GrantNode {
+    pub node: Id,
+    pub name: String,
+    pub member_key: String,
+}
+
+#[derive(Clone, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub enum LibraryKind {
+    #[default]
+    Secret,
+    Note,
+    Login {
+        endpoint: String,
+    },
+    Fields {
+        names: Vec<String>,
+    },
+    Subscription {
+        provider: String,
+    },
+    Module,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 pub struct ItemSummary {
+    #[serde(default)]
+    pub kind: LibraryKind,
+    #[serde(default)]
+    pub owned_here: bool,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub unavailable_once: BTreeSet<Id>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub module_workload: Option<String>,
     pub reference: ItemRef,

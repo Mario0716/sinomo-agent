@@ -61,6 +61,16 @@ pub(crate) fn change(command: &OperatorCommand) -> Option<(Option<ItemRef>, &'st
     Some(match command {
         OperatorCommand::Create { .. } => (None, "vault.item.create"),
         OperatorCommand::ImportProvider { .. } => (None, "vault.item.import"),
+        OperatorCommand::ReviewGrant {
+            reference, revoke, ..
+        } => (
+            Some(reference.clone()),
+            if *revoke {
+                "vault.grant.revoke"
+            } else {
+                "vault.grant.approve"
+            },
+        ),
         OperatorCommand::Grant { reference, .. } => {
             (Some(reference.clone()), "vault.grant.approve")
         }

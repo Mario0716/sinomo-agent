@@ -1282,6 +1282,12 @@ impl Shared {
                 state.theme(),
             )
         };
+        if ready
+            && active_tab != Tab::Settings
+            && self.settings().selected == Some(crate::ui::settings::SettingsSection::Credentials)
+        {
+            self.settings_mut().leave_credentials();
+        }
         self.signals.active_tab.set(active_tab);
         self.publish_workspace_signals();
         let workspace_mode = self.state.borrow().presented_workspace_mode();

@@ -34,6 +34,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Debug, Serialize, Deserialize, thiserror::Error)]
 pub enum Error {
+    #[error("The credential changed. Reopen the library and review its current access.")]
+    ReviewChanged,
     #[error("backup exceeds the archive limit; select fewer items")]
     BackupLimit,
     #[error("restore requires a fresh destination binding")]

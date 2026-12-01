@@ -89,6 +89,7 @@ pub fn component_factory(
         .with_route(vault::FORWARD)
         .with_route(vault::CONFIRM)
         .with_route(vault::READY)
+        .with_route(vault::ENROLLMENT)
         .with_route(vault::AUDIT_QUERY)
         .with_route(vault::FETCH_RENEWAL)
         .with_route(vault::FETCH)
@@ -242,6 +243,69 @@ pub fn component_factory(
 }
 
 impl VaultService {
+    fn signed_recipient(
+        &self,
+        store: &ReplicaStore,
+        cluster_id: &Id,
+        node: &Id,
+    ) -> Result<Recipient> {
+        let identity =
+            load_or_create_main_node_identity(&self.data.root()).map_err(|_| Error::Crypto)?;
+        let signer = identity.key_pair().map_err(|_| Error::Crypto)?;
+        let mut local = Recipient {
+            enrollment_signature: Vec::new(),
+            member_key: identity.public_key,
+            wrapping_key: store.public_key()?,
+        };
+        local.enrollment_signature = signer
+            .sign(
+                &local
+                    .enrollment_message(cluster_id, node)
+                    .map_err(|_| Error::Invalid)?,
+            )
+            .as_ref()
+            .to_vec();
+        Ok(local)
+    }
+    async fn enrollment_for_peer(
+        &self,
+        cluster: &dyn ClusterAccess,
+        requested: &Id,
+        peer: &Id,
+        key: &str,
+    ) -> Result<Recipient> {
+        let (id, node) = self.local_ids()?;
+        if &id != requested {
+            return Err(Error::Denied);
+        }
+        let membership_key = sinomo_core::node::cluster_member_key(peer);
+        let member = cluster
+            .kv_get_authoritative_async(&membership_key)
+            .await
+            .map_err(|_| Error::Stale)?
+            .value
+            .ok_or(Error::Denied)?;
+        let signer: sinomo_core::ClusterMemberRecord =
+            member.decode().map_err(|_| Error::Denied)?;
+        if member.key != membership_key
+            || signer.cluster_id != id
+            || &signer.node_id != peer
+            || signer.node_public_key != key
+            || !signer.state.is_authorized()
+        {
+            return Err(Error::Denied);
+        }
+        let candidate = {
+            let live = self.live.lock().map_err(|_| Error::Storage)?;
+            live.store.check_host()?;
+            let c = self.signed_recipient(&live.store, &id, &node)?;
+            live.store.check_enrollment(&id, &node, &c.member_key)?;
+            c
+        };
+        authority::validate_recipients(cluster, &id, &[(node, candidate.clone())].into()).await?;
+        Ok(candidate)
+    }
+
     pub(crate) fn local_ids(&self) -> Result<(Id, Id)> {
         let paths = ClusterPaths::new(&self.data);
         let state = read_cluster_state_without_kv(&paths).map_err(|_| Error::Stale)?;
@@ -329,22 +393,7 @@ impl VaultService {
         })
         .await
         .map_err(|_| Error::Storage)??;
-        let mut reply = OperatorReply {
-            recovery_recipient: None,
-            archive: None,
-            restored: Vec::new(),
-            missing_audit_nodes: vec![],
-            recent: vec![],
-            revealed: None,
-            foreground: None,
-            may_retire_source: false,
-            provider_result: None,
-            replicas: BTreeMap::new(),
-            items: vec![],
-            node: None,
-            recipient: None,
-            reference: None,
-        };
+        let mut reply = OperatorReply::default();
         match request.command {
             OperatorCommand::AuthenticateForeground => {
                 reply.foreground = Some(self.open_foreground()?);
@@ -384,22 +433,7 @@ impl VaultService {
             command => {
                 let cluster = ctx.cluster.as_deref().ok_or(Error::Stale)?;
                 let (cluster_id, node) = self.local_ids()?;
-                let identity = load_or_create_main_node_identity(&self.data.root())
-                    .map_err(|_| Error::Crypto)?;
-                let signer = identity.key_pair().map_err(|_| Error::Crypto)?;
-                let mut local = Recipient {
-                    enrollment_signature: Vec::new(),
-                    member_key: identity.public_key,
-                    wrapping_key: store.public_key()?,
-                };
-                local.enrollment_signature = signer
-                    .sign(
-                        &local
-                            .enrollment_message(&cluster_id, &node)
-                            .map_err(|_| Error::Invalid)?,
-                    )
-                    .as_ref()
-                    .to_vec();
+                let local = self.signed_recipient(&store, &cluster_id, &node)?;
                 if matches!(command, OperatorCommand::Enroll) {
                     store.enroll(&cluster_id, &node, &local.member_key)?;
                 }
@@ -611,6 +645,27 @@ impl VaultService {
                         .await?;
                         reply.reference = Some(reference);
                     }
+                    OperatorCommand::CheckEnrollment { node: target } => {
+                        let candidate: Recipient = if target == node {
+                            local.clone()
+                        } else {
+                            self.protected_rpc(
+                                &target,
+                                vault::ENROLLMENT,
+                                cluster_id.clone(),
+                                Duration::from_secs(4),
+                            )
+                            .await?
+                        };
+                        authority::validate_recipients(
+                            cluster,
+                            &cluster_id,
+                            &[(target.clone(), candidate.clone())].into(),
+                        )
+                        .await?;
+                        reply.node = Some(target);
+                        reply.recipient = Some(candidate);
+                    }
                     OperatorCommand::PlacementStatus { ref reference } => {
                         use futures_util::StreamExt;
                         let current = authority::current(cluster, &cluster_id, reference).await?;
@@ -644,7 +699,25 @@ impl VaultService {
                                 .await;
                         reply.replicas = results.into_iter().collect();
                     }
-                    OperatorCommand::List => {
+                    OperatorCommand::List | OperatorCommand::Library => {
+                        let library = matches!(command, OperatorCommand::Library);
+                        if library {
+                            reply.execution_unlocked = Some(
+                                self.live
+                                    .lock()
+                                    .map_err(|_| Error::Storage)?
+                                    .store
+                                    .is_unlocked(),
+                            );
+                            reply.grant_nodes = authority::grant_nodes(
+                                cluster,
+                                &cluster_id,
+                                &node,
+                                &local.member_key,
+                            )
+                            .await?;
+                        }
+                        let owner = store.signer()?;
                         for (reference, head) in authority::heads(cluster, &cluster_id).await? {
                             if head
                                 .as_ref()
@@ -653,13 +726,30 @@ impl VaultService {
                                 continue;
                             }
                             // Each item is reauthorized at the effect boundary before returning private labels.
-                            let (_, current) =
+                            let (head, current) =
                                 authority::resolve(cluster, &cluster_id, &reference, &node, None)
                                     .await?;
                             let Ok(item) = store.item(&node, &current) else {
                                 continue;
                             };
+                            let mut unavailable_once = std::collections::BTreeSet::new();
+                            if library {
+                                for grant in &item.grants {
+                                    if let vault::records::GrantLifetime::Once(id) = &grant.lifetime
+                                        && crate::claims::available(
+                                            cluster, &reference, &head, &current, id,
+                                        )
+                                        .await
+                                        .is_err()
+                                    {
+                                        unavailable_once.insert(id.clone());
+                                    }
+                                }
+                            }
                             reply.items.push(vault::ItemSummary {
+                                owned_here: owner.public_key().as_ref() == reference.owner_key,
+                                kind: crate::records::library_kind(&item)?,
+                                unavailable_once,
                                 module_workload: item.module_owner.as_ref().map(|o| {
                                     format!("component/module-vault/{}/{}", o.module, o.namespace)
                                 }),
@@ -671,6 +761,30 @@ impl VaultService {
                             });
                         }
                     }
+                    OperatorCommand::ReviewGrant {
+                        reference,
+                        revision,
+                        grant,
+                        revoke,
+                    } => {
+                        let (approve, edit) = if revoke {
+                            (None, Some(vault::ItemEdit::Revoke(grant)))
+                        } else {
+                            (Some(grant), None)
+                        };
+                        self.update(
+                            cluster,
+                            &cluster_id,
+                            &node,
+                            &store,
+                            &reference,
+                            Some(revision),
+                            approve,
+                            edit,
+                        )
+                        .await?;
+                        reply.reference = Some(reference);
+                    }
                     OperatorCommand::Grant { reference, grant } => {
                         self.update(
                             cluster,
@@ -678,6 +792,7 @@ impl VaultService {
                             &node,
                             &store,
                             &reference,
+                            None,
                             Some(grant),
                             None,
                         )
@@ -691,6 +806,7 @@ impl VaultService {
                             &node,
                             &store,
                             &reference,
+                            None,
                             None,
                             Some(change),
                         )
@@ -744,8 +860,8 @@ impl VaultService {
                         })
                         .map_err(|_| Error::UnknownOutcome)?;
                 }
-                reply.node = Some(node);
-                reply.recipient = Some(local);
+                reply.node.get_or_insert(node);
+                reply.recipient.get_or_insert(local);
             }
         }
         Ok(reply)
@@ -758,6 +874,7 @@ impl VaultService {
         node: &Id,
         store: &ReplicaStore,
         reference: &ItemRef,
+        expected_revision: Option<u64>,
         grant: Option<crate::UseGrant>,
         edit: Option<vault::ItemEdit>,
     ) -> Result<()> {
@@ -767,6 +884,9 @@ impl VaultService {
             .map(|g| (&g.source_node, g.source_member_key.as_str()));
         let (predecessor, current) =
             authority::resolve(cluster, cluster_id, reference, node, source).await?;
+        if expected_revision.is_some_and(|r| r != current.placement.revision) {
+            return Err(Error::ReviewChanged);
+        }
         let signer = store.signer()?;
         if ring::signature::KeyPair::public_key(&signer).as_ref() != reference.owner_key {
             return Err(Error::Denied);
@@ -945,6 +1065,7 @@ impl Service for VaultService {
             vault::USE,
             vault::ACTIONS,
             vault::READY,
+            vault::ENROLLMENT,
             vault::WRITER_APPROVE,
             vault::WRITER_PROTOCOL,
             vault::VERIFY_PROVIDER,
@@ -1034,6 +1155,7 @@ impl Service for VaultService {
                 vault::AUDIT_QUERY
                 | vault::FETCH_RENEWAL
                 | vault::WRITER_APPROVE
+                | vault::ENROLLMENT
                 | vault::WRITER_PROTOCOL
                 | vault::VERIFY_PROVIDER
                 | vault::FETCH
@@ -1053,6 +1175,14 @@ impl Service for VaultService {
                                 .peer_audit(cluster.as_ref(), audit, &peer, &key)
                                 .await?;
                             ctx.respond_value(&request.route, rows)?;
+                        }
+                        vault::ENROLLMENT => {
+                            let requested: Id =
+                                ctx.decode_request_body_bounded(&request, 256).await?;
+                            let candidate = self
+                                .enrollment_for_peer(cluster.as_ref(), &requested, &peer, &key)
+                                .await?;
+                            ctx.respond_value(&request.route, candidate)?;
                         }
                         vault::WRITER_APPROVE => {
                             let query = ctx.decode_request_body_bounded(&request, 4096).await?;

@@ -478,3 +478,41 @@ pub(crate) fn verify_recovery_tombstone(
     }
     Ok(())
 }
+
+/// Source nodes for operator-reviewed use grants. Custody is checked separately
+/// against the signed enrollment of each explicitly approved recipient.
+pub(crate) async fn grant_nodes(
+    cluster: &dyn ClusterAccess,
+    cluster_id: &Id,
+    local: &Id,
+    member_key: &str,
+) -> Result<Vec<sinomo_api::vault::GrantNode>> {
+    let members = cluster
+        .kv_range_prefix_complete_authoritative_async("/cluster/members/".into())
+        .await
+        .map_err(|_| Error::Stale)?
+        .value;
+    let mut nodes = Vec::new();
+    for entry in members {
+        let member: ClusterMemberRecord = entry.decode().map_err(|_| Error::Stale)?;
+        if &member.cluster_id == cluster_id
+            && member.state.is_authorized()
+            && entry.key == cluster_member_key(&member.node_id)
+            && !member.node_public_key.is_empty()
+        {
+            nodes.push(sinomo_api::vault::GrantNode {
+                node: member.node_id,
+                name: member.display_name,
+                member_key: member.node_public_key,
+            });
+        }
+    }
+    if !nodes
+        .iter()
+        .any(|n| &n.node == local && n.member_key == member_key)
+    {
+        return Err(Error::Denied);
+    }
+    nodes.sort_by(|a, b| (&a.name, &a.node).cmp(&(&b.name, &b.node)));
+    Ok(nodes)
+}

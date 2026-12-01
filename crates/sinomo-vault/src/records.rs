@@ -22,6 +22,29 @@ pub(crate) fn approved_endpoint(raw: &str) -> bool {
                 && url.query().is_none()
         })
 }
+pub(crate) fn library_kind(item: &Item) -> Result<vault::LibraryKind> {
+    use vault::LibraryKind;
+    if item.module_owner.is_some() {
+        return Ok(LibraryKind::Module);
+    }
+    Ok(match &item.record {
+        Some(RecordKind::Login { endpoint }) => LibraryKind::Login {
+            endpoint: endpoint.clone(),
+        },
+        Some(RecordKind::Note) => LibraryKind::Note,
+        Some(RecordKind::Fields) => LibraryKind::Fields {
+            names: serde_json::from_str::<PrivateFields>(item.value.expose_secret())
+                .map_err(|_| Error::Invalid)?
+                .into_keys()
+                .collect(),
+        },
+        None => item
+            .renewal
+            .map_or(LibraryKind::Secret, |p| LibraryKind::Subscription {
+                provider: p.provider().into(),
+            }),
+    })
+}
 pub(crate) fn validate_record(item: &Item) -> Result<()> {
     let Some(kind) = &item.record else {
         return Ok(());
@@ -181,5 +204,41 @@ impl VaultService {
             return Err(Error::Denied);
         }
         Ok(item.value)
+    }
+}
+
+#[cfg(test)]
+mod private_summary_tests {
+    use super::*;
+    #[test]
+    fn credential_library_projects_only_field_names_and_the_bound_login_endpoint() {
+        let mut item = Item {
+            record: Some(RecordKind::Fields),
+            module_owner: None,
+            renewal: None,
+            label: "Billing".into(),
+            value: vault::SecretValue::new(
+                r#"{"customer":"fixture-only-customer","region":"fixture-only-region"}"#.into(),
+            ),
+            grants: Default::default(),
+        };
+        let kind = library_kind(&item).unwrap();
+        assert!(matches!(&kind,vault::LibraryKind::Fields{names} if names==&["customer","region"]));
+        assert!(
+            !serde_json::to_string(&kind)
+                .unwrap()
+                .contains("fixture-only")
+        );
+        item.record = Some(RecordKind::Login {
+            endpoint: "https://billing.example.test/invoice".into(),
+        });
+        assert!(
+            matches!(library_kind(&item).unwrap(),vault::LibraryKind::Login{endpoint} if endpoint=="https://billing.example.test/invoice")
+        );
+        item.record = None;
+        assert!(matches!(
+            library_kind(&item).unwrap(),
+            vault::LibraryKind::Secret
+        ));
     }
 }

@@ -733,7 +733,7 @@ struct SettingsFeedbackStructure {
 struct SettingsStructureSnapshot {
     credential_reset: u64,
     provider_login_reset: u64,
-    credential_feedback: String,
+    credential_filter: u64,
     node_target: (Option<String>, bool, Option<String>),
     selected: Option<SettingsSection>,
     navigation_previews: Vec<(SettingsSection, String)>,
@@ -975,7 +975,7 @@ pub(crate) fn settings_structure_key(shared: &Shared) -> SettingsStructureKey {
         SettingsStructureSnapshot {
             credential_reset: settings.credentials.reset,
             provider_login_reset: settings.provider_login_reset,
-            credential_feedback: settings.credentials.feedback.clone(),
+            credential_filter: settings.credentials.filter_version,
             node_target: (
                 settings.module_selected_node_id.clone(),
                 settings.node_settings_loading,
@@ -1328,7 +1328,7 @@ struct SettingsOperationResult {
 }
 
 enum SettingsOperationPayload {
-    Vault(Result<sinomo_runtime::api::vault::OperatorReply, String>),
+    Vault(Result<credentials::Output, String>),
     Config(Result<ConfigOperationSuccess, String>),
     Providers(Result<ProviderOperationSuccess, String>),
     ProviderHealth(ProviderHealthOperationResult),
@@ -2218,7 +2218,7 @@ impl SettingsState {
         for scope in &pending_scopes {
             match scope {
                 SettingsOperationScope::Vault => {
-                    self.credentials.feedback = retry_message.to_string();
+                    self.credentials.complete(Err(retry_message.to_string()));
                 }
                 SettingsOperationScope::ConfigField(key) => {
                     self.field_errors
@@ -2781,7 +2781,7 @@ impl SettingsState {
 
     fn apply_operation_queue_error(&mut self, scope: &SettingsOperationScope, error: String) {
         if matches!(scope, SettingsOperationScope::Vault) {
-            self.credentials.feedback = error;
+            self.credentials.complete(Err(error));
             return;
         }
         match scope.domain() {
@@ -2859,14 +2859,7 @@ impl SettingsState {
             match result.payload {
                 SettingsOperationPayload::Vault(reply) => {
                     if self.selected == Some(SettingsSection::Credentials) {
-                        self.credentials.feedback = match reply {
-                            Ok(mut result) => {
-                                self.credentials.revealed = result.revealed.take();
-                                self.credentials.reset = self.credentials.reset.wrapping_add(1);
-                                credentials::feedback(result)
-                            }
-                            Err(error) => error,
-                        };
+                        self.credentials.complete(reply);
                     }
                 }
                 SettingsOperationPayload::Config(Ok(success)) => {
@@ -3249,10 +3242,13 @@ impl SettingsState {
 
     /// Open a section's detail page.
     pub fn open(&mut self, section: SettingsSection) {
+        if section == SettingsSection::Credentials {
+            self.credentials.protect(&self.data_dir);
+        }
         if self.selected == Some(SettingsSection::Credentials)
             && section != SettingsSection::Credentials
         {
-            self.credentials = Default::default();
+            self.leave_credentials();
         }
         if section != SettingsSection::Providers {
             self.provider_login_passphrase = Default::default();
@@ -3262,7 +3258,7 @@ impl SettingsState {
     }
 
     pub fn open_provider_add(&mut self) {
-        self.selected = Some(SettingsSection::Providers);
+        self.open(SettingsSection::Providers);
         self.provider_add_open = true;
         self.provider_add_error = None;
         self.provider_action_error = None;
@@ -3796,8 +3792,18 @@ impl SettingsState {
         self.provider_add_error = None;
     }
 
+    /// Release private state and invalidate outstanding replies for this visit.
+    pub(crate) fn leave_credentials(&mut self) {
+        self.selected = None;
+        self.credentials.leave();
+        self.pending_operations
+            .remove(&SettingsOperationScope::Vault);
+    }
     /// Return to the menu level (narrow layout).
     fn back_to_menu(&mut self) {
+        if self.selected == Some(SettingsSection::Credentials) {
+            self.leave_credentials();
+        }
         self.selected = None;
     }
 
@@ -3808,6 +3814,9 @@ impl SettingsState {
     /// section menu. Wide layouts normally have no back affordance, but clearing
     /// `selected` is harmless because the wide view always supplies a fallback.
     pub(crate) fn navigate_back(&mut self) -> bool {
+        if self.selected == Some(SettingsSection::Credentials) && self.credentials.back() {
+            return true;
+        }
         if self.provider_add_open {
             self.close_provider_add();
             return true;
@@ -4349,7 +4358,8 @@ impl SettingsOperation {
     fn is_slow(&self) -> bool {
         matches!(
             self,
-            SettingsOperation::TestProviderConnection { .. }
+            SettingsOperation::Vault { .. }
+                | SettingsOperation::TestProviderConnection { .. }
                 | SettingsOperation::TestAgent { .. }
                 | SettingsOperation::CreateClusterInvite
                 | SettingsOperation::JoinCluster { .. }
@@ -11307,13 +11317,20 @@ fn provider_add_view(shared: &Shared, reader: &ThemeReader) -> impl Widget + use
             shared, reader, "Authentication",
             "Run sinomo providers auth agy --account NAME on the execution node.",
         ))
-        .with_child(field(
-            "provider-add-vault-reference",
-            "Vault reference",
-            "Item reference from the credential vault",
-            |settings| settings.provider_add_api_key.clone(),
-            SettingsState::set_provider_add_api_key,
-        ))
+        .with_child(
+            Column::new(reader, |_| 8.0)
+                .with_child(field(
+                    "provider-add-vault-reference",
+                    "Vault reference",
+                    "Saved credential reference",
+                    |settings| settings.provider_add_api_key.clone(),
+                    SettingsState::set_provider_add_api_key,
+                ))
+                .with_child(muted_label(
+                    shared,
+                    "Copy a vault reference from Credentials → Manage to add this account.",
+                )),
+        )
         .selected_from(settings_projection(
             shared,
             "settings provider add authentication",
@@ -21943,7 +21960,9 @@ mod tests {
         );
         assert!(
             window
-                .get_by_text("API key required before adding.")
+                .get_by_text(
+                    "Copy a vault reference from Credentials → Manage to add this account."
+                )
                 .count()?
                 >= 1,
             "API-key provider add form should explain why the primary action starts disabled"

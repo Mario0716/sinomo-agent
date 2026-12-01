@@ -1,0 +1,398 @@
+use super::*;
+use super::library::{DurationChoice, Scope};
+use sinomo_runtime::api::{
+    app::chat::{ChatHistoryChannel, ChatHistoryParticipant},
+    vault::{GrantNode, LibraryKind, records::GrantLifetime},
+};
+use crate::state::AppState;
+
+fn fixture() -> (Library, ItemRef) {
+    let local = Id::generate();
+    let caller = Id::generate();
+    let reference = ItemRef {
+        item: Id::generate(),
+        owner_key: [7; 32],
+    };
+    let item = ItemSummary {
+        label: "Work billing".into(),
+        kind: LibraryKind::Login {
+            endpoint: "https://billing.example.test/status".into(),
+        },
+        revision: 3,
+        reference: reference.clone(),
+        owned_here: true,
+        module_workload: None,
+        holders: vec![local.clone()],
+        grants: vec![],
+        unavailable_once: Default::default(),
+    };
+    let note = ItemSummary {
+        reference: ItemRef {
+            item: Id::generate(),
+            owner_key: [7; 32],
+        },
+        kind: LibraryKind::Note,
+        label: "Travel notes".into(),
+        ..item.clone()
+    };
+    let nodes = [
+        (&local, "Cedar", "holder-key"),
+        (&caller, "Birch", "caller-key"),
+    ]
+    .map(|(node, name, key)| GrantNode {
+        node: node.clone(),
+        name: name.into(),
+        member_key: key.into(),
+    });
+    (
+        Library {
+            local,
+            items: vec![item, note],
+            nodes: nodes.into(),
+            unlocked: false,
+            accounts: Default::default(),
+            provider_warning: false,
+        },
+        reference,
+    )
+}
+#[test]
+fn credential_library_reviews_the_exact_scope_and_defaults_to_one_use() {
+    let (lib, reference) = fixture();
+    let item = lib.item(&reference).unwrap();
+    let agent = Id::generate();
+    let session = Id::generate();
+    let mut channel = ChatHistoryChannel {
+        id: Id::generate().to_string(),
+        title: "Accounts".into(),
+        ..Default::default()
+    };
+    let conversation = channel.id.clone();
+    channel.participants.push(ChatHistoryParticipant {
+        agent_name: "Billing assistant".into(),
+        enabled: true,
+        participant_id: agent.to_string(),
+        agent_session_id: session.to_string(),
+        ..Default::default()
+    });
+    channel.participants.push(ChatHistoryParticipant::default());
+    let subjects = Subject::from_channel(channel);
+    assert_eq!(subjects.len(), 1);
+    let mut draft = Draft {
+        subject: Some(subjects[0].clone()),
+        agents: subjects,
+        conversation: Some(conversation),
+        node: Some(lib.nodes[1].node.clone()),
+        scope: Some(lib.scopes(item)[0].clone()),
+        ..Default::default()
+    };
+    let once = draft.review(&lib, item).unwrap();
+    assert!(matches!(once.grant.lifetime, GrantLifetime::Once(_)));
+    assert_eq!(once.grant.source_member_key, "caller-key");
+    assert!(!item.holders.contains(&once.grant.source_node));
+    assert_eq!(once.grant.workload, format!("agent-session/{session}"));
+    assert_eq!(
+        once.grant.destination,
+        "https://billing.example.test/status"
+    );
+    draft.duration = DurationChoice::Session;
+    assert!(matches!(
+        draft.review(&lib, item).unwrap().grant.lifetime,
+        GrantLifetime::Session
+    ));
+    draft.duration = DurationChoice::Ongoing;
+    assert_eq!(
+        draft.review(&lib, item).unwrap().grant.workload,
+        format!("agent/{agent}")
+    );
+    draft.scope = Some(Scope {
+        op: "record.invoice.lookup".into(),
+        dest: "https://unreviewed.test".into(),
+    });
+    assert!(draft.review(&lib, item).is_err());
+    assert!(lib.scopes(&lib.items[1]).is_empty());
+    let mut f = CredentialForm {
+        selected: Some(reference.clone()),
+        review: Some(once),
+        ..Default::default()
+    };
+    assert!(
+        matches!(f.action(Action::ConfirmGrant).unwrap(),OperatorCommand::ReviewGrant{reference:r,revision:3,revoke:false,..} if r==reference)
+    );
+    f.close();
+    assert!(f.action(Action::ConfirmGrant).is_err());
+}
+#[test]
+fn credential_library_field_grants_require_one_known_field_and_an_https_recipient() {
+    let (mut lib, reference) = fixture();
+    lib.items[0].kind = LibraryKind::Fields {
+        names: vec!["customer_id".into()],
+    };
+    let item = lib.item(&reference).unwrap();
+    let mut draft = Draft {
+        subject: Some(Subject::services()[0].clone()),
+        node: Some(lib.local.clone()),
+        scope: Some(lib.scopes(item)[0].clone()),
+        ..Default::default()
+    };
+    for invalid in [
+        "",
+        "http://example.test/form",
+        "https://name:password@example.test/form",
+        "https://example.test/#field=other",
+    ] {
+        draft.endpoint = invalid.into();
+        assert!(draft.review(&lib, item).is_err());
+    }
+    draft.endpoint = "https://example.test/form".into();
+    assert_eq!(
+        draft.review(&lib, item).unwrap().grant.destination,
+        "https://example.test/form#field=customer_id"
+    );
+    draft.duration = DurationChoice::Session;
+    assert!(draft.review(&lib, item).is_err());
+    draft.duration = DurationChoice::Once;
+    lib.items[0].owned_here = false;
+    assert!(draft.review(&lib, &lib.items[0]).is_err());
+}
+#[test]
+fn credential_library_discards_late_replies_and_an_empty_refresh_clears_selection() {
+    let (lib, r) = fixture();
+    let mut f = CredentialForm::default();
+    f.install(lib, Some(r));
+    f.pending = Some(Action::Reveal);
+    f.close();
+    f.complete(Ok(Output::Managed {
+        reply: OperatorReply {
+            revealed: Some(SecretValue::new("synthetic-private".into())),
+            ..Default::default()
+        },
+        refreshed: None,
+    }));
+    assert!(f.revealed.is_none() && f.library.is_none());
+    let (mut lib, r) = fixture();
+    lib.items.clear();
+    f.pending = Some(Action::List);
+    f.selected = Some(r);
+    f.complete(Ok(Output::Library(lib)));
+    assert!(f.selected.is_none() && f.library.unwrap().items.is_empty());
+}
+fn library_screen(wide: bool) -> sui::Result<()> {
+    let backend = Backend::local_fallback();
+    let shared = Shared::new(AppState::ready(backend));
+    let (mut lib, _) = fixture();
+    let n = lib.nodes[1].clone();
+    lib.items[0].grants.push(UseGrant {
+        source_node: n.node,
+        source_member_key: n.member_key,
+        workload: format!("component/{}", sinomo_runtime::api::vault::MODEL_HOST),
+        operation: "record.invoice.lookup".into(),
+        destination: "https://billing.example.test/status".into(),
+        lifetime: GrantLifetime::Ongoing,
+    });
+
+    shared.borrow_mut().active_tab = Tab::Settings;
+    {
+        let mut settings = shared.settings_mut();
+        settings.open(SettingsSection::Credentials);
+        settings.credentials.install(lib, None);
+    }
+    let theme: ThemeReader = {
+        let s = shared.clone();
+        Rc::new(move || settings_control_theme(&s, ControlSize::Small))
+    };
+    let runtime = sui::Application::new()
+        .window(
+            sui::WindowBuilder::new()
+                .title("Credential library")
+                .initial_size(Size::new(if wide { 1000. } else { 420. }, 840.))
+                .root(
+                    SizedBox::new()
+                        .size(Size::new(if wide { 1000. } else { 400. }, 850.))
+                        .child(view::section(&shared, &theme)),
+                ),
+        )
+        .build()?;
+    let app = sui_testing::TestApp::from_runtime(runtime)?;
+    let window = app.main_window()?;
+    let search = window
+        .get_by_role(sui::SemanticsRole::TextInput)
+        .with_name("vault-search");
+    search.fill("billing")?;
+    window
+        .get_by_role(sui::SemanticsRole::ListItem)
+        .with_name("Travel notes · Private note")
+        .expect()
+        .to_be_hidden()?;
+    window
+        .get_by_role(sui::SemanticsRole::ListItem)
+        .with_name("Work billing · Login")
+        .click()?;
+    assert_eq!(
+        shared.settings().credentials.item().unwrap().label,
+        "Work billing"
+    );
+    if wide {
+        search.expect().to_be_visible()?;
+    } else {
+        search.expect().to_be_hidden()?;
+    }
+    if let Some(dir) = std::env::var_os("SINOMO_APP_SHOTS") {
+        let path = std::path::PathBuf::from(dir).join(if wide {
+            "vault-library-wide.png"
+        } else {
+            "vault-library-compact.png"
+        });
+        window
+            .capture_screenshot()?
+            .write_png(path)
+            .expect("write synthetic library capture");
+    }
+    window
+        .get_by_role(sui::SemanticsRole::Button)
+        .with_name("Grant use")
+        .click()?;
+    window
+        .get_by_role(sui::SemanticsRole::ComboBox)
+        .with_name("vault-grant-node")
+        .expect()
+        .to_be_visible()?;
+    window
+        .get_by_role(sui::SemanticsRole::Button)
+        .with_name("Review grant")
+        .click()?;
+    window
+        .get_by_text("Choose a requesting node.")
+        .expect()
+        .to_be_visible()?;
+    assert!(shared.settings().credentials.review.is_none());
+    for name in ["vault-grant-node", "vault-workload"] {
+        let input = window
+            .get_by_role(sui::SemanticsRole::ComboBox)
+            .with_name(name);
+        input.click()?;
+        input.press("End")?;
+    }
+    window
+        .get_by_role(sui::SemanticsRole::Button)
+        .with_name("Review grant")
+        .click()?;
+    window
+        .get_by_role(sui::SemanticsRole::Button)
+        .with_name("Approve grant")
+        .expect()
+        .to_be_visible()?;
+    let secrets = window
+        .get_by_role(sui::SemanticsRole::TextInput)
+        .with_name("vault-passphrase");
+    secrets.expect().to_be_visible()?;
+    assert!(matches!(
+        shared
+            .settings()
+            .credentials
+            .review
+            .as_ref()
+            .unwrap()
+            .grant
+            .lifetime,
+        GrantLifetime::Once(_)
+    ));
+    if let Some(dir) = std::env::var_os("SINOMO_APP_SHOTS") {
+        window
+            .capture_screenshot()?
+            .write_png(std::path::PathBuf::from(dir).join(if wide {
+                "vault-review-wide.png"
+            } else {
+                "vault-review-compact.png"
+            }))
+            .expect("write synthetic review capture");
+    }
+    window
+        .get_by_role(sui::SemanticsRole::Button)
+        .with_name("Approve grant")
+        .click()?;
+    window
+        .get_by_text("Enter your local vault passphrase.")
+        .expect()
+        .to_be_visible()?;
+
+    window
+        .get_by_role(sui::SemanticsRole::Button)
+        .with_name("Cancel")
+        .click()?;
+
+    window
+        .get_by_role(sui::SemanticsRole::Button)
+        .with_name("Cancel")
+        .click()?;
+    window
+        .get_by_role(sui::SemanticsRole::Button)
+        .with_name("Close library")
+        .click()?;
+    search.expect().to_be_hidden()?;
+    assert!(shared.settings().credentials.library.is_none());
+    Ok(())
+}
+#[test]
+fn credential_library_compact_drill_down() -> sui::Result<()> {
+    library_screen(false)
+}
+#[test]
+fn credential_library_wide_list_and_detail() -> sui::Result<()> {
+    library_screen(true)
+}
+
+#[test]
+fn credential_library_leaving_settings_releases_private_entry_and_discards_labels()
+-> sui::Result<()> {
+    use sinomo_runtime::node::LocalNodePermissionStore;
+    let backend = Backend::local_fallback();
+    let store = LocalNodePermissionStore::new(backend.data_dir.root());
+    let shared = Shared::new(AppState::ready(backend));
+    shared.borrow_mut().active_tab = Tab::Settings;
+    shared.settings_mut().open(SettingsSection::Credentials);
+    let (lib, r) = fixture();
+    shared.settings_mut().credentials.install(lib, Some(r));
+    let runtime = sui::Application::new()
+        .window(sui::WindowBuilder::new().root(super::super::view(shared.clone())))
+        .build()?;
+    let app = sui_testing::TestApp::from_runtime(runtime)?;
+    app.run_until_idle()?;
+    let mut policy = store.load().unwrap();
+    policy.set_remote_management_enabled(true);
+    assert!(store.save(&policy).is_err());
+    shared.settings_mut().open(SettingsSection::Appearance);
+    app.run_until_idle()?;
+    assert!(shared.settings().credentials.library.is_none());
+    store
+        .save(&policy)
+        .expect("private entry released after leaving Credentials");
+    shared.settings_mut().open(SettingsSection::Credentials);
+    app.run_until_idle()?;
+    assert!(shared.settings().credentials.private_entry.is_none());
+    Ok(())
+}
+
+#[test]
+fn credential_library_uses_the_linked_provider_account_for_its_action_choices() {
+    let (mut lib, r) = fixture();
+    lib.items[0].kind = LibraryKind::Secret;
+    let config=serde_json::from_value(serde_json::json!({"accounts":[
+        {"provider":"openai","account":"finance","credential_ref":r.encode(),"api_base_url":"https://models.example.test/v1"}
+    ]})).unwrap();
+    lib.bind_accounts(config);
+    let item = lib.item(&r).unwrap();
+    assert_eq!(lib.kind(item), "Provider account");
+    assert!(lib.matches(item, "finance"));
+    assert!(
+        lib.scopes(item)
+            .iter()
+            .any(|s| s.op == "provider.openai.models"
+                && s.dest == "https://models.example.test/v1/models")
+    );
+    assert!(
+        !lib.scopes(item)
+            .iter()
+            .any(|s| s.op == "provider.deepseek.chat")
+    );
+}

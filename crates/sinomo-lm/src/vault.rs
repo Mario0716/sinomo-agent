@@ -140,7 +140,19 @@ pub fn account_grants(
     node: &Id,
     member_key: &str,
 ) -> std::collections::BTreeSet<sinomo_runtime::api::vault::UseGrant> {
-    use sinomo_runtime::api::vault::{provider_use_grants, HostedOperation, VoiceProvider};
+    sinomo_runtime::api::vault::provider_use_grants(
+        node,
+        member_key,
+        api_key_grant_scopes(provider, base, model),
+    )
+}
+
+pub fn api_key_grant_scopes(
+    provider: ApiKeyProvider,
+    base: &str,
+    model: &str,
+) -> Vec<(String, String)> {
+    use sinomo_runtime::api::vault::{HostedOperation, VoiceProvider};
     let mut scopes = vec![
         (
             provider.chat_operation(),
@@ -165,11 +177,10 @@ pub fn account_grants(
             scopes.push(("provider.openai.voice", endpoint));
         }
     }
-    provider_use_grants(
-        node,
-        member_key,
-        scopes.into_iter().map(|(op, url)| (op.to_owned(), url)),
-    )
+    scopes
+        .into_iter()
+        .map(|(op, url)| (op.to_owned(), url))
+        .collect()
 }
 
 pub(crate) fn list_models(
