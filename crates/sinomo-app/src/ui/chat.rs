@@ -524,6 +524,14 @@ fn transcript_recovery_action_button(
 
 fn activate_transcript_runtime_action(shared: &Shared, action: &RuntimeTranscriptAction) {
     match action {
+        RuntimeTranscriptAction::ReviewCredential(request) => {
+            if shared.is_ready() && shared.chat().session_id == request.conversation.as_str() {
+                shared
+                    .settings_mut()
+                    .open_chat_grant_review(request.clone());
+                shared.set_active_tab(Tab::Settings);
+            }
+        }
         RuntimeTranscriptAction::ToggleToolChain(key) => {
             shared.chat_mut().toggle_trace_expanded(key.clone());
         }
@@ -3508,7 +3516,9 @@ impl ChatState {
     }
 
     fn trace_expanded(&self, key: &str, trace: &ChatWorkTrace) -> bool {
-        !trace_collapsible(trace) || self.expanded_traces.contains(key)
+        !trace_collapsible(trace)
+            || (self.expanded_traces.contains(key)
+                != trace.tool_calls().any(|c| c.credential_request.is_some()))
     }
 
     fn toggle_trace_expanded(&mut self, key: String) {
@@ -10943,6 +10953,9 @@ fn preview_multiline(text: &str, max_chars: usize, max_lines: usize) -> String {
 }
 
 fn tool_call_summary(call: &ChatToolActivity) -> String {
+    if let Some(r) = &call.credential_request {
+        return format!("Private approval requested · {}", r.scope.destination);
+    }
     let mut parts = vec![format!("{} · step {}", call.status, call.step_index)];
     if let Some(call_index) = call.call_index {
         parts.push(format!("call {}", call_index + 1));
@@ -11039,8 +11052,11 @@ fn tool_detail_collapsible(raw: &str) -> bool {
     raw.chars().count() > TOOL_DETAIL_COLLAPSE_CHARS || raw.lines().count() > 12
 }
 
+const CREDENTIAL_REVIEW_HEIGHT: f32 = 42.;
+
 fn runtime_action_label(action: &RuntimeTranscriptAction) -> &'static str {
     match action {
+        RuntimeTranscriptAction::ReviewCredential(_) => "Review in Credentials",
         RuntimeTranscriptAction::ToggleToolChain(_) => "Toggle response work trace",
         RuntimeTranscriptAction::ToggleToolDetail(_) => "Toggle tool detail",
     }
@@ -14888,6 +14904,7 @@ struct TranscriptLaidToolDetail {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum RuntimeTranscriptAction {
+    ReviewCredential(sinomo_runtime::api::vault::records::ChatGrantRequest),
     ToggleToolChain(String),
     ToggleToolDetail(String),
 }
@@ -16168,6 +16185,11 @@ impl TranscriptView {
         inner_w: f32,
         bubble_w: f32,
     ) -> TranscriptLaidTool {
+        let review_height = if call.credential_request.is_some() {
+            CREDENTIAL_REVIEW_HEIGHT
+        } else {
+            0.
+        };
         let input_block = Self::layout_tool_input(ctx, pal, theme, chat, trace_key, call, inner_w);
         let output_block =
             Self::layout_tool_output(ctx, pal, theme, chat, trace_key, call, inner_w);
@@ -16186,6 +16208,7 @@ impl TranscriptView {
             output_block,
             bubble_w,
             bubble_h: Self::tool_header_height(theme, true)
+                + review_height
                 + detail_h
                 + if chat.tool_detail_expanded(&tool_detail_key(
                     trace_key,
@@ -16838,6 +16861,12 @@ impl TranscriptControlSignature {
                         action: RuntimeTranscriptAction::ToggleToolDetail(output_key.clone()),
                     });
                 }
+                if let Some(request) = &call.credential_request {
+                    runtime_actions.push(TranscriptRuntimeControlSpec {
+                        expanded: false,
+                        action: RuntimeTranscriptAction::ReviewCredential(request.clone()),
+                    });
+                }
                 if chat.tool_detail_expanded(&output_key) {
                     files.extend(
                         call.output_files
@@ -17052,6 +17081,20 @@ impl TranscriptControls {
     ) -> WidgetPod {
         let activation_shared = shared.clone();
         let activation = action.clone();
+        if let RuntimeTranscriptAction::ReviewCredential(request) = action {
+            return WidgetPod::new(
+                sui::Button::new("Review in Credentials")
+                    .icon(IconGlyph::Lock)
+                    .description(format!(
+                        "Review {} for {}",
+                        request.scope.operation, request.scope.destination
+                    ))
+                    .theme_when(clone_reader(reader))
+                    .on_press(move || {
+                        activate_transcript_runtime_action(&activation_shared, &activation)
+                    }),
+            );
+        }
         let chain = matches!(action, RuntimeTranscriptAction::ToggleToolChain(_));
         let label = move |expanded: bool| match (chain, expanded) {
             (true, true) => "Hide",
@@ -17377,6 +17420,24 @@ impl TranscriptControls {
                                 }
                                 ty += rect.height();
                             }
+                        }
+                        if call.credential_request.is_some() {
+                            let size = runtime_action_sizes
+                                .get(runtime_slot)
+                                .copied()
+                                .unwrap_or(Size::ZERO);
+                            let rect = Rect::new(
+                                bx + 12.,
+                                ty + 2.,
+                                size.width.min((*bubble_w - 24.).max(0.)),
+                                size.height.min(CREDENTIAL_REVIEW_HEIGHT - 4.),
+                            );
+                            if let Some(slot) = self.runtime_action_rects.get_mut(runtime_slot)
+                                && Self::rect_is_visible(area, rect)
+                            {
+                                *slot = Some(rect);
+                            }
+                            runtime_slot += 1;
                         }
                         *bubble_h
                     }
@@ -20782,6 +20843,76 @@ mod tests {
     use crate::state::AppState;
     use std::time::{Duration, Instant};
 
+    #[test]
+    fn chat_review_control_requires_a_host_result_and_opens_protected_credentials()
+    -> sui::Result<()> {
+        use sinomo_runtime::api::vault::records::{
+            ChatGrantRequest, RequestedAccess, REQUEST_ACCESS_TOOL,
+        };
+        let shared = Shared::new(AppState::ready(Backend::local_fallback()));
+        let req = ChatGrantRequest {
+            call: SessionId::generate(),
+            conversation: SessionId::generate(),
+            participant: SessionId::generate(),
+            session: SessionId::generate(),
+            node: SessionId::generate(),
+            member_key: "fixture".into(),
+            scope: RequestedAccess {
+                operation: "record.invoice.lookup".into(),
+                destination: "https://billing.example.test/invoice".into(),
+                field: None,
+            },
+        };
+        let snapshot = ChatToolCallSnapshot {
+            tool: REQUEST_ACCESS_TOOL.into(),
+            step_index: 1,
+            call_index: Some(0),
+            input: Some(format!("{:?}", req)),
+            ..Default::default()
+        };
+        let mut trace = ChatWorkTrace::default();
+        trace.tool_call_completed(&snapshot);
+        {
+            let mut chat = shared.chat_mut();
+            chat.session_id = req.conversation.to_string();
+            chat.messages =
+                vec![ChatMessage::model("Review in Credentials").with_work_trace(trace)];
+        }
+        assert!(
+            !TranscriptControlSignature::current(&shared)
+                .runtime_actions
+                .iter()
+                .any(|s| matches!(s.action, RuntimeTranscriptAction::ReviewCredential(_)))
+        );
+        shared.chat_mut().apply_event(ChatEvent::ToolOutput {
+            session_id: req.conversation.to_string(),
+            output: sinomo_client::chat_contract::ChatToolOutputSnapshot {
+                call: snapshot,
+                tool_call_id: Some(req.call.to_string()),
+                status: "completed".into(),
+                files: vec![],
+                credential_request: Some(req.clone()),
+            },
+        });
+        let runtime = sui::Application::new()
+            .window(
+                sui::WindowBuilder::new()
+                    .initial_size(Size::new(900., 620.))
+                    .root(TranscriptView::new(shared.clone(), SelectionScope::new())),
+            )
+            .build()?;
+        let app = sui_testing::TestApp::from_runtime(runtime)?;
+        app.main_window()?
+            .get_by_role(SemanticsRole::Button)
+            .with_name("Review in Credentials")
+            .click()?;
+        assert_eq!(shared.borrow().active_tab, Tab::Settings);
+        assert_eq!(
+            shared.settings().selected,
+            Some(SettingsSection::Credentials)
+        );
+        Ok(())
+    }
     fn tool_trace(calls: Vec<ChatToolActivity>) -> ChatWorkTrace {
         ChatWorkTrace::from_entries(calls.into_iter().map(ChatWorkTraceEntry::Tool).collect())
     }

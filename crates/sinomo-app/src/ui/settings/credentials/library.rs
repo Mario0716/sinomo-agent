@@ -388,16 +388,7 @@ impl Draft {
         };
         let destination = if matches!(item.kind, LibraryKind::Fields { .. }) {
             let url = self.endpoint.trim();
-            if url.len() > 2048
-                || !url::Url::parse(url).is_ok_and(|v| {
-                    v.scheme() == "https"
-                        && v.host().is_some()
-                        && v.username().is_empty()
-                        && v.password().is_none()
-                        && v.query().is_none()
-                        && v.fragment().is_none()
-                })
-            {
+            if !api::vault::records::approved_endpoint(url) {
                 return Err(
                     "Enter an HTTPS recipient URL without user information, a query or a fragment."
                         .into(),

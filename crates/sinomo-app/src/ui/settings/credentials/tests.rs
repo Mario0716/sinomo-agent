@@ -578,3 +578,143 @@ fn provider_item_link_opens_the_exact_item_and_returns_to_its_account() {
     assert_eq!(provider_auth_summary(form), "Reauthentication required");
     assert!(!form.signed_in && form.enabled);
 }
+
+#[test]
+fn chat_grant_review_matches_only_the_requested_scope_and_reauthenticates() -> sui::Result<()> {
+    use sinomo_runtime::api::vault::records::RequestedAccess;
+    let (lib, r) = fixture();
+    let req = ChatGrantRequest {
+        call: Id::generate(),
+        conversation: Id::generate(),
+        participant: Id::generate(),
+        session: Id::generate(),
+        node: lib.nodes[1].node.clone(),
+        member_key: lib.nodes[1].member_key.clone(),
+        scope: RequestedAccess {
+            operation: "record.invoice.lookup".into(),
+            destination: "https://billing.example.test/status".into(),
+            field: None,
+        },
+    };
+    let channel = ChatHistoryChannel {
+        id: req.conversation.to_string(),
+        title: "Finance".into(),
+        participants: vec![ChatHistoryParticipant {
+            participant_id: req.participant.to_string(),
+            agent_session_id: req.session.to_string(),
+            enabled: true,
+            agent_name: "Billing assistant".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let subject = chat_request::request_subject(&req, &lib, channel.clone()).unwrap();
+    let mut replaced = req.clone();
+    replaced.member_key.push('x');
+    assert!(chat_request::request_subject(&replaced, &lib, channel.clone()).is_err());
+    replaced = req.clone();
+    replaced.session = Id::generate();
+    assert!(chat_request::request_subject(&replaced, &lib, channel).is_err());
+    assert!(chat_request::matches_item(&req, &lib.items[0]));
+    assert!(!chat_request::matches_item(&req, &lib.items[1]));
+    let mut redirected = req.clone();
+    redirected.scope.destination.push_str("/other");
+    assert!(!chat_request::matches_item(&redirected, &lib.items[0]));
+
+    let shared = Shared::new(AppState::ready(Backend::local_fallback()));
+    shared.borrow_mut().active_tab = Tab::Settings;
+    shared.settings_mut().open_chat_grant_review(req.clone());
+    assert!(shared.settings().credentials.library.is_none());
+    {
+        let mut s = shared.settings_mut();
+        s.credentials.pending = Some(Action::List);
+        s.credentials
+            .complete(Ok(Output::RequestedLibrary(lib, subject)));
+    }
+    let reader: ThemeReader = {
+        let s = shared.clone();
+        Rc::new(move || settings_control_theme(&s, ControlSize::Small))
+    };
+    let runtime = sui::Application::new()
+        .window(
+            sui::WindowBuilder::new()
+                .initial_size(Size::new(940., 840.))
+                .root(view::section(&shared, &reader)),
+        )
+        .build()?;
+    let app = sui_testing::TestApp::from_runtime(runtime)?;
+    let w = app.main_window()?;
+    let choose = w
+        .get_by_role(sui::SemanticsRole::ComboBox)
+        .with_name("vault-request-item");
+    choose.click()?;
+    choose.press("End")?;
+    w.get_by_role(sui::SemanticsRole::Button)
+        .with_name("Review grant")
+        .click()?;
+    {
+        let state = shared.settings();
+        let review = state.credentials.review.as_ref().unwrap();
+        assert_eq!(review.reference, r);
+        assert_eq!(review.revision, 3);
+        assert!(review.grant.lifetime == GrantLifetime::Once(req.call.clone()));
+        assert_eq!(
+            review.grant.workload,
+            format!("agent-session/{}", req.session)
+        );
+        assert_eq!(review.grant.source_node, req.node);
+        assert_eq!(review.grant.source_member_key, req.member_key);
+        assert_eq!(review.grant.destination, req.scope.destination);
+    }
+    w.get_by_role(sui::SemanticsRole::Button)
+        .with_name("Approve grant")
+        .click()?;
+    w.get_by_text("Enter your local vault passphrase.")
+        .expect()
+        .to_be_visible()?;
+    assert!(!format!("{:?}", settings_structure_key(&shared)).contains("Work billing"));
+    Ok(())
+}
+
+#[test]
+fn chat_request_without_a_field_requires_a_private_field_choice() {
+    use sinomo_runtime::api::vault::records::RequestedAccess;
+    let (mut lib, r) = fixture();
+    lib.items[0].kind = LibraryKind::Fields {
+        names: vec!["customer_id".into(), "tax_id".into()],
+    };
+    let request = ChatGrantRequest {
+        call: Id::generate(),
+        conversation: Id::generate(),
+        participant: Id::generate(),
+        session: Id::generate(),
+        node: lib.nodes[0].node.clone(),
+        member_key: lib.nodes[0].member_key.clone(),
+        scope: RequestedAccess {
+            operation: "record.field.submit".into(),
+            destination: "https://billing.example.test/submit".into(),
+            field: None,
+        },
+    };
+    let subject = Subject {
+        label: "Billing".into(),
+        principal: format!("agent/{}", request.participant),
+        session: Some(request.session.clone()),
+    };
+    assert!(chat_request::matches_item(&request, &lib.items[0]));
+    let mut form = CredentialForm::default();
+    form.install(lib, Some(r));
+    form.chat_request = Some(request.clone());
+    form.chat_subject = Some(subject);
+    assert!(form.review_chat_choice().is_err());
+    form.chat_field = Some("absent".into());
+    assert!(form.review_chat_choice().is_err());
+    form.chat_field = Some("tax_id".into());
+    form.review_chat_choice().unwrap();
+    let grant = &form.review.as_ref().unwrap().grant;
+    assert_eq!(
+        grant.destination,
+        "https://billing.example.test/submit#field=tax_id"
+    );
+    assert!(grant.lifetime == GrantLifetime::Once(request.call));
+}

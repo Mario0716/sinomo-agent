@@ -1,5 +1,7 @@
 use super::*;
 mod library;
+mod chat_request;
+use sinomo_runtime::api::vault::records::ChatGrantRequest;
 pub(super) use library::{display_id, operation_name};
 mod view;
 pub(super) use view::section;
@@ -52,6 +54,10 @@ pub(super) struct CredentialForm {
     library: Option<Library>,
     selected: Option<ItemRef>,
     requested_item: Option<ItemRef>,
+    chat_request: Option<ChatGrantRequest>,
+    chat_subject: Option<Subject>,
+    chat_duration: library::DurationChoice,
+    chat_field: Option<String>,
     page: Page,
     detail: Detail,
     new_kind: NewKind,
@@ -261,6 +267,7 @@ impl CredentialForm {
 pub(super) enum Management {
     Command(OperatorCommand),
     Browse,
+    BrowseRequest(ChatGrantRequest),
     Conversations,
     Participants(String),
     Reviewed {
@@ -293,6 +300,18 @@ impl Management {
             ))
         };
         let command = match self {
+            Self::BrowseRequest(request) => {
+                let lib = Library::load(data, pass)?;
+                let subject = chat_request::request_subject(
+                    &request,
+                    &lib,
+                    history()?
+                        .channel(request.conversation.as_str())
+                        .map_err(|_| "Cannot verify the conversation.")?
+                        .ok_or("Conversation unavailable.")?,
+                )?;
+                return Ok(Output::RequestedLibrary(lib, subject));
+            }
             Self::Browse => return Library::load(data, pass).map(Output::Library),
             Self::Conversations => {
                 return history()?
@@ -342,7 +361,11 @@ impl Management {
     fn run(self, data: &SinomoDataDir, passphrase: SecretValue) -> Result<OperatorReply, String> {
         use sinomo_client::vault::{self, platform, recovery};
         match self {
-            Self::Browse | Self::Conversations | Self::Participants(_) | Self::Reviewed { .. } => {
+            Self::Browse
+            | Self::BrowseRequest(_)
+            | Self::Conversations
+            | Self::Participants(_)
+            | Self::Reviewed { .. } => {
                 unreachable!()
             }
             Self::Command(c) => vault::manage(data, passphrase, c),
@@ -374,7 +397,10 @@ impl Management {
 }
 fn management(form: &mut CredentialForm, action: Action) -> Result<Management, String> {
     Ok(match action {
-        Action::List => Management::Browse,
+        Action::List => form
+            .chat_request
+            .clone()
+            .map_or(Management::Browse, Management::BrowseRequest),
         Action::ConfirmGrant => Management::Reviewed {
             command: form.action(action)?,
             actor: form.review.as_ref().and_then(|r| r.actor.clone()),
@@ -406,6 +432,7 @@ fn management(form: &mut CredentialForm, action: Action) -> Result<Management, S
 }
 
 pub(super) enum Output {
+    RequestedLibrary(Library, Subject),
     Library(Library),
     Conversations(Vec<ChatHistorySessionSummary>),
     Participants(Vec<Subject>),
@@ -511,9 +538,11 @@ impl CredentialForm {
             Ok(out) => out,
             Err(e) => {
                 if matches!(action, Action::List | Action::ConfirmGrant) {
+                    let request = self.chat_request.take();
                     let requested_item = self.requested_item.take();
                     self.close();
                     self.requested_item = requested_item;
+                    self.chat_request = request;
                 }
                 self.feedback = if matches!(action, Action::CheckEnrollment) {
                     format!(
@@ -526,6 +555,10 @@ impl CredentialForm {
             }
         };
         match output {
+            Output::RequestedLibrary(lib, subject) => {
+                self.install(lib, None);
+                self.chat_subject = Some(subject);
+            }
             Output::Library(lib) => {
                 let requested = self.requested_item.take();
                 let absent = requested.as_ref().is_some_and(|r| lib.item(r).is_none());
@@ -556,6 +589,12 @@ impl CredentialForm {
                 mut reply,
                 refreshed,
             } => {
+                let approved_chat_request =
+                    matches!(action, Action::ConfirmGrant) && self.chat_request.is_some();
+                if approved_chat_request {
+                    self.chat_request = None;
+                    self.chat_subject = None;
+                }
                 if let Some(lib) = refreshed {
                     let select = reply.reference.clone();
                     let detail = self.detail;
@@ -578,6 +617,9 @@ impl CredentialForm {
                     }
                 }
                 self.feedback = match action {
+                    Action::ConfirmGrant if approved_chat_request => {
+                        "Access approved. Return to the conversation to continue.".into()
+                    }
                     Action::CheckEnrollment => {
                         self.checked = reply.node.zip(reply.recipient).filter(|(n, key)| {
                             Some(n) == self.candidate.as_ref()
@@ -680,7 +722,13 @@ fn submit(shared: &Shared, action: Action) {
             } else {
                 None
             };
+            let chat_request = if matches!(action, Action::List) {
+                form.chat_request.take()
+            } else {
+                None
+            };
             form.close();
+            form.chat_request = chat_request;
             form.requested_item = requested;
         }
         if matches!(action, Action::Conversations | Action::Participants)

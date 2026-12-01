@@ -3,6 +3,7 @@
 use super::*;
 use sui::{Grid, GridCell, GridTrack};
 mod grants;
+mod chat_request;
 mod management;
 use grants::{grant_panel, review_panel};
 use management::{create, edit_panel, settings};
@@ -275,6 +276,11 @@ fn page(s: &Shared, r: &ThemeReader) -> impl Widget + use<> {
                 ])),
         ));
     };
+    if let Some(request) = &f.chat_request {
+        return body
+            .max_width(680.)
+            .with_child(section_panel(r, chat_request::panel(s, r, f, lib, request)));
+    }
     if f.page == Page::Create {
         return body.with_child(create(s, r, f));
     }
