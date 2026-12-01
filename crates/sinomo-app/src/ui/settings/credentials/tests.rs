@@ -914,3 +914,94 @@ fn restore_review_shows_exact_refs_and_discards_approval_on_cancel_or_failure() 
         .to_be_visible()?;
     Ok(())
 }
+
+#[test]
+fn credential_activity_reconciles_only_the_selected_receipt_from_the_private_surface()
+-> sui::Result<()> {
+    use sinomo_runtime::api::vault::records::{RecordOutcome, RecordReceipt, ReceiptEvidence};
+    let shared = Shared::new(AppState::ready(Backend::local_fallback()));
+    let (lib, r) = fixture();
+    let id = Id::generate();
+    let local = lib.local.clone();
+    shared.borrow_mut().active_tab = Tab::Settings;
+    {
+        let mut st = shared.settings_mut();
+        st.open(SettingsSection::Credentials);
+        let f = &mut st.credentials;
+        f.install(lib, Some(r.clone()));
+        f.detail = Detail::Activity;
+        assert!(f.action(Action::Reconcile).is_err());
+        let event = AuditEvent {
+            recipient_receipt: true,
+            time: 100,
+            reference: r.clone(),
+            origin: local.clone(),
+            executor: local,
+            workload: "component/billing".into(),
+            operation: "record.field.submit".into(),
+            outcome: "unknown".into(),
+            invocation: id.clone(),
+        };
+        let legacy = AuditEvent {
+            recipient_receipt: false,
+            invocation: Id::generate(),
+            ..event.clone()
+        };
+        f.activity = Some((vec![event, legacy], vec![]));
+    }
+    let reader: ThemeReader = {
+        let s = shared.clone();
+        Rc::new(move || settings_control_theme(&s, ControlSize::Small))
+    };
+    let runtime = sui::Application::new()
+        .window(
+            sui::WindowBuilder::new()
+                .initial_size(Size::new(950., 1100.))
+                .root(view::section(&shared, &reader)),
+        )
+        .build()?;
+    let app = sui_testing::TestApp::from_runtime(runtime)?;
+    let w = app.main_window()?;
+    let select = w
+        .get_by_role(sui::SemanticsRole::Button)
+        .with_name("Select receipt");
+    assert_eq!(select.count()?, 1);
+    select.click()?;
+    w.get_by_text(format!("Receipt {id}"))
+        .expect()
+        .to_be_visible()?;
+    let command = shared
+        .settings_mut()
+        .credentials
+        .action(Action::Reconcile)
+        .unwrap();
+    assert!(
+        matches!(command,OperatorCommand::ReconcileRecord{reference,receipt} if reference==r && receipt==id)
+    );
+    w.get_by_role(sui::SemanticsRole::Button)
+        .with_name("Check receipt")
+        .click()?;
+    w.get_by_text("Enter your local vault passphrase.")
+        .expect()
+        .to_be_visible()?;
+    {
+        let mut st = shared.settings_mut();
+        let f = &mut st.credentials;
+        f.pending = Some(Action::Reconcile);
+        f.complete(Ok(Output::Managed {
+            reply: OperatorReply {
+                record_receipt: Some(RecordReceipt {
+                    receipt: id.clone(),
+                    evidence: Some(ReceiptEvidence::Recipient),
+                    outcome: RecordOutcome::Completed,
+                }),
+                ..Default::default()
+            },
+            refreshed: None,
+        }));
+        assert_eq!(f.activity.as_ref().unwrap().0[0].outcome, "completed");
+        assert_eq!(f.activity.as_ref().unwrap().0[1].outcome, "unknown");
+        assert!(f.feedback.contains("Confirmed by the recipient"));
+    }
+    Ok(())
+}

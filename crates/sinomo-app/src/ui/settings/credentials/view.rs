@@ -835,10 +835,10 @@ fn detail(s: &Shared, r: &ThemeReader, f: &CredentialForm, lib: &Library) -> imp
                                 .ok()
                         })
                         .unwrap_or_else(|| e.time.to_string());
-                    let outcome = if e.outcome == "unknown" {
-                        "Outcome unknown"
-                    } else {
-                        &e.outcome
+                    let outcome = match e.outcome.as_str() {
+                        "unknown" => "Outcome unknown",
+                        "not_applied" => "Not applied",
+                        other => other,
                     };
                     let tone = match e.outcome.as_str() {
                         "completed" => SemanticTone::Success,
@@ -852,22 +852,30 @@ fn detail(s: &Shared, r: &ThemeReader, f: &CredentialForm, lib: &Library) -> imp
                             emphasis(s, operation_name(&e.operation), TextSize::Base),
                         )
                         .with_child(badge(r, outcome, tone));
-                    body = body.with_child(inset(
-                        r,
-                        column()
-                            .gap(5.0)
-                            .with_child(row)
-                            .with_child(primary_label(
-                                s,
-                                format!(
-                                    "{} · From {} · Executed on {}",
-                                    workload_name(&e.workload),
-                                    lib.node_name(&e.origin),
-                                    lib.node_name(&e.executor)
-                                ),
-                            ))
-                            .with_child(muted_label_with_token(s, &when, TextSize::Sm)),
-                    ));
+                    let mut detail = column()
+                        .gap(5.0)
+                        .with_child(row)
+                        .with_child(primary_label(
+                            s,
+                            format!(
+                                "{} · From {} · Executed on {}",
+                                workload_name(&e.workload),
+                                lib.node_name(&e.origin),
+                                lib.node_name(&e.executor)
+                            ),
+                        ))
+                        .with_child(muted_label_with_token(s, &when, TextSize::Sm));
+                    if e.recipient_receipt {
+                        detail = detail
+                            .with_child(primary_label(s, format!("Receipt {}", e.invocation)));
+                        if item.owned_here && e.outcome == "unknown" {
+                            let id = e.invocation.to_string();
+                            detail = detail.with_child(btn(s, r, "Select receipt", move |s| {
+                                change(s, |f| f.receipt_id = id.clone())
+                            }));
+                        }
+                    }
+                    body = body.with_child(inset(r, detail));
                 }
                 for node in missing {
                     body = body.with_child(primary_label(
@@ -877,12 +885,19 @@ fn detail(s: &Shared, r: &ThemeReader, f: &CredentialForm, lib: &Library) -> imp
                 }
             }
             if item.owned_here {
-                body = body.with_child(pass(s, r)).with_child(action(
-                    s,
-                    r,
-                    "Load recent activity",
-                    Action::Recent,
-                ));
+                body = body
+                    .with_child(text(
+                        s, r, "vault-operation-receipt", "Receipt ID", &f.receipt_id,
+                        |form, value| form.receipt_id = value,
+                    ))
+                    .with_child(muted_label(
+                        s, "Check the recorded result or ask the original recipient for status. The check sends only the receipt ID.",
+                    ))
+                    .with_child(pass(s, r))
+                    .with_child(bar(vec![
+                        action(s, r, "Check receipt", Action::Reconcile),
+                        action(s, r, "Load recent activity", Action::Recent),
+                    ]));
             } else {
                 body = body.with_child(primary_label(
                     s,

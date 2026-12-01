@@ -45,13 +45,22 @@ pub(crate) fn factory() -> Result<StaticComponentFactory, ComponentError> {
         let dispatcher = Arc::new(move |request: UseRequest| {
             let client = client.clone();
             let requirement = requirement.clone();
+            let receipt = match &request.action {
+                sinomo_runtime::api::vault::VaultAction::Record { invocation, .. } => {
+                    Some(invocation.clone())
+                }
+                _ => None,
+            };
+            let operation_id = receipt
+                .clone()
+                .unwrap_or_else(sinomo_runtime::core::Id::generate);
             let work = async move {
                 client
                     .call_local_on_provider(
                         "sinomo-vault",
                         &requirement,
                         "use",
-                        sinomo_runtime::core::Id::generate().as_str(),
+                        operation_id.as_str(),
                         None,
                         &request,
                         Duration::from_secs(95),
@@ -59,7 +68,7 @@ pub(crate) fn factory() -> Result<StaticComponentFactory, ComponentError> {
                     )
                     .await
             };
-            match tokio::runtime::Handle::try_current() {
+            let result = match tokio::runtime::Handle::try_current() {
                 Ok(handle)
                     if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread =>
                 {
@@ -67,6 +76,12 @@ pub(crate) fn factory() -> Result<StaticComponentFactory, ComponentError> {
                 }
                 Ok(_) => Err("blocking model invocation requires a model worker".into()),
                 Err(_) => runtime.block_on(work),
+            };
+            match (result, receipt) {
+                (Err(_), Some(receipt)) => {
+                    Ok(serde_json::json!({"outcome":"unknown","receipt":receipt}))
+                }
+                (other, _) => other,
             }
         });
         let host = sinomo_lm::vault::ModelVaultHost::bind_with_catalog(
@@ -85,6 +100,16 @@ pub(crate) fn effect_host() -> Arc<dyn sinomo_runtime::api::vault::CredentialEff
     Arc::new(Effects(sinomo_lm::vault::new_effect_host()))
 }
 impl sinomo_runtime::api::vault::CredentialEffects for Effects {
+    fn record_status<'a>(
+        &'a self,
+        endpoint: &'a str,
+        receipt: &'a sinomo_runtime::core::Id,
+        guard: &'a sinomo_runtime::api::vault::CredentialGuard<'a>,
+    ) -> sinomo_runtime::api::vault::ReceiptStatusFuture<'a> {
+        Box::pin(crate::delegated_credentials::record_status(
+            endpoint, receipt, guard,
+        ))
+    }
     fn redeem_firebase<'a>(
         &'a self,
         proof: &'a sinomo_runtime::api::vault::FirebaseProof,

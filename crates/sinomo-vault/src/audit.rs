@@ -49,6 +49,9 @@ impl ReplicaStore {
                 events.push(entry);
             }
         }
+        events.extend(self.recent_records(reference)?);
+        events.sort_by_key(|e| std::cmp::Reverse(e.time));
+        events.truncate(256);
         Ok(events)
     }
 }
@@ -123,6 +126,7 @@ impl VaultService {
         };
         for target in head.placement.recipients.keys().filter(|t| **t != local) {
             let mut query = AuditQuery {
+                receipt: None,
                 reference: reference.clone(),
                 cluster: id.clone(),
                 origin: local.clone(),
@@ -163,6 +167,23 @@ impl VaultService {
         peer: &Id,
         key: &str,
     ) -> Result<Vec<AuditEvent>> {
+        if query.receipt.is_some() {
+            return Err(Error::Denied);
+        }
+        self.verify_audit_query(cluster, &query, peer, key).await?;
+        self.live
+            .lock()
+            .map_err(|_| Error::Storage)?
+            .store
+            .recent(&query.reference)
+    }
+    pub(super) async fn verify_audit_query(
+        &self,
+        cluster: &dyn ClusterAccess,
+        query: &AuditQuery,
+        peer: &Id,
+        key: &str,
+    ) -> Result<()> {
         let (id, node) = self.local_ids()?;
         if query.cluster != id
             || query.executor != node
@@ -185,6 +206,6 @@ impl VaultService {
         let live = self.live.lock().map_err(|_| Error::Storage)?;
         live.store
             .check_enrollment(&id, &node, &rev.placement.recipients[&node].member_key)?;
-        live.store.recent(&query.reference)
+        Ok(())
     }
 }

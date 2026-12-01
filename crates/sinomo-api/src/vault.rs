@@ -308,10 +308,16 @@ pub enum OperatorCommand {
         approve_node: Id,
         review: [u8; 32],
     },
+    ReconcileRecord {
+        reference: ItemRef,
+        receipt: Id,
+    },
 }
 
 #[derive(Default, Serialize, Deserialize)]
 pub struct OperatorReply {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record_receipt: Option<records::RecordReceipt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restore_preview: Option<RestorePreview>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -827,6 +833,8 @@ pub type CredentialGuardFuture<'a> = std::pin::Pin<
     Box<dyn std::future::Future<Output = Result<(), CredentialEffectError>> + Send + 'a>,
 >;
 pub type CredentialGuard<'a> = dyn Fn() -> CredentialGuardFuture<'a> + Send + Sync + 'a;
+pub type ReceiptStatusFuture<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = records::RecordOutcome> + Send + 'a>>;
 pub trait CredentialEffects: Send + Sync {
     fn execute_checked<'a>(
         &'a self,
@@ -839,6 +847,14 @@ pub trait CredentialEffects: Send + Sync {
             guard().await?;
             self.execute(identity, action, value).await
         })
+    }
+    fn record_status<'a>(
+        &'a self,
+        _endpoint: &'a str,
+        _receipt: &'a Id,
+        _guard: &'a CredentialGuard<'a>,
+    ) -> ReceiptStatusFuture<'a> {
+        Box::pin(async { records::RecordOutcome::Unknown })
     }
     fn redeem_firebase<'a>(
         &'a self,

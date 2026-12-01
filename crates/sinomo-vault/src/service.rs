@@ -88,6 +88,9 @@ pub fn component_factory(
         .with_route(vault::withdrawal::INSTALL)
         .with_route(vault::REPLICA)
         .with_route(vault::FORWARD)
+        .with_route(vault::records::READY_RECORD)
+        .with_route(vault::records::FORWARD_RECORD)
+        .with_route(vault::records::RECONCILE)
         .with_route(vault::CONFIRM)
         .with_route(vault::READY)
         .with_route(vault::ENROLLMENT)
@@ -546,6 +549,12 @@ impl VaultService {
                         reply.revealed =
                             Some(self.operator_value(cluster, &store, &reference).await?)
                     }
+                    OperatorCommand::ReconcileRecord { reference, receipt } => {
+                        reply.record_receipt = Some(
+                            self.reconcile_record(cluster, &store, &reference, &receipt)
+                                .await?,
+                        );
+                    }
                     OperatorCommand::Recent { reference } => {
                         (reply.recent, reply.missing_audit_nodes) =
                             self.collect_audit(cluster, &store, &reference).await?;
@@ -975,6 +984,7 @@ impl VaultService {
                 {
                     store
                         .audit(&vault::records::AuditEvent {
+                            recipient_receipt: false,
                             time: crate::audit::now(),
                             reference,
                             origin: node.clone(),
@@ -1250,6 +1260,9 @@ impl Service for VaultService {
             vault::FETCH_RENEWAL,
             vault::FETCH,
             vault::FORWARD,
+            vault::records::READY_RECORD,
+            vault::records::FORWARD_RECORD,
+            vault::records::RECONCILE,
             vault::CONFIRM,
         ]
     }
@@ -1338,17 +1351,30 @@ impl Service for VaultService {
                     ctx.respond_value(&request.route, menu)?;
                 }
                 vault::USE if ctx.component_caller().is_some() => {
-                    let input = ctx
+                    let input: vault::UseRequest = ctx
                         .decode_request_body_bounded(&request, MAX_COMMAND)
                         .await?;
                     let cluster = self.cluster.as_ref().ok_or(Error::Stale)?;
+                    let receipt = match &input.action {
+                        vault::VaultAction::Record { invocation, .. } => Some(invocation.clone()),
+                        _ => None,
+                    };
                     let value = self
                         .use_local(
                             cluster.as_ref(),
                             ctx.component_caller().ok_or(Error::Denied)?,
                             input,
                         )
-                        .await?;
+                        .await;
+                    let value = match value {
+                        Err(Error::RecordUnknown(id)) => {
+                            serde_json::json!({"receipt":id,"outcome":"unknown"})
+                        }
+                        Err(error) if receipt.is_some() => {
+                            serde_json::json!({"receipt":receipt,"outcome":"failed","error":error.to_string()})
+                        }
+                        other => other?,
+                    };
                     ctx.respond_value(&request.route, value)?;
                 }
                 vault::AUDIT_QUERY
@@ -1360,6 +1386,9 @@ impl Service for VaultService {
                 | vault::FETCH
                 | vault::READY
                 | vault::CONFIRM
+                | vault::records::RECONCILE
+                | vault::records::READY_RECORD
+                | vault::records::FORWARD_RECORD
                 | vault::FORWARD
                     if ctx.routed_protection() == Some(RoutedSessionProtection::Aead) =>
                 {
@@ -1368,6 +1397,13 @@ impl Service for VaultService {
                     let key = key.to_owned();
                     let cluster = ctx.require_cluster(&request.route)?;
                     match request.route.as_str() {
+                        vault::records::RECONCILE => {
+                            let q = ctx.decode_request_body_bounded(&request, 4096).await?;
+                            let status = self
+                                .reconcile_peer(cluster.as_ref(), q, &peer, &key)
+                                .await?;
+                            ctx.respond_value(&request.route, status)?;
+                        }
                         vault::AUDIT_QUERY => {
                             let audit = ctx.decode_request_body_bounded(&request, 4096).await?;
                             let rows = self
@@ -1425,7 +1461,7 @@ impl Service for VaultService {
                                 .await?;
                             ctx.respond_value(&request.route, envelope)?;
                         }
-                        vault::READY => {
+                        vault::READY | vault::records::READY_RECORD => {
                             let reference = ctx.decode_request_body_bounded(&request, 4096).await?;
                             let ready = self
                                 .replica_state(cluster.as_ref(), &reference, Some((&peer, &key)))
@@ -1441,9 +1477,17 @@ impl Service for VaultService {
                             )?;
                         }
                         _ => {
-                            let input = ctx
+                            let input: vault::ForwardUse = ctx
                                 .decode_request_body_bounded(&request, MAX_COMMAND)
                                 .await?;
+                            if request.route == vault::records::FORWARD_RECORD
+                                && !matches!(
+                                    input.request.action,
+                                    vault::VaultAction::Record { .. }
+                                )
+                            {
+                                return Err(Error::Invalid.into());
+                            }
                             let result = self.forwarded(cluster.as_ref(), &peer, &key, input).await;
                             ctx.respond_value(&request.route, result)?;
                         }

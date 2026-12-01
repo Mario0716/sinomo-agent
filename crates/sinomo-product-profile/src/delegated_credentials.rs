@@ -14,7 +14,10 @@ pub(crate) async fn execute(
     secret: &SecretValue,
     guard: &CredentialGuard<'_>,
 ) -> Result<Value, Error> {
-    let client = reqwest::Client::builder()
+    send(&client()?, action, secret, guard).await
+}
+fn client() -> Result<reqwest::Client, Error> {
+    reqwest::Client::builder()
         .https_only(true)
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
@@ -22,8 +25,63 @@ pub(crate) async fn execute(
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(20))
         .build()
-        .map_err(|_| Error::Unavailable)?;
-    send(&client, action, secret, guard).await
+        .map_err(|_| Error::Unavailable)
+}
+
+pub(crate) async fn record_status(
+    endpoint: &str,
+    receipt: &sinomo_runtime::core::Id,
+    guard: &CredentialGuard<'_>,
+) -> records::RecordOutcome {
+    let Ok(client) = client() else {
+        return records::RecordOutcome::Unknown;
+    };
+    lookup(&client, endpoint, receipt, guard).await
+}
+async fn lookup(
+    client: &reqwest::Client,
+    endpoint: &str,
+    receipt: &sinomo_runtime::core::Id,
+    guard: &CredentialGuard<'_>,
+) -> records::RecordOutcome {
+    use records::RecordOutcome::*;
+    if !records::approved_endpoint(endpoint) {
+        return Unknown;
+    }
+    let request = client
+        .head(endpoint)
+        .header("accept", records::RECEIPT_MEDIA_TYPE)
+        .header("idempotency-key", receipt.as_str())
+        .timeout(Duration::from_secs(5));
+    if guard().await.is_err() {
+        return Unknown;
+    }
+    let Ok(response) = request.send().await else {
+        return Unknown;
+    };
+    let headers = response.headers();
+    let single_header = |name: &'static str| {
+        let mut values = headers.get_all(name).iter();
+        let value = values.next()?.to_str().ok()?;
+        values.next().is_none().then_some(value)
+    };
+    if response.status() != reqwest::StatusCode::OK
+        || single_header("idempotency-key") != Some(receipt.as_str())
+        || !single_header("content-type").is_some_and(|v| {
+            v.split(';')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .eq_ignore_ascii_case(records::RECEIPT_MEDIA_TYPE)
+        })
+    {
+        return Unknown;
+    }
+    match single_header(records::RECEIPT_OUTCOME_HEADER) {
+        Some("completed") => Completed,
+        Some("not_applied") => NotApplied,
+        _ => Unknown,
+    }
 }
 async fn send(
     client: &reqwest::Client,
@@ -39,13 +97,7 @@ async fn send(
     else {
         return Err(Error::Invalid);
     };
-    let (endpoint, field) = match binding.operation {
-        RecordOperation::Invoice => (binding.destination.as_str(), None),
-        RecordOperation::Submit => {
-            let (url, name) = records::split_field(&binding.destination).ok_or(Error::Invalid)?;
-            (url, Some(name))
-        }
-    };
+    let (endpoint, field) = binding.recipient().ok_or(Error::Invalid)?;
     let url = reqwest::Url::parse(endpoint).map_err(|_| Error::Invalid)?;
     if url.scheme() != "https"
         || url.host().is_none()
@@ -198,7 +250,7 @@ mod tests {
             "cert",
         ]);
         let script = r#"
-import ssl,json,base64
+import ssl,json,base64,socket
 from http.server import BaseHTTPRequestHandler,HTTPServer
 class Handler(BaseHTTPRequestHandler):
  def log_message(self,*args): pass
@@ -212,16 +264,30 @@ class Handler(BaseHTTPRequestHandler):
    assert not self.headers.get('Authorization') and value=={'account':'private-field'}
    status,reply=200,{'accepted':True,'receipt':'private-field'}
   elif self.path=='/lost':
-   status,reply=503,{'detail':'private-field'}
+   with open('calls','a') as log: log.write(self.path+'\n')
+   with open('receipt','w') as log: log.write(self.headers['Idempotency-Key'])
+   self.connection.shutdown(socket.SHUT_RDWR);self.connection.close();return
   else: raise ValueError('wrong path')
   with open('calls','a') as log: log.write(self.path+'\n')
   data=json.dumps(reply).encode();self.send_response(status);self.send_header("Content-Length",str(len(data)));self.end_headers();self.wfile.write(data)
+ def do_HEAD(self):
+  assert not self.headers.get('Authorization') and not self.headers.get('Cookie') and self.headers.get('Content-Length','0')=='0'
+  assert self.headers['Accept']=='application/vnd.sinomo.record-receipt.v1+json'
+  receipt=self.headers['Idempotency-Key'];assert receipt==open('receipt').read()
+  self.send_response(404 if self.path=='/absent' else 302 if self.path=='/redirect' else 200)
+  self.send_header('Content-Type','text/plain' if self.path=='/unrelated' else self.headers['Accept'])
+  self.send_header('Idempotency-Key','wrong-id' if self.path=='/mismatch' else receipt)
+  self.send_header('Sinomo-Receipt-Outcome','not_applied' if self.path=='/rejected' else 'completed')
+  if self.path=='/conflict':self.send_header('Sinomo-Receipt-Outcome','not_applied')
+  if self.path=='/redirect':self.send_header('Location','/lost')
+  self.end_headers()
+  with open('checks','a') as log:log.write(self.path+'\n')
 import signal
 signal.alarm(30)
 server=HTTPServer(('127.0.0.1',0),Handler)
 ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER);ctx.load_cert_chain('cert','key')
 server.socket=ctx.wrap_socket(server.socket,server_side=True);print(server.server_port,flush=True)
-for _ in range(3): server.handle_request()
+for _ in range(10): server.handle_request()
 "#;
         let mut child = Command::new("python3")
             .current_dir(dir)
@@ -238,6 +304,7 @@ for _ in range(3): server.handle_request()
             reqwest::Certificate::from_pem(&std::fs::read(dir.join("ca")).unwrap()).unwrap();
         let client = reqwest::Client::builder()
             .tls_certs_merge([certificate])
+            .retry(reqwest::retry::never())
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .build()
@@ -280,16 +347,32 @@ for _ in range(3): server.handle_request()
         .unwrap();
         assert_eq!(outcome["accepted"], true);
         assert!(!outcome.to_string().contains("private-"));
+        let lost = action(RecordOperation::Submit, "/lost#field=account", None);
+        let VaultAction::Record { invocation, .. } = &lost else {
+            unreachable!()
+        };
         assert!(matches!(
-            send(
-                &client,
-                &action(RecordOperation::Submit, "/lost#field=account", None),
-                &fields,
-                &allowed
-            )
-            .await,
-            Err(Error::Upstream(503))
+            send(&client, &lost, &fields, &allowed).await,
+            Err(Error::Uncertain)
         ));
+        assert_eq!(
+            lookup(&client, &format!("{base}/lost"), invocation, &denied).await,
+            records::RecordOutcome::Unknown
+        );
+        for (path, outcome) in [
+            ("/lost", records::RecordOutcome::Completed),
+            ("/rejected", records::RecordOutcome::NotApplied),
+            ("/absent", records::RecordOutcome::Unknown),
+            ("/mismatch", records::RecordOutcome::Unknown),
+            ("/unrelated", records::RecordOutcome::Unknown),
+            ("/redirect", records::RecordOutcome::Unknown),
+            ("/conflict", records::RecordOutcome::Unknown),
+        ] {
+            assert_eq!(
+                lookup(&client, &format!("{base}{path}"), invocation, &allowed).await,
+                outcome
+            );
+        }
         assert!(child.wait().unwrap().success());
         assert_eq!(
             std::fs::read_to_string(dir.join("calls"))

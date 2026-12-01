@@ -122,6 +122,14 @@ pub struct RecordBinding {
     pub operation: RecordOperation,
 }
 impl RecordBinding {
+    pub fn recipient(&self) -> Option<(&str, Option<&str>)> {
+        match self.operation {
+            RecordOperation::Invoice => Some((&self.destination, None)),
+            RecordOperation::Submit => {
+                split_field(&self.destination).map(|(endpoint, field)| (endpoint, Some(field)))
+            }
+        }
+    }
     pub fn encode(&self) -> Result<String, &'static str> {
         use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
         Ok(URL_SAFE_NO_PAD.encode(serde_json::to_vec(self).map_err(|_| "Invalid action binding")?))
@@ -139,8 +147,56 @@ pub struct AgentActions {
     pub session: Id,
     pub participant: Option<Id>,
 }
-#[derive(Serialize, Deserialize)]
+pub const RECONCILE: &str = "/vault/v2/records/reconcile";
+pub const READY_RECORD: &str = "/vault/v2/records/ready";
+pub const FORWARD_RECORD: &str = "/vault/v2/records/forward";
+/// Recipient status uses HEAD on the original HTTPS endpoint, with the original
+/// Idempotency-Key. A terminal reply must echo that key and the outcome header.
+pub const RECEIPT_MEDIA_TYPE: &str = "application/vnd.sinomo.record-receipt.v1+json";
+pub const RECEIPT_OUTCOME_HEADER: &str = "sinomo-receipt-outcome";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecordOutcome {
+    Unknown,
+    Completed,
+    NotApplied,
+}
+impl RecordOutcome {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Unknown => "Outcome unknown",
+            Self::Completed => "Completed",
+            Self::NotApplied => "Not applied",
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReceiptEvidence {
+    Executor,
+    Recipient,
+}
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RecordReceipt {
+    pub receipt: Id,
+    pub outcome: RecordOutcome,
+    pub evidence: Option<ReceiptEvidence>,
+}
+impl RecordReceipt {
+    pub fn unknown(receipt: &Id) -> Self {
+        Self {
+            receipt: receipt.clone(),
+            outcome: RecordOutcome::Unknown,
+            evidence: None,
+        }
+    }
+}
+#[derive(Clone, Serialize, Deserialize)]
 pub struct AuditEvent {
+    /// Older audit IDs cannot identify the recipient submission.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recipient_receipt: bool,
     pub time: i64,
     pub reference: ItemRef,
     pub origin: Id,
@@ -171,6 +227,8 @@ pub fn split_field(destination: &str) -> Option<(&str, &str)> {
 
 #[derive(Serialize, Deserialize)]
 pub struct AuditQuery {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<Id>,
     pub reference: ItemRef,
     pub cluster: Id,
     pub origin: Id,
@@ -182,6 +240,18 @@ pub struct AuditQuery {
 }
 impl AuditQuery {
     pub fn message(&self) -> Result<Vec<u8>, serde_json::Error> {
+        if let Some(receipt) = &self.receipt {
+            return serde_json::to_vec(&(
+                "sinomo.vault.reconcile-receipt.v1",
+                &self.reference,
+                &self.cluster,
+                &self.origin,
+                &self.executor,
+                self.at,
+                &self.nonce,
+                receipt,
+            ));
+        }
         serde_json::to_vec(&(
             "sinomo.vault.read-audit.v1",
             &self.reference,

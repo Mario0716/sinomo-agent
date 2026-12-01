@@ -141,6 +141,15 @@ impl VaultService {
                     .await;
             }
         }
+        let receipt = match &request.action {
+            vault::VaultAction::Record { invocation, .. } => Some(invocation.clone()),
+            _ => None,
+        };
+        let ready_route = if receipt.is_some() {
+            vault::records::READY_RECORD
+        } else {
+            vault::READY
+        };
         for (target, holder) in &revision.placement.recipients {
             if target == &local || pinned.as_ref().is_some_and(|node| node != target) {
                 continue;
@@ -148,7 +157,7 @@ impl VaultService {
             let ready: Result<vault::ReplicaState> = self
                 .protected_rpc(
                     target,
-                    vault::READY,
+                    ready_route,
                     request.reference.clone(),
                     Duration::from_secs(3),
                 )
@@ -156,6 +165,13 @@ impl VaultService {
             if ready.ok() != Some(vault::ReplicaState::Current(revision.ciphertext_digest)) {
                 continue;
             }
+            let route = if receipt.is_some() {
+                vault::records::FORWARD_RECORD
+            } else {
+                vault::FORWARD
+            };
+            // This one-use challenge authenticates the forwarding hop. The receipt
+            // inside the signed request digest survives a lost reply.
             let command = ForwardUse {
                 operation_id: Id::generate(),
                 executor: target.clone(),
@@ -171,14 +187,15 @@ impl VaultService {
                 USE_TIMEOUT,
             )?;
             let result: Result<Result<serde_json::Value>> = self
-                .protected_rpc(target, vault::FORWARD, command, USE_TIMEOUT)
+                .protected_rpc(target, route, command, USE_TIMEOUT)
                 .await;
             self.pending
                 .lock()
                 .map_err(|_| Error::Storage)?
                 .remove(&operation);
             // An accepted invocation can have an external effect even if its reply was lost.
-            return result.map_err(|_| Error::UnknownOutcome)?;
+            return result
+                .map_err(|_| receipt.map_or(Error::UnknownOutcome, Error::RecordUnknown))?;
         }
         Err(Error::Unavailable)
     }
@@ -252,7 +269,11 @@ impl VaultService {
         workload: &str,
         input: &UseRequest,
     ) -> Result<serde_json::Value> {
-        let invocation = Id::generate();
+        let record = matches!(input.action, vault::VaultAction::Record { .. });
+        let invocation = match &input.action {
+            vault::VaultAction::Record { invocation, .. } => invocation.clone(),
+            _ => Id::generate(),
+        };
         if matches!(input.action, vault::VaultAction::DescribeRecord) {
             return self
                 .execute_grant(cluster, origin, origin_key, workload, input, &invocation)
@@ -260,6 +281,7 @@ impl VaultService {
         }
         let (_, node) = self.local_ids()?;
         let mut event = vault::records::AuditEvent {
+            recipient_receipt: false,
             time: crate::audit::now(),
             reference: input.reference.clone(),
             origin: origin.clone(),
@@ -269,14 +291,25 @@ impl VaultService {
             outcome: "pending".into(),
             invocation: invocation.clone(),
         };
-        self.live
-            .lock()
-            .map_err(|_| Error::Storage)?
-            .store
-            .audit(&event)?;
+        if !record {
+            self.live
+                .lock()
+                .map_err(|_| Error::Storage)?
+                .store
+                .audit(&event)?;
+        }
         let result = self
             .execute_grant(cluster, origin, origin_key, workload, input, &invocation)
             .await;
+        if record
+            && (result.is_ok()
+                || matches!(
+                    result,
+                    Err(Error::RecordUnknown(_) | Error::RecordNotApplied(_))
+                ))
+        {
+            return result;
+        }
         event.time = crate::audit::now();
         event.outcome = match &result {
             Ok(_) => "completed",
@@ -389,7 +422,9 @@ impl VaultService {
                 _ => (),
             }
         }
-        if let vault::records::GrantLifetime::Once(id) = &grant.lifetime {
+        if !matches!(&input.action, vault::VaultAction::Record { .. })
+            && let vault::records::GrantLifetime::Once(id) = &grant.lifetime
+        {
             crate::claims::reserve(cluster, &input.reference, &head, &revision, id, invocation)
                 .await?;
         }
@@ -438,6 +473,21 @@ impl VaultService {
         };
         if revision.renewal != requested {
             return Err(Error::Denied);
+        }
+        if matches!(&input.action, vault::VaultAction::Record { .. }) {
+            return self
+                .submit_record(
+                    cluster,
+                    &head,
+                    &revision,
+                    &item,
+                    grant,
+                    &identity,
+                    origin_key,
+                    &input.action,
+                    &guard,
+                )
+                .await;
         }
         if revision.renewal.is_none() {
             return self

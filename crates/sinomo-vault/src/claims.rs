@@ -90,31 +90,7 @@ pub(crate) async fn reserve(
     id: &Id,
     invocation: &Id,
 ) -> Result<()> {
-    let slot = available(cluster, reference, head, base, id).await?;
-    let mut transaction = KvTxn {
-        compares: vec![
-            KvCompare::ModifyRevisionEquals {
-                key: reference.key(),
-                revision: head.modify_revision,
-            },
-            KvCompare::ModifyRevisionEquals {
-                key: slot.key.clone(),
-                revision: slot.modify_revision,
-            },
-        ],
-        success: vec![KvOp::put_serde(slot.key, invocation, None).map_err(|_| Error::Invalid)?],
-        failure: vec![],
-    };
-    crate::withdrawal::fence(
-        &mut transaction,
-        head,
-        base,
-        &base
-            .withdrawal
-            .as_ref()
-            .map(|p| p.withdrawn.clone())
-            .unwrap_or_default(),
-    )?;
+    let transaction = admission(cluster, reference, head, base, Some(id), invocation).await?;
     let tx = KvTxnRequest::new(
         sinomo_core::kv::KvRequestId(invocation.clone()),
         transaction,
@@ -128,4 +104,43 @@ pub(crate) async fn reserve(
     } else {
         Err(Error::Denied)
     }
+}
+
+pub(super) async fn admission(
+    cluster: &dyn ClusterAccess,
+    reference: &ItemRef,
+    head: &KvEntry,
+    base: &Revision,
+    one_use: Option<&Id>,
+    invocation: &Id,
+) -> Result<KvTxn> {
+    let mut transaction = KvTxn {
+        compares: vec![KvCompare::ModifyRevisionEquals {
+            key: reference.key(),
+            revision: head.modify_revision,
+        }],
+        success: vec![],
+        failure: vec![],
+    };
+    if let Some(id) = one_use {
+        let slot = available(cluster, reference, head, base, id).await?;
+        transaction.compares.push(KvCompare::ModifyRevisionEquals {
+            key: slot.key.clone(),
+            revision: slot.modify_revision,
+        });
+        transaction
+            .success
+            .push(KvOp::put_serde(slot.key, invocation, None).map_err(|_| Error::Invalid)?);
+    }
+    crate::withdrawal::fence(
+        &mut transaction,
+        head,
+        base,
+        &base
+            .withdrawal
+            .as_ref()
+            .map(|p| p.withdrawn.clone())
+            .unwrap_or_default(),
+    )?;
+    Ok(transaction)
 }

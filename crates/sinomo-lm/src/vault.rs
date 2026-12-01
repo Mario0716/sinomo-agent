@@ -1141,21 +1141,42 @@ pub fn use_record(
     binding: RecordBinding,
     invoice: Option<String>,
 ) -> Result<serde_json::Value, String> {
+    use_record_with_receipt(data, actor, binding, invoice, Id::generate())
+}
+
+pub fn use_record_with_receipt(
+    data: &SinomoDataDir,
+    actor: AgentActions,
+    binding: RecordBinding,
+    invoice: Option<String>,
+    invocation: Id,
+) -> Result<serde_json::Value, String> {
     let host = HOSTS
         .get()
         .and_then(|all| all.lock().ok()?.get(&data.root())?.upgrade())
         .ok_or("Protected agent host is unavailable")?;
     let action = VaultAction::Record {
         binding: binding.clone(),
-        invocation: Id::generate(),
+        invocation: invocation.clone(),
         invoice,
     };
-    (host.use_item)(UseRequest {
+    let reply = (host.use_item)(UseRequest {
         participant: actor.participant,
         agent: Some(actor.session),
         reference: binding.reference,
         action,
-    })
+    })?;
+    if reply.get("receipt").and_then(|id| id.as_str()) != Some(invocation.as_str()) {
+        return Ok(serde_json::json!({"receipt":invocation,"outcome":"unknown"}));
+    }
+    if reply.get("outcome").and_then(|v| v.as_str()) == Some("failed") {
+        return Err(reply
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Credential operation failed.")
+            .to_owned());
+    }
+    Ok(reply)
 }
 
 /// Exact actions and destinations reviewed when connecting an account in Providers.

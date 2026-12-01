@@ -74,6 +74,7 @@ pub(super) struct CredentialForm {
     review: Option<Review>,
     pending: Option<Action>,
     replicas: Option<BTreeMap<Id, ReplicaState>>,
+    receipt_id: String,
     activity: Option<(Vec<AuditEvent>, Vec<Id>)>,
     confirm_delete: bool,
     pub(super) revealed: Option<SecretValue>,
@@ -124,6 +125,7 @@ enum Action {
     Reveal,
     Hide,
     Recent,
+    Reconcile,
     SetField,
     ReplaceLogin,
 }
@@ -159,6 +161,11 @@ impl CredentialForm {
             Action::Hide => return Err("The private view is closed.".into()),
             Action::Reveal => OperatorCommand::Reveal {
                 reference: reference()?,
+            },
+            Action::Reconcile => OperatorCommand::ReconcileRecord {
+                reference: reference()?,
+                receipt: Id::new(self.receipt_id.trim())
+                    .map_err(|_| "Enter the receipt ID from the operation.")?,
             },
             Action::Recent => OperatorCommand::Recent {
                 reference: reference()?,
@@ -538,6 +545,7 @@ impl CredentialForm {
         self.withdraw_permit = None;
         self.directories.clear();
         self.activity = None;
+        self.receipt_id.clear();
         self.candidate = None;
         self.checked = None;
         self.confirm_delete = false;
@@ -755,6 +763,43 @@ impl CredentialForm {
                         self.cleanup = reply.cleanup;
                         self.rekey_pending = reply.rekey_pending;
                         String::new()
+                    }
+                    Action::Reconcile => {
+                        match reply
+                            .record_receipt
+                            .filter(|r| r.receipt.as_str() == self.receipt_id.trim())
+                        {
+                            Some(r) => {
+                                use sinomo_runtime::api::vault::records::{
+                                    RecordOutcome, ReceiptEvidence,
+                                };
+                                if r.outcome != RecordOutcome::Unknown
+                                    && let Some((events, _)) = &mut self.activity
+                                {
+                                    for event in events.iter_mut().filter(|e| {
+                                        e.recipient_receipt && e.invocation == r.receipt
+                                    }) {
+                                        event.outcome = if r.outcome == RecordOutcome::Completed {
+                                            "completed"
+                                        } else {
+                                            "not_applied"
+                                        }
+                                        .into();
+                                    }
+                                }
+                                let detail = match r.evidence {
+                                    Some(ReceiptEvidence::Executor) => "Recorded by the executor.",
+                                    Some(ReceiptEvidence::Recipient) => {
+                                        "Confirmed by the recipient."
+                                    }
+                                    None => {
+                                        "The recipient has not confirmed a terminal outcome. Keep this receipt before considering another submission."
+                                    }
+                                };
+                                format!("{} · {}. {detail}", r.receipt, r.outcome.label())
+                            }
+                            None => "The vault did not return the requested receipt.".into(),
+                        }
                     }
                     Action::Recent => {
                         self.activity = Some((reply.recent, reply.missing_audit_nodes));

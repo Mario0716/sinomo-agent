@@ -211,6 +211,16 @@ pub fn use_foreground(
             |v| v.checked_add(1),
         )
         .map_err(|_| "Renew foreground authorization.")?;
+    let receipt = match &action {
+        vault::VaultAction::Record { invocation, .. } => Some(invocation.clone()),
+        _ => None,
+    };
+    let lost = |fallback: &str| match &receipt {
+        Some(id) => format!(
+            "Credential operation outcome unknown. Check receipt {id} before submitting again."
+        ),
+        None => fallback.to_owned(),
+    };
     let bytes = zeroize::Zeroizing::new(
         serde_json::to_vec(&vault::UseRequest {
             participant: None,
@@ -230,13 +240,18 @@ pub fn use_foreground(
     let request = ObjectRpcRequest::encode_body(vault::FOREGROUND, "vault", &call)
         .map_err(|_| "Invalid foreground request.")?;
     let response = api::send_daemon_rpc(daemon.address(), &request, Duration::from_secs(100))
-        .map_err(|_| "Foreground authorization expired or the operation outcome is unknown.")?;
+        .map_err(|_| {
+            lost("Foreground authorization expired or the operation outcome is unknown.")
+        })?;
     let ciphertext: serde_bytes::ByteBuf = response
         .decode_body()
-        .map_err(|_| "Invalid foreground reply.")?;
-    let plain = channel.key.open(&channel.id, sequence, true, &ciphertext)?;
+        .map_err(|_| lost("Invalid foreground reply."))?;
+    let plain = channel
+        .key
+        .open(&channel.id, sequence, true, &ciphertext)
+        .map_err(|e| lost(&e))?;
     serde_json::from_slice::<Result<serde_json::Value, String>>(&plain)
-        .map_err(|_| "Invalid foreground result.")?
+        .map_err(|_| lost("Invalid foreground result."))?
 }
 
 /// Reference-only liveness from signed quorum state; no holder unlock is needed.

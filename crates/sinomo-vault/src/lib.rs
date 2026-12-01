@@ -5,6 +5,7 @@ mod withdrawal;
 mod test_nodes;
 mod claims;
 mod records;
+mod record_receipts;
 mod audit;
 mod backup;
 mod crypto;
@@ -82,6 +83,10 @@ pub enum Error {
     Unavailable,
     #[error("credential operation outcome is unknown")]
     UnknownOutcome,
+    #[error("Credential operation outcome unknown. Check receipt {0} before submitting again.")]
+    RecordUnknown(Id),
+    #[error("Credential operation was not submitted (receipt {0}).")]
+    RecordNotApplied(Id),
     #[error("credential destination returned HTTP {0}")]
     Upstream(u16),
     #[error("the source credential or its approved recipients changed")]

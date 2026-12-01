@@ -255,14 +255,45 @@ sinomo vault grant "$ITEM" "$NODE" "$MEMBER_KEY" "agent-session/$SESSION" \
 
 Use `record.invoice.lookup` for invoices. Select `session` for the current
 authenticated session or `ongoing` for continuing use. A one-use grant is
-consumed at admission. If the connection fails after submission, check the
-receipt with the recipient before granting another use. The agent sees the
-approved action and its result. Private notes have no delegated action.
+consumed at admission. Each delegated invocation has one receipt ID across the
+agent tool, vault activity and the HTTPS recipient's `Idempotency-Key`. A lost
+reply leaves the outcome unknown. Keep the receipt before considering a new
+submission or granting another use. The agent sees the approved action and
+its result. Private notes have no delegated action.
 
 Use `sinomo vault recent "$ITEM"` to review operations on reachable approved
 holders, and `sinomo vault reveal "$ITEM"` to view a user-owned record after
 local reauthentication. Reveal uses the interactive terminal. Close the
 protected surface before enabling remote management.
+
+### Check a submission after a lost reply
+
+On the item owner, open **Credentials → Activity**, select the operation's
+receipt or enter the ID from chat, then choose **Check receipt** and
+authenticate. The same check is available from a private terminal.
+
+```sh
+sinomo vault recent "$ITEM"
+sinomo vault reconcile "$ITEM" "$RECEIPT"
+```
+
+The cluster keeps an opaque admission record so presenting the same receipt on
+another node cannot resubmit it. The executor keeps unresolved receipts and its
+256 most recent terminal results. It returns its durable result when available. For an
+unresolved operation it can ask the exact original HTTPS endpoint for status.
+This check sends a `HEAD` request with the receipt as `Idempotency-Key` and
+`Accept: application/vnd.sinomo.record-receipt.v1+json`. It sends no password,
+private field, invoice number or request body. The spent one-use grant stays
+spent. Withdrawal of the original permission prevents a new recipient check.
+
+A participating recipient returns HTTP 200, the requested media type, the
+same `Idempotency-Key`, and one `Sinomo-Receipt-Outcome` header.
+`completed` confirms the operation was processed. `not_applied` confirms the
+operation was rejected and that key is closed against later execution. An
+ordinary 404, an unsupported lookup, an unreachable executor, or a
+mismatching reply leaves the outcome **Unknown**. Use the same ID when asking
+the recipient to check its own records. Older audit entries have no verified
+recipient receipt.
 
 ### Withdraw access when the owner is offline
 

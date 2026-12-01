@@ -37,6 +37,7 @@ enum Command {
     ),
     Reveal(ItemRef),
     Recent(ItemRef),
+    Reconcile(ItemRef, Id),
     ModuleApproval {
         module: String,
         artifact: String,
@@ -107,6 +108,7 @@ fn spec() -> CliCommandSpec {
             CliCommandSpec::new("prepare-withdrawal-device","authorize an enrolled device to withdraw access to this item and deliver its private directory").with_positionals([positional("reference"),positional("node")]),
             CliCommandSpec::new("disable-withdrawal-device","withdraw this item's management delegation").with_positionals([positional("reference")]),
             CliCommandSpec::new("withdraw","withdraw the exact grant or replica permit shown in the private directory").with_positionals([positional("reference"),positional("permit")]),
+            CliCommandSpec::new("reconcile","check a delegated operation receipt without repeating its submission").with_positionals([positional("reference"),positional("receipt")]),
             CliCommandSpec::new("recent","inspect recent credential operations on approved holders").with_positionals([positional("reference")]),
             CliCommandSpec::new("approve-module","authorize an exact active module image to create private credentials").with_positionals([positional("module"),positional("artifact-hash")])
                 .with_options([CliOptionSpec::value("--isolated-recipient","public key held by the isolated module recipient",CliValueSpec::new("recipient","AGE_PUBLIC_KEY")), CliOptionSpec::value("--replace","extend the existing owner namespace to this approved replacement",CliValueSpec::new("previous","PREVIOUS_HASH"))]),
@@ -242,6 +244,7 @@ fn parse(m: &CliCommandMatches) -> Result<Command, CliParseError> {
         "set-field" => Command::SetField(reference()?, args.get(1).cloned().ok_or_else(invalid)?),
         "set-login" => Command::ReplaceLogin(reference()?),
         "reveal" => Command::Reveal(reference()?),
+        "reconcile" => Command::Reconcile(reference()?, args[1].parse().map_err(|_| invalid())?),
         "recent" => Command::Recent(reference()?),
         "add-login" | "add-note" | "add-fields" => {
             use sinomo_runtime::api::vault::records::RecordKind;
@@ -513,6 +516,9 @@ fn run(command: Command) -> Result<(), CliCommandError> {
             ),
         },
         Command::Reveal(reference) => OperatorCommand::Reveal { reference },
+        Command::Reconcile(reference, receipt) => {
+            OperatorCommand::ReconcileRecord { reference, receipt }
+        }
         Command::Recent(reference) => OperatorCommand::Recent { reference },
         Command::NewRecord(label, kind, names) => {
             use sinomo_runtime::api::vault::records::{RecordKind, LoginValue, PrivateFields};
@@ -687,6 +693,14 @@ fn run(command: Command) -> Result<(), CliCommandError> {
     let recent = matches!(action, OperatorCommand::Recent { .. });
     let reply =
         sinomo_client::vault::manage(&data, passphrase, action).map_err(CliCommandError::new)?;
+    if let Some(receipt) = reply.record_receipt {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&receipt)
+                .map_err(|_| CliCommandError::new("Invalid record receipt."))?
+        );
+        return Ok(());
+    }
     if let Some(value) = reply.revealed {
         return show_private(value);
     }

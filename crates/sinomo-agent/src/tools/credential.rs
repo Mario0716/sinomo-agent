@@ -137,7 +137,7 @@ impl AgentTool for ProtectedRecordTool {
         AgentToolDescriptor::new(AgentToolSpec::new(
             AgentToolKind::Credential,
             "use_saved_credential",
-            "Use an approved Sinomo vault credential for an invoice lookup or a private field submission.",
+            "Use an approved Sinomo vault credential for an invoice lookup or a private field submission. If the outcome is unknown, give the receipt to the user for private review and wait for their decision before submitting again.",
             false,
         ))
     }
@@ -193,9 +193,24 @@ impl AgentTool for ProtectedRecordTool {
             .get("invoice")
             .and_then(|v| v.as_str())
             .map(str::to_owned);
-        match sinomo_lm::vault::use_record(&self.0, actor(r.session), binding, invoice) {
+        match sinomo_lm::vault::use_record_with_receipt(
+            &self.0,
+            actor(r.session),
+            binding,
+            invoice,
+            r.call_id.clone(),
+        ) {
+            Ok(receipt) if receipt.get("outcome").and_then(|v| v.as_str()) == Some("unknown") => {
+                AgentToolResult::blocked(
+                    "Outcome unknown. Ask the user to check this receipt in Credentials before submitting again.",
+                    json!({"receipt": r.call_id, "outcome": "unknown"}),
+                )
+            }
+            Ok(receipt) if receipt.get("accepted").and_then(|v| v.as_bool()) == Some(false) => {
+                AgentToolResult::failed("The recipient declined the submission.", receipt)
+            }
             Ok(receipt) => AgentToolResult::succeeded("Credential operation completed.", receipt),
-            Err(e) => AgentToolResult::failed(e, json!({})),
+            Err(e) => AgentToolResult::failed(e, json!({"receipt":r.call_id})),
         }
     }
 }
@@ -240,11 +255,20 @@ mod tests {
                 if r.agent.as_ref() != Some(&auth) {
                     return Err("Credential denied".into());
                 }
-                let VaultAction::Record { invoice, .. } = r.action else {
+                let VaultAction::Record {
+                    invoice,
+                    invocation,
+                    ..
+                } = r.action
+                else {
                     panic!("unexpected operation")
                 };
-                assert_eq!(invoice.as_deref(), Some("INV2"));
-                Ok(json!({"status":"paid"}))
+                match invoice.as_deref() {
+                    Some("INV2") => Ok(json!({"status":"paid","receipt":invocation})),
+                    Some("INV3") => Ok(json!({"outcome":"unknown","receipt":invocation})),
+                    Some("INV4") => Ok(json!({"status":"paid","receipt":Id::generate()})),
+                    _ => panic!("unexpected invoice"),
+                }
             }),
             Some(Arc::new(move |r| {
                 Ok(if r.session == visible {
@@ -270,7 +294,20 @@ mod tests {
         };
         let response = registry.execute(&session, 0, 0, &call);
         assert_eq!(response.status, AgentToolStatus::Succeeded);
-        assert_eq!(response.output, json!({"status":"paid"}));
+        assert_eq!(
+            response.output,
+            json!({"status":"paid","receipt":response.call_id})
+        );
+        for invoice in ["INV3", "INV4"] {
+            let mut attempt = call.clone();
+            attempt.input["invoice"] = json!(invoice);
+            let result = registry.execute(&session, 0, 0, &attempt);
+            assert_eq!(result.status, AgentToolStatus::Blocked);
+            assert_eq!(
+                result.output,
+                json!({"outcome":"unknown","receipt":result.call_id})
+            );
+        }
         assert_eq!(
             registry.execute(&other, 0, 0, &call).status,
             AgentToolStatus::Failed
