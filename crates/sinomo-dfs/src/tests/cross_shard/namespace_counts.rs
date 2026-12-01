@@ -198,6 +198,7 @@ fn legacy_hardlink_count_frame_is_retained_without_adopting_an_alias() {
         updated_at: now,
         completed_at: None,
         failure_reason: None,
+        answer_entries: Vec::new(),
     };
     let mut owner = cluster
         ._runtime
@@ -357,17 +358,21 @@ fn cross_shard_canonical_unlink_promotes_exact_alias_and_decrements_once() {
         object_id: before.object_id.clone(),
         version: before.version,
     };
-    cluster
+    let unlinked = cluster
         .replica
         .posix_unlink_if_generation(canonical, operation.clone(), expected.clone())
         .unwrap();
     let promoted = cluster.replica.posix_stat_distributed(alias).unwrap();
     assert_eq!(promoted.object_id, before.object_id);
     assert_eq!(promoted.link_count, 1);
-    cluster
-        .replica
-        .posix_unlink_if_generation(canonical, operation, expected)
-        .unwrap();
+    // A replay of the operation id answers what its first run answered.
+    assert_eq!(
+        cluster
+            .replica
+            .posix_unlink_if_generation(canonical, operation, expected)
+            .unwrap(),
+        unlinked
+    );
     assert_eq!(
         cluster
             .replica
@@ -552,6 +557,7 @@ fn concurrent_alias_owners_cannot_reserve_the_same_canonical_count_generation() 
             updated_at: now,
             completed_at: None,
             failure_reason: None,
+            answer_entries: Vec::new(),
         }
     };
     // Both owners capture the same real canonical generation before either
@@ -791,8 +797,20 @@ fn cross_shard_alias_rename_waits_while_its_target_shard_converts() {
     drop(store);
 
     replace_shard_storage(&cluster._runtime, kv.as_mut(), &nodes, &converting, active.value.clone());
-    let renamed = cluster.replica.posix_rename(alias, moved).unwrap();
+    let operation = sinomo_core::Id::generate().to_string();
+    let renamed = cluster
+        .replica
+        .posix_rename_with_operation_id(alias, moved, &operation)
+        .unwrap();
     assert_eq!(renamed.link_count, 2);
+    // A replay of the operation id answers what its first run answered.
+    assert_eq!(
+        cluster
+            .replica
+            .posix_rename_with_operation_id(alias, moved, &operation)
+            .unwrap(),
+        renamed
+    );
     assert_eq!(
         cluster.replica.posix_namespace_lstat_distributed(moved).unwrap().object_id,
         linked.object_id
@@ -862,7 +880,19 @@ fn cross_shard_alias_rename_reads_the_target_record_while_the_target_still_serve
     for node in &nodes {
         cluster._runtime.wait_published_configuration_current(node).unwrap();
     }
-    cluster.replica.posix_rename(alias, moved).unwrap();
+    let operation = sinomo_core::Id::generate().to_string();
+    let renamed = cluster
+        .replica
+        .posix_rename_with_operation_id(alias, moved, &operation)
+        .unwrap();
+    // A replay of the operation id answers what its first run answered.
+    assert_eq!(
+        cluster
+            .replica
+            .posix_rename_with_operation_id(alias, moved, &operation)
+            .unwrap(),
+        renamed
+    );
     assert_eq!(
         cluster.replica.posix_namespace_lstat_distributed(moved).unwrap().object_id,
         linked.object_id
@@ -954,7 +984,19 @@ fn cross_shard_alias_rename_waits_while_its_target_shard_has_no_storage_record()
     for node in &nodes {
         cluster._runtime.wait_published_configuration_current(node).unwrap();
     }
-    cluster.replica.posix_rename(alias, moved).unwrap();
+    let operation = sinomo_core::Id::generate().to_string();
+    let renamed = cluster
+        .replica
+        .posix_rename_with_operation_id(alias, moved, &operation)
+        .unwrap();
+    // A replay of the operation id answers what its first run answered.
+    assert_eq!(
+        cluster
+            .replica
+            .posix_rename_with_operation_id(alias, moved, &operation)
+            .unwrap(),
+        renamed
+    );
     assert_eq!(
         cluster.replica.posix_namespace_lstat_distributed(moved).unwrap().object_id,
         linked.object_id

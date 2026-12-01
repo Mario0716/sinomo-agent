@@ -641,6 +641,10 @@ impl DfsMetadataAuthorityRuntime {
     /// every writer path before it releases the writer lock. An unchanged
     /// state is not an event.
     fn publish(&self, writer: &DfsConfigurationWriter) {
+        #[cfg(any(test, feature = "test-support"))]
+        if crate::test_runtime::native_configuration_publication_is_held(self) {
+            return;
+        }
         let activations = writer.metadata.shard_storage_activations;
         let published = self
             .shard_storage_activations_published
@@ -666,6 +670,19 @@ impl DfsMetadataAuthorityRuntime {
             *current = Arc::new(candidate);
             true
         });
+    }
+
+    /// Publish the writer's current state and report it to the host, as the
+    /// writer path that applied it would have: for a test that held this
+    /// authority's publication.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn publish_current_state(&self) {
+        if let Some(writer) = self.writer() {
+            self.publish(&writer);
+        }
+        if let Some(host) = self.host() {
+            self.report_authority_changed(host.as_ref());
+        }
     }
 
     /// Tell `host` that exact authority changed, and which shards' storage

@@ -364,7 +364,7 @@ pub struct AuthenticatedClusterSession {
     pub cluster_id: ClusterId,
     pub local_node_id: NodeId,
     pub remote_node_id: NodeId,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_base::timestamp")]
     pub established_at: OffsetDateTime,
 }
 

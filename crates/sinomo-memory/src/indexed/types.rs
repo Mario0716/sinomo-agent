@@ -109,7 +109,7 @@ pub struct IndexRoot {
     /// changes. Pinned postings must match the current epoch before counting.
     pub authorization_epoch: Id,
     pub retention: SourceRetentionCapability,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_runtime::core::timestamp")]
     pub registered_at: OffsetDateTime,
 }
 
@@ -147,7 +147,7 @@ pub struct SourceDescriptor {
     pub freshness: SourceFreshness,
     pub platform_identity: String,
     pub source_version_hint: String,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_runtime::core::timestamp")]
     pub observed_at: OffsetDateTime,
 }
 
@@ -501,7 +501,7 @@ pub struct AnchorLineageMapping {
     pub producer: PipelineFingerprint,
     /// Confidence in thousandths, in the inclusive range 0..=1000.
     pub confidence_millis: u16,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_runtime::core::timestamp")]
     pub observed_at: OffsetDateTime,
 }
 
@@ -630,7 +630,7 @@ impl AnchorLineageMapping {
             kind: &'a AnchorLineageKind,
             producer: &'a PipelineFingerprint,
             confidence_millis: u16,
-            #[serde(with = "time::serde::rfc3339")]
+            #[serde(with = "sinomo_runtime::core::timestamp")]
             observed_at: OffsetDateTime,
         }
 
@@ -692,7 +692,7 @@ fn validate_lineage_endpoints(
 pub struct ExtractionProvenance {
     pub pipeline: PipelineFingerprint,
     pub source_version_id: MemoryFileVersionId,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_runtime::core::timestamp")]
     pub extracted_at: OffsetDateTime,
 }
 
@@ -721,7 +721,7 @@ pub struct IndexGenerationManifest {
     pub pipeline_id: Id,
     pub anchor_count: usize,
     pub fact_count: usize,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_runtime::core::timestamp")]
     pub published_at: OffsetDateTime,
 }
 
@@ -740,7 +740,7 @@ pub struct LexicalPartitionGeneration {
 pub struct PartitionManifest {
     pub partition_id: IndexPartitionId,
     pub current_generation_id: IndexGenerationId,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_runtime::core::timestamp")]
     pub published_at: OffsetDateTime,
 }
 
@@ -762,9 +762,9 @@ pub struct MemoryRelation {
     pub object: MemoryNodeRef,
     pub evidence: Vec<MemoryAnchorId>,
     pub confidence_millis: u16,
-    #[serde(default, with = "time::serde::rfc3339::option")]
+    #[serde(default, with = "sinomo_runtime::core::timestamp::option")]
     pub valid_at: Option<OffsetDateTime>,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_runtime::core::timestamp")]
     pub observed_at: OffsetDateTime,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disputes: Option<MemoryRelationId>,
@@ -807,7 +807,7 @@ pub struct OverlayOperation {
     pub scope: MemoryScope,
     pub state: OverlayValidationState,
     pub kind: OverlayOperationKind,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_runtime::core::timestamp")]
     pub created_at: OffsetDateTime,
 }
 
@@ -843,7 +843,7 @@ impl OverlayOperation {
             scope: &'a MemoryScope,
             state: &'a OverlayValidationState,
             kind: &'a OverlayOperationKind,
-            #[serde(with = "time::serde::rfc3339")]
+            #[serde(with = "sinomo_runtime::core::timestamp")]
             created_at: OffsetDateTime,
         }
 
@@ -922,7 +922,7 @@ pub struct MemoryRetrievalTrace {
     pub coverage: EvidenceCoverage,
     pub selected_anchor_ids: Vec<MemoryAnchorId>,
     pub feature_trace: QueryFeatureTrace,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_runtime::core::timestamp")]
     pub retrieved_at: OffsetDateTime,
 }
 
@@ -935,7 +935,7 @@ pub struct RetrievalTraceCursor {
 pub struct MemoryQuerySnapshot {
     pub router_manifest_id: RouterManifestId,
     pub partition_generations: BTreeMap<IndexPartitionId, IndexGenerationId>,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_runtime::core::timestamp")]
     pub pinned_at: OffsetDateTime,
 }
 

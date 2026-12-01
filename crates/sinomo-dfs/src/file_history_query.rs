@@ -1490,8 +1490,9 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
     /// for authority: it is sent again on the re-send timer while the record
     /// stands, and a newer record ends it with
     /// [`DfsError::ShardRecordChanged`], so the attribute read plans again at
-    /// the new record. A query another operation planned is sent once.
-    /// Without `follow` (a query of a fan-out) the query is sent once too.
+    /// the new record. A planned query can refresh its replica stamp after
+    /// a refusal without changing its authority or its cursor. A fan-out
+    /// (`follow` is false) makes one attempt per shard.
     ///
     /// Also returns whether the query was left unanswered: it was not
     /// delivered, or its primary refused it for authority to a requester
@@ -1516,11 +1517,31 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                     DfsNamespaceResult::Rejected { current_primary_node_id: Some(_), .. }
                 )
             );
+            // A page or lookup may already belong to a larger operation.
+            // A change of replicas alone preserves its query, cursor and
+            // primary. Reissue the refused read with the exact published
+            // assignment, even when the enclosing operation cannot replan.
+            if follow
+                && refused_for_authority
+                && let Ok(Some(current)) =
+                    self.projected_shard_record(&expected.file_system_id, &expected.shard_id)
+                && current != expected
+                && current.same_namespace_authority(&expected)
+            {
+                if let Some(shards) = &mut snapshot {
+                    for shard in shards
+                        .iter_mut()
+                        .filter(|shard| shard.same_namespace_authority(&expected))
+                    {
+                        *shard = current.clone();
+                    }
+                }
+                expected = current;
+                continue;
+            }
             let unanswered =
                 undelivered || (refused_for_authority && self.follows_record_changes());
-            // Only an attribute read plans again at a newer record; a query
-            // another operation planned is sent once, as that operation's
-            // plan stands.
+            // Only an attribute read can replan across a change of authority.
             if !follow || !self.attribute_read_replans || !unanswered {
                 if undelivered {
                     self.request_primary_verification(&expected);
@@ -1575,7 +1596,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
 
     fn route_metadata_query_attempt(
         &mut self,
-        expected: &DfsMetadataShardConfig,
+        planned: &DfsMetadataShardConfig,
         query: &DfsMetadataShardQuery,
         snapshot: Option<&[DfsMetadataShardConfig]>,
         undelivered: &mut bool,
@@ -1587,15 +1608,16 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 .metadata_shard_config_snapshot(&query.file_system_id)?
                 .unwrap_or_default(),
         };
-        let current = snapshot
+        let expected = snapshot
             .iter()
             .find(|shard| {
                 shard.file_system_id == query.file_system_id
                     && shard.shard_id == query.shard_id.0
                     && shard.epoch == query.epoch
             })
+            .cloned()
             .ok_or_else(|| error("history query names a stale or foreign shard authority"))?;
-        if current != expected {
+        if !expected.same_namespace_authority(planned) {
             return Err(error("history query authority changed before dispatch"));
         }
         // Declare the complete co-owned read footprint so the existing scope
@@ -1605,11 +1627,11 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             if matches!(query.selection, DfsMetadataSelection::StatAtPathV1 { .. })
                 && snapshot
                     .iter()
-                    .all(|s| s.primary_node_id == current.primary_node_id)
+                    .all(|s| s.primary_node_id == expected.primary_node_id)
             {
                 snapshot.clone()
             } else {
-                vec![current.clone()]
+                vec![expected.clone()]
             };
         let request_id = self.next_request_id();
         let storage_revision = self.storage_record_revision(&authority_shards);
@@ -1627,7 +1649,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         };
         // An actual local primary reads its resident generation. Mounted clients
         // continue to delegate to that primary through their ordinary transport.
-        if current.primary_node_id == self.node_id
+        if expected.primary_node_id == self.node_id
             && !self.transport.delegates_local_namespace_authority()
             && self
                 .metadata_backend
@@ -1645,10 +1667,12 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             let response = result?;
             self.validate_routed_namespace_response_authority(
                 &expected.primary_node_id,
-                Some(expected),
+                Some(&expected),
                 &command.authority_shards,
+                false,
             )?;
             return Ok(PendingRoutedNamespaceResult {
+                answer_entries: Vec::new(),
                 result: DfsNamespaceResult::Applied,
                 posix_coordination_result: Some(DfsPosixCoordinationResult::MetadataQuery(
                     response,
@@ -1742,21 +1766,23 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             match &response.result {
                 DfsNamespaceResult::Applied => self.validate_routed_namespace_response_authority(
                     &expected.primary_node_id,
-                    Some(expected),
+                    Some(&expected),
                     &command.authority_shards,
+                    false,
                 )?,
                 DfsNamespaceResult::Rejected {
                     current_primary_node_id: Some(redirect),
                     ..
                 } => self.validate_routed_namespace_authority_redirect(
                     &expected.primary_node_id,
-                    Some(expected),
+                    Some(&expected),
                     &command.authority_shards,
                     redirect,
                 )?,
                 DfsNamespaceResult::Rejected { .. } => {}
             }
             Ok(PendingRoutedNamespaceResult {
+                answer_entries: Vec::new(),
                 result: response.result,
                 posix_coordination_result: response.posix_coordination_result,
                 synced_path_object: None,

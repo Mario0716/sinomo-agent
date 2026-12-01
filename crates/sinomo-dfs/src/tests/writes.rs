@@ -129,12 +129,13 @@ fn node_transport_completes_synchronous_replica_write() {
         .metadata_primary_service("/services/node_route-transport.txt")
         .expect("actual current Core owns the sealed publication");
     let backend = owner.metadata_backend().expect("current native backend");
-    let record = backend
-        .export_table_snapshot()
-        .expect("entire actual sealed publication table")
-        .tables
-        .prepared_operations_v7
-        .into_iter()
+    let record = crate::test_runtime::recorded_prepared_operations(
+        backend,
+        backend
+            .export_table_snapshot()
+            .expect("entire actual sealed publication table"),
+    )
+    .into_iter()
         .find(|record| {
             record.terminal_intent.as_ref().is_some_and(|intent| {
                 intent.object_id == stat.object_id && intent.target_version == stat.version
@@ -707,11 +708,14 @@ fn restored_pending_stage_rejects_old_ack_and_commits_exact_fresh_transfer() {
         "the fresh owned transfer completes inside the unchanged default timeout"
     );
     restored.transport.set_operation_deadline(prior_deadline);
-    let committed = restored
-        .metadata_backend()
-        .unwrap()
-        .export_table_snapshot()
-        .unwrap();
+    let committed = crate::test_runtime::with_recorded_writes(
+        restored.metadata_backend().unwrap(),
+        restored
+            .metadata_backend()
+            .unwrap()
+            .export_table_snapshot()
+            .unwrap(),
+    );
     let record = committed
         .tables
         .prepared_operations_v7
@@ -972,12 +976,11 @@ fn posix_transient_create_routes_precommit_records_to_path_shard() {
     let backend = service.metadata_backend().unwrap();
     // The active-preparation index intentionally excludes terminal bodies.
     // This assertion inspects the actual complete committed record instead.
-    let record = backend
-        .export_table_snapshot()
-        .unwrap()
-        .tables
-        .prepared_operations_v7
-        .into_iter()
+    let record = crate::test_runtime::recorded_prepared_operations(
+        backend,
+        backend.export_table_snapshot().unwrap(),
+    )
+    .into_iter()
         .find(|record| {
             record
                 .payload
@@ -1783,14 +1786,15 @@ fn commit_version_applies_when_response_target_is_unroutable() {
         .unwrap()
         .receipts_for_version(&request.object_id, &request.target_version)
         .unwrap();
-    let original_write = writer
-        .metadata_backend()
-        .unwrap()
-        .export_table_snapshot()
-        .unwrap()
-        .tables
-        .prepared_operations_v7
-        .into_iter()
+    let original_write = crate::test_runtime::recorded_prepared_operations(
+        writer.metadata_backend().unwrap(),
+        writer
+            .metadata_backend()
+            .unwrap()
+            .export_table_snapshot()
+            .unwrap(),
+    )
+    .into_iter()
         .find(|record| {
             record.terminal_intent.as_ref().is_some_and(|terminal| {
                 terminal.intent_id == intent
@@ -2203,14 +2207,15 @@ fn committed_intent_applies_when_commit_notification_target_is_unroutable() {
         .unwrap()
         .receipts_for_version(&request.object_id, &request.target_version)
         .unwrap();
-    let original_write = writer
-        .metadata_backend()
-        .unwrap()
-        .export_table_snapshot()
-        .unwrap()
-        .tables
-        .prepared_operations_v7
-        .into_iter()
+    let original_write = crate::test_runtime::recorded_prepared_operations(
+        writer.metadata_backend().unwrap(),
+        writer
+            .metadata_backend()
+            .unwrap()
+            .export_table_snapshot()
+            .unwrap(),
+    )
+    .into_iter()
         .find(|record| {
             record.terminal_intent.as_ref().is_some_and(|terminal| {
                 terminal.intent_id == intent

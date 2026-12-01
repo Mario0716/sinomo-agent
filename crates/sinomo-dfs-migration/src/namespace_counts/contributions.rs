@@ -868,6 +868,7 @@ mod tests {
             updated_at: time::OffsetDateTime::UNIX_EPOCH,
             completed_at: None,
             failure_reason: None,
+            answer_entries: Vec::new(),
         };
         let (_root, catalog, mut sources) = fixture();
         Arc::make_mut(&mut sources[2].captured).projected_rows.namespace_jobs.push(job);

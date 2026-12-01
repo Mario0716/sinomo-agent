@@ -2,19 +2,13 @@
 //! source-fenced replay its per-shard conversion builds the shard's image from.
 pub(crate) mod ack_floor;
 pub(crate) mod canonical_generation;
-pub(crate) mod combined_root;
 mod legacy_projection;
-mod placement_reservations;
-pub use placement_reservations::RetainedPlacementReservation;
-pub(crate) use placement_reservations::validate_placement_reservations;
 mod retained_content;
 pub(crate) mod scope_mapping;
-pub(crate) mod sobj_cursor;
 pub(crate) mod source;
 pub(crate) mod source_document;
 pub(crate) mod source_ancestry;
 mod source_proof;
-mod wire_json;
 
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
@@ -30,35 +24,8 @@ use std::sync::{Arc, Mutex};
 
 type Result<T> = std::result::Result<T, MetadataBackendError>;
 
-#[cfg(test)]
-pub(crate) fn count_stopped_source_records_for_test(root: &Path) -> Result<usize> {
-    // The fixture's real owner is stopped before this read-only census. Verify
-    // the complete inventory again; this observation grants no source custody
-    // or publication authority to the subsequently mounted converter.
-    let inventory = source::discover(root)?;
-    let mut cursor = source::SourceCursor::new(inventory.clone());
-    let mut records = 0;
-    while source::next(root, &mut cursor)?.is_some() {
-        records += 1;
-    }
-    assert_eq!(source::discover(root)?, inventory);
-    Ok(records)
-}
-
-/// Exact original control-plane reservation retained as conversion DATA.
-/// Its old fence/ACK fields remain in `entry.value`; this never grants author
-/// permission. Fresh native import guards must compare that complete entry.
-#[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
-pub struct OriginalMetadataHandoffReservation {
-    pub entry: sinomo_core::kv::KvEntry,
-    pub retiring_shard: DfsMetadataShardConfig,
-    pub desired_shard: DfsMetadataShardConfig,
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct MetadataSourceCut {
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub retained_placement_reservations: Vec<RetainedPlacementReservation>,
     pub source_root: PathBuf,
     pub source_identity: String,
     pub scope_shard: DfsMetadataShardId,
@@ -75,8 +42,6 @@ pub struct MetadataSourceCut {
     pub source_journal_sequence: u64,
     pub source_state_fingerprint: String,
     pub projection_assignments: Vec<DfsMetadataShardConfig>,
-    #[serde(default)]
-    pub original_handoff: Option<OriginalMetadataHandoffReservation>,
     pub staged_root: PathBuf,
     pub pending_operations: Vec<Value>,
 }
@@ -85,17 +50,8 @@ pub struct MetadataCapturedKvEntry {
     pub key: String,
     pub entry: Option<sinomo_core::kv::KvEntry>,
 }
-// Addition to existing metadata.rs; no independent persistence family.
-#[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq, Ord, PartialOrd)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct MetadataDataReservationRef {
-    pub(crate) file_system_id: DfsFileSystemId,
-    pub(crate) original_shard_id: DfsMetadataShardId,
-    pub(crate) capsule_digest: String,
-}
 /// The native owner under which the converter captures a shard's own copy:
-/// the copy's ownership, the current assignments and import policy, and any
-/// original handoff reservation the copy's source still names.
+/// the copy's ownership and the current assignments.
 pub trait MetadataImportAuthority: Send + Sync {
     fn validate_owned_source(
         &self,
@@ -103,16 +59,10 @@ pub trait MetadataImportAuthority: Send + Sync {
         scope: &DfsMetadataShardId,
         fs_ids: &[DfsFileSystemId],
     ) -> Result<()>;
-    fn source_policy_candidate_count(&self, source_root: &Path) -> Result<usize>;
     fn assignments(
         &self,
         file_system_ids: &[DfsFileSystemId],
     ) -> Result<Vec<DfsMetadataShardConfig>>;
-    fn original_handoff_reservation(
-        &self,
-        shard: &DfsMetadataShardId,
-        file_system_ids: &[DfsFileSystemId],
-    ) -> Result<Option<OriginalMetadataHandoffReservation>>;
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -128,7 +78,6 @@ struct Progress {
     events: sinomo_core::storage::migration::stream::StreamCursor,
     phase: Phase,
     tail_after: u64,
-    current_import_candidate_count: Option<usize>,
 }
 
 /// Immutable source facts captured before target partitioning/materialization.
@@ -143,8 +92,6 @@ struct CapturedSourceCut {
     source_state_fingerprint: String,
     file_system_ids: Vec<DfsFileSystemId>,
     projection_assignments: Vec<DfsMetadataShardConfig>,
-    #[serde(default)]
-    original_handoff: Option<OriginalMetadataHandoffReservation>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 enum ConversionEvent {
@@ -167,7 +114,6 @@ struct Session {
     replay_source: source::SourceCursor,
     replay_tail_after: Option<u64>,
     replay_validated: bool,
-    current_import_policy_bound: bool,
     projection: legacy_projection::LegacyProjection,
     header: serde_json::Map<String, Value>,
     materialized_through: u64,
@@ -204,16 +150,8 @@ impl RootSlot {
 pub struct MetadataConverter {
     roots: Mutex<BTreeMap<PathBuf, Arc<RootSlot>>>,
     authority: Option<Arc<dyn MetadataImportAuthority>>,
-    #[cfg(test)]
-    step_hook: Mutex<Option<PreparationStepHook>>,
 }
-#[cfg(test)]
-type PreparationStepHook = Arc<dyn Fn(&Path, &DfsMetadataShardId, usize, Option<DfsStoragePreparation>) -> Result<()> + Send + Sync>;
 impl MetadataConverter {
-    #[cfg(test)]
-    pub(crate) fn observe_steps_for_test(&self, hook: PreparationStepHook) {
-        *self.step_hook.lock().unwrap() = Some(hook);
-    }
     /// Release warm source custody after the sole owner has joined its workers.
     /// Durable event/checkpoint files remain the restart source of truth.
     pub(crate) fn release_checkpointed_sessions(&self) -> Result<()> {
@@ -257,8 +195,6 @@ impl MetadataConverter {
         Self {
             roots: Mutex::new(BTreeMap::new()),
             authority: Some(authority),
-            #[cfg(test)]
-            step_hook: Mutex::new(None),
         }
     }
 
@@ -293,26 +229,10 @@ impl MetadataConverter {
         // active owner. Yield without waiting, advancing or replacing its slot.
         // The same owner retains physical source custody and the exact cursor.
         let Some(mut session) = slot.try_lock_session() else {
-            #[cfg(test)]
-            sinomo_dfs::test_support::record_metadata_operation_boundary(
-                &destination,
-                "migration-prepare-slot-contended",
-                || serde_json::json!({"slot":format!("{:p}", Arc::as_ptr(&slot)),"shard":shard,"source":source,"budget":budget}),
-            );
             return Ok(DfsStoragePreparation::Pending {
                 processed_records: 0,
             });
         };
-        #[cfg(test)]
-        let step_hook = self.step_hook.lock().unwrap().clone();
-        #[cfg(test)]
-        if let Some(hook) = &step_hook {
-            match hook(&destination, shard, budget, None) {
-                Err(MetadataBackendError::StoragePreparationPending { processed_records, .. }) =>
-                    return Ok(DfsStoragePreparation::Pending { processed_records }),
-                result => result?,
-            }
-        }
         let replayed_events_before = session.as_ref().map(|state| state.replayed_events);
         tracing::trace!(
             target: "sinomo.dfs.perf",
@@ -328,17 +248,7 @@ impl MetadataConverter {
             phase = ?session.as_ref().map(|state| &state.progress.phase),
             "migration bounded metadata prepare started"
         );
-        #[cfg(test)]
-        sinomo_dfs::test_support::record_metadata_operation_boundary(
-            &destination,
-            "migration-prepare-turn-start",
-            || serde_json::json!({"slot":format!("{:p}", Arc::as_ptr(&slot)),"shard":shard,"source":source,"budget":budget,"phase":format!("{:?}",session.as_ref().map(|state| &state.progress.phase))}),
-        );
         let result = self.prepare_with_source_inner(&destination, source, shard, budget, &mut session);
-        #[cfg(test)]
-        if let (Some(hook), Ok(progress)) = (&step_hook, &result) {
-            hook(&destination, shard, budget, Some(*progress))?;
-        }
         let reset_session = matches!(&result, Ok(DfsStoragePreparation::Ready))
             || (result.is_err() && !matches!(&result, Err(MetadataBackendError::StoragePreparationPending { .. })));
         tracing::trace!(
@@ -355,12 +265,6 @@ impl MetadataConverter {
             outcome = ?result,
             reset_session,
             "migration bounded metadata prepare returned"
-        );
-        #[cfg(test)]
-        sinomo_dfs::test_support::record_metadata_operation_boundary(
-            &destination,
-            "migration-prepare-turn-result",
-            || serde_json::json!({"slot":format!("{:p}", Arc::as_ptr(&slot)),"shard":shard,"source":source,"result":format!("{result:?}"),"phase":format!("{:?}",session.as_ref().map(|state| &state.progress.phase))}),
         );
         if reset_session {
             // Invalid source state drops the warm view under the same lock.
@@ -402,16 +306,13 @@ impl MetadataConverter {
         if budget == 0 {
             return Err(error("metadata conversion budget must be positive"));
         }
-        let discovered = if shard_conversion_capture_requested(destination, shard)?
-            && current_root(destination)?
-        {
-            Some(destination.to_owned())
-        } else {
-            discover_metadata_source(destination, source)?
-        };
-        let Some(source) = discovered else {
+        refuse_format_without_conversion(source)?;
+        // Only a requested capture reads a copy, and only a current copy holds
+        // rows to read.
+        if !shard_conversion_capture_requested(destination, shard)? || !current_root(source)? {
             return Ok(DfsStoragePreparation::Ready);
-        };
+        }
+        let source = source.to_owned();
         let authority = self.authority.as_ref().ok_or_else(|| {
             error("retained metadata conversion requires actual native import authority")
         })?;
@@ -429,32 +330,6 @@ impl MetadataConverter {
             session.inventory.verify(&source)?;
             register_source_fence(&source, &session._source_lock)?;
             session.source_root = source.clone();
-        }
-        if !session.current_import_policy_bound {
-            // This is a NEW current-policy decoder context, not evidence of
-            // historical source W/N. Original source rows stay byte-exact.
-            let count = authority.source_policy_candidate_count(&session.source_root)?;
-            if count == 0 {
-                // The normal host may still be publishing its first sampled
-                // advertisement. Retain this same source/controller without
-                // binding fabricated eligibility or current policy defaults.
-                return Ok(DfsStoragePreparation::Pending {
-                    processed_records: 0,
-                });
-            }
-            if session
-                .progress
-                .current_import_candidate_count
-                .is_some_and(|old| old.clamp(1, 2) != count.clamp(1, 2))
-            {
-                return Err(error(
-                    "current import policy defaults changed during immutable conversion",
-                ));
-            }
-            session.projection.bind_current_import_policy(count)?;
-            session.progress.current_import_candidate_count = Some(count);
-            session.current_import_policy_bound = true;
-            save_progress(session)?;
         }
         let mut processed = 0;
         // Restart reconstruction is bounded by the same request budget. Warm
@@ -530,7 +405,6 @@ impl MetadataConverter {
                     } else {
                         session.progress.source = cursor;
                         checkpoint_journal_evidence(session)?;
-                        validate_source_snapshot(&session)?;
                         session.progress.tail_after = session.materialized_through;
                         session.progress.phase = Phase::JournalTail;
                     }
@@ -613,13 +487,6 @@ impl MetadataConverter {
                 "conversion target is absent from the captured native assignments",
             ));
         }
-        let original_handoff = if captured_path.is_file() {
-            read_json::<CapturedSourceCut>(&captured_path)?.original_handoff
-        } else if retained_cut_path.is_file() {
-            read_json::<MetadataSourceCut>(&retained_cut_path)?.original_handoff
-        } else {
-            authority.original_handoff_reservation(shard, &ids)?
-        };
         let actual_source_format = session
             .header
             .get("format_version")
@@ -659,7 +526,6 @@ impl MetadataConverter {
             source_state_fingerprint: source_state_fingerprint(&session)?,
             file_system_ids: ids.clone(),
             projection_assignments: assignments.clone(),
-            original_handoff: original_handoff.clone(),
         };
         if captured_path.is_file() {
             let retained: CapturedSourceCut = read_json(&captured_path)?;
@@ -701,41 +567,6 @@ fn register_source_fence(root: &Path, file: &Arc<File>) -> Result<()> {
         });
     Ok(())
 }
-/// Register under `actual` the writer fence a session of this process holds
-/// on the copy a capture recorded at `recorded`, when that copy has since
-/// moved to `actual`: the held fence is `actual`'s own lock file. Without
-/// such a fence nothing is registered, and the next retain takes a new one.
-pub(crate) fn rebind_relocated_source_fence(recorded: &Path, actual: &Path) -> Result<()> {
-    if recorded == actual {
-        return Ok(());
-    }
-    let Ok(key) = recorded.canonicalize() else {
-        return Ok(());
-    };
-    let held = SOURCE_FENCES
-        .get_or_init(Mutex::default)
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&key)
-        .and_then(|custody| custody.fence.upgrade());
-    let Some(file) = held else {
-        return Ok(());
-    };
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let lock = match fs::metadata(actual.join("journal/write.lock")) {
-            Ok(lock) => lock,
-            Err(cause) if cause.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(cause) => return Err(error(cause)),
-        };
-        let held = file.metadata().map_err(error)?;
-        if held.dev() == lock.dev() && held.ino() == lock.ino() {
-            register_source_fence(actual, &file)?;
-        }
-    }
-    Ok(())
-}
 /// Retain the actual converter writer fence across a self or peer stage RPC.
 /// The registry carries only weak custody; it cannot manufacture ownership.
 pub(crate) fn retain_source_fence(root: &Path) -> Result<Arc<File>> {
@@ -765,12 +596,6 @@ pub(crate) fn retain_source_fence(root: &Path) -> Result<Arc<File>> {
     match file.try_lock_exclusive() {
         Ok(()) => {}
         Err(source) if source.kind() == std::io::ErrorKind::WouldBlock => {
-            #[cfg(test)]
-            sinomo_dfs::test_support::record_metadata_operation_boundary(
-                root,
-                "migration-source-fence-contended",
-                || serde_json::json!({"path":path,"canonical_root":key,"error":source.to_string()}),
-            );
             return Err(MetadataBackendError::StoragePreparationPending {
                 root: key,
                 processed_records: 0,
@@ -806,34 +631,141 @@ fn write_json_checkpoint<T: Serialize>(path: &Path, value: &T) -> Result<String>
     .map_err(error)?;
     Ok(blake3::hash(&bytes).to_hex().to_string())
 }
-/// Exact generation DATA for the two unchanged native ACK encodings. This
-/// does not grant normal DFS admission or turn a source header into authority.
-pub(crate) fn original_native_root_format(root: &Path) -> Result<Option<u16>> {
-    if current_root(root)? {
-        Ok(Some(sinomo_dfs::METADATA_TABLE_SNAPSHOT_FORMAT_VERSION))
-    } else if metadata_root_at_format(root, 11)? {
-        Ok(Some(11))
-    } else if metadata_root_at_format(root, 10)? {
-        Ok(Some(10))
-    } else if metadata_root_at_format(root, 9)? {
-        Ok(Some(9))
-    } else {
-        Ok(None)
+const CURRENT_FORMAT: u16 = sinomo_dfs::METADATA_TABLE_SNAPSHOT_FORMAT_VERSION;
+const GENERATION: &str = "metadata-generation.sobj";
+const SNAPSHOT: &str = "records/tables/snapshot.sobj";
+const TABLE_LOGS: [&str; 2] = [
+    "records/tables/materialized.checkpoint.slog",
+    "records/tables/materialized.slog",
+];
+
+/// What one document of a copy declares about its storage format.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Declared {
+    Current,
+    /// Another storage format, with its number when the document names one.
+    Other(Option<u16>),
+}
+
+/// The storage format the head of a document declares. A record is written
+/// with the metadata record definitions; a generation envelope and a snapshot
+/// header are not. A document of an earlier object format carries its storage
+/// format where this one carries the object format, and bytes that are no
+/// document name no number.
+fn declared_format(head: &[u8], record: bool) -> Declared {
+    match sinomo_core::object::document_header(head) {
+        Ok(header) if header.content_version != CURRENT_FORMAT => {
+            Declared::Other(Some(header.content_version))
+        }
+        Ok(header) if header.shared == record => Declared::Current,
+        Err(sinomo_core::object::Error::UnsupportedFormatVersion(format)) => {
+            Declared::Other(Some(format))
+        }
+        _ => Declared::Other(None),
     }
 }
+
+/// The first bytes of the file at `path`, which hold a document's head.
+fn file_head(path: &Path) -> Result<Option<Vec<u8>>> {
+    use std::io::Read as _;
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => {
+            return Err(MetadataBackendError::Io {
+                path: path.to_owned(),
+                source,
+            });
+        }
+    };
+    let mut head = Vec::new();
+    file.take(32).read_to_end(&mut head).map_err(error)?;
+    Ok(Some(head))
+}
+
+/// What the copy at `root` declares in each place that declares a storage
+/// format: its generation envelope, its snapshot and the first record of each
+/// table log.
+fn declarations(root: &Path) -> Result<Vec<Declared>> {
+    let mut declared = Vec::new();
+    if let Some(head) = file_head(&root.join(GENERATION))? {
+        declared.push(declared_format(&head, false));
+    }
+    let snapshot = root.join(SNAPSHOT);
+    if let Some(head) = file_head(&snapshot)? {
+        declared.push(
+            if sinomo_core::storage::migration::stream::is_stream(&snapshot).map_err(error)? {
+                let header = sinomo_core::storage::migration::stream::read_header(&snapshot)
+                    .map_err(error)?;
+                declared_format(&header, false)
+            } else {
+                // Every current snapshot is a framed stream.
+                match declared_format(&head, false) {
+                    Declared::Current => Declared::Other(None),
+                    other => other,
+                }
+            },
+        );
+    }
+    for relative in TABLE_LOGS {
+        let path = root.join(relative);
+        let mut file = match File::open(&path) {
+            Ok(file) => file,
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(source) => return Err(MetadataBackendError::Io { path, source }),
+        };
+        let record = sinomo_core::storage::durable_file::read_length_prefixed_record(
+            &mut file,
+            &path,
+            sinomo_core::storage::durable_file::DurableRecordReadOptions::new(
+                sinomo_core::storage::durable_file::DurableLengthEndian::Little,
+            ),
+        );
+        if let Ok(Some(record)) = record {
+            declared.push(declared_format(&record.bytes, true));
+        }
+    }
+    Ok(declared)
+}
+
+/// Refuses a copy that holds data and is not in the current storage format:
+/// one whose generation envelope, snapshot or table log declares another
+/// format, and one that holds records and declares no format. Such a copy has
+/// no conversion and is recreated.
+pub(crate) fn refuse_format_without_conversion(root: &Path) -> Result<()> {
+    let declared = declarations(root)?;
+    let format = match declared
+        .iter()
+        .find(|declared| **declared != Declared::Current)
+    {
+        Some(Declared::Other(format)) => *format,
+        _ if declared.is_empty() && holds_records(root)? => None,
+        _ => return Ok(()),
+    };
+    Err(error(format!(
+        "metadata storage at {} is in {}, which has no conversion to format {CURRENT_FORMAT}; this copy must be recreated",
+        root.display(),
+        format.map_or_else(
+            || "a format it does not declare".to_owned(),
+            |format| format!("format {format}"),
+        ),
+    )))
+}
+/// The storage format of a current copy at `root`; `None` for a copy that
+/// holds no rows. A copy in any other format is refused.
+pub(crate) fn original_native_root_format(root: &Path) -> Result<Option<u16>> {
+    refuse_format_without_conversion(root)?;
+    Ok(current_root(root)?.then_some(CURRENT_FORMAT))
+}
 pub(crate) fn current_root(root: &Path) -> Result<bool> {
-    let snapshot_present = root.join("records/tables/snapshot.sobj").exists();
-    let snapshot_current = snapshot_present
-        && metadata_root_at_format(root, sinomo_dfs::METADATA_TABLE_SNAPSHOT_FORMAT_VERSION)?;
+    let snapshot_present = root.join(SNAPSHOT).exists();
+    let snapshot_current = snapshot_present && snapshot_declares_current(root)?;
     // A normal new replica can materialize current journal/table frames before
-    // its first checkpoint snapshot. Read the actual declaration; never try a
-    // legacy decoder after a failed current reader or infer health from a path.
+    // its first checkpoint snapshot. Read the actual declaration; health is
+    // never inferred from a path.
     let mut current = false;
     let mut legacy = false;
-    for relative in [
-        "records/tables/materialized.checkpoint.slog",
-        "records/tables/materialized.slog",
-    ] {
+    for relative in TABLE_LOGS {
         let path = root.join(relative);
         let mut file = match File::open(&path) {
             Ok(file) => file,
@@ -855,12 +787,7 @@ pub(crate) fn current_root(root: &Path) -> Result<bool> {
             }
             continue;
         };
-        if record.bytes.len() < 6 || &record.bytes[..4] != sinomo_core::object::MAGIC {
-            return Err(error("metadata table log declaration is invalid"));
-        }
-        if u16::from_le_bytes([record.bytes[4], record.bytes[5]])
-            == sinomo_dfs::METADATA_TABLE_SNAPSHOT_FORMAT_VERSION
-        {
+        if declared_format(&record.bytes, true) == Declared::Current {
             current = true;
         } else {
             legacy = true;
@@ -880,171 +807,10 @@ pub(crate) fn current_root(root: &Path) -> Result<bool> {
     let first_prefix = sinomo_dfs::read_current_metadata_table_log_prefix(root)?;
     Ok(snapshot_current || first_prefix.is_some())
 }
-/// Exact LOCAL original snapshot DATA, distinct from an acknowledged floor.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct SourceCheckpointCapture {
-    pub(crate) source_root: PathBuf,
-    pub(crate) source_identity: String,
-    pub(crate) snapshot_fingerprint: String,
-    pub(crate) source_format_version: u16,
-    pub(crate) generation: Option<String>,
-    pub(crate) semantic_state_fingerprint: Option<String>,
-    pub(crate) anchor: source_ancestry::SourceCheckpointAnchor,
-}
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct SourceCheckpointHeader {
-    pub(crate) source_format_version: u16,
-    pub(crate) generation: Option<String>,
-    pub(crate) semantic_state_fingerprint: Option<String>,
-    pub(crate) prefix_proof: DfsMetadataPrefixProof,
-}
-/// Qualify only the actual original header. Stream qualification reads the
-/// bounded native header, not a source inventory or the snapshot row stream.
-pub(crate) fn legacy_source_checkpoint_header(
-    root: &Path,
-) -> Result<Option<SourceCheckpointHeader>> {
-    let path = root.join("records/tables/snapshot.sobj");
-    if !path.is_file() {
-        return Ok(None);
-    }
-    let stream = sinomo_core::storage::migration::stream::is_stream(&path).map_err(error)?;
-    let mut header = serde_json::Map::new();
-    if stream {
-        let bytes = sinomo_core::storage::migration::stream::read_header(&path).map_err(error)?;
-        header = source_document::decode_original_document(&bytes)?
-            .as_object()
-            .ok_or_else(|| error("original snapshot header is not an object"))?
-            .clone();
-    } else {
-        let mut cursor = sobj_cursor::Cursor::open(&path)?;
-        while let Some(item) = cursor.next(&path)? {
-            if let sobj_cursor::Item::Header(key, value) = item {
-                header.insert(key, value);
-            }
-        }
-    }
-    let Some(format @ (3 | 6)) = header.get("format_version").and_then(Value::as_u64) else {
-        return Ok(None);
-    };
-    let sequence = header
-        .get("materialized_through_sequence")
-        .and_then(Value::as_u64)
-        .ok_or_else(|| error("original shard checkpoint omits its materialized sequence"))?;
-    let proof: DfsMetadataPrefixProof = serde_json::from_value(
-        header
-            .get("prefix_proof")
-            .cloned()
-            .ok_or_else(|| error("original shard checkpoint omits its actual prefix"))?,
-    )
-    .map_err(error)?;
-    source_proof::validate(&proof)?;
-    if proof.version != 2 || proof.journal_sequence != sequence {
-        return Err(error(
-            "original shard checkpoint changes its exact native clock",
-        ));
-    }
-    let generation = header
-        .get("generation")
-        .filter(|value| !value.is_null())
-        .map(|value| {
-            value
-                .as_str()
-                .filter(|value| {
-                    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
-                })
-                .map(str::to_owned)
-                .ok_or_else(|| error("original shard checkpoint has an invalid generation"))
-        })
-        .transpose()?;
-    let semantic_state_fingerprint = header
-        .get("semantic_state_fingerprint")
-        .filter(|value| !value.is_null())
-        .map(|value| {
-            value
-                .as_str()
-                .map(str::to_owned)
-                .ok_or_else(|| error("original shard checkpoint has an invalid semantic checksum"))
-        })
-        .transpose()?;
-    if format == 3 {
-        if !stream {
-            return Err(error(
-                "original format3 checkpoint lacks its released stream framing",
-            ));
-        }
-        let expected = blake3::hash(
-            &serde_json::to_vec(&(3u16, Some(sequence), Some(&proof))).map_err(error)?,
-        )
-        .to_hex()
-        .to_string();
-        if generation.as_deref() != Some(expected.as_str()) {
-            return Err(error(
-                "original format3 checkpoint changes its released generation binding",
-            ));
-        }
-    } else if generation.is_none() && semantic_state_fingerprint.is_none() {
-        return Err(error(
-            "original format6 checkpoint omits its actual source binding",
-        ));
-    }
-    if !stream {
-        let expected = semantic_state_fingerprint
-            .as_ref()
-            .ok_or_else(|| error("original plain checkpoint omits its semantic checksum"))?;
-        if wire_json::snapshot_fingerprint(&path)? != *expected {
-            return Err(error(
-                "original plain checkpoint changes its semantic checksum",
-            ));
-        }
-    }
-    Ok(Some(SourceCheckpointHeader {
-        source_format_version: format as u16,
-        generation,
-        semantic_state_fingerprint,
-        prefix_proof: proof,
-    }))
-}
-/// Capture full LOCAL checkpoint custody only for an actual uncovered
-/// height-only obligation. The caller retains the physical source fence.
-pub(crate) fn capture_legacy_source_checkpoint(
-    root: &Path,
-    shard: &DfsMetadataShardId,
-) -> Result<Option<SourceCheckpointCapture>> {
-    let Some(header) = legacy_source_checkpoint_header(root)? else {
-        return Ok(None);
-    };
-    let snapshot = Path::new("records/tables/snapshot.sobj");
-    let inventory = source::discover(root)?;
-    let mut selected = inventory.clone();
-    selected.files.retain(|file| file.relative == snapshot);
-    let mut cursor = source::SourceCursor::new(selected);
-    while source::next(root, &mut cursor)?.is_some() {}
-    if legacy_source_checkpoint_header(root)?.as_ref() != Some(&header) {
-        return Err(error(
-            "original checkpoint header changed during full capture",
-        ));
-    }
-    inventory.verify(root)?;
-    let snapshot_fingerprint = inventory
-        .snapshot_fingerprint()
-        .ok_or_else(|| error("original shard checkpoint has no exact snapshot fingerprint"))?
-        .to_owned();
-    Ok(Some(SourceCheckpointCapture {
-        source_root: root.to_owned(),
-        source_identity: inventory.fingerprint,
-        snapshot_fingerprint,
-        source_format_version: header.source_format_version,
-        generation: header.generation,
-        semantic_state_fingerprint: header.semantic_state_fingerprint,
-        anchor: source_ancestry::SourceCheckpointAnchor {
-            shard_id: shard.clone(),
-            prefix_proof: header.prefix_proof,
-        },
-    }))
-}
-pub(crate) fn metadata_root_at_format(root: &Path, format: u16) -> Result<bool> {
-    let path = root.join("records/tables/snapshot.sobj");
+/// Whether the copy's snapshot is a framed stream whose header declares the
+/// current storage format.
+fn snapshot_declares_current(root: &Path) -> Result<bool> {
+    let path = root.join(SNAPSHOT);
     if !path.exists() {
         return Ok(false);
     }
@@ -1052,8 +818,11 @@ pub(crate) fn metadata_root_at_format(root: &Path, format: u16) -> Result<bool> 
         return Ok(false);
     }
     let bytes = sinomo_core::storage::migration::stream::read_header(&path).map_err(error)?;
-    let header: Value = sinomo_core::object::serde_ext::from_bytes(&bytes).map_err(error)?;
-    if header.get("format_version").and_then(Value::as_u64) != Some(u64::from(format)) {
+    if declared_format(&bytes, false) != Declared::Current {
+        return Ok(false);
+    }
+    let header = source_document::decode_original_document(&bytes)?;
+    if header.get("format_version").and_then(Value::as_u64) != Some(u64::from(CURRENT_FORMAT)) {
         return Ok(false);
     }
     let proof: DfsMetadataPrefixProof = serde_json::from_value(
@@ -1078,48 +847,6 @@ pub(crate) fn metadata_root_at_format(root: &Path, format: u16) -> Result<bool> 
     }
     // Normal DFS performs the full native framing/table validation at mount.
     Ok(true)
-}
-/// Source discovery never treats a retained combined root as an empty shard.
-/// A completed import records where its still-retained original image lives,
-/// allowing other logical shards to convert on demand after root activation.
-pub fn discover_metadata_source(
-    destination: &Path,
-    default_source: &Path,
-) -> Result<Option<PathBuf>> {
-    if current_root(destination)? {
-        return Ok(None);
-    }
-    if source::has_migration_source_data(destination)? {
-        return Ok(Some(destination.to_owned()));
-    }
-    let imported = default_source.join("metadata-import-v7.json");
-    if imported.is_file() {
-        let record: Value = read_json(&imported)?;
-        let retained = record
-            .get("retained_source_root")
-            .and_then(Value::as_str)
-            .ok_or_else(|| error("current import has no retained source identity"))?;
-        let retained = PathBuf::from(retained);
-        let parent = default_source
-            .parent()
-            .ok_or_else(|| error("metadata source has no owning parent"))?
-            .canonicalize()
-            .map_err(error)?;
-        let actual = retained.canonicalize().map_err(error)?;
-        if !actual.starts_with(&parent) || actual == destination {
-            return Err(error(
-                "retained metadata source escapes the owned storage root",
-            ));
-        }
-        return Ok(Some(actual));
-    }
-    if !default_source.exists() || current_root(default_source)? {
-        return Ok(None);
-    }
-    if source::has_migration_source_data(default_source)? {
-        return Ok(Some(default_source.to_owned()));
-    }
-    Ok(None)
 }
 #[cfg(test)]
 fn open_session(destination: &Path, source: &Path, shard: &DfsMetadataShardId) -> Result<Session> {
@@ -1149,6 +876,7 @@ fn open_session_shell(
     staged_root: PathBuf,
 ) -> Result<Session> {
     let lock = retain_source_fence(source)?;
+    refuse_format_without_conversion(source)?;
     let inventory = source::discover(source)?;
     fs::create_dir_all(&staged_root).map_err(error)?;
     let progress = Progress {
@@ -1156,7 +884,6 @@ fn open_session_shell(
         events: Default::default(),
         phase: Phase::Source,
         tail_after: 0,
-        current_import_candidate_count: None,
     };
     let replay_source = source::SourceCursor::new(inventory.clone());
     Ok(Session {
@@ -1172,7 +899,6 @@ fn open_session_shell(
         replay_source,
         replay_tail_after: None,
         replay_validated: false,
-        current_import_policy_bound: false,
         projection: Default::default(),
         header: Default::default(),
         materialized_through: 0,
@@ -1668,21 +1394,6 @@ fn apply_event(session: &mut Session, event: &ConversionEvent) -> Result<()> {
     Ok(())
 }
 
-fn validate_source_snapshot(session: &Session) -> Result<()> {
-    if let Some(expected) = session
-        .header
-        .get("semantic_state_fingerprint")
-        .and_then(Value::as_str)
-    {
-        let path = session.source_root.join("records/tables/snapshot.sobj");
-        if !sinomo_core::storage::migration::stream::is_stream(&path).map_err(error)?
-            && wire_json::snapshot_fingerprint(&path)? != expected
-        {
-            return Err(error("retained checkpoint semantic checksum mismatch"));
-        }
-    }
-    Ok(())
-}
 fn source_state_fingerprint(session: &Session) -> Result<String> {
     if let Some(prefix) = &session.source_prefix {
         return Ok(prefix.digest.clone());
@@ -1732,255 +1443,27 @@ pub(crate) fn validate_retained_source_identity(
 }
 
 #[cfg(test)]
-mod current_layout_data_tests {
-    use super::*;
-
-    fn copy_data(from: &Path, into: &Path) {
-        fs::create_dir_all(into).unwrap();
-        for entry in fs::read_dir(from).unwrap() {
-            let entry = entry.unwrap();
-            let target = into.join(entry.file_name());
-            if entry.file_type().unwrap().is_dir() {
-                copy_data(&entry.path(), &target);
-            } else {
-                assert!(entry.file_type().unwrap().is_file());
-                fs::copy(entry.path(), target).unwrap();
-            }
-        }
-    }
-
-    #[test]
-    #[ignore = "requires actual saved current bootstrap metadata tree"]
-    fn actual_current_log_only_bootstrap_is_current_and_preserves_invalid_data() {
-        let saved = PathBuf::from(
-            std::env::var("SINOMO_DFS_CURRENT_BOOTSTRAP_METADATA_ROOT")
-                .expect("genuine saved current root/services/users DATA required"),
-        );
-        let copied = sinomo_testdir::TestDir::new("current-log-bootstrap-data");
-        for scope in ["root", "services", "users"] {
-            let root = copied.join(scope);
-            copy_data(&saved.join(scope), &root);
-            assert!(!root.join("records/tables/snapshot.sobj").exists());
-            assert!(current_root(&root).unwrap());
-            assert!(discover_metadata_source(&root, &root).unwrap().is_none());
-            let expected = sinomo_dfs::read_current_metadata_table_log_prefix(&root)
-                .unwrap()
-                .expect("actual complete native9 log prefix");
-            let normal = sinomo_dfs::LocalSobjMetadataBackend::open_for_inspection(
-                DfsMetadataShardId::new(scope),
-                root.clone(),
-            )
-            .unwrap();
-            assert!(
-                normal.export_table_snapshot().unwrap().materialized_through_sequence
-                    >= expected.journal_sequence
-            );
-            drop(normal);
-
-            let active = root.join("records/tables/materialized.slog");
-            let checkpoint = root.join("records/tables/materialized.checkpoint.slog");
-            let original = fs::read(&active).unwrap();
-            fs::rename(&active, &checkpoint).unwrap();
-            fs::write(&active, []).unwrap();
-            assert!(
-                current_root(&root).unwrap(),
-                "checkpoint-only role remains current"
-            );
-            assert_eq!(
-                sinomo_dfs::read_current_metadata_table_log_prefix(&root).unwrap(),
-                Some(expected)
-            );
-            fs::rename(&checkpoint, &active).unwrap();
-
-            fs::write(&active, &original[..9]).unwrap();
-            assert!(
-                current_root(&root).is_err(),
-                "incomplete first declaration cannot become an empty legacy source"
-            );
-            assert_eq!(fs::read(&active).unwrap(), original[..9]);
-            let mut corrupt = original.clone();
-            // The actual first batch begins after its four-byte record length.
-            corrupt[4] ^= 1;
-            fs::write(&active, &corrupt).unwrap();
-            assert!(current_root(&root).is_err());
-            assert_eq!(fs::read(&active).unwrap(), corrupt);
-            let mut legacy = original.clone();
-            legacy[8..10].copy_from_slice(&8_u16.to_le_bytes());
-            fs::write(&active, &legacy).unwrap();
-            assert!(
-                !current_root(&root).unwrap(),
-                "declared old data stays in migration only"
-            );
-            assert!(sinomo_dfs::read_current_metadata_table_log_prefix(&root).is_err());
-            assert_eq!(fs::read(&active).unwrap(), legacy);
-            fs::write(&active, &original).unwrap();
-            let mut torn_suffix = original.clone();
-            torn_suffix.extend_from_slice(&[1, 0]);
-            fs::write(&active, &torn_suffix).unwrap();
-            assert!(current_root(&root).unwrap());
-            assert_eq!(fs::read(&active).unwrap(), torn_suffix);
-            fs::write(&active, &original).unwrap();
-            // Classification reads only the declaration. A later repeated
-            // complete actual batch must still fail normal full replay.
-            let first_len = u32::from_le_bytes(original[..4].try_into().unwrap()) as usize;
-            let mut repeated = original.clone();
-            repeated.extend_from_slice(&original[..4 + first_len]);
-            fs::write(&active, &repeated).unwrap();
-            assert!(current_root(&root).unwrap());
-            assert!(
-                sinomo_dfs::LocalSobjMetadataBackend::open_for_inspection(
-                    DfsMetadataShardId::new(scope),
-                    &root
-                )
-                .is_err()
-            );
-            assert_eq!(fs::read(&active).unwrap(), repeated);
-            fs::write(&active, &original).unwrap();
-        }
-        // Obtain zero cursor bytes from the ordinary current backend, using
-        // the existing shared executor. Copy only that real bookkeeping DATA;
-        // the destination never receives a fabricated prefix or publication.
-        let name = "current-empty-cursor-layout";
-        let nodes = sinomo_dfs::test_support::DfsTestRuntime::ordered_node_ids(name, 1);
-        let fixture =
-            sinomo_dfs::test_support::DfsTestRuntime::new(name, nodes[0].clone()).unwrap();
-        let handle = fixture.runtime_handle();
-        let _entered = handle.enter();
-        let initialized = copied.join("initialized/users");
-        let backend = sinomo_dfs::LocalSobjMetadataBackend::new(
-            DfsMetadataShardId::new("users"),
-            &initialized,
-        )
-        .unwrap();
-        let cursor =
-            fs::read(initialized.join("records/local-materialization/cursor.sobj")).unwrap();
-        let actual: Value = sinomo_core::object::serde_ext::from_bytes(&cursor).unwrap();
-        assert_eq!(actual["last_sequence"], serde_json::json!(0));
-        assert_eq!(actual["shard_id"], serde_json::json!("users"));
-        drop(backend);
-        let native_snapshot = initialized.join("records/tables/snapshot.sobj");
-        let snapshot_bytes = fs::read(&native_snapshot).unwrap();
-        let mixed = copied.join("mixed/users");
-        fs::create_dir_all(mixed.join("records/tables")).unwrap();
-        let mixed_snapshot = mixed.join("records/tables/snapshot.sobj");
-        fs::write(&mixed_snapshot, &snapshot_bytes).unwrap();
-        let mixed_log = mixed.join("records/tables/materialized.slog");
-        let mut declared_old_log =
-            fs::read(saved.join("users/records/tables/materialized.slog")).unwrap();
-        declared_old_log[8..10].copy_from_slice(&8_u16.to_le_bytes());
-        fs::write(&mixed_log, &declared_old_log).unwrap();
-        assert!(
-            current_root(&mixed).is_err(),
-            "current snapshot cannot hide an old declared log"
-        );
-        assert_eq!(fs::read(&mixed_snapshot).unwrap(), snapshot_bytes);
-        assert_eq!(fs::read(&mixed_log).unwrap(), declared_old_log);
-        // A negative declaration mutation of a real current snapshot cannot
-        // admit its unchanged current log as an original legacy source.
-        let header_bytes =
-            sinomo_core::storage::migration::stream::read_header(&native_snapshot).unwrap();
-        let mut header: Value = sinomo_core::object::serde_ext::from_bytes(&header_bytes).unwrap();
-        header["format_version"] = serde_json::json!(8);
-        let old_header = sinomo_core::object::serde_ext::to_bytes(
-            &header,
-            8,
-            sinomo_core::object::LengthMode::U32,
-        )
-        .unwrap();
-        fs::remove_file(&mixed_snapshot).unwrap();
-        drop(
-            sinomo_core::storage::migration::stream::MigrationStreamWriter::resume(
-                &mixed_snapshot,
-                &old_header,
-                &Default::default(),
-            )
-            .unwrap(),
-        );
-        let declared_old_snapshot = fs::read(&mixed_snapshot).unwrap();
-        fs::copy(
-            saved.join("users/records/tables/materialized.slog"),
-            &mixed_log,
-        )
-        .unwrap();
-        assert!(
-            current_root(&mixed).is_err(),
-            "old snapshot cannot hide a current declared log"
-        );
-        assert_eq!(fs::read(&mixed_snapshot).unwrap(), declared_old_snapshot);
-        let foreign_current = copied.join("initialized/foreign");
-        copy_data(&saved.join("users"), &foreign_current);
-        let actual_log =
-            fs::read(foreign_current.join("records/tables/materialized.slog")).unwrap();
-        assert!(
-            sinomo_dfs::LocalSobjMetadataBackend::new(
-                DfsMetadataShardId::new("foreign"),
-                &foreign_current
-            )
-            .is_err()
-        );
-        assert_eq!(
-            fs::read(foreign_current.join("records/tables/materialized.slog")).unwrap(),
-            actual_log
-        );
-        drop(_entered);
-        fixture.close().unwrap();
-        let empty = copied.join("bookkeeping/users");
-        let cursor_path = empty.join("records/local-materialization/cursor.sobj");
-        fs::create_dir_all(cursor_path.parent().unwrap()).unwrap();
-        fs::write(&cursor_path, &cursor).unwrap();
-        assert!(!source::has_migration_source_data(&empty).unwrap());
-        assert!(original_unit_absent(&empty, &DfsMetadataShardId::new("users")).unwrap());
-        assert!(discover_metadata_source(&empty, &empty).unwrap().is_none());
-        assert_eq!(fs::read(&cursor_path).unwrap(), cursor);
-        let foreign = copied.join("bookkeeping/foreign");
-        copy_data(&empty, &foreign);
-        assert!(source::has_migration_source_data(&foreign).unwrap());
-        assert!(!original_unit_absent(&foreign, &DfsMetadataShardId::new("foreign")).unwrap());
-        assert_eq!(
-            discover_metadata_source(&foreign, &foreign).unwrap(),
-            Some(foreign)
-        );
-        let advanced =
-            fs::read(saved.join("users/records/local-materialization/cursor.sobj")).unwrap();
-        let actual: Value = sinomo_core::object::serde_ext::from_bytes(&advanced).unwrap();
-        assert!(actual["last_sequence"].as_u64().unwrap() > 0);
-        fs::write(&cursor_path, &advanced).unwrap();
-        assert!(!original_unit_absent(&empty, &DfsMetadataShardId::new("users")).unwrap());
-        assert!(source::has_migration_source_data(&empty).unwrap());
-        fs::write(&cursor_path, &cursor).unwrap();
-        let ack = "coordination/metadata-prefix-ack-floors/users.sobj";
-        let ack_path = empty.join(ack);
-        fs::create_dir_all(ack_path.parent().unwrap()).unwrap();
-        fs::copy(saved.join("users").join(ack), &ack_path).unwrap();
-        assert!(source::has_migration_source_data(&empty).unwrap());
-        assert_eq!(
-            fs::read(ack_path).unwrap(),
-            fs::read(saved.join("users").join(ack)).unwrap()
-        );
-    }
-}
-
-#[cfg(test)]
 mod recovery_session_tests {
     use super::*;
 
     #[test]
     fn source_batch_restarts_from_only_its_acknowledged_checkpoint() {
         use sinomo_core::object::{LengthMode, serde_ext};
-        use sinomo_core::storage::migration::stream::MigrationStreamReader;
+        use sinomo_core::storage::migration::stream::{MigrationStreamReader, MigrationStreamWriter};
         let dir = sinomo_testdir::TestDir::new("metadata-event-batch-checkpoint");
         let source = dir.join("source");
         let path = source.join("records/tables/snapshot.sobj");
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         // A source-format DATA fixture only; this test neither certifies an
         // image nor grants native authority or readiness.
-        let original = serde_ext::to_bytes(
-            &serde_json::json!({"format_version":2,"tables":{}}),
-            1,
+        let header = serde_ext::to_bytes(
+            &serde_json::json!({"format_version": CURRENT_FORMAT}),
+            CURRENT_FORMAT,
             LengthMode::U32,
         )
         .unwrap();
-        fs::write(&path, &original).unwrap();
+        drop(MigrationStreamWriter::resume(&path, &header, &Default::default()).unwrap());
+        let original = fs::read(&path).unwrap();
         let destination = dir.join("destination");
         let shard = DfsMetadataShardId::new("root");
         let mut session = open_session(&destination, &source, &shard).unwrap();
@@ -2107,25 +1590,135 @@ mod recovery_session_tests {
         assert!(!destination.exists());
     }
 
-    #[test]
-    fn prior_storage_generation_is_discovered_without_current_admission() {
-        use sinomo_core::object::{LengthMode, serde_ext};
+    /// The three places of a copy that declare a storage format, each holding
+    /// `document`.
+    fn declaring_copies(dir: &Path, document: &[u8]) -> [PathBuf; 3] {
         use sinomo_core::storage::migration::stream::MigrationStreamWriter;
-        let dir = sinomo_testdir::TestDir::new("metadata-prior-generation-discovery");
-        let root = dir.join("root");
-        let path = root.join("records/tables/snapshot.sobj");
+        let envelope = dir.join("envelope");
+        fs::create_dir_all(&envelope).unwrap();
+        fs::write(envelope.join(GENERATION), document).unwrap();
+        let snapshot = dir.join("snapshot");
+        let path = snapshot.join(SNAPSHOT);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        // A structural negative input: no prefix/rows/authority are fabricated.
-        // Generation 8 is rejected before the current header fields are decoded.
-        let header =
-            serde_ext::to_bytes(&serde_json::json!({"format_version":8}), 8, LengthMode::U32)
-                .unwrap();
-        drop(MigrationStreamWriter::resume(&path, &header, &Default::default()).unwrap());
-        let original = fs::read(&path).unwrap();
-        assert_eq!(sinomo_dfs::METADATA_TABLE_SNAPSHOT_FORMAT_VERSION, 12);
-        assert!(!current_root(&root).unwrap());
-        assert_eq!(discover_metadata_source(&root, &root).unwrap(), Some(root));
-        assert_eq!(fs::read(path).unwrap(), original);
+        drop(MigrationStreamWriter::resume(&path, document, &Default::default()).unwrap());
+        let log = dir.join("log");
+        let path = log.join(TABLE_LOGS[1]);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut record = u32::try_from(document.len())
+            .unwrap()
+            .to_le_bytes()
+            .to_vec();
+        record.extend_from_slice(document);
+        fs::write(&path, record).unwrap();
+        [envelope, snapshot, log]
+    }
+
+    #[test]
+    fn a_copy_in_a_format_before_the_current_one_is_refused_wherever_it_declares_it() {
+        use sinomo_core::object::{LengthMode, serde_ext};
+        let dir = sinomo_testdir::TestDir::new("metadata-format-without-conversion");
+        for format in [CURRENT_FORMAT - 1, CURRENT_FORMAT - 2, 3] {
+            let document = serde_ext::to_bytes(
+                &serde_json::json!({"format_version": format}),
+                format,
+                LengthMode::U32,
+            )
+            .unwrap();
+            for root in declaring_copies(&dir.join(format!("format-{format}")), &document) {
+                for refused in [
+                    refuse_format_without_conversion(&root),
+                    original_native_root_format(&root).map(drop),
+                ] {
+                    let refused = refused.unwrap_err().to_string();
+                    assert!(
+                        refused.contains(&format!("format {format},"))
+                            && refused.contains(&format!("to format {CURRENT_FORMAT}"))
+                            && refused.contains("recreated"),
+                        "{}: {refused}",
+                        root.display()
+                    );
+                }
+                assert!(!current_root(&root).unwrap_or(false));
+            }
+        }
+    }
+
+    #[test]
+    fn a_document_of_an_earlier_object_format_is_refused_with_the_format_it_names() {
+        // An earlier object format wrote the storage format after the magic.
+        let mut document = b"SOBJ".to_vec();
+        document.extend_from_slice(&12u16.to_le_bytes());
+        document.extend_from_slice(&[4, 0, 64, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let dir = sinomo_testdir::TestDir::new("metadata-earlier-object-format");
+        for root in declaring_copies(dir.path(), &document) {
+            let refused = refuse_format_without_conversion(&root)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                refused.contains("format 12,") && refused.contains("recreated"),
+                "{}: {refused}",
+                root.display()
+            );
+        }
+        // Bytes that are no document where one is expected name no format.
+        for root in declaring_copies(&dir.join("unreadable"), b"not a document at all") {
+            let refused = refuse_format_without_conversion(&root)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                refused.contains("a format it does not declare") && refused.contains("recreated"),
+                "{}: {refused}",
+                root.display()
+            );
+        }
+    }
+
+    #[test]
+    fn records_without_a_declared_format_are_refused_and_an_empty_copy_is_not() {
+        let dir = sinomo_testdir::TestDir::new("metadata-undeclared-format");
+        let absent = dir.join("absent");
+        refuse_format_without_conversion(&absent).unwrap();
+        assert_eq!(original_native_root_format(&absent).unwrap(), None);
+        // What an opener writes before the copy holds any record is no data.
+        let opened = dir.join("opened");
+        fs::create_dir_all(opened.join("journal/segments")).unwrap();
+        fs::create_dir_all(opened.join("records/local-materialization")).unwrap();
+        fs::write(opened.join("journal/write.lock"), b"").unwrap();
+        fs::write(opened.join(JOURNAL_HEAD), b"head").unwrap();
+        fs::write(opened.join(MATERIALIZATION_CURSOR), b"cursor").unwrap();
+        refuse_format_without_conversion(&opened).unwrap();
+        assert_eq!(original_native_root_format(&opened).unwrap(), None);
+        // Loose rows and journal frames of a layout that declares nothing.
+        for relative in ["records/objects/row.sobj", "journal/segments/00000000000000000001.slog"] {
+            let root = dir.join(relative.replace('/', "-"));
+            let path = root.join(relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, b"retained rows").unwrap();
+            let refused = refuse_format_without_conversion(&root)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                refused.contains("a format it does not declare") && refused.contains("recreated"),
+                "{relative}: {refused}"
+            );
+            assert_eq!(fs::read(&path).unwrap(), b"retained rows");
+        }
+    }
+
+    #[test]
+    fn a_current_copy_is_current_and_is_not_refused() {
+        let (mut native, nodes) = sinomo_dfs::test_support::DfsTestRuntime::start_cluster(
+            "metadata-current-copy-declaration", 1,
+        ).unwrap();
+        let current = sinomo_dfs::local_dfs_metadata_shard_path(
+            native.data_dir(&nodes[0]), &DfsMetadataShardId::new("root"),
+        );
+        native.stop_node(&nodes[0]).unwrap();
+        refuse_format_without_conversion(&current).unwrap();
+        assert!(current_root(&current).unwrap());
+        assert_eq!(original_native_root_format(&current).unwrap(), Some(CURRENT_FORMAT));
+        assert!(declarations(&current).unwrap().contains(&Declared::Current));
+        native.close().unwrap();
     }
 
     #[test]
@@ -2146,10 +1739,6 @@ mod recovery_session_tests {
         // Its contents carry no source or readiness authority.
         let unpublished = source.join(format!("journal/.head.sobj.tmp-{}-0", std::process::id()));
         fs::write(&unpublished, b"unpublished current head").unwrap();
-        assert!(matches!(source::has_migration_source_data(&source),
-            Err(MetadataBackendError::StoragePreparationPending { root: pending_root, processed_records: 0 })
-            if pending_root == source.canonicalize().unwrap()));
-        assert_eq!(fs::read(&unpublished).unwrap(), b"unpublished current head");
         let result = retain_source_fence(&source);
         assert!(matches!(result,
             Err(MetadataBackendError::StoragePreparationPending { root: pending_root, processed_records: 0 })
@@ -2168,34 +1757,9 @@ mod recovery_session_tests {
         drop(captured);
         competitor.try_lock_exclusive().unwrap();
         drop(competitor);
-        // An unlocked stale temporary name is still original DATA. Unknown
-        // files remain complete inventory inputs, never silently discarded.
-        assert!(source::has_migration_source_data(&source).unwrap());
+        // An unlocked stale temporary name is still original DATA.
+        assert!(original_source_present(&source).unwrap());
         assert_eq!(fs::read(&unpublished).unwrap(), b"unpublished current head");
-        let unknown = source.join("unknown-original.sobj");
-        fs::write(&unknown, b"retained unknown original bytes").unwrap();
-        assert!(source::has_migration_source_data(&source).unwrap());
-        assert_eq!(
-            fs::read(&unknown).unwrap(),
-            b"retained unknown original bytes"
-        );
-        // The real native genesis owner establishes the current declaration.
-        let (mut native, nodes) = sinomo_dfs::test_support::DfsTestRuntime::start_cluster(
-            "metadata-writer-current-control", 1,
-        ).unwrap();
-        let current = sinomo_dfs::local_dfs_metadata_shard_path(
-            native.data_dir(&nodes[0]), &DfsMetadataShardId::new("root"),
-        );
-        // This control classifies the native bytes. Drain ordinary background
-        // writers before taking the source inspection fence exercised above.
-        native.stop_node(&nodes[0]).unwrap();
-        let backend =
-            sinomo_dfs::LocalSobjMetadataBackend::new(DfsMetadataShardId::new("root"), &current)
-                .unwrap();
-        drop(backend);
-        assert!(current_root(&current).unwrap());
-        assert!(!source::has_migration_source_data(&current).unwrap());
-        native.close().unwrap();
     }
 
     #[test]
@@ -2491,60 +2055,26 @@ pub(crate) fn write_immutable_checkpoint(path: &Path, value: &impl Serialize) ->
 const SHARD_CONVERSION_CAPTURE: &str = "shard-conversion-capture.json";
 
 impl MetadataConverter {
-    /// Capture `shard`'s local copy for its per-shard conversion, on the
-    /// shard's primary. The same converter session replays the source under
-    /// its writer fence and keeps the fence while the session is warm; the
-    /// capture intent makes a current-format copy a source as well.
-    ///
-    /// `reservations` is the shard's share of the original placement goals,
-    /// which the capture binds; it cannot change once the source is captured.
-    ///
-    /// `source` is the copy the capture reads: the shard's own copy at
-    /// `destination`, or the legacy combined `root` copy that holds the
-    /// shard's rows ([`combined_root`]). A capture of the combined copy, and
-    /// every capture of `root`, keeps only the shard's rows.
+    /// Capture `shard`'s local copy at `destination` for its per-shard
+    /// conversion, on the node that converts the shard. The same converter
+    /// session replays the copy under its writer fence and keeps the fence
+    /// while the session is warm; the capture intent makes a current-format
+    /// copy a source. A copy in another storage format is refused.
     pub(crate) fn capture_shard_conversion_source(
-        &self, destination: &Path, source: &Path, shard: &DfsMetadataShardId, file_system_id: &DfsFileSystemId,
-        reservations: &[RetainedPlacementReservation], budget: usize,
+        &self, destination: &Path, shard: &DfsMetadataShardId, file_system_id: &DfsFileSystemId, budget: usize,
     ) -> Result<(DfsStoragePreparation, Option<Arc<canonical_generation::CapturedMetadataUnit>>)> {
         let authority = self.authority.as_ref().ok_or_else(|| error("shard conversion requires its actual import owner"))?;
         let destination = canonical_destination(destination)?;
-        let source = canonical_destination(source)?;
-        authority.validate_owned_source(&source, shard, std::slice::from_ref(file_system_id))?;
+        authority.validate_owned_source(&destination, shard, std::slice::from_ref(file_system_id))?;
         let stage = conversion_stage_base_path(&destination, shard)?;
         fs::create_dir_all(&stage).map_err(error)?;
-        validate_placement_reservations(reservations, std::slice::from_ref(file_system_id), shard)?;
-        let evidence = stage.join("placement-reservations.json");
-        let captured = conversion_stage_base_path(&destination, shard)?.join("captured-unit.json");
+        let captured = stage.join("captured-unit.json");
         if captured.exists() {
             let original: canonical_generation::CapturedMetadataUnit = read_json(&captured)?;
             original.validate()?;
-            if original.source.retained_placement_reservations != reservations {
-                return Err(error("placement evidence cannot change after source capture"));
-            }
         }
-        if !evidence.exists() && !reservations.is_empty()
-            && stage.join("captured-source-cut.json").exists() {
-            return Err(error("new placement evidence cannot attach to retained original source facts"));
-        }
-        write_immutable_checkpoint(&evidence, &reservations)?;
         write_immutable_checkpoint(&stage.join(SHARD_CONVERSION_CAPTURE), file_system_id)?;
-        if combined_root::capture_keeps_only_own_rows(&source, &destination, shard) {
-            combined_root::record_combined_source_capture(&destination, shard, file_system_id)?;
-        }
-        self.capture_metadata_unit_progress(&destination, &source, shard, budget)
-    }
-
-    /// The placement evidence a capture of `destination` recorded, if any.
-    pub(crate) fn recorded_placement_evidence(
-        &self, destination: &Path, shard: &DfsMetadataShardId,
-    ) -> Result<Option<Vec<RetainedPlacementReservation>>> {
-        let destination = canonical_destination(destination)?;
-        let path = conversion_stage_base_path(&destination, shard)?.join("placement-reservations.json");
-        if !path.try_exists().map_err(error)? {
-            return Ok(None);
-        }
-        read_placement_capture(&destination, shard).map(Some)
+        self.capture_metadata_unit_progress(&destination, &destination, shard, budget)
     }
 
     /// End the capture of `destination` once its shard's storage is Active:
@@ -2563,15 +2093,6 @@ impl MetadataConverter {
         sinomo_core::storage::durable_file::remove_file_if_exists_and_sync_parent(
             &conversion_stage_base_path(&destination, shard)?.join(SHARD_CONVERSION_CAPTURE),
         ).map(|_| ()).map_err(error)
-    }
-}
-
-fn read_placement_capture(destination: &Path, shard: &DfsMetadataShardId) -> Result<Vec<RetainedPlacementReservation>> {
-    let path = conversion_stage_base_path(destination, shard)?.join("placement-reservations.json");
-    match fs::read(&path) {
-        Ok(bytes) => serde_json::from_slice(&bytes).map_err(error),
-        Err(cause) if cause.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(cause) => Err(MetadataBackendError::Io { path, source: cause }),
     }
 }
 
@@ -2647,6 +2168,21 @@ mod count_native_frame_tests {
 /// neither takes a source fence nor hashes/replays DATA. False means the known
 /// metadata trees are empty; an exhausted probe is conservatively retained DATA.
 pub(crate) fn original_source_present(root: &Path) -> Result<bool> {
+    source_files_present(root, true)
+}
+/// Whether the shard's copy at `destination` holds data or a generation of
+/// its own, so that its per-shard conversion has a copy to read.
+pub(crate) fn shard_copy_present(destination: &Path) -> Result<bool> {
+    Ok(original_source_present(destination)?
+        || sinomo_dfs::inspect_metadata_storage_generation(destination).is_ok())
+}
+/// [`original_source_present`] without the journal head and the
+/// materialization cursor, which an opener writes before the copy holds any
+/// record.
+fn holds_records(root: &Path) -> Result<bool> {
+    source_files_present(root, false)
+}
+fn source_files_present(root: &Path, bookkeeping: bool) -> Result<bool> {
     for name in ["metadata-import-v7.json", "metadata-candidate-v7.json"] {
         match fs::symlink_metadata(root.join(name)) {
             Ok(_) => return Ok(true),
@@ -2671,7 +2207,10 @@ pub(crate) fn original_source_present(root: &Path) -> Result<bool> {
             if kind.is_dir() {
                 if depth >= 4 { return Ok(true); }
                 pending.push((path, depth + 1));
-            } else if entry.file_name() != "write.lock" {
+            } else if entry.file_name() != "write.lock"
+                && (bookkeeping
+                    || (path != root.join(JOURNAL_HEAD) && path != root.join(MATERIALIZATION_CURSOR)))
+            {
                 // Even malformed or zero-length persisted records are retained
                 // evidence, not permission to invent a fresh native generation.
                 return Ok(true);
@@ -2694,22 +2233,8 @@ pub(crate) fn original_unit_absent(root: &Path, shard: &DfsMetadataShardId) -> R
             Err(source) => Err(MetadataBackendError::Io { path: path.to_owned(), source }),
         }
     }
-    if present(&root.join("metadata-generation.sobj"))?
+    if present(&root.join(GENERATION))?
         || present(&unversioned_conversion_stage_base_path(root, shard)?)? {
-        return Ok(false);
-    }
-    // Older combined roots can own an absent split scope. Do not classify that
-    // source as empty merely because its later physical directory is missing,
-    // whether the combined copy is still live or was retained beside the
-    // image a per-shard conversion of `root` installed.
-    let metadata_root = root.parent().ok_or_else(|| error("metadata unit has no parent"))?;
-    let combined = metadata_root.join("root");
-    if combined != root && original_source_present(&combined)?
-        && sinomo_dfs::inspect_metadata_storage_generation(&combined).is_err() {
-        return Ok(false);
-    }
-    if let Some(retained) = combined_root::legacy_combined_root(metadata_root, shard)?
-        && original_source_present(&retained)? {
         return Ok(false);
     }
     let mut has_bookkeeping = false;
@@ -2733,8 +2258,8 @@ pub(crate) fn original_unit_absent(root: &Path, shard: &DfsMetadataShardId) -> R
                 }
                 if depth >= 5 { return Ok(false); }
                 directories.push((path, depth + 1));
-            } else if kind.is_file() && (path == root.join("records/local-materialization/cursor.sobj")
-                || path == root.join("journal/head.sobj")) {
+            } else if kind.is_file() && (path == root.join(MATERIALIZATION_CURSOR)
+                || path == root.join(JOURNAL_HEAD)) {
                 has_bookkeeping = true;
             } else if path != root.join("journal/write.lock") || !kind.is_file()
                 || entry.metadata().map_err(error)?.len() != 0 {
@@ -2743,14 +2268,44 @@ pub(crate) fn original_unit_absent(root: &Path, shard: &DfsMetadataShardId) -> R
         }
     }
     if has_bookkeeping {
-        // Older repair openers wrote empty hints before receiving an image.
-        // Use the migration decoder's fenced source classification: a foreign,
-        // advanced or malformed cursor must stay with its original owner.
+        // An opener can write an empty head hint or a zero cursor before the
+        // copy receives its image. A foreign, advanced or unreadable one
+        // stays with the copy's owner.
         return Ok(root.file_name().and_then(|name| name.to_str()) == Some(shard.0.as_str())
-            && matches!(source::has_migration_source_data(root), Ok(false))
-            && !present(&root.join("metadata-generation.sobj"))?);
+            && matches!(only_empty_bookkeeping(root, shard), Ok(true))
+            && !present(&root.join(GENERATION))?);
     }
     Ok(true)
+}
+const JOURNAL_HEAD: &str = "journal/head.sobj";
+const MATERIALIZATION_CURSOR: &str = "records/local-materialization/cursor.sobj";
+
+/// Whether the journal head and the materialization cursor of the copy at
+/// `root`, where present, record that nothing was written: a head whose next
+/// sequence is 1 and a cursor of `shard` at sequence 0. The copy's writer
+/// fence is held while they are read.
+fn only_empty_bookkeeping(root: &Path, shard: &DfsMetadataShardId) -> Result<bool> {
+    let _source_fence = retain_source_fence(root)?;
+    let read = |relative: &str| -> Result<Option<Value>> {
+        match fs::read(root.join(relative)) {
+            Ok(bytes) => source_document::decode_original_document(&bytes).map(Some),
+            Err(cause) if cause.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(cause) => Err(error(cause)),
+        }
+    };
+    let head = read(JOURNAL_HEAD)?.is_none_or(|head| {
+        head.as_object().is_some_and(|fields| {
+            fields.len() == 1 && fields.get("next_sequence").and_then(Value::as_u64) == Some(1)
+        })
+    });
+    let cursor = read(MATERIALIZATION_CURSOR)?.is_none_or(|cursor| {
+        cursor.as_object().is_some_and(|fields| {
+            fields.len() == 2
+                && fields.get("last_sequence").and_then(Value::as_u64) == Some(0)
+                && fields.get("shard_id").and_then(Value::as_str) == Some(shard.0.as_str())
+        })
+    });
+    Ok(head && cursor)
 }
 
 #[cfg(test)]
@@ -2802,9 +2357,6 @@ mod original_unit_absence_tests {
         fs::create_dir_all(&stage).unwrap();
         assert!(!original_unit_absent(&root, &shard).unwrap());
         fs::remove_dir(&stage).unwrap();
-        let combined = root.parent().unwrap().join("root/records");
-        fs::create_dir_all(&combined).unwrap();
-        fs::write(combined.join("original.sobj"), b"combined original scope").unwrap();
-        assert!(!original_unit_absent(&root, &shard).unwrap());
+        assert!(original_unit_absent(&root, &shard).unwrap());
     }
 }

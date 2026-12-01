@@ -23,8 +23,12 @@ fn native_a_record_less_shard_with_current_copies_converts_on_its_owners_schedul
         canonical_migration_runtime(&cluster.native.component_context(&cluster.nodes[0]).unwrap());
     crate::authority::native_fixtures::remove_storage_record(&owner, &fs, "services");
     drop(owner);
-    hold(&mut cluster, &[]);
+    // Services' conversion is held until every node runs. Its contribution
+    // rounds read the other shards from their primaries, and this fixture
+    // reports no reachability change for a member that starts later.
+    hold(&mut cluster, &["services"]);
     let owners = owners(&cluster);
+    release(&cluster, &owners, "services");
     let deadline = Instant::now() + Duration::from_secs(120);
     while !storage(&owners[0], &fs, "services")
         .is_some_and(|record| record.converted_activation().is_some())

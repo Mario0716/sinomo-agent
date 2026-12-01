@@ -31,12 +31,9 @@
 //! **Floors** are a migration-only obligation: an image may replace a
 //! member's copy only if every prefix that copy acknowledged is an ancestor
 //! of the primary's source cut. The exchange above reconciles them, keyed by
-//! the attempt. [`member_floors`] reads and anchors them: a native copy's
-//! floors carry prefix proofs, and a legacy copy's height-only rows are
-//! anchored by a local checkpoint capture of the copy, which the floors reply
-//! names so the primary streams from it. The member records the capture with
-//! the challenge and requires the same floors and captures at every later
-//! effect.
+//! the attempt. [`member_floors`] reads them: a current copy's floors carry
+//! prefix proofs. The member records its floors with the challenge and
+//! requires the same floors at every later effect.
 //!
 //! A member that cannot be reached, is busy, or refuses is reported to the
 //! driver as unavailable; the driver parks on its reachability.
@@ -49,10 +46,8 @@ use crate::authority::owner::conversion_receiver::{
 use crate::authority::owner::shard_conversion::InstallReply;
 use crate::metadata::ack_floor::LegacyAcknowledgement;
 use crate::metadata::canonical_generation::CapturedMetadataSource;
-use crate::metadata::source_ancestry::{
-    MAX_SOURCE_ANCESTRY_CHUNK_BYTES, SourceAncestryChunk, SourceCheckpointAnchor,
-};
-use member_floors::{CHECKPOINTS_RECORD, FloorRefusal, MemberFloors, recorded_checkpoint_captures};
+use crate::metadata::source_ancestry::{MAX_SOURCE_ANCESTRY_CHUNK_BYTES, SourceAncestryChunk};
+use member_floors::{FloorRefusal, MemberFloors};
 use sinomo_core::node::NodeId;
 use sinomo_dfs::{
     DfsFileSystemId, DfsMetadataGenerationSeal, DfsMetadataShardConversion,
@@ -106,9 +101,6 @@ pub(in crate::authority) struct FloorsRequest {
 pub(in crate::authority) struct FloorsResponse {
     pub attempt_id: String,
     pub floors: Vec<SourceFloor>,
-    /// The local checkpoint anchors of the member's height-only floors.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub checkpoints: Vec<SourceCheckpointAnchor>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -234,7 +226,6 @@ fn ancestry_cut(attempt: &DfsMetadataShardConversion, cut: &ConversionSourceCut)
         return Err(error("the captured source has no retained evidence stage"));
     }
     Ok(MetadataSourceCut {
-        retained_placement_reservations: source.retained_placement_reservations.clone(),
         source_root: source.actual_source_root.clone(),
         source_identity: source.source_identity.clone(),
         scope_shard: source.physical_shard.clone(),
@@ -248,7 +239,6 @@ fn ancestry_cut(attempt: &DfsMetadataShardConversion, cut: &ConversionSourceCut)
         source_journal_sequence: source.source_journal_sequence,
         source_state_fingerprint: source.source_state_fingerprint.clone(),
         projection_assignments: source.projection_assignments.clone(),
-        original_handoff: source.original_handoff.clone(),
         staged_root: source.planned_target_root.clone(),
         pending_operations: Vec::new(),
     })
@@ -309,20 +299,18 @@ impl NativeImportAuthority {
         )
     }
 
-    /// The floors this member's copies of the shard retain, each anchored for
-    /// `cut`, under the source fences of those copies.
+    /// The floors this member's copy of the shard retains, under the source
+    /// fence of that copy.
     fn conversion_local_floors(
         &self,
-        fs: &DfsFileSystemId,
         shard: &DfsMetadataShardId,
         cut: &MetadataSourceCut,
     ) -> Result<MemberFloors> {
-        member_floors::member_floors(&self.metadata_root, fs, shard, cut)
+        member_floors::member_floors(&self.metadata_root, shard, cut)
     }
 
     /// The floors recorded at the challenge, which must still be the
-    /// member's own with the same checkpoint captures, and the attempt's
-    /// source cut.
+    /// member's own, and the attempt's source cut.
     fn recorded_conversion_floors(
         &self,
         ancestry: &Path,
@@ -339,15 +327,9 @@ impl NativeImportAuthority {
         let recorded: FloorsResponse =
             serde_json::from_slice(&std::fs::read(ancestry.join("floors.json")).map_err(error)?)
                 .map_err(error)?;
-        let floors = self.conversion_local_floors(
-            &request.file_system_id,
-            &DfsMetadataShardId::new(&request.shard_id),
-            &cut,
-        )?;
-        if recorded.floors != floors.floors.iter().map(SourceFloor::from).collect::<Vec<_>>()
-            || recorded.checkpoints != floors.anchors()
-            || recorded_checkpoint_captures(ancestry)? != floors.checkpoints
-        {
+        let floors =
+            self.conversion_local_floors(&DfsMetadataShardId::new(&request.shard_id), &cut)?;
+        if recorded.floors != floors.floors.iter().map(SourceFloor::from).collect::<Vec<_>>() {
             return Err(error("this member's floors changed after its conversion challenge"));
         }
         Ok((floors, cut))
@@ -382,39 +364,29 @@ impl NativeImportAuthority {
     ) -> Result<FloorsResponse> {
         let admitted = self.conversion_receive_context(&source, &request.attempt)?;
         let cut = ancestry_cut(&admitted.attempt, &request.source)?;
-        let floors = self.conversion_local_floors(
-            &request.attempt.file_system_id,
-            &DfsMetadataShardId::new(&request.attempt.shard_id),
-            &cut,
-        )?;
+        let floors = self
+            .conversion_local_floors(&DfsMetadataShardId::new(&request.attempt.shard_id), &cut)?;
         let response = FloorsResponse {
             attempt_id: request.attempt.attempt_id.clone(),
             floors: floors.floors.iter().map(SourceFloor::from).collect(),
-            checkpoints: floors.anchors(),
         };
         let (stage, _) = self.register_conversion_stage(context, &source, &request.attempt)?;
         let ancestry = stage.join("ancestry");
         if ancestry.join("floors.json").is_file() {
-            // A retry keeps the recorded challenge, floors, captures and chunks.
+            // A retry keeps the recorded challenge, floors and chunks.
             let recorded: FloorsRequest =
                 serde_json::from_slice(&std::fs::read(ancestry.join("challenge.json")).map_err(error)?)
                     .map_err(error)?;
             let retained: FloorsResponse =
                 serde_json::from_slice(&std::fs::read(ancestry.join("floors.json")).map_err(error)?)
                     .map_err(error)?;
-            if recorded != request
-                || retained != response
-                || recorded_checkpoint_captures(&ancestry)? != floors.checkpoints
-            {
+            if recorded != request || retained != response {
                 return Err(error("a conversion challenge retry changes its challenge or this member's floors"));
             }
             return Ok(retained);
         }
         std::fs::create_dir_all(&ancestry).map_err(error)?;
         Self::save_blueprint(&ancestry, "challenge.json", &request)?;
-        if !floors.checkpoints.is_empty() {
-            Self::save_blueprint(&ancestry, CHECKPOINTS_RECORD, &floors.checkpoints)?;
-        }
         Self::save_blueprint(&ancestry, "floors.json", &response)?;
         Ok(response)
     }
@@ -646,18 +618,12 @@ impl NativeImportAuthority {
         if floors.attempt_id != attempt.attempt_id {
             return unavailable("the member answered the floor challenge of another attempt".into());
         }
-        let checkpoints = floors.checkpoints;
         let floors = floors.floors.into_iter().map(Into::into).collect::<Vec<LegacyAcknowledgement>>();
         // A member whose floors the source cannot extend is not installed.
-        // A combined source copy can have moved beside the image `root`'s
-        // own conversion installed since the capture recorded it.
-        let actual = crate::metadata::combined_root::current_location(&cut.source_root, &cut.scope_shard)?;
-        crate::metadata::rebind_relocated_source_fence(&cut.source_root, &actual)?;
         let mut reader = match crate::metadata::source_ancestry::source_ancestry_reader(
             &cut,
-            &actual,
+            &cut.source_root,
             &floors,
-            &checkpoints,
         ) {
             Ok(reader) => reader,
             Err(failure) => return unavailable(failure.to_string()),

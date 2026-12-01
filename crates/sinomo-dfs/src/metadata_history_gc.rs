@@ -2518,6 +2518,7 @@ mod tests {
             updated_at: timestamp(3),
             completed_at: Some(timestamp(3)),
             failure_reason: None,
+            answer_entries: Vec::new(),
         }
     }
 

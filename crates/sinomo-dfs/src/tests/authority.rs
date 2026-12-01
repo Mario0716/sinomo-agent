@@ -4826,13 +4826,12 @@ fn routed_w2_create_with_an_unknown_final_prepare_completes_the_original_on_repl
     let root =
         crate::default_dfs_metadata_shards_root(runtime.data_dir(&primary)).join(&shard.shard_id);
     let inspect = || {
-        LocalSobjMetadataBackend::open_for_inspection(
+        let reader = LocalSobjMetadataBackend::open_for_inspection(
             DfsMetadataShardId::new(&shard.shard_id),
             &root,
         )
-        .unwrap()
-        .export_table_snapshot()
-        .unwrap()
+        .unwrap();
+        crate::test_runtime::with_recorded_writes(&reader, reader.export_table_snapshot().unwrap())
     };
     let before = inspect();
     // The synchronous protocol has already obtained W. Its single final
@@ -5020,7 +5019,7 @@ fn synchronous_pair_uses_two_remote_holders_in_one_publication() {
         ),
     )
     .unwrap();
-    let records: Vec<_> = reader.export_table_snapshot().unwrap().tables.prepared_operations_v7
+    let records: Vec<_> = crate::test_runtime::recorded_prepared_operations(&reader, reader.export_table_snapshot().unwrap())
         .into_iter().filter(|record| {
             record.terminal_intent.as_ref().is_some_and(|i| i.operation_id.as_deref() == Some(operation))
                 || record.metadata_effects.iter().any(|effect| matches!(effect,

@@ -29,7 +29,7 @@ pub struct RegistryEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rollout_plan: Option<RolloutPlan>,
     pub status: RegistryStatus,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_core::timestamp")]
     pub registered_at: OffsetDateTime,
 }
 
@@ -42,7 +42,7 @@ pub struct CandidateRecord {
     pub scorecard: Option<EvaluationScorecard>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub evidence_refs: Vec<String>,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_core::timestamp")]
     pub registered_at: OffsetDateTime,
 }
 
@@ -74,7 +74,7 @@ pub struct ArtifactEvidenceRecord {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub evidence_refs: Vec<String>,
     pub verification: ArtifactEvidenceIntegrityReport,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_core::timestamp")]
     pub registered_at: OffsetDateTime,
 }
 
@@ -93,7 +93,7 @@ pub struct ArtifactEvidenceIntegrityReport {
     pub attestation_path: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub checks: Vec<ArtifactEvidenceIntegrityCheck>,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_core::timestamp")]
     pub verified_at: OffsetDateTime,
 }
 
@@ -162,7 +162,7 @@ pub struct VerifiedReleaseMaterialRecord {
     pub active_artifact_id: ArtifactId,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub evidence_refs: Vec<String>,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_core::timestamp")]
     pub registered_at: OffsetDateTime,
 }
 
@@ -174,7 +174,7 @@ pub struct VerifiedReleaseMaterialValidationReport {
     pub rollout_plan_id: Id,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub checks: Vec<VerifiedReleaseMaterialValidationCheck>,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_core::timestamp")]
     pub verified_at: OffsetDateTime,
 }
 
@@ -208,7 +208,7 @@ pub struct TrustedArtifactSigner {
     pub allowed_rings: Vec<TrustRing>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowed_modules: Vec<ModuleId>,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_core::timestamp")]
     pub registered_at: OffsetDateTime,
     pub reason: String,
 }

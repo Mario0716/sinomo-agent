@@ -219,7 +219,8 @@ local_cluster_state_id() {
   # consume a full transport timeout on a freshly joined deep-segment node.
   # Decode only the durable local state that the completed join just wrote.
   "$BIN" debug sobj "$state_file" 2>/dev/null \
-    | sed -n 's/.*payload={"cluster_id": "\([^"]*\)".*/\1/p'
+    | sed -n 's/^  "cluster_id": id(\([0-9a-z]*\)),$/\1/p' \
+    | head -n 1
 }
 
 local_daemon_pid() {
@@ -335,9 +336,10 @@ start_formation_observation() {
 
 local_daemon_status_contains_cluster() {
   local cluster_id="$1" status_file="$DATA/daemon/status.sobj"
+  # The file holds an id as its sixteen bytes; its rendering shows the text.
   [ -n "$cluster_id" ] \
     && [ -f "$status_file" ] \
-    && grep -aFq "$cluster_id" "$status_file"
+    && "$BIN" debug sobj "$status_file" 2>/dev/null | grep -Fq "id($cluster_id)"
 }
 
 # A successful join replaces the cluster identity captured by the boot-time

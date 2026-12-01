@@ -87,13 +87,13 @@ pub struct ObserveCpuProfileResponse {
     pub frequency_hz: Option<u32>,
     #[serde(
         default,
-        with = "time::serde::rfc3339::option",
+        with = "sinomo_core::timestamp::option",
         skip_serializing_if = "Option::is_none"
     )]
     pub started_at: Option<OffsetDateTime>,
     #[serde(
         default,
-        with = "time::serde::rfc3339::option",
+        with = "sinomo_core::timestamp::option",
         skip_serializing_if = "Option::is_none"
     )]
     pub finished_at: Option<OffsetDateTime>,

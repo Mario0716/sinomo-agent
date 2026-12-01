@@ -13,7 +13,7 @@ pub struct DfsParentCountBinding {
     pub expected_destination: crate::DfsNamespaceDestinationPrecondition,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<DfsNamespaceJobOrigin>,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_core::timestamp")]
     pub created_at: OffsetDateTime,
 }
 
@@ -259,6 +259,7 @@ impl DfsParentCountParticipant {
             completed_at: (state != DfsParentCountState::Reserved)
                 .then_some(self.binding.created_at),
             failure_reason: None,
+            answer_entries: Vec::new(),
         }
     }
 }

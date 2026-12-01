@@ -2508,6 +2508,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             DfsNetworkMessage::DistributedWriteResponse(DfsDistributedWriteResponse {
                 request_id: request_id.clone(),
                 object_id: object_id.clone(),
+                committed_object: self.committed_answer_object(&result, &object_id),
                 result: result.clone(),
                 metadata_journal_batches,
             }),
@@ -3247,6 +3248,40 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         })
     }
 
+    /// The written object a committed answer carries: this primary's row
+    /// for the object the write's intent wrote, which may be another inode
+    /// than the one the request named, as it holds it when it answers.
+    pub(crate) fn committed_answer_object(
+        &self,
+        result: &DfsDistributedWriteResult,
+        object_id: &DfsObjectId,
+    ) -> Option<DfsObjectMetadata> {
+        let DfsDistributedWriteResult::Outcome {
+            outcome: NetworkedDfsWriteOutcome::Committed { intent_id, .. },
+        } = result
+        else {
+            return None;
+        };
+        let written = self
+            .coordinator
+            .intent(intent_id)
+            .map(|intent| intent.object_id.clone());
+        self.current_read_object_metadata(written.as_ref().unwrap_or(object_id))
+            .ok()
+            .filter(|object| {
+                !matches!(
+                    object.kind,
+                    DfsObjectKind::Hardlink | DfsObjectKind::Tombstone
+                )
+            })
+    }
+
+    /// The written object the committed answer of `intent_id` carried, for
+    /// that write's caller to answer from.
+    pub(crate) fn take_committed_object(&mut self, intent_id: &str) -> Option<DfsObjectMetadata> {
+        self.writes.committed_objects.remove(intent_id)
+    }
+
     pub(crate) fn take_write_outcome(
         &mut self,
         intent_id: &str,
@@ -3373,7 +3408,12 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             // first: no later answer is owed, so its id needs no owner.
             DfsDistributedWriteResult::Outcome {
                 outcome: NetworkedDfsWriteOutcome::Committed { intent_id, .. },
-            } => self.install_pending_routed_write_alias(&canonical_request_id, intent_id.clone()),
+            } => {
+                if let Some(object) = response.committed_object.clone() {
+                    self.writes.keep_committed_object(intent_id.clone(), object);
+                }
+                self.install_pending_routed_write_alias(&canonical_request_id, intent_id.clone())
+            }
             _ => {}
         }
         // Rejections carry no authoritative journal. Keeping their payload out
@@ -3808,6 +3848,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 DfsNetworkMessage::DistributedWriteResponse(DfsDistributedWriteResponse {
                     request_id: pending.request_id.clone(),
                     object_id: pending.object_id.clone(),
+                    committed_object: self.committed_answer_object(&result, &pending.object_id),
                     result: result.clone(),
                     metadata_journal_batches,
                 });
@@ -3878,6 +3919,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             DfsNetworkMessage::DistributedWriteResponse(DfsDistributedWriteResponse {
                 request_id: intent.intent_id,
                 object_id: object_id.clone(),
+                committed_object: self.committed_answer_object(&result, object_id),
                 result,
                 metadata_journal_batches,
             }),

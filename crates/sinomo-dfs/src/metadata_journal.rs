@@ -198,7 +198,7 @@ impl DfsMetadataJournalFrame<'static> {
                 "authored projection cannot carry a replica ACK".into(),
             ));
         }
-        let entry = sinomo_object_serde::from_bytes(inner)
+        let entry = crate::metadata_record_codec::decode_metadata_record(inner)
             .map_err(|e| MetadataBackendError::Serde(e.to_string()))?;
         if let Some(ack) = &ack {
             ack.validate(&entry)?;
@@ -229,8 +229,13 @@ pub fn original_metadata_journal_document(bytes: &[u8]) -> Result<&[u8]> {
         ));
     }
     if let Some(witness) = witness {
-        let entry = sinomo_object_serde::from_bytes(inner)
-            .map_err(|e| MetadataBackendError::Serde(e.to_string()))?;
+        // A source of an earlier format wraps a plain entry document.
+        let entry = if crate::metadata_record_codec::declares_record_format(inner) {
+            crate::metadata_record_codec::decode_metadata_record(inner)
+        } else {
+            sinomo_object_serde::from_bytes(inner)
+        }
+        .map_err(|e| MetadataBackendError::Serde(e.to_string()))?;
         witness.validate(&entry)?;
     }
     Ok(inner)
@@ -239,8 +244,9 @@ pub fn original_metadata_journal_document(bytes: &[u8]) -> Result<&[u8]> {
 pub(crate) fn decode_metadata_journal_frame_record(
     record: &crate::DfsMetadataJournalFrameRecord,
 ) -> Result<DfsMetadataJournalEntry> {
-    let entry: DfsMetadataJournalEntry = sinomo_object_serde::from_bytes(&record.exact_bytes)
-        .map_err(|source| MetadataBackendError::Serde(source.to_string()))?;
+    let entry: DfsMetadataJournalEntry =
+        crate::metadata_record_codec::decode_metadata_record(&record.exact_bytes)
+            .map_err(|source| MetadataBackendError::Serde(source.to_string()))?;
     if entry.sequence != record.sequence {
         return Err(MetadataBackendError::Serde(format!(
             "metadata journal frame declares sequence {} but decodes as {}",
@@ -251,7 +257,7 @@ pub(crate) fn decode_metadata_journal_frame_record(
 }
 
 fn encode_metadata_journal_entry(entry: &DfsMetadataJournalEntry) -> Result<Arc<[u8]>> {
-    let exact_bytes = sinomo_object_serde::to_bytes(entry, 1, LengthMode::U32)
+    let exact_bytes = crate::metadata_record_codec::encode_metadata_record(entry)
         .map_err(|source| MetadataBackendError::Serde(source.to_string()))?;
     u32::try_from(exact_bytes.len()).map_err(|_| {
         MetadataBackendError::Serde(format!(
@@ -2825,8 +2831,8 @@ pub(crate) fn truncate_segmented_journal_after(root: &Path, sequence: u64) -> Re
     Ok(())
 }
 
-/// Remove complete journal segments strictly older than an authoritative,
-/// durable materialization checkpoint.
+/// Remove complete journal segments older than the one before an
+/// authoritative, durable materialization checkpoint.
 ///
 /// The segment containing `checkpoint_sequence` is deliberately retained even
 /// when the checkpoint lands on its final entry. A replica whose cursor
@@ -2834,6 +2840,12 @@ pub(crate) fn truncate_segmented_journal_after(root: &Path, sequence: u64) -> Re
 /// entry, reject it, and enter the existing authoritative snapshot-repair
 /// path. Never pruning the checkpoint segment also keeps a bounded durable
 /// witness for that gap when no newer writes exist.
+///
+/// The segment before it is retained as well. The tables keep a committed
+/// write's outcome and not its body; the body is read back from its prepare
+/// frame. Keeping one whole segment behind the checkpoint keeps that frame
+/// for at least a segment's worth of later entries, whichever entry of its
+/// segment the checkpoint lands on.
 pub(crate) fn prune_segmented_journal_before_checkpoint(
     root: &Path,
     checkpoint_sequence: u64,
@@ -2843,7 +2855,7 @@ pub(crate) fn prune_segmented_journal_before_checkpoint(
     if checkpoint_sequence == 0 {
         return Ok(0);
     }
-    let retain_segment_id = journal_segment_id(checkpoint_sequence);
+    let retain_segment_id = journal_segment_id(checkpoint_sequence).saturating_sub(1);
     if retain_segment_id <= 1 {
         return Ok(0);
     }
@@ -3587,14 +3599,19 @@ mod tests {
             3
         );
         assert_eq!(
+            prune_segmented_journal_before_checkpoint(root.path(), first_in_segment_two)
+                .expect("the segment before the checkpoint's is kept"),
+            0
+        );
+        assert_eq!(
             prune_segmented_journal_before_checkpoint(root.path(), first_in_segment_three)
                 .expect("prune checkpointed segments"),
-            2
+            1
         );
 
         let segments = root.join("journal").join("segments");
         assert!(!segments.join(format!("{:020}.slog", 1)).exists());
-        assert!(!segments.join(format!("{:020}.slog", 2)).exists());
+        assert!(segments.join(format!("{:020}.slog", 2)).is_file());
         assert!(segments.join(format!("{:020}.slog", 3)).is_file());
         assert_eq!(
             journal_entries_since_limited_with_next_sequence(
@@ -3607,7 +3624,7 @@ mod tests {
             .into_iter()
             .map(|entry| entry.sequence)
             .collect::<Vec<_>>(),
-            vec![first_in_segment_three],
+            vec![first_in_segment_two, first_in_segment_three],
             "a lagging replica must observe a non-contiguous retained entry and request a snapshot"
         );
     }
@@ -4016,7 +4033,7 @@ mod tests {
         let encoded = replacements
             .iter()
             .map(|entry| {
-                sinomo_object_serde::to_bytes(entry, 1, LengthMode::U32)
+                crate::metadata_record_codec::encode_metadata_record(entry)
                     .expect("encode replacement entry")
             })
             .collect::<Vec<_>>();
@@ -4274,7 +4291,7 @@ mod tests {
             .expect("prime point cache")
             .expect("first entry");
 
-        let second_bytes = sinomo_object_serde::to_bytes(&second, 1, LengthMode::U32)
+        let second_bytes = crate::metadata_record_codec::encode_metadata_record(&second)
             .expect("encode second entry");
         let second_len = u32::try_from(second_bytes.len()).expect("bounded test entry");
         let split = second_bytes.len() / 2;

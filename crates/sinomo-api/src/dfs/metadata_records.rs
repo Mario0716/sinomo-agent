@@ -281,7 +281,7 @@ pub struct DfsObjectVersionRecord {
     pub locations: Vec<NodeId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_by_event_id: Option<EventId>,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_core::timestamp")]
     pub created_at: OffsetDateTime,
     pub visible: bool,
     pub retention: std::collections::BTreeMap<String, DfsRevisionRetentionState>,
@@ -304,7 +304,7 @@ struct DfsObjectVersionWire {
     pub locations: Vec<NodeId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_by_event_id: Option<EventId>,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_core::timestamp")]
     pub created_at: OffsetDateTime,
     pub visible: bool,
     retention: std::collections::BTreeMap<String, DfsRevisionRetentionState>,
@@ -435,7 +435,7 @@ pub struct DfsReplicaReceiptRecord {
     pub replica_node_id: NodeId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content_hash: Option<String>,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_core::timestamp")]
     pub received_at: OffsetDateTime,
     /// Generation of this receipt slot (object, version, replica) that the
     /// publisher planned against. Only a withdrawal advances a slot's
@@ -486,10 +486,10 @@ pub struct DfsWriteIntentRecord {
     /// live object or tombstone proves that a later namespace mutation won.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub create_predecessor_object_id: Option<DfsObjectId>,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_core::timestamp")]
     pub created_at: OffsetDateTime,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[serde(with = "time::serde::rfc3339::option")]
+    #[serde(with = "sinomo_core::timestamp::option")]
     pub updated_at: Option<OffsetDateTime>,
 }
 

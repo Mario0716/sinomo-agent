@@ -88,7 +88,9 @@ impl Serialize for Id {
     where
         S: Serializer,
     {
-        serializer.serialize_str(&self.0)
+        // A newtype struct of this name is the id's sixteen bytes in Sinomo
+        // Object; every other format sees the text.
+        serializer.serialize_newtype_struct(sinomo_object::serde_ext::ID_NEWTYPE, &self.0)
     }
 }
 
@@ -151,6 +153,32 @@ mod tests {
 
         let parsed: Id = serde_json::from_str(&json).expect("deserialize id");
         assert_eq!(parsed, id);
+    }
+
+    #[test]
+    fn ids_are_sixteen_bytes_in_sinomo_object() {
+        use sinomo_object::LengthMode;
+        use sinomo_object::serde_ext::{from_bytes, to_bytes};
+
+        let id = Id::new("01hxy6qa9k0t9vr4g9n8d3q5bf").expect("valid id");
+        let bytes = to_bytes(&id, 1, LengthMode::U16).expect("encode");
+        let ulid = Ulid::from_string("01HXY6QA9K0T9VR4G9N8D3Q5BF").expect("ulid");
+        let mut expected = vec![sinomo_object::tag::ID];
+        expected.extend_from_slice(&u128::from(ulid).to_be_bytes());
+        assert_eq!(bytes[12..], expected);
+        assert_eq!(from_bytes::<Id>(&bytes).expect("decode"), id);
+        // As the key of a map an id is its text.
+        let map = std::collections::BTreeMap::from([(id.clone(), 1_u8)]);
+        let bytes = to_bytes(&map, 1, LengthMode::U16).expect("encode");
+        assert!(
+            bytes
+                .windows(26)
+                .any(|window| window == id.as_str().as_bytes())
+        );
+        assert_eq!(
+            from_bytes::<std::collections::BTreeMap<Id, u8>>(&bytes).expect("decode"),
+            map
+        );
     }
 
     #[test]

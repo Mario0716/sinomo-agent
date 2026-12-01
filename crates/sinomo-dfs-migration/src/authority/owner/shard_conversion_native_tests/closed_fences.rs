@@ -90,6 +90,7 @@ fn unlink(alias_path: &str, after: &DfsObjectMetadata) -> Unlink {
             updated_at: now,
             completed_at: None,
             failure_reason: None,
+            answer_entries: Vec::new(),
         };
     let name = alias_path.replace('/', "-");
     let fence_job_id = format!("closed-fences-fence{name}");

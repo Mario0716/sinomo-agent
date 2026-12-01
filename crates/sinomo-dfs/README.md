@@ -91,9 +91,23 @@ operator action.
 Metadata journal replication is bounded by both entry count and encoded batch size. Oversized single entries still advance by themselves so a large namespace operation cannot stall a follower cursor forever. Daemon maintenance drains multiple bounded batches per publish call, with a cap that keeps each maintenance pass finite while avoiding one-batch-per-interval convergence for large metadata backlogs.
 
 The table tail log is compacted into a streamed snapshot using storage format
-12, bounding reopen cost by the latest checkpoint and recent writes. Its storage
+14, bounding reopen cost by the latest checkpoint and recent writes. Its storage
 version is independent of the V7 operation family. `sinomo-dfs` accepts only
 current storage and wire formats.
+
+Journal entries, table-log batches and snapshot rows share one record
+encoding: an object document that declares the storage format as its content
+version, is written with the
+[shared definitions](../../docs/sinomo-object-format.md#shared-definitions)
+of the record names, and uses 16-bit lengths when the record fits. A field or
+variant name that records repeat is written as its id. The name list is
+append-only, because a name's position is its id in every stored record. File
+headers and the generation envelope are documents without shared definitions,
+so a reader learns the format before it needs the names.
+
+The identity of a prepared operation body is the digest of its object
+document, written without shared definitions so that the digest does not
+depend on a list of names that grows.
 
 Each metadata shard has a storage record beside its configuration and write
 set. It names the current storage generation the shard serves and the evidence
@@ -124,7 +138,7 @@ conversion waiting on the job wakes on them. A shard without a record is old
 storage that `sinomo-dfs-migration` owns: it stays closed until its conversion
 activates a record.
 
-`sinomo-dfs-migration` owns incremental, on-demand conversion of retained storage. The Main or Embedded component supplies its cold-open provider; original source digests, archived bytes, restart progress and native installation authority remain explicit. Incompatible peer versions must be upgraded.
+`sinomo-dfs-migration` owns the on-demand conversion of such a shard and refuses stored state in a format that has no conversion. The Main or Embedded component supplies its cold-open provider; original source digests, archived bytes, restart progress and native installation authority remain explicit. Incompatible peer versions must be upgraded.
 
 Operator status includes per-shard journal positions, inbound replay cursors, and configured replica cursor lag so cluster checks can distinguish object-level repair work from metadata replication backlog.
 
@@ -232,7 +246,6 @@ An unknown outcome is neither success nor failure. The caller retries the same o
 | Routed namespace request whose caller's budget ends after dispatch | `NetworkDelivery { PossiblyApplied }`; the request was sent again under its one id until the budget |
 | FUSE / NFS | `EIO` / `NFS3ERR_IO`, returned only once the syscall has followed the shard record for as long as the mount's operation budget allows, or without limit when the mount has none. The mount keeps serving |
 | Browser conditional replace | `DaemonDfsBrowserReplaceFileIfVersionOutcome::Unknown { detail }`, also used for a pending write and a possibly applied dispatch |
-| POSIX write that committed but whose post-commit stat fails | `NetworkDelivery { PossiblyApplied }`, never `DefinitelyNotSent`: the change applied, so the caller retries the same operation id rather than writing under a new one |
 | Same-shard namespace jobs and prepared-change recovery | the job stays `Running`; a recovery pass attempts every other body and reports itself incomplete so it runs again; an unknown caused by cancellation stops the pass, and `DfsError::is_cancellation` treats it as the cancellation it is |
 
 #### Shard write sets
@@ -642,8 +655,9 @@ files
 ```
 
 The same function registers the content-store observation, counter and lock
-files. Retained-format areas such as `dfs/content/blob-packs` are registered by
-`sinomo-dfs-migration`, and the attachment component registers its own state.
+files. `sinomo-dfs-migration` registers its own records and the areas whose
+leftovers refuse a content store, `dfs/.content-conversion-v2` and
+`dfs/.content-retained`, and the attachment component registers its own state.
 
 The exact storage format is intentionally hidden behind crate APIs and metadata backend traits. Other crates should use the DFS interfaces instead of reading these files directly.
 

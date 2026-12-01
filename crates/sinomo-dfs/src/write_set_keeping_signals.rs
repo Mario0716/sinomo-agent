@@ -47,6 +47,9 @@ pub(crate) struct DfsWriteSetShardDemands {
 struct Signals {
     demands: BTreeMap<(NodeId, DfsFileSystemId, DfsMetadataShardId), DfsWriteSetShardDemands>,
     wakes: BTreeMap<NodeId, Arc<tokio::sync::Notify>>,
+    /// Counts each time the keeper aligned members of a shard.
+    alignments:
+        BTreeMap<(NodeId, DfsFileSystemId, DfsMetadataShardId), tokio::sync::watch::Sender<u64>>,
 }
 
 static SIGNALS: LazyLock<Mutex<Signals>> = LazyLock::new(Default::default);
@@ -109,6 +112,39 @@ pub(crate) fn take_commit_demands(
             Some(((key.1, key.2), demands))
         })
         .collect()
+}
+
+/// The keeper aligned members of the shard `local` is primary of with its
+/// epoch start: a commit that ended waiting for their acknowledgements can
+/// be tried again. Aligning a member does not change the write set, so this
+/// is the only event that says so.
+pub(crate) fn members_aligned(
+    local: &NodeId,
+    file_system_id: &DfsFileSystemId,
+    shard_id: &DfsMetadataShardId,
+) {
+    let mut signals = SIGNALS.lock().unwrap_or_else(|error| error.into_inner());
+    signals
+        .alignments
+        .entry((local.clone(), file_system_id.clone(), shard_id.clone()))
+        .or_insert_with(|| tokio::sync::watch::channel(0).0)
+        .send_modify(|aligned| *aligned = aligned.wrapping_add(1));
+}
+
+/// Changes each time the keeper aligns members of the shard `local` is
+/// primary of (see [`members_aligned`]).
+pub(crate) fn members_aligned_watch(
+    local: &NodeId,
+    file_system_id: &DfsFileSystemId,
+    shard_id: &DfsMetadataShardId,
+) -> tokio::sync::watch::Receiver<u64> {
+    SIGNALS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .alignments
+        .entry((local.clone(), file_system_id.clone(), shard_id.clone()))
+        .or_insert_with(|| tokio::sync::watch::channel(0).0)
+        .subscribe()
 }
 
 /// The notification `local`'s keeper waits on for commit demands.

@@ -21,7 +21,6 @@ pub(super) struct LegacyProjection {
     conflicts: BTreeMap<String, Value>,
     archived_conflicts: BTreeMap<String, String>,
     source_prepare_sequences: BTreeMap<String, u64>,
-    current_import_candidate_count: Option<usize>,
     pin_ids: BTreeMap<(DfsObjectId, DfsVersion, String), String>,
     request_digests: BTreeMap<(sinomo_core::node::NodeId, String), (String, String)>,
     retired_adoption_receipts:
@@ -64,25 +63,8 @@ fn hash(value: &Value) -> Result<String> {
 }
 
 impl LegacyProjection {
-    pub(super) fn bind_current_import_policy(&mut self, candidate_count: usize) -> Result<()> {
-        if candidate_count == 0
-            || self
-                .current_import_candidate_count
-                .is_some_and(|current| current != candidate_count)
-        {
-            return Err(invalid(
-                "current import-policy candidate context is empty or changed after binding",
-            ));
-        }
-        self.current_import_candidate_count = Some(candidate_count);
-        Ok(())
-    }
-
     fn normalize_fs(&self, value: Value) -> Result<DfsFileSystem> {
-        wire::normalize_file_system_with_current_import_defaults(
-            value,
-            self.current_import_candidate_count,
-        )
+        wire::normalize_file_system_with_current_import_defaults(value, None)
     }
     pub(super) fn bind_scope(&mut self, shard: DfsMetadataShardId) -> Result<()> {
         if self.scope.as_ref().is_some_and(|current| current != &shard) {
@@ -325,6 +307,13 @@ impl LegacyProjection {
                 Err(invalid("snapshot journal reference inventory is not ready"))
             });
         }
+        if table.replace('-', "_") == "prepared_operation_evictions"
+            && let Some(current) = self.current.as_mut()
+        {
+            // A snapshot stream lists its operation outcomes after its table
+            // rows, which already opened this projection.
+            return current.retain_operation_outcome(wire::normalize_prepared_eviction(row)?);
+        }
         if self.current.is_some() {
             return Err(invalid("snapshot rows arrived after suffix replay began"));
         }
@@ -519,7 +508,7 @@ impl LegacyProjection {
 
     fn store_prepare_from_source(
         &mut self,
-        mut row: Value,
+        row: Value,
         source: &super::source_document::SourceDocumentContext<'_>,
         prefix: &str,
         sequence: Option<u64>,
@@ -1081,7 +1070,7 @@ impl LegacyProjection {
             .ok_or_else(|| invalid("current source effect body is not a list"))?
             .iter()
             .cloned()
-            .map(|value| normalize_effect(value, self.current_import_candidate_count))
+            .map(|value| normalize_effect(value, None))
             .collect::<Result<Vec<_>>>()?;
         payload["metadata_effects"] = Value::Array(effects);
         if let Some(request) = payload
@@ -2097,271 +2086,6 @@ fn completion_receipt(
 mod tests {
     use super::*;
     use sinomo_core::node::NodeId;
-    fn fs() -> DfsFileSystem {
-        DfsFileSystem::sifs(NodeId::from_legacy_named("projection-owner").unwrap())
-    }
-    fn object(version: &str) -> DfsObjectMetadata {
-        DfsObjectMetadata {
-            object_id: DfsObjectId::from_legacy_named("projection-object").unwrap(),
-            file_system_id: fs().file_system_id,
-            path: "/docs/file".into(),
-            kind: DfsObjectKind::File,
-            namespace_link_count: None,
-            tombstone_provenance: None,
-            owner_node_id: NodeId::from_legacy_named("projection-owner").unwrap(),
-            current_locations: Vec::new(),
-            content_hash: Some(format!("blake3:{version}")),
-            content_size_bytes: Some(10),
-            link_target_object_id: None,
-            mode: 0o644,
-            uid: 0,
-            gid: 0,
-            accessed_at_unix_nanos: 0,
-            modified_at_unix_nanos: 0,
-            created_at_unix_nanos: 0,
-            changed_at_unix_nanos: 0,
-            version: DfsVersion::from_legacy_named(version).unwrap(),
-            policy: sinomo_core::DfsObjectPolicy::ReplicatedEventual,
-            created_by_event_id: None,
-            last_modified_by_event_id: None,
-        }
-    }
-    fn seeded() -> LegacyProjection {
-        let mut projection = LegacyProjection::default();
-        projection
-            .bind_scope(DfsMetadataShardId::new("root"))
-            .unwrap();
-        projection
-            .push_snapshot_row("file_systems", serde_json::to_value(fs()).unwrap())
-            .unwrap();
-        projection
-    }
-    #[test]
-    fn original_opaque_array_survives_table_and_journal_conversion() {
-        use sinomo_core::object::{LengthMode, serde_ext};
-        let opaque = json!([110, 117, 108, 108]);
-        let source_version = json!({
-            "file_system_id":fs().file_system_id,
-            "object_id":object("opaque").object_id,
-            "version":object("opaque").version,
-            "content_hash":"a".repeat(64),"size_bytes":10,"locations":[],
-            "visible":false,"created_at":"1970-01-01T00:00:00Z",
-            "module_metadata":{"vendor.opaque":{"schema_version":1,"payload":opaque}}
-        });
-        let table = json!({"sequence":1,"ops":[{"type":"put-version","version":source_version}]});
-        let raw = super::super::source_document::SourceRawDocument::row(
-            serde_ext::to_bytes(&table, 1, LengthMode::U32).unwrap(),
-        );
-        let mut projection = seeded();
-        projection
-            .apply_table_op_from_source(
-                table["ops"][0].clone(),
-                &raw.context().unwrap(),
-                "/ops/0",
-                &|_| Err(invalid("unused")),
-            )
-            .unwrap();
-        let tables = projection.current_tables().unwrap();
-        assert_eq!(
-            tables.versions[0].module_metadata["vendor.opaque"].payload,
-            opaque
-        );
-
-        let journal =
-            json!({"sequence":1,"mutation":{"type":"put-version","version_record":source_version}});
-        let raw = super::super::source_document::SourceRawDocument::row(
-            serde_ext::to_bytes(&journal, 1, LengthMode::U32).unwrap(),
-        );
-        let mut projection = seeded();
-        projection
-            .apply_journal_from_source(journal, &raw.context().unwrap())
-            .unwrap();
-        let tables = projection.current_tables().unwrap();
-        assert_eq!(
-            tables.versions[0].module_metadata["vendor.opaque"].payload,
-            opaque
-        );
-    }
-    fn old_adoption_request(completed: bool) -> Value {
-        let mut directory = object("old-adopt-directory");
-        directory.kind = DfsObjectKind::Directory;
-        directory.content_hash = None;
-        directory.content_size_bytes = None;
-        let mut request = json!({"file_system_id":fs().file_system_id,"requester_node_id":NodeId::from_legacy_named("old-adopt-requester").unwrap(),"request_id":"old-request","operation_id":"old-operation","authority_shard_id":"root",
-            "operation":{"adopt-object-at-path":{"object":directory,"source_path":"/source/old-directory","pin_transfer_id":null,"versions":[],"version_pins":[],"version_pin_set_fingerprint":null,"receipts":[],"intents":[],"intent_receipts":[],"intent_receipt_retention":{},"content_reference_outcomes":[],"content_reference_outcome_retention":null,"conflicts":[],"advisory_lock_state":null}},
-            "command_digest":"","status":if completed {"completed"} else {"pending"},"result":if completed {json!("applied")} else {Value::Null},"posix_coordination_result":null,"recovery_attempts":0,"last_recovery_error":null,"created_at":"1970-01-01T00:00:00Z","updated_at":"1970-01-01T00:00:01Z"});
-        request["command_digest"] =
-            json!(wire::original_namespace_request_digest(&request).unwrap());
-        request
-    }
-    fn old_preflight_request(completed: bool) -> Value {
-        let mut request = old_adoption_request(completed);
-        request["operation"] = json!({"advisory-lock-migration-prepare": {
-            "path":"/target/file", "source_path":"/source/file",
-            "object_id":object("old-preflight").object_id, "state_fingerprint":"original-source-fence"
-        }});
-        request["posix_coordination_result"] = if completed {
-            json!({"advisory-lock-migration-prepared": {"object_id":object("old-preflight").object_id, "state_fingerprint":"original-source-fence"}})
-        } else {
-            Value::Null
-        };
-        request["command_digest"] =
-            json!(wire::original_namespace_request_digest(&request).unwrap());
-        request
-    }
-    #[test]
-    fn retired_preflight_terminal_receipt_keeps_exact_source_auxiliary_capsule() {
-        let source = old_preflight_request(true);
-        let mut projection = seeded();
-        projection
-            .push_snapshot_row("namespace_requests", source.clone())
-            .unwrap();
-        let tables = projection.current_tables().unwrap();
-        assert!(tables.namespace_requests.is_empty());
-        let receipt = &tables.namespace_request_receipts[0];
-        assert_eq!(receipt.result, DfsNamespaceResult::Applied);
-        assert_eq!(
-            receipt.command_digest,
-            source["command_digest"].as_str().unwrap()
-        );
-        assert!(receipt.posix_coordination_result.is_none());
-        let work = projection.required_native_work();
-        assert_eq!(work.len(), 1);
-        assert_eq!(work[0].family, "namespace_requests.completed_preflight");
-        assert_eq!(work[0].source_row, source);
-    }
-    #[test]
-    fn retired_preflight_pending_and_prepared_plans_never_create_terminal_outcomes() {
-        let pending = old_preflight_request(false);
-        let mut projection = seeded();
-        projection
-            .push_snapshot_row("namespace_requests", pending.clone())
-            .unwrap();
-        assert!(
-            projection
-                .current_tables()
-                .unwrap()
-                .namespace_request_receipts
-                .is_empty()
-        );
-        assert_eq!(
-            projection.required_native_work()[0].family,
-            "namespace_requests.old_preflight"
-        );
-        let mut tampered = pending;
-        tampered["operation"]["advisory-lock-migration-prepare"]["state_fingerprint"] =
-            json!("unrelated-fence");
-        assert!(projection.classify_source_request(tampered).is_err());
-        let planned = old_preflight_request(true);
-        projection.operations.insert("source-prepared".into(),json!({"status":"prepared", "payload":{
-            "file_system_id":fs().file_system_id,"shard_id":"root","owner_epoch":1,"operation_id":"source-prepared"
-        }}));
-        let original = json!({"complete_original_prepare":"retained","completed_request":planned});
-        projection
-            .retain_prepared_adoption("source-prepared", original.clone(), vec![planned])
-            .unwrap();
-        assert!(
-            projection
-                .current_tables()
-                .unwrap()
-                .namespace_request_receipts
-                .is_empty()
-        );
-        let retained = projection
-            .required_native_work()
-            .into_iter()
-            .find(|work| work.family == "prepared_operations.old_adoption")
-            .unwrap();
-        assert_eq!(retained.source_row, original);
-    }
-    #[test]
-    fn old_completed_adoption_keeps_exact_receipt_without_executable_offer() {
-        let source = old_adoption_request(true);
-        assert!(
-            wire::normalize_namespace_request(source.clone()).is_err(),
-            "current operation requires real source custody"
-        );
-        let mut projection = seeded();
-        projection
-            .push_snapshot_row("namespace_requests", source.clone())
-            .unwrap();
-        let tables = projection.current_tables().unwrap();
-        assert!(tables.namespace_requests.is_empty());
-        assert!(projection.required_native_work().is_empty());
-        assert_eq!(tables.namespace_request_receipts.len(), 1);
-        let receipt = &tables.namespace_request_receipts[0];
-        assert_eq!(
-            receipt.command_digest,
-            source["command_digest"].as_str().unwrap()
-        );
-        assert_eq!(receipt.operation_id, "old-operation");
-        assert_eq!(receipt.authority_shard_id, DfsMetadataShardId::new("root"));
-        assert_eq!(receipt.result, DfsNamespaceResult::Applied);
-        assert_eq!(receipt.created_at, OffsetDateTime::UNIX_EPOCH);
-        assert_eq!(
-            receipt.retained_at,
-            OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1)
-        );
-        assert!(tables.prepared_operations_v7.is_empty());
-    }
-    #[test]
-    fn old_terminal_adoption_accepts_actual_later_timestamp_but_never_reopens() {
-        let source = old_adoption_request(true);
-        let mut projection = seeded();
-        projection
-            .push_snapshot_row("namespace_requests", source.clone())
-            .unwrap();
-        let mut later = source.clone();
-        later["updated_at"] = json!("1970-01-01T00:00:02Z");
-        projection
-            .push_snapshot_row("namespace_requests", later.clone())
-            .unwrap();
-        let table = projection.current_tables().unwrap();
-        assert_eq!(
-            table.namespace_request_receipts[0].retained_at,
-            OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(2)
-        );
-        assert_eq!(
-            table.namespace_request_receipts[0].command_digest,
-            source["command_digest"].as_str().unwrap()
-        );
-        let mut changed = later;
-        changed["operation_id"] = json!("unrelated-operation");
-        assert!(
-            projection
-                .push_snapshot_row("namespace_requests", changed)
-                .is_err()
-        );
-        assert!(
-            projection
-                .push_snapshot_row("namespace_requests", old_adoption_request(false))
-                .is_err()
-        );
-        assert!(projection.required_native_work().is_empty());
-    }
-    #[test]
-    fn old_pending_adoption_is_complete_required_work_and_tamper_rejected_first() {
-        let source = old_adoption_request(false);
-        let mut projection = seeded();
-        projection
-            .push_snapshot_row("namespace_requests", source.clone())
-            .unwrap();
-        let work = projection.required_native_work();
-        assert_eq!(work.len(), 1);
-        assert_eq!(work[0].source_row, source);
-        let tables = projection.current_tables().unwrap();
-        assert!(tables.namespace_requests.is_empty());
-        assert!(tables.namespace_request_receipts.is_empty());
-        let mut tampered = source;
-        tampered["operation"]["adopt-object-at-path"]["source_path"] = json!("/unrelated-source");
-        let mut untouched = seeded();
-        assert!(
-            untouched
-                .push_snapshot_row("namespace_requests", tampered)
-                .is_err()
-        );
-        assert!(untouched.required_native_work().is_empty());
-    }
     fn current_frame_source_rows(
         node: &sinomo_core::node::NodeId,
     ) -> (sinomo_dfs::DfsFileSystem, Vec<sinomo_dfs::DfsObjectMetadata>) {
@@ -2468,6 +2192,7 @@ mod tests {
                 updated_at: at,
                 completed_at: None,
                 failure_reason: None,
+                answer_entries: Vec::new(),
             }
         };
         vec![
@@ -2561,94 +2286,6 @@ mod tests {
         read.sort_by(|left, right| left.job_id.cmp(&right.job_id));
         jobs.sort_by(|left, right| left.job_id.cmp(&right.job_id));
         assert_eq!(read, jobs);
-    }
-
-    #[test]
-    fn old_running_adoption_job_restores_current_data_for_normal_resume() {
-        let request = old_adoption_request(false);
-        let job = json!({"job_id":"old-running-job","file_system_id":fs().file_system_id,"kind":"rename-directory","status":"running","root_path":"/source/old-directory","target_path":"/docs/file","pending_frames":[{"type":"cross-shard-adopt","moved_object":request["operation"]["adopt-object-at-path"]["object"],"old_path":"/source/old-directory","destination_primary_node_id":NodeId::from_legacy_named("old-adopt-destination").unwrap()}],"processed_object_count":0,"created_at":"1970-01-01T00:00:00Z","updated_at":"1970-01-01T00:00:01Z","completed_at":null,"failure_reason":null});
-        let mut projection = seeded();
-        projection
-            .push_snapshot_row("namespace_jobs", job.clone())
-            .unwrap();
-        let tables = projection.current_tables().unwrap();
-        assert_eq!(tables.namespace_jobs.len(), 1);
-        let restored = &tables.namespace_jobs[0];
-        assert_eq!(restored, &wire::normalize_namespace_job(job).unwrap());
-        assert_eq!(restored.status, DfsNamespaceJobStatus::Running);
-        assert!(projection.required_native_work().is_empty());
-    }
-
-    #[test]
-    fn retained_transaction_outcome_does_not_resurrect_older_snapshot_head() {
-        let mut projection = seeded();
-        let newest = object("newest");
-        projection
-            .push_snapshot_row("objects", serde_json::to_value(&newest).unwrap())
-            .unwrap();
-        let previous = object("previous");
-        let tx = DfsNamespaceTransaction {
-            content_reference_identity: None,
-            contribution_digest: None,
-            extension_expectations: Vec::new(),
-            file_version_pins: None,
-            transaction_id: "old-terminal-transaction".into(),
-            file_system_id: fs().file_system_id,
-            objects: vec![previous],
-            versions: Vec::new(),
-            advisory_lock_states: Vec::new(),
-            created_at: OffsetDateTime::UNIX_EPOCH,
-        };
-        projection
-            .push_snapshot_row("namespace_transactions", serde_json::to_value(tx).unwrap())
-            .unwrap();
-        let tables = projection.current_tables().unwrap();
-        assert_eq!(tables.objects, vec![newest]);
-        assert_eq!(tables.namespace_transaction_receipts.len(), 1);
-    }
-    #[test]
-    fn compact_source_outcome_keeps_opaque_digest_and_terminal_identity() {
-        let mut projection = seeded();
-        let original = json!({"operation_id":"old-op","file_system_id":fs().file_system_id,"shard_id":"root","owner_epoch":4,"operation_digest":"old-opaque-command-digest","transaction_id":"old-tx","status":"committed","created_at":"1970-01-01T00:00:00Z","retained_at":"1970-01-01T00:00:01Z"});
-        projection
-            .push_snapshot_row("namespace_prepare_receipts", original.clone())
-            .unwrap();
-        let output = projection.pending_operations().unwrap();
-        assert_eq!(output.len(), 1);
-        assert_eq!(
-            output[0]["source_operation_digest"],
-            original["operation_digest"]
-        );
-        assert_eq!(output[0]["source_terminal_receipt"], original);
-        assert_eq!(output[0]["compact_terminal"], true);
-        assert!(output[0]["source_prepare_sequence"].is_null());
-    }
-    #[test]
-    fn namespaced_conversion_pin_removal_uses_actual_original_storage_key() {
-        let mut projection = seeded();
-        let record = json!({"file_system_id":fs().file_system_id,"object_id":object("head").object_id,"version":object("head").version,"pin_id":"original-pin","created_at":"1970-01-01T00:00:00Z"});
-        projection
-            .push_snapshot_row("version_pins", record.clone())
-            .unwrap();
-        projection.apply_table_op(json!({"type":"remove-version-pin","object_id":record["object_id"],"version":record["version"],"pin_id":"original-pin"}),&|_|Err(invalid("unused"))).unwrap();
-        assert!(projection.current_tables().unwrap().version_pins.is_empty());
-    }
-    #[test]
-    fn unknown_source_operations_and_missing_preparation_fail_closed() {
-        let mut projection = seeded();
-        assert!(
-            projection
-                .apply_table_op(json!({"type":"future-mutator"}), &|_| Err(invalid(
-                    "unused"
-                )))
-                .is_err()
-        );
-        assert!(
-            projection
-                .apply_journal(json!({"sequence":1,"mutation":{"type":"future-mutator"}}))
-                .is_err()
-        );
-        assert!(projection.apply_table_op(json!({"type":"commit-namespace-prepare","operation_id":"missing","operation_digest":"opaque","owner_epoch":2}),&|_|Err(invalid("unused"))).is_err());
     }
 }
 

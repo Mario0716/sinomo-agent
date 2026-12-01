@@ -164,6 +164,14 @@ pub(crate) struct DfsMutationScheduler {
     admission_releases: tokio::sync::watch::Sender<u64>,
 }
 
+/// The node held against every admission by [`DfsMutationScheduler::try_hold_node`].
+#[derive(Debug)]
+pub(crate) struct DfsNodeHold {
+    // Released in reverse of acquisition: the answer gate, then the lock.
+    _answers: DfsAnswerWriterHold,
+    _global: tokio::sync::OwnedRwLockWriteGuard<()>,
+}
+
 /// The scheduler an admission came from. Dropping it, as the last step of
 /// releasing that admission, announces the release.
 #[derive(Debug)]
@@ -267,11 +275,25 @@ impl DfsMutationScheduler {
                 .is_some_and(|gate| gate.available_permits() == 0)
     }
 
+    /// A global admission taken without waiting, when the node is free.
+    #[cfg(test)]
     pub fn try_admit_global(self: &Arc<Self>) -> Option<DfsMutationAdmission> {
-        let global = Arc::clone(&self.global).try_write_owned().ok()?;
-        let answers = self.answers.try_hold()?;
+        let DfsNodeHold { _answers, _global } = self.try_hold_node()?;
         Some(DfsMutationAdmission::Global {
             _scheduler: DfsAdmissionRelease(Arc::clone(self)),
+            _answers,
+            _global,
+        })
+    }
+
+    /// Hold the node as a global writer does, without waiting, for work that
+    /// changes no DFS state. Nothing waits for such work to finish, so the end
+    /// of the hold announces no admission release: a release tells work that
+    /// yielded, or that awaits another publication, to run again.
+    pub fn try_hold_node(self: &Arc<Self>) -> Option<DfsNodeHold> {
+        let global = Arc::clone(&self.global).try_write_owned().ok()?;
+        let answers = self.answers.try_hold()?;
+        Some(DfsNodeHold {
             _answers: answers,
             _global: global,
         })
@@ -1184,6 +1206,42 @@ mod tests {
                 .unwrap(),
         );
         assert!(node.try_admit_global().is_some());
+    }
+
+    /// Holding the node keeps every admission out and, unlike an admission,
+    /// its end announces no release.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_node_hold_excludes_admissions_and_announces_no_release() {
+        let node = Arc::new(DfsMutationScheduler::new());
+        let lane = scope("node-hold-fs", "lane");
+        let releases = node.subscribe_admission_releases();
+        let released_before = *releases.borrow();
+
+        let hold = node.try_hold_node().expect("the idle node is held");
+        assert!(node.try_hold_node().is_none());
+        assert!(node.try_admit_global().is_none());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), node.admit(&lane))
+                .await
+                .is_err(),
+            "no exact admission while the node is held"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), node.admit_answer(&lane))
+                .await
+                .is_err(),
+            "no answer while the node is held"
+        );
+        drop(hold);
+        assert_eq!(*releases.borrow(), released_before);
+
+        drop(node.admit(&lane).await.expect("admitted after the hold"));
+        assert_eq!(*releases.borrow(), released_before + 1);
+        let exact = node.admit(&lane).await.expect("exact work holds its lane");
+        assert!(node.try_hold_node().is_none());
+        drop(exact);
+        drop(node.try_admit_global().expect("a global admission"));
+        assert_eq!(*releases.borrow(), released_before + 3);
     }
 
     /// An answer never runs while a global writer holds the node, and a

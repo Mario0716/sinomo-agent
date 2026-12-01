@@ -78,7 +78,7 @@ pub struct ServiceInstanceRecord {
     pub health: ServiceDiscoveryHealth,
     #[serde(default)]
     pub locality: ServiceDiscoveryLocality,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_base::timestamp")]
     pub updated_at: OffsetDateTime,
 }
 
@@ -112,7 +112,7 @@ struct ServiceInstanceRecordWire {
     health: ServiceDiscoveryHealth,
     #[serde(default = "legacy_service_instance_locality")]
     locality: ServiceDiscoveryLocality,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_base::timestamp")]
     updated_at: OffsetDateTime,
 }
 
@@ -771,7 +771,7 @@ mod tests {
             routes: Vec<String>,
             #[serde(default)]
             capabilities: Vec<String>,
-            #[serde(with = "time::serde::rfc3339")]
+            #[serde(with = "sinomo_base::timestamp")]
             updated_at: OffsetDateTime,
         }
 

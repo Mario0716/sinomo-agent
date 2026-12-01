@@ -2034,6 +2034,7 @@ fn dfs_peer_rpc_helpers_preserve_route_contracts() {
             frame_id: 9,
             message_id: 10,
             message: DfsNetworkMessage::DistributedWriteResponse(DfsDistributedWriteResponse {
+                committed_object: None,
                 request_id: "distributed-write-response".to_string(),
                 object_id: DfsObjectId::generate(),
                 result: DfsDistributedWriteResult::Rejected {
@@ -4593,6 +4594,7 @@ fn late_routed_responses_are_discarded_without_failing_the_event_loop() {
             .handle_namespace_response(
                 primary.clone(),
                 DfsNamespaceResponse {
+                    answer_entries: Vec::new(),
                     request_id: sinomo_core::Id::generate().to_string(),
                     committed_work: Default::default(),
                     result: DfsNamespaceResult::Applied,

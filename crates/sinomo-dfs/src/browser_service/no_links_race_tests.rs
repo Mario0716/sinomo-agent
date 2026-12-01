@@ -757,7 +757,10 @@ fn no_links_same_main_committed_reply_does_not_follow_a_replacement_symlink() {
     assert_ne!(metadata.object_id, other.object_id);
     assert_eq!(metadata.content_hash, Some(crate::content_hash(ORIGINAL)));
     assert_ne!(metadata.content_hash, other.content_hash);
-    let mut expected = daemon_dfs_browser_stat_response(retired, Vec::new(), None, None, None);
+    // The receipt is the committed original as Main held it when it
+    // answered: the rename and the replacement link came after that answer
+    // left Main, so the receipt shows neither.
+    let mut expected = daemon_dfs_browser_stat_response(original, Vec::new(), None, None, None);
     expected.path = CHILD.into();
     assert_eq!(
         serde_json::to_value(&metadata).unwrap(),

@@ -16772,12 +16772,25 @@ fn daemon_dfs_distributed_write_skips_cold_full_metadata_hydrate() {
         daemon_dfs_test_message_service_lane_open_count(&data_dir);
     let weak_primary = Arc::downgrade(&primary_service);
     drop(primary_service);
+    let allocator_trims_before_maintenance = daemon_dfs_allocator_trim_completion_count(&data_dir);
     run_daemon_dfs_maintenance_body_for_test(&paths, &runtime)
         .expect("successful maintenance tick");
     assert!(
         weak_primary.upgrade().is_none(),
         "maintenance transfers ownership out of the old cache handle"
     );
+    // The turn leaves its freed pages to the allocator cleanup owner, which
+    // returns them once the node is quiet.
+    let trim_deadline = Instant::now() + Duration::from_secs(5);
+    while daemon_dfs_allocator_trim_completion_count(&data_dir)
+        == allocator_trims_before_maintenance
+    {
+        assert!(
+            Instant::now() < trim_deadline,
+            "the pages a maintenance turn freed were not returned after it"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
     assert!(
         Arc::ptr_eq(
             &write_service,

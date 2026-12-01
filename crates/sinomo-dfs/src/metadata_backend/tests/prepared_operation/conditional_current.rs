@@ -263,11 +263,17 @@ fn native_conditional_kernel_seals_original_guard_and_preserves_committed_replay
         if message.contains("original content preparation owns reconciliation")),
         "an actual prepared write is not an absent effect"
     );
-    let committed = later
-        .prepared_operations_v7
+    // The commit left the write's outcome in the place of its body.
+    assert!(
+        !later
+            .prepared_operations_v7
+            .contains_key(&original.operation_id)
+    );
+    let eviction = later
+        .prepared_operation_evictions
         .get(&original.operation_id)
+        .cloned()
         .unwrap();
-    let eviction = crate::DfsPreparedOperationEviction::from_terminal_record(committed).unwrap();
     eviction.validate().unwrap();
     let mut evicted = before.clone();
     evicted

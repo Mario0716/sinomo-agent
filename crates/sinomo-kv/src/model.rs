@@ -513,7 +513,7 @@ pub struct KvLease {
     /// Legacy wire field. New logical-tick leases use UNIX_EPOCH to mean
     /// "no wall-clock grant time"; expiry depends only on remaining_ticks.
     /// Historical snapshots retain their stored value when decoded.
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_base::timestamp")]
     pub granted_at: OffsetDateTime,
 }
 
@@ -984,7 +984,7 @@ pub struct KvRequestAttemptRecord {
     pub request_id: KvRequestId,
     pub command_digest: KvCommandDigest,
     pub state: KvRequestAttemptState,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_base::timestamp")]
     pub updated_at: OffsetDateTime,
 }
 

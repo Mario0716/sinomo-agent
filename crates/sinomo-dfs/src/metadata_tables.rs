@@ -99,6 +99,9 @@ pub(crate) struct DfsMetadataTables {
     namespace_prepare_object_owners:
         BTreeMap<DfsFileSystemId, BTreeMap<DfsObjectId, BTreeSet<String>>>,
     namespace_prepare_path_owners: BTreeMap<DfsFileSystemId, BTreeMap<String, BTreeSet<String>>>,
+    /// The Prepared bodies that write each keyed row other than an object or
+    /// a path (see [`DfsPreparedRowKey`]); rebuilt on snapshot load.
+    namespace_prepare_row_owners: BTreeMap<DfsPreparedRowKey, BTreeSet<String>>,
     /// Derived from active request-owned prepares and rebuilt on snapshot load.
     pub(crate) namespace_prepare_request_owners: BTreeMap<(NodeId, String), BTreeSet<String>>,
     pub(crate) namespace_jobs: BTreeMap<String, DfsNamespaceJobRecord>,
@@ -546,6 +549,7 @@ pub(crate) fn prepared_payload_reservation_keys(
             .iter()
             .flat_map(|effect| effect.affected_object_ids()),
     );
+    object_ids.extend(prepared_payload_extra_object_ids(payload));
     let mut paths = payload
         .expected_path_occupants
         .iter()
@@ -559,6 +563,139 @@ pub(crate) fn prepared_payload_reservation_keys(
             .map(|object| normalize_path(&object.path)),
     );
     (object_ids, paths)
+}
+
+/// The object-keyed rows a payload writes besides its transaction objects
+/// and its object effects: its object versions, advisory-lock states and
+/// version pins, its content receipts, and its write intents.
+fn prepared_payload_extra_object_ids(
+    payload: &crate::DfsPreparedOperationPayload,
+) -> impl Iterator<Item = DfsObjectId> + '_ {
+    let transaction = &payload.transaction;
+    transaction
+        .versions
+        .iter()
+        .map(|version| version.object_id.clone())
+        .chain(
+            transaction
+                .advisory_lock_states
+                .iter()
+                .map(|state| state.object_id.clone()),
+        )
+        .chain(transaction.file_version_pins.iter().flat_map(|pins| {
+            pins.add
+                .iter()
+                .chain(pins.remove.iter())
+                .map(|pin| pin.object_id.clone())
+        }))
+        .chain(
+            payload
+                .content_receipts
+                .iter()
+                .map(|receipt| receipt.receipt.object_id.clone()),
+        )
+        .chain(
+            payload
+                .prepared_intent
+                .iter()
+                .chain(payload.terminal_intent.iter())
+                .map(|intent| intent.object_id.clone()),
+        )
+}
+
+/// A row a prepared body writes that is keyed by neither an object nor a
+/// path, and that no other protocol orders. Two bodies over the same such
+/// row overlap as two bodies over the same object do: a successor finishes
+/// an earlier Prepared body of the row before it is prepared, so no earlier
+/// body commits after it and overwrites what a later one committed.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) enum DfsPreparedRowKey {
+    /// A namespace job's one slot: its row, or the receipt that replaces it.
+    /// Every driver of the job writes the row whole, and history collection
+    /// replaces it with its receipt and later removes that receipt.
+    Job(String),
+    /// A request's receipt, which history collection writes in place of the
+    /// completed request and later removes.
+    RequestReceipt(NodeId, String),
+    /// A transaction's receipt, which an adoption copies and history
+    /// collection removes.
+    TransactionReceipt(String),
+}
+
+/// The rows keyed by neither an object nor a path that `payload` writes.
+pub(crate) fn prepared_payload_row_keys(
+    payload: &crate::DfsPreparedOperationPayload,
+) -> BTreeSet<DfsPreparedRowKey> {
+    use crate::DfsPreparedMetadataEffect as Effect;
+    let mut keys = BTreeSet::new();
+    for effect in &payload.metadata_effects {
+        let key = match effect {
+            Effect::PutNamespaceJob { job } => DfsPreparedRowKey::Job(job.job_id.clone()),
+            Effect::PutNamespaceJobReceipt { receipt } => {
+                DfsPreparedRowKey::Job(receipt.job_id.clone())
+            }
+            Effect::RemoveNamespaceJobReceipt { job_id, .. } => {
+                DfsPreparedRowKey::Job(job_id.clone())
+            }
+            Effect::PutNamespaceRequestReceipt { receipt } => {
+                DfsPreparedRowKey::RequestReceipt(
+                    receipt.requester_node_id.clone(),
+                    receipt.request_id.clone(),
+                )
+            }
+            Effect::RemoveNamespaceRequestReceipt {
+                requester_node_id,
+                request_id,
+                ..
+            } => DfsPreparedRowKey::RequestReceipt(
+                requester_node_id.clone(),
+                request_id.clone(),
+            ),
+            Effect::PutNamespaceTransactionReceipt { receipt } => {
+                DfsPreparedRowKey::TransactionReceipt(receipt.transaction_id.clone())
+            }
+            Effect::RemoveNamespaceTransactionReceipt { transaction_id, .. } => {
+                DfsPreparedRowKey::TransactionReceipt(transaction_id.clone())
+            }
+            // Keyed by an object (see `affected_object_ids`).
+            Effect::PutObject { .. }
+            | Effect::PutVersion { .. }
+            | Effect::RemoveVersion { .. }
+            | Effect::PutVersionPin { .. }
+            | Effect::RemoveVersionPin { .. }
+            | Effect::ReconcileCrossShardPinTransfer { .. }
+            | Effect::RemoveCrossShardPinTransfer { .. }
+            | Effect::FinalizeCrossShardSourceEviction { .. }
+            | Effect::PutReceipt { .. }
+            | Effect::RemoveReceipt { .. }
+            | Effect::WithdrawReceipt { .. }
+            | Effect::PutIntent { .. }
+            | Effect::RemoveRetainedRepairOwner { .. }
+            | Effect::PutIntentReceipt { .. }
+            | Effect::RemoveIntentReceipt { .. }
+            | Effect::PutAdvisoryLockState { .. }
+            | Effect::MergeContentReferenceOutcomeRetention { .. }
+            // A file system's row is ordered by its publication protocol: a
+            // retry recovers only its one exact original body and refuses
+            // while bodies are ambiguous (see
+            // `original_filesystem_preparation_for_request`).
+            | Effect::PutFileSystem { .. }
+            // A request's row is ordered by the request itself, not by
+            // overlap: the request-owned prepare index admits a retry by the
+            // row prepare it holds, a completed row is final, and recovery
+            // aborts the row prepares a completed request superseded (see
+            // `namespace_prepare_request_owners`). The same holds for the
+            // request a body completes.
+            | Effect::PutNamespaceRequest { .. }
+            // A join of retention states: bodies commute.
+            | Effect::MergeIntentReceiptRetention { .. }
+            // The exact body a digest names, whose status only advances.
+            | Effect::RemovePreparedOperation { .. }
+            | Effect::ResolvePreparedOperation { .. } => continue,
+        };
+        keys.insert(key);
+    }
+    keys
 }
 
 pub(crate) fn namespace_prepare_footprint(
@@ -1608,6 +1745,20 @@ impl DfsMetadataTables {
             Self::namespace_prepare_footprint_indexes_from_history(&self.prepared_operations_v7);
         self.namespace_prepare_object_owners = object_owners;
         self.namespace_prepare_path_owners = path_owners;
+        let mut row_owners = BTreeMap::<DfsPreparedRowKey, BTreeSet<String>>::new();
+        for prepare in self
+            .prepared_operations_v7
+            .values()
+            .filter(|prepare| prepare.status == DfsPreparedOperationStatus::Prepared)
+        {
+            for key in prepared_payload_row_keys(&prepare.payload) {
+                row_owners
+                    .entry(key)
+                    .or_default()
+                    .insert(prepare.operation_id.clone());
+            }
+        }
+        self.namespace_prepare_row_owners = row_owners;
     }
 
     /// Every request a prepare's effects admit or complete: its completed
@@ -1747,6 +1898,12 @@ impl DfsMetadataTables {
         if prepare.status != DfsPreparedOperationStatus::Prepared {
             return;
         }
+        for key in prepared_payload_row_keys(&prepare.payload) {
+            self.namespace_prepare_row_owners
+                .entry(key)
+                .or_default()
+                .insert(prepare.operation_id.clone());
+        }
         let (object_ids, paths) = footprint.into_parts();
         for object_id in object_ids {
             self.namespace_prepare_object_owners
@@ -1798,7 +1955,27 @@ impl DfsMetadataTables {
                     .iter()
                     .flat_map(|effect| effect.affected_object_ids()),
             )
+            .chain(
+                prepare
+                    .transaction
+                    .content_reference_identity
+                    .iter()
+                    .map(|identity| identity.object_id.clone()),
+            )
+            .chain(prepared_payload_extra_object_ids(&prepare.payload))
             .collect::<BTreeSet<_>>();
+        for key in prepared_payload_row_keys(&prepare.payload) {
+            let remove_row =
+                self.namespace_prepare_row_owners
+                    .get_mut(&key)
+                    .is_some_and(|owners| {
+                        owners.remove(&prepare.operation_id);
+                        owners.is_empty()
+                    });
+            if remove_row {
+                self.namespace_prepare_row_owners.remove(&key);
+            }
+        }
         for object_id in &object_ids {
             let remove_file_system = self
                 .namespace_prepare_object_owners
@@ -1940,6 +2117,11 @@ impl DfsMetadataTables {
                 if let Some(owners) = index.get(&path) {
                     ids.extend(owners.iter().cloned());
                 }
+            }
+        }
+        for key in prepared_payload_row_keys(payload) {
+            if let Some(owners) = self.namespace_prepare_row_owners.get(&key) {
+                ids.extend(owners.iter().cloned());
             }
         }
         ids.into_iter()
@@ -2725,7 +2907,10 @@ impl DfsMetadataTableRollback {
             entry.insert(entries);
         }
         match op {
-            DfsMetadataTableOp::RemovePreparedOperation { digest } => {
+            // Both leave an outcome in place of a body: an eviction always, a
+            // commit when its rows are the operation's whole outcome.
+            DfsMetadataTableOp::RemovePreparedOperation { digest }
+            | DfsMetadataTableOp::CommitPreparedOperationV7 { digest, .. } => {
                 record_rollback_value(
                     &mut self.prepared_operation_evictions,
                     &tables.prepared_operation_evictions,
@@ -2742,8 +2927,7 @@ impl DfsMetadataTableRollback {
                 &tables.prepared_operations_v7,
                 record.digest.operation_id.clone(),
             ),
-            DfsMetadataTableOp::CommitPreparedOperationV7 { digest, .. }
-            | DfsMetadataTableOp::ResolvePreparedOperation { digest, .. } => record_rollback_value(
+            DfsMetadataTableOp::ResolvePreparedOperation { digest, .. } => record_rollback_value(
                 &mut self.prepared_operations_v7,
                 &tables.prepared_operations_v7,
                 digest.operation_id.clone(),

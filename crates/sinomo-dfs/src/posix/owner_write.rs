@@ -352,7 +352,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             .map_err(|e| DfsError::Metadata {
                 message: e.to_string(),
             })?;
-            let commit = service.posix_write_file_bytes_once_commit(
+            let stat = service.posix_write_file_bytes_once_commit(
                 path,
                 bytes,
                 options,
@@ -379,7 +379,6 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 Some(requester),
                 blob,
             )?;
-            let stat = service.posix_write_commit_stat(commit)?;
             Ok(DfsPosixCoordinationResult::FileWritten(
                 crate::browser_service::daemon_dfs_browser_write_receipt(&stat),
             ))

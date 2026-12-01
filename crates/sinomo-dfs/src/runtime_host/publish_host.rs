@@ -264,7 +264,10 @@ pub(super) fn schedule_daemon_dfs_allocator_cleanup_on_runtime(
                             outcomes: Vec::new(),
                         });
                     }
-                    let Some(global_admission) = mutation_scheduler.try_admit_global() else {
+                    // Hold the node without admission: the trim changes no DFS
+                    // state, and its end must wake none of the work that waits
+                    // for an admission to be released.
+                    let Some(global_admission) = mutation_scheduler.try_hold_node() else {
                         // Never become a queued writer ahead of foreground
                         // exact-shard traffic. A later quiet pass retries.
                         continue;

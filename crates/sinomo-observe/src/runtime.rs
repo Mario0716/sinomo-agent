@@ -335,7 +335,7 @@ pub struct ObserveTraceProcess {
     pub node_id: Option<String>,
     pub process_role: String,
     pub process_id: u32,
-    #[serde(with = "time::serde::rfc3339::option")]
+    #[serde(with = "sinomo_core::timestamp::option")]
     pub started_at: Option<OffsetDateTime>,
     pub observed_monotonic_ns: u64,
     /// Linux kernel process counters, including unrelated/background work.
@@ -361,7 +361,7 @@ pub struct ObserveTraceRecord {
     pub spans: Vec<ObserveSpanContext>,
     #[serde(default)]
     pub context_truncated: bool,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_core::timestamp")]
     pub timestamp: OffsetDateTime,
     pub level: String,
     pub target: String,

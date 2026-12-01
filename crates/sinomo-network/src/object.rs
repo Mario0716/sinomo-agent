@@ -1,6 +1,6 @@
 use crate::error::{NetworkDeliveryState, NetworkError, NetworkTimeoutPhase};
 use crate::io_observer;
-use sinomo_object::{BorrowedDocumentBuilder, DecodeLimits, DecodeOptions, LengthMode, serde_ext};
+use sinomo_object::{BorrowedDocumentParts, DecodeLimits, DecodeOptions, LengthMode, serde_ext};
 use std::io::IoSlice;
 #[cfg(any(test, feature = "test-support"))]
 use std::io::{Read, Write};
@@ -560,10 +560,6 @@ impl SinomoObjectCodec {
             max_container_items: document_bytes,
             max_string_bytes: document_bytes,
             max_bytes_value_bytes: document_bytes,
-            // The serde network codec only emits dynamic documents. Reject a
-            // schema section before its declared counts can amplify allocation.
-            max_schema_types: 0,
-            max_schema_fields_per_type: 0,
             ..DecodeLimits::default()
         })
         .with_expected_version_id(self.version_id))
@@ -604,9 +600,8 @@ where
 
 #[cfg(test)]
 pub fn encode_borrowed_object_frame_to_vec(
-    document: &BorrowedDocumentBuilder<'_>,
+    parts: &BorrowedDocumentParts<'_>,
 ) -> Result<Vec<u8>, NetworkError> {
-    let parts = document.to_parts().map_err(NetworkError::object)?;
     let body_len = parts.document_len().map_err(NetworkError::object)?;
     let len_prefix = object_frame_len_prefix(body_len)?;
     let frame_bytes =
@@ -878,13 +873,12 @@ where
 
 pub async fn write_borrowed_object_frame_async<W>(
     writer: &mut W,
-    document: &BorrowedDocumentBuilder<'_>,
+    parts: &BorrowedDocumentParts<'_>,
     options: ObjectFrameIoOptions,
 ) -> Result<(), NetworkError>
 where
     W: AsyncWrite + Unpin,
 {
-    let parts = document.to_parts().map_err(NetworkError::object)?;
     let body_len = parts.document_len().map_err(NetworkError::object)?;
     let len_prefix = object_frame_len_prefix(body_len)?;
     write_all_async_frame(
@@ -1259,7 +1253,7 @@ mod serde_bytes_tests {
     };
     use crate::error::{NetworkDeliveryState, NetworkError};
     use serde::{Deserialize, Serialize};
-    use sinomo_object::{BorrowedDocumentBuilder, DocumentView, LengthMode};
+    use sinomo_object::{DocumentView, LengthMode, bytes_document_parts};
     use std::io::Cursor;
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1366,7 +1360,7 @@ mod serde_bytes_tests {
             .expect_err("network codec must enforce its configured version");
         assert!(
             matches!(error, NetworkError::Serialization { ref detail }
-                if detail.contains("unexpected version id")),
+                if detail.contains("unexpected content version")),
             "unexpected error: {error}"
         );
     }
@@ -1417,7 +1411,7 @@ mod serde_bytes_tests {
         let body = &frame[12..];
         assert_eq!(body.len(), body_len);
         let view = DocumentView::parse(body).expect("parse sobj");
-        assert_eq!(view.metadata.length_mode, LengthMode::U64);
+        assert_eq!(view.length_mode(), LengthMode::U64);
 
         let mut cursor = Cursor::new(frame);
         let decoded: BundleRecord = read_object_frame_blocking(&mut cursor).expect("read frame");
@@ -1464,7 +1458,7 @@ mod serde_bytes_tests {
         );
 
         let view = DocumentView::parse(body).expect("parse body");
-        assert_eq!(view.metadata.length_mode, LengthMode::U64);
+        assert_eq!(view.length_mode(), LengthMode::U64);
 
         let decoded: BundleRecord =
             decode_single_object_frame_from_slice(&frame).expect("decode frame");
@@ -1493,15 +1487,12 @@ mod serde_bytes_tests {
     #[test]
     fn borrowed_object_frame_vec_fallback_preserves_sobj_layout() {
         let payload: Vec<u8> = (0..=255u8).cycle().take(1024 * 1024).collect();
-        let document = BorrowedDocumentBuilder::dynamic_bytes(
-            SINOMO_NETWORK_OBJECT_VERSION,
-            LengthMode::U64,
-            &payload,
-        );
-        let parts = document.to_parts().expect("parts");
+        let parts =
+            bytes_document_parts(SINOMO_NETWORK_OBJECT_VERSION, LengthMode::U64, &payload)
+                .expect("parts");
         assert_eq!(parts.payload.as_ptr(), payload.as_ptr());
 
-        let frame = encode_borrowed_object_frame_to_vec(&document).expect("encode frame");
+        let frame = encode_borrowed_object_frame_to_vec(&parts).expect("encode frame");
         assert_eq!(&frame[..4], b"SOF2");
         let body_len = u64::from_be_bytes(frame[4..12].try_into().expect("length")) as usize;
         let body = &frame[12..];
@@ -1514,7 +1505,7 @@ mod serde_bytes_tests {
             payload.len()
         );
         let view = DocumentView::parse(body).expect("parse body");
-        assert_eq!(view.metadata.length_mode, LengthMode::U64);
+        assert_eq!(view.length_mode(), LengthMode::U64);
         let decoded: serde_bytes::ByteBuf = SinomoObjectCodec::network_frame()
             .decode(body)
             .expect("decode body");
@@ -1524,18 +1515,15 @@ mod serde_bytes_tests {
     #[tokio::test]
     async fn async_borrowed_object_frame_writer_round_trips() {
         let payload: Vec<u8> = (0..=255u8).cycle().take(4096).collect();
-        let document = BorrowedDocumentBuilder::dynamic_bytes(
-            SINOMO_NETWORK_OBJECT_VERSION,
-            LengthMode::U64,
-            &payload,
-        );
-        let parts = document.to_parts().expect("parts");
+        let parts =
+            bytes_document_parts(SINOMO_NETWORK_OBJECT_VERSION, LengthMode::U64, &payload)
+                .expect("parts");
         assert_eq!(parts.payload.as_ptr(), payload.as_ptr());
 
         let (mut writer, mut reader) = tokio::io::duplex(256);
         let write = write_borrowed_object_frame_async(
             &mut writer,
-            &document,
+            &parts,
             ObjectFrameIoOptions::idle_timeout(Duration::from_secs(1)),
         );
         let read = read_object_frame_async::<_, serde_bytes::ByteBuf>(

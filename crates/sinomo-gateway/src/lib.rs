@@ -21,7 +21,7 @@ pub struct InputChunk {
     pub source: Source,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<SessionId>,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_runtime::core::timestamp")]
     pub captured_at: OffsetDateTime,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub span: Option<EventSpan>,

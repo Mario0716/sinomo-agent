@@ -11,10 +11,16 @@ impl DfsMetadataTables {
         rollback: &mut DfsMetadataTableRollback,
     ) -> Result<()> {
         record.validate()?;
-        if self
-            .prepared_operation_evictions
-            .contains_key(&record.operation_id)
-        {
+        if let Some(outcome) = self.prepared_operation_evictions.get(&record.operation_id) {
+            // The digest binds the body: the prepare of a committed write,
+            // replayed after its commit left its outcome in the body's
+            // place, changes nothing. A collected body stays refused.
+            if outcome.digest == record.digest
+                && outcome.status == DfsPreparedOperationStatus::Committed
+                && record.payload.commit_leaves_outcome_in_rows()
+            {
+                return Ok(());
+            }
             return Err(MetadataBackendError::Serde(
                 "prepared identity has already been terminally evicted".into(),
             ));
@@ -234,7 +240,26 @@ impl DfsMetadataTables {
         record.status = DfsPreparedOperationStatus::Committed;
         record.committed_entry = Some(Box::new(entry.clone()));
         record.validate()?;
-        self.put_prepared_operation_indexed(record);
+        if record.payload.commit_leaves_outcome_in_rows() {
+            // The rows above are this write's whole outcome. The table keeps
+            // the operation's identity and commit slot, not its body.
+            // The record was validated just above; its outcome is its
+            // identity, status and commit slot.
+            let outcome = DfsPreparedOperationEviction {
+                digest: record.digest.clone(),
+                status: record.status,
+                committed_entry: record.committed_entry.clone(),
+            };
+            outcome.validate()?;
+            if let Some(prepared) = self.prepared_operations_v7.remove(&digest.operation_id) {
+                self.unindex_namespace_prepare_footprint(&prepared);
+                self.unindex_namespace_prepare_request(&prepared);
+            }
+            self.prepared_operation_evictions
+                .insert(digest.operation_id.clone(), outcome);
+        } else {
+            self.put_prepared_operation_indexed(record);
+        }
         Ok(())
     }
 }

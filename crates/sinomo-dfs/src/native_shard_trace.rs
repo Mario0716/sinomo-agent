@@ -1004,7 +1004,7 @@ impl NativeShardTraceCapture {
             .filter_map(|packet| packet.exact_frame.as_deref().map(|bytes| (packet, bytes)))
             .map(|(packet, bytes)| {
                 let decoded_entry: DfsMetadataJournalEntry =
-                    sinomo_core::object::serde_ext::from_bytes(bytes)
+                    crate::metadata_record_codec::decode_metadata_record(bytes)
                         .map_err(|error| MetadataBackendError::Serde(error.to_string()))?;
                 let retained_entry = packet.exact_entry.as_ref().ok_or_else(|| {
                     MetadataBackendError::Serde(

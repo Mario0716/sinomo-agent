@@ -35,12 +35,6 @@ impl ShardConversionEnv for Owned<'_> {
     fn capture(&self, shard: &DfsMetadataShardConfig) -> Result<CaptureProgress> {
         self.env.capture(shard)
     }
-    fn placement_evidence(
-        &self,
-        shard: &DfsMetadataShardConfig,
-    ) -> Result<Option<Vec<crate::metadata::RetainedPlacementReservation>>> {
-        self.env.placement_evidence(shard)
-    }
     fn contribution_source(&self) -> &ScriptedSource {
         self.env.contribution_source()
     }

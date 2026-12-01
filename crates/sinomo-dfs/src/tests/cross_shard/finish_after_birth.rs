@@ -90,6 +90,19 @@ fn hold_at_finish<R>(
     cluster: &mut SifsTwoPrimaryCluster,
     while_held: impl FnOnce(&mut SifsTwoPrimaryCluster) -> R,
 ) -> (R, Result<DfsStat, DfsPosixError>) {
+    hold_at_finish_as(
+        cluster,
+        &sinomo_core::Id::generate().to_string(),
+        while_held,
+    )
+}
+
+/// [`hold_at_finish`] for a move under the caller's `operation` id.
+fn hold_at_finish_as<R>(
+    cluster: &mut SifsTwoPrimaryCluster,
+    operation: &str,
+    while_held: impl FnOnce(&mut SifsTwoPrimaryCluster) -> R,
+) -> (R, Result<DfsStat, DfsPosixError>) {
     let coordinator = cluster.users_primary_node.clone();
     let mut pause = cluster
         ._runtime
@@ -97,7 +110,8 @@ fn hold_at_finish<R>(
         .unwrap();
     let mut mover = cluster._runtime.client(&cluster.replica_node).unwrap();
     let (held, outcome) = std::thread::scope(|scope| {
-        let moving = scope.spawn(move || mover.posix_rename(SOURCE, TARGET));
+        let moving =
+            scope.spawn(move || mover.posix_rename_with_operation_id(SOURCE, TARGET, operation));
         // Release each remote phase until the release is captured. A capture
         // consumes its pause, so a new one is installed before each release.
         let held = (|| -> std::result::Result<(), String> {
@@ -273,18 +287,20 @@ fn native_cross_shard_move_resumed_by_maintenance_at_its_finish_frame_converges(
     let mut cluster = foreign_parent_cluster("native-move-finish-resumed-after-birth");
     source_tree(&mut cluster);
     let coordinator = cluster.users_primary_node.clone();
-    let ((generations, tick, held_parent), outcome) = hold_at_finish(&mut cluster, |cluster| {
-        let held_parent = stored_parent(cluster).version;
-        let generations = birth(cluster, "born-at-finish", "/users/born-at-finish");
-        // Maintenance on the coordinator resumes the Running move while the
-        // caller's run waits: its own finish frame releases the reservation
-        // and touches the parent through the lane rebuilt after the birth.
-        let tick = cluster
-            ._runtime
-            .maintenance_tick(&coordinator, sinomo_core::network::DEFAULT_NETWORK_TIMEOUT)
-            .map(|observation| observation.outcome.map(drop));
-        (generations, tick, held_parent)
-    });
+    let operation = sinomo_core::Id::generate().to_string();
+    let ((generations, tick, held_parent), outcome) =
+        hold_at_finish_as(&mut cluster, &operation, |cluster| {
+            let held_parent = stored_parent(cluster).version;
+            let generations = birth(cluster, "born-at-finish", "/users/born-at-finish");
+            // Maintenance on the coordinator resumes the Running move while the
+            // caller's run waits: its own finish frame releases the reservation
+            // and touches the parent through the lane rebuilt after the birth.
+            let tick = cluster
+                ._runtime
+                .maintenance_tick(&coordinator, sinomo_core::network::DEFAULT_NETWORK_TIMEOUT)
+                .map(|observation| observation.outcome.map(drop));
+            (generations, tick, held_parent)
+        });
     assert!(
         generations.1 > generations.0,
         "the birth advances the coordinator's storage generation: {generations:?}"
@@ -297,6 +313,14 @@ fn native_cross_shard_move_resumed_by_maintenance_at_its_finish_frame_converges(
     // parent again from the row the maintenance touch committed.
     let stat = outcome.expect("the caller's move returns once its finish frame runs");
     assert_eq!(stat.path, TARGET);
+    // A replay of the operation id answers what its first run answered.
+    assert_eq!(
+        cluster
+            .replica
+            .posix_rename_with_operation_id(SOURCE, TARGET, &operation)
+            .expect("replay the move"),
+        stat
+    );
     assert_moved_and_parent_current(&mut cluster, &held_parent);
     cluster.close();
 }

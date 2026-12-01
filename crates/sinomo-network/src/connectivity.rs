@@ -122,9 +122,9 @@ pub struct ClusterConnectivityRecord {
     pub last_failure_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_reason: Option<ClusterConnectivityFailureReason>,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_base::timestamp")]
     pub observed_at: OffsetDateTime,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_base::timestamp")]
     pub expires_at: OffsetDateTime,
 }
 

@@ -424,6 +424,9 @@ pub(crate) fn namespace_rejection_current_primary(
     }
 }
 
+/// The text of a [`DfsError::Busy`] refusal, as a rejection reason carries it.
+pub(crate) const BUSY_REFUSAL: &str = "is moving between metadata shards";
+
 /// Reconstructs the retriable `Busy` class from a routed-write rejection
 /// reason, so `EAGAIN` semantics survive the string-typed wire result.
 pub(crate) fn routed_write_rejection_error(reason: &str) -> DfsError {
@@ -432,7 +435,7 @@ pub(crate) fn routed_write_rejection_error(reason: &str) -> DfsError {
             path: path.to_string(),
         };
     }
-    if reason.contains("is moving between metadata shards") {
+    if reason.contains(BUSY_REFUSAL) {
         let path = reason
             .strip_prefix("path ")
             .and_then(|rest| rest.split(" is moving between metadata shards").next())

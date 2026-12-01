@@ -85,9 +85,9 @@ pub struct DfsPlacementNodeObservation {
     pub network_metering: DfsNetworkMetering,
     #[serde(default)]
     pub resource_pressure: DfsResourcePressure,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_core::timestamp")]
     pub observed_at: OffsetDateTime,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_core::timestamp")]
     pub expires_at: OffsetDateTime,
 }
 
@@ -133,9 +133,9 @@ pub struct DfsPlacementPathObservation {
     pub delivered_bytes_per_second: Option<u64>,
     #[serde(default)]
     pub metering: DfsNetworkMetering,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_core::timestamp")]
     pub observed_at: OffsetDateTime,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_core::timestamp")]
     pub expires_at: OffsetDateTime,
 }
 
@@ -154,9 +154,9 @@ pub struct DfsPlacementSnapshot {
     pub schema_version: u32,
     pub generation: u64,
     pub primary_node_id: NodeId,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_core::timestamp")]
     pub observed_at: OffsetDateTime,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_core::timestamp")]
     pub expires_at: OffsetDateTime,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub nodes: Vec<DfsPlacementNodeObservation>,

@@ -841,6 +841,7 @@ fn non_replica_read_surfaces_authority_failure_without_sync_path() {
                     command.routed_message.frame_id.saturating_add(1),
                     command.routed_message.message_id.saturating_add(1),
                     DfsNetworkMessage::NamespaceResponse(DfsNamespaceResponse {
+                        answer_entries: Vec::new(),
                         request_id: namespace.request_id.clone(),
                         committed_work: Default::default(),
                         result: DfsNamespaceResult::Rejected {

@@ -105,6 +105,7 @@ mod metadata_object_index;
 mod metadata_pages;
 mod metadata_read_snapshot;
 mod metadata_receipt;
+mod metadata_record_codec;
 mod metadata_records;
 pub use metadata_records::{DfsParentCountAction, DfsParentCountBinding, DfsParentCountOutcome, DfsParentCountParticipant, DfsParentCountPhase, DfsParentCountPlan, DfsParentCountReceipt, DfsParentCountRejection, DfsParentCountState};
 mod metadata_rejection;
@@ -132,12 +133,14 @@ pub use metadata_candidate::{
     DfsMetadataCandidateIdentity, DfsMetadataCandidateInspection, DfsMetadataCandidateState,
     DfsMetadataCandidateWriter, inspect_metadata_candidate, read_metadata_candidate,
     read_metadata_candidate_image, receive_metadata_candidate_image,
-    write_metadata_candidate_image, write_metadata_candidate_image_inspected,
+    write_metadata_candidate_image_inspected,
 };
 #[cfg(feature = "storage-conversion")]
 pub use metadata_cursor::read_current_metadata_acknowledgement_floors;
 #[cfg(feature = "storage-conversion")]
 pub use metadata_journal::original_metadata_journal_document;
+#[cfg(feature = "storage-conversion")]
+pub use metadata_record_codec::{metadata_record_definitions, metadata_record_options};
 #[cfg(any(test, feature = "storage-conversion"))]
 pub use metadata_records::DfsMetadataTableOp as DfsMetadataCandidateRow;
 mod metadata_summary;
@@ -398,11 +401,6 @@ pub use content_store::{
     ContentStoreScrubReport, ContentStoreStagingGcOptions, ContentStoreStagingGcReport,
     ContentStoreStats, ContentStoreVersionGcOptions, ContentStoreVersionGcReport,
     ContentVersionIdentity, LocalContentStore, ObjectVersionReader,
-};
-#[cfg(feature = "storage-conversion")]
-pub use content_store::{
-    ContentImportBlobPublication, ContentImportBlobVerifier, ContentStoreStagingRow,
-    ContentStoreStagingWriter, ContentStoreVerifiedImportBlob,
 };
 pub use control_plane::{
     AsyncDfsControlPlaneKvClient, DFS_PLACEMENT_AUTHORITY_BREAK_GLASS_ACKNOWLEDGEMENT,
@@ -836,6 +834,7 @@ pub use posix_model::{
     DfsPosixFileSyncEvidence, DfsPosixFileSyncTarget, DfsPosixRemoteFileRangeReadStream,
     DfsPosixRemoteFileReadStream, DfsPosixSyncKind, DfsStat, DfsWriteOptions,
 };
+pub use protocol::DfsNamespaceAnswerEntry;
 pub use protocol::{
     DfsBlobTransferResult, DfsBulkReadItem, DfsBulkReadItemResponse, DfsBulkReadRequest,
     DfsBulkReadResponse, DfsCanonicalAuthorization, DfsCommitVersionCommand,

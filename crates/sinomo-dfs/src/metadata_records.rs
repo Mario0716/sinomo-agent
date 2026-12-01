@@ -240,7 +240,7 @@ pub struct DfsMetadataVersionPinRecord {
     pub object_id: DfsObjectId,
     pub version: DfsVersion,
     pub pin_id: String,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_core::timestamp")]
     pub created_at: OffsetDateTime,
 }
 
@@ -267,9 +267,9 @@ pub struct DfsCrossShardPinTransferRecord {
     /// remove when a retry observes that the source released the pin.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub copied_pins: Vec<DfsMetadataVersionPinRecord>,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_core::timestamp")]
     pub created_at: OffsetDateTime,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_core::timestamp")]
     pub updated_at: OffsetDateTime,
 }
 
@@ -361,11 +361,11 @@ pub struct DfsWriteIntentReceipt {
     pub touch_parent_on_create: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub create_predecessor_object_id: Option<DfsObjectId>,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_core::timestamp")]
     pub created_at: OffsetDateTime,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_core::timestamp")]
     pub terminal_at: OffsetDateTime,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_core::timestamp")]
     pub retained_at: OffsetDateTime,
 }
 
@@ -604,7 +604,7 @@ pub use sinomo_api::dfs::metadata_records::DfsWriteIntentStatus;
 pub struct DfsMetadataJournalEntry {
     pub shard_id: DfsMetadataShardId,
     pub sequence: u64,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_core::timestamp")]
     pub created_at: OffsetDateTime,
     pub mutation: DfsMetadataMutation,
 }
@@ -848,7 +848,7 @@ pub struct DfsNamespaceTransaction {
     /// Exact lock aggregates installed atomically with migrated objects.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub advisory_lock_states: Vec<DfsAdvisoryLockStateRecord>,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_core::timestamp")]
     pub created_at: OffsetDateTime,
 }
 
@@ -864,10 +864,10 @@ pub struct DfsNamespaceTransactionReceipt {
     pub transaction_id: String,
     pub file_system_id: DfsFileSystemId,
     pub transaction_digest: String,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_core::timestamp")]
     pub created_at: OffsetDateTime,
     /// Start of this terminal identity's bounded exact-retry window.
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_core::timestamp")]
     pub retained_at: OffsetDateTime,
 }
 
@@ -1029,8 +1029,8 @@ pub use prepared_operation::{
     DfsPreparedOperationStatus,
 };
 pub(crate) use prepared_operation::{
-    compound_prepared_operation_id, recovered_operation_id, recovery_operation_id,
-    retired_admission_operation_id, with_prepared_payload_validation,
+    PreparedPayloadValidationScope, compound_prepared_operation_id, recovered_operation_id,
+    recovery_operation_id, retired_admission_operation_id, with_prepared_payload_validation,
 };
 #[cfg(test)]
 pub(crate) use prepared_operation::{
@@ -1067,9 +1067,9 @@ pub struct DfsNamespaceRequestRecord {
     pub posix_coordination_result: Option<DfsPosixCoordinationResult>,
     pub recovery_attempts: u32,
     pub last_recovery_error: Option<String>,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_core::timestamp")]
     pub created_at: OffsetDateTime,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_core::timestamp")]
     pub updated_at: OffsetDateTime,
 }
 
@@ -1119,9 +1119,9 @@ pub struct DfsNamespaceRequestCompletion {
     pub transaction_id: String,
     pub result: DfsNamespaceResult,
     pub posix_coordination_result: Option<DfsPosixCoordinationResult>,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_core::timestamp")]
     pub created_at: OffsetDateTime,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_core::timestamp")]
     pub completed_at: OffsetDateTime,
 }
 
@@ -1173,10 +1173,10 @@ pub struct DfsNamespaceRequestReceipt {
     pub command_digest: String,
     pub result: DfsNamespaceResult,
     pub posix_coordination_result: Option<DfsPosixCoordinationResult>,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_core::timestamp")]
     pub created_at: OffsetDateTime,
     /// Start of this terminal identity's bounded exact-retry window.
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_core::timestamp")]
     pub retained_at: OffsetDateTime,
 }
 
@@ -1253,7 +1253,7 @@ pub struct DfsNamespaceReceiptRetentionState {
 #[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq, Ord, PartialOrd)]
 #[serde(deny_unknown_fields)]
 pub struct DfsNamespaceReceiptOrderKey {
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_core::timestamp")]
     pub created_at: OffsetDateTime,
     pub identity: String,
 }
@@ -1350,7 +1350,7 @@ impl DfsNamespaceReceiptRetentionState {
 /// Cursor for pending routed namespace-request recovery.
 pub struct DfsPendingNamespaceRequestPageCursor {
     /// Last recovery-attempt timestamp at the end of the current page.
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_core::timestamp")]
     pub updated_at: OffsetDateTime,
     /// Authenticated requester at the end of the current page.
     pub requester_node_id: NodeId,
@@ -1466,7 +1466,7 @@ pub struct DfsWriteIntentPage {
 /// Cursor for global write-intent scans.
 pub struct DfsWriteIntentScanCursor {
     /// Intent creation time at the end of the current page.
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_core::timestamp")]
     pub created_at: OffsetDateTime,
     /// Intent id at the end of the current page.
     pub intent_id: String,
@@ -1753,15 +1753,23 @@ pub struct DfsNamespaceJobRecord {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending_frames: Vec<DfsNamespaceJobFrame>,
     pub processed_object_count: u64,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_core::timestamp")]
     pub created_at: OffsetDateTime,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_core::timestamp")]
     pub updated_at: OffsetDateTime,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[serde(with = "time::serde::rfc3339::option")]
+    #[serde(with = "sinomo_core::timestamp::option")]
     pub completed_at: Option<OffsetDateTime>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_reason: Option<String>,
+    /// What the job answers its caller with: the entry its destination
+    /// adopted at the target path, the tombstone its completion left at the
+    /// source path and, for a moved hardlink, the inode as the move's
+    /// planning read it, before the change. A later run of the job, or a
+    /// replay of its operation id, answers from these exactly as its first
+    /// run did. Nothing else is kept here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub answer_entries: Vec<crate::DfsNamespaceAnswerEntry>,
 }
 mod parent_counts;
 pub use parent_counts::*;
@@ -1790,12 +1798,16 @@ pub struct DfsNamespaceJobReceipt {
     pub root_path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_path: Option<String>,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_core::timestamp")]
     pub created_at: OffsetDateTime,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_core::timestamp")]
     pub terminal_at: OffsetDateTime,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_core::timestamp")]
     pub retained_at: OffsetDateTime,
+    /// What the job answers its caller with (see
+    /// [`DfsNamespaceJobRecord::answer_entries`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub answer_entries: Vec<crate::DfsNamespaceAnswerEntry>,
 }
 
 impl DfsNamespaceJobReceipt {
@@ -1830,6 +1842,7 @@ impl DfsNamespaceJobReceipt {
             created_at: job.created_at,
             terminal_at: job.completed_at.unwrap_or(job.updated_at),
             retained_at,
+            answer_entries: job.answer_entries.clone(),
         })
     }
 

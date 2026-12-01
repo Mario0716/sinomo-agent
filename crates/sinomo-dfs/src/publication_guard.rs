@@ -322,6 +322,10 @@ impl std::fmt::Debug for DfsPublicationExecutionProvider {
     }
 }
 impl DfsPublicationExecutionProvider {
+    pub(crate) fn data_root(&self) -> &std::path::Path {
+        &self.data_root
+    }
+
     pub(crate) fn metadata_sync_flights(
         &self,
     ) -> &Arc<crate::service_sync_flights::DfsMetadataSyncFlights> {
@@ -1249,11 +1253,14 @@ impl<T: crate::DfsMessageTransport> crate::NetworkedDfsService<T> {
             owner_epoch: payload.owner_epoch,
             operation_id: payload.operation_id.clone(),
         })?;
+        let mut phase = crate::service_trace::DfsPhaseTimer::new("publish");
         let digest = self.prepare_payload_for_publication_with_file_system(
             payload,
             configured_file_system,
         )?;
+        phase.mark("prepare");
         let publication = self.commit_stored_prepared_operation(&digest)?;
+        phase.mark("commit");
         if publication.published
             && let Some(tracker) = &self.committed_work_tracker
         {
@@ -1479,7 +1486,9 @@ impl<T: crate::DfsMessageTransport> crate::NetworkedDfsService<T> {
         mut payload: crate::DfsPreparedOperationPayload,
         configured_file_system: Option<&crate::DfsFileSystem>,
     ) -> Result<DfsPreparedOperationDigest> {
+        let mut phase = crate::service_trace::DfsPhaseTimer::new("publish-prepare");
         let predecessors = self.finish_prepared_bodies_overlapping(&payload)?;
+        phase.mark("predecessors");
         self.rebind_prepared_publication_instance_if_frozen(&payload)
             .map_err(|error| MetadataBackendError::Serde(error.to_string()))?;
         let (stored_file_system, existing_prepare) = self
@@ -1580,6 +1589,7 @@ impl<T: crate::DfsMessageTransport> crate::NetworkedDfsService<T> {
         } else {
             None
         };
+        phase.mark("bound");
         let operation_id = payload.operation_id.clone();
         let digest = self
             .metadata_backend
@@ -1593,6 +1603,7 @@ impl<T: crate::DfsMessageTransport> crate::NetworkedDfsService<T> {
             .map_err(|error| predecessor_refusal(error, operation_id, predecessors))?;
         // Record actual durable custody BEFORE authorization can fail or lose
         // a response. A retained request-owned prepare is not DefinitelyNotSent.
+        phase.mark("backend-prepare");
         if completes_request {
             self.namespace_execution.record_prepare();
         }
@@ -1719,6 +1730,7 @@ impl<T: crate::DfsMessageTransport> crate::NetworkedDfsService<T> {
         &mut self,
         digest: &DfsPreparedOperationDigest,
     ) -> std::result::Result<DfsPreparedPublication, crate::DfsError> {
+        let mut phase = crate::service_trace::DfsPhaseTimer::new("publish-commit");
         let record = self
             .metadata_backend
             .as_ref()
@@ -1790,6 +1802,7 @@ impl<T: crate::DfsMessageTransport> crate::NetworkedDfsService<T> {
         // The fence answers `None` when the shard record moved past what this
         // round acknowledged; another round runs against the new record,
         // bounded by the caller's deadline alone.
+        phase.mark("record");
         let guard = loop {
             if let Some(guard) =
                 self.authorize_prepared_publication_from_record(digest, record.clone())?
@@ -1818,12 +1831,14 @@ impl<T: crate::DfsMessageTransport> crate::NetworkedDfsService<T> {
         {
             after_authorization(digest, &payload);
         }
+        phase.mark("authorize");
         let source_witness = guard.source_witness.clone();
         let committed = self
             .metadata_backend
             .as_mut()
             .expect("prepared backend")
             .commit_prepared_operation(digest, guard)?;
+        phase.mark("backend-commit");
         if !committed.published {
             self.refresh_recorded_prepared_rows(&payload)?;
         } else if let Some(witness) = source_witness {
@@ -1913,6 +1928,7 @@ impl<T: crate::DfsMessageTransport> crate::NetworkedDfsService<T> {
         digest: &DfsPreparedOperationDigest,
         record: crate::DfsPreparedOperationRecord,
     ) -> std::result::Result<Option<DfsPublicationGuard>, crate::DfsError> {
+        let mut phase = crate::service_trace::DfsPhaseTimer::new("authorize");
         let backend = self.metadata_backend.as_ref().expect("prepared backend");
         record.validate()?;
         if record.digest != *digest {
@@ -1961,6 +1977,7 @@ impl<T: crate::DfsMessageTransport> crate::NetworkedDfsService<T> {
         // A receipt that states what its holder already made durable is
         // recorded by the primary of a write-set shard alone: no member
         // acknowledges it first, and ordinary replication carries it.
+        phase.mark("owner");
         let mut recorded_receipt = self.shard_recording_receipt_alone(digest, &payload)?;
         let (authorization, unrecorded_holders) = if recorded_receipt.is_some() {
             (None, Vec::new())
@@ -2023,6 +2040,7 @@ impl<T: crate::DfsMessageTransport> crate::NetworkedDfsService<T> {
         } else {
             (None, Vec::new())
         };
+        phase.mark("round");
         let source_witness = self.source_adoption.witness();
         let custody = source_witness
             .as_deref()

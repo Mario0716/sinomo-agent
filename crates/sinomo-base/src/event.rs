@@ -5,7 +5,7 @@ use time::OffsetDateTime;
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct EventEnvelope {
     pub event_id: Id,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "crate::timestamp")]
     pub time: OffsetDateTime,
     pub origin_node_id: Id,
     #[serde(default, skip_serializing_if = "Option::is_none")]

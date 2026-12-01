@@ -28,7 +28,7 @@ pub struct ClusterKvRaftCatchUpProof {
     pub term: u64,
     pub required_log_index: u64,
     pub observed_match_index: u64,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_base::timestamp")]
     pub observed_at: OffsetDateTime,
 }
 
@@ -44,7 +44,7 @@ pub struct ClusterKvRaftConfigChangeEvidence {
     pub term: u64,
     pub log_index: u64,
     pub revision: KvRevision,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_base::timestamp")]
     pub observed_at: OffsetDateTime,
 }
 
@@ -61,7 +61,7 @@ pub struct ClusterKvRaftConfigChange {
     pub catch_up_proof: Option<ClusterKvRaftCatchUpProof>,
     #[serde(default, deserialize_with = "deserialize_fallible_vec")]
     pub evidence: Vec<ClusterKvRaftConfigChangeEvidence>,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_base::timestamp")]
     pub updated_at: OffsetDateTime,
 }
 
@@ -236,7 +236,7 @@ pub struct ClusterKvRaftPeerProgress {
     pub next_index: u64,
     pub match_index: u64,
     pub last_accepted_index: u64,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_base::timestamp")]
     pub observed_at: OffsetDateTime,
 }
 

@@ -1,457 +1,317 @@
-//! Conversion of node-local pins and retired maintenance cursors. A legacy
-//! node-local repair queue needs no conversion: repair work derives from the
-//! shard tables, and DFS removes the old queue files when it opens the root.
-//! The normal component data owner retains custody during every call.
-mod mounted;
-
-use serde_json::Value;
-use sinomo_core::object::{LengthMode, serde_ext as sobj};
-use sinomo_core::storage::durable_file::{
-    DurableAtomicFileOptions, sync_directory, write_file_atomic,
-};
-use sinomo_dfs::{
-    DfsAntiEntropyCursorRecord, DfsPinRecord, DfsStoragePreparation, MetadataBackendError,
-};
-use std::collections::BTreeMap;
-use std::fs::{self, ReadDir};
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+//! Admission of the node-local DFS records: pins, maintenance cursors and
+//! mounted mutation state. A root is current once it carries the marker of
+//! the current format. Any other root, with no marker or with the marker of
+//! the format before, receives that marker when no record below it was
+//! written before the current format, which includes a root that holds no
+//! record yet. A record written before the current format has no conversion
+//! and is refused. Each record's own reader validates its content.
+use sinomo_core::object::{Error as DocumentError, document_header};
+use sinomo_core::storage::durable_file::{DurableAtomicFileOptions, write_file_atomic};
+use sinomo_dfs::{DfsStoragePreparation, MetadataBackendError};
+use std::fs;
+use std::io::Read;
+use std::path::Path;
 
 type Result<T> = std::result::Result<T, MetadataBackendError>;
 const MARKER: &str = "local-state-converted-v8";
-const MARKER_BYTES: &[u8] = b"dfs-local-state-converted-v8\n";
+/// The marker's content below a root of the current format.
+const MARKER_BYTES: &[u8] = b"dfs-local-state-v9\n";
+/// The marker's content below a root of the format before the current one.
+const EARLIER_MARKER_BYTES: &[u8] = b"dfs-local-state-converted-v8\n";
+/// The directories of node-local records below the DFS root, and whether a
+/// `.json` file below them is a record written before the current format.
+const RECORD_DIRECTORIES: [(&str, bool); 4] = [
+    ("pins", false),
+    ("anti-entropy-cursors", true),
+    ("metadata-replication-cursors", true),
+    ("mounted-mutation-outbox", false),
+];
+/// More bytes than the head of a document: its magic, metadata and length.
+const DOCUMENT_HEAD_BYTES: u64 = 32;
 fn error(value: impl std::fmt::Display) -> MetadataBackendError {
-    MetadataBackendError::Serde(format!("local DFS storage conversion: {value}"))
+    MetadataBackendError::Serde(format!("local DFS storage: {value}"))
 }
+/// Whether `root` is absent or carries the marker of the current format. A
+/// root with no marker, or with the marker of the format before, is not
+/// current. A marker of any other content is an error.
 pub(crate) fn current(root: &Path) -> Result<bool> {
     if !root.exists() { return Ok(true); }
     let marker = root.join(MARKER);
     if !marker.exists() { return Ok(false); }
-    if bounded_read(&marker)? != MARKER_BYTES {
-        return Err(error("local storage conversion marker is malformed"));
-    }
-    Ok(true)
-}
-#[derive(Clone, Copy)]
-enum Kind {
-    Pins,
-    AntiEntropy,
-    Replication,
-    MountedRoot,
-    MountedSession,
-    MountedOperation,
-}
-struct Session {
-    directories: Vec<(Kind, ReadDir)>,
-    pending_mounted: Option<(mounted::Role, PathBuf)>,
+    let bytes = bounded_read(&marker)?;
+    if bytes == MARKER_BYTES { return Ok(true); }
+    if bytes == EARLIER_MARKER_BYTES { return Ok(false); }
+    Err(error(format!("marker {} is malformed", marker.display())))
 }
 #[derive(Default)]
-pub(crate) struct LocalStateConverter {
-    sessions: Mutex<BTreeMap<PathBuf, Arc<Mutex<Option<Session>>>>>,
-}
+pub(crate) struct LocalStateConverter;
 impl LocalStateConverter {
-    pub(crate) fn prepare(&self, root: &Path, budget: usize) -> Result<DfsStoragePreparation> {
-        if !root.exists() {
+    /// Ready once `root` is current. Any other root receives the marker of
+    /// the current format, in place of the marker of the format before when
+    /// it carries one, when no record below it was written before the current
+    /// format. That check reads the head of every record once and is not
+    /// divided by `_budget`.
+    pub(crate) fn prepare(&self, root: &Path, _budget: usize) -> Result<DfsStoragePreparation> {
+        if current(root)? {
             return Ok(DfsStoragePreparation::Ready);
         }
-        let root = root.canonicalize().map_err(error)?;
-        let marker = root.join(MARKER);
-        if marker.exists() {
-            if bounded_read(&marker)? != MARKER_BYTES {
-                return Err(error("local storage conversion marker is malformed"));
+        for (name, json_is_earlier) in RECORD_DIRECTORIES {
+            let directory = root.join(name);
+            match fs::symlink_metadata(&directory) {
+                Ok(metadata) if metadata.is_dir() => {
+                    require_current_records(root, &directory, json_is_earlier)?;
+                }
+                Ok(_) => {
+                    return Err(error(format!(
+                        "{} is not a directory",
+                        directory.display()
+                    )));
+                }
+                Err(failed) if failed.kind() == std::io::ErrorKind::NotFound => {}
+                Err(failed) => return Err(error(failed)),
             }
-            // This completed root contract also covers later native queue
-            // appends. Their current owner validates them without conversion.
-            return Ok(DfsStoragePreparation::Ready);
         }
-        let slot = {
-            let mut sessions = self.sessions.lock().map_err(error)?;
-            Arc::clone(
-                sessions
-                    .entry(root.clone())
-                    .or_insert_with(|| Arc::new(Mutex::new(None))),
-            )
-        };
-        let mut owned_session = slot.lock().map_err(error)?;
-        if owned_session.is_none() {
-            let mut directories = Vec::new();
-            for (kind, name) in [
-                (Kind::Pins, "pins"),
-                (Kind::AntiEntropy, "anti-entropy-cursors"),
-                (Kind::Replication, "metadata-replication-cursors"),
-                (Kind::MountedRoot, "mounted-mutation-outbox"),
-            ] {
-                let path = root.join(name);
-                if path.exists() {
-                    if !fs::symlink_metadata(&path).map_err(error)?.is_dir() {
-                        return Err(error("conversion directory is not a physical directory"));
-                    }
-                    directories.push((kind, fs::read_dir(&path).map_err(error)?));
-                }
-            }
-            *owned_session = Some(Session {
-                directories,
-                pending_mounted: None,
-            });
-        }
-        let result = (|| {
-            let session = owned_session
-                .as_mut()
-                .expect("owned local conversion session");
-            let mut processed = 0;
-            if let Some((role, path)) = &session.pending_mounted {
-                if !mounted::convert(&root, path, *role)? {
-                    return Ok(DfsStoragePreparation::Pending {
-                        processed_records: 0,
-                    });
-                }
-                session.pending_mounted = None;
-                processed += 1;
-            }
-            while processed < budget.max(1) {
-                let Some((kind, entries)) = session.directories.last_mut() else {
-                    write_file_atomic(
-                        &marker,
-                        MARKER_BYTES,
-                        DurableAtomicFileOptions::new("conversion", "tmp").sync_all(),
-                    )
-                    .map_err(error)?;
-                    return Ok(DfsStoragePreparation::Ready);
-                };
-                let kind = *kind;
-                let Some(entry) = entries.next() else {
-                    session.directories.pop();
-                    continue;
-                };
-                let entry = entry.map_err(error)?;
-                processed += 1;
-                let path = entry.path();
-                let ty = entry.file_type().map_err(error)?;
-                if ty.is_symlink() {
-                    return Err(error("source side-file symlink is forbidden"));
-                }
-                if ty.is_dir() {
-                    let next = match kind {
-                        Kind::Replication => Some(kind),
-                        Kind::MountedRoot => {
-                            match path.file_name().and_then(|name| name.to_str()) {
-                                Some("sessions" | "preparing-sessions" | "retired-sessions") => {
-                                    Some(Kind::MountedSession)
-                                }
-                                Some(
-                                    "operations" | "preparing-operations" | "retired-operations",
-                                ) => Some(Kind::MountedOperation),
-                                _ => None,
-                            }
-                        }
-                        Kind::MountedSession | Kind::MountedOperation => Some(kind),
-                        _ => None,
-                    };
-                    if let Some(next) = next {
-                        session
-                            .directories
-                            .push((next, fs::read_dir(path).map_err(error)?));
-                    }
-                    continue;
-                }
-                if !ty.is_file() {
-                    return Err(error("source side file is not regular"));
-                }
-                let mounted_role = match (kind, path.file_name().and_then(|name| name.to_str())) {
-                    (Kind::MountedRoot, Some("daemon-committed-work-latch.sobj")) => {
-                        Some(mounted::Role::Latch)
-                    }
-                    (Kind::MountedSession, Some("state.sobj")) => Some(mounted::Role::Session),
-                    (Kind::MountedOperation, Some("state.sobj")) => Some(mounted::Role::Operation),
-                    (Kind::MountedOperation, Some("cleanup-authorized.sobj")) => {
-                        Some(mounted::Role::CleanupAuthorization)
-                    }
-                    _ => None,
-                };
-                if let Some(role) = mounted_role {
-                    if !mounted::convert(&root, &path, role)? {
-                        session.pending_mounted = Some((role, path));
-                        return Ok(DfsStoragePreparation::Pending {
-                            processed_records: processed,
-                        });
-                    }
-                    continue;
-                }
-                match (kind, path.extension().and_then(|x| x.to_str())) {
-                    (Kind::Pins, Some("sobj")) => convert_pin(&root, &path)?,
-                    (Kind::AntiEntropy, Some("json")) => convert_anti_entropy(&root, &path)?,
-                    (Kind::Replication, Some("json")) => {
-                        let value: Value =
-                            serde_json::from_slice(&bounded_read(&path)?).map_err(error)?;
-                        if value
-                            .get("target_node_id")
-                            .and_then(Value::as_str)
-                            .is_none()
-                            || value.get("shard_id").and_then(Value::as_str).is_none()
-                            || value
-                                .get("next_after_sequence")
-                                .and_then(Value::as_u64)
-                                .is_none()
-                        {
-                            return Err(error("malformed retired replication cursor"));
-                        }
-                        // Its sequence names the SOURCE chain, not the converted native
-                        // chain. Preserve it as evidence; native replication resumes
-                        // from its own certified prefix and current cursor.
-                        archive(&root, &path)?;
-                    }
-                    _ => {}
-                }
-            }
-            Ok(DfsStoragePreparation::Pending {
-                processed_records: processed,
-            })
-        })();
-        if result.is_err() || matches!(result, Ok(DfsStoragePreparation::Ready)) {
-            owned_session.take();
-        }
-        result
+        write_file_atomic(
+            &root.join(MARKER),
+            MARKER_BYTES,
+            DurableAtomicFileOptions::new(MARKER, "tmp").sync_all(),
+        )
+        .map_err(error)?;
+        Ok(DfsStoragePreparation::Ready)
     }
 }
 fn bounded_read(path: &Path) -> Result<Vec<u8>> {
     if fs::metadata(path).map_err(error)?.len() > 16 * 1024 * 1024 {
-        return Err(error("source local record exceeds 16 MiB"));
+        return Err(error(format!("{} exceeds 16 MiB", path.display())));
     }
     fs::read(path).map_err(error)
 }
-fn source_id(value: &Value, field: &str) -> Result<sinomo_core::Id> {
-    let source = value
-        .get(field)
-        .and_then(Value::as_str)
-        .ok_or_else(|| error(format!("source omitted {field}")))?;
-    sinomo_core::Id::new(source)
-        .or_else(|_| sinomo_core::Id::from_legacy_named(source))
-        .map_err(error)
-}
-fn segment(value: &impl ToString) -> String {
-    value
-        .to_string()
-        .trim_matches('/')
-        .replace(['/', '\\', ':'], "_")
-}
-fn pin_path(root: &Path, record: &DfsPinRecord) -> PathBuf {
-    root.join("pins").join(format!(
-        "{}-{}-{}-{}.sobj",
-        segment(&record.file_system_id),
-        blake3::hash(record.path.trim_matches('/').as_bytes()).to_hex(),
-        segment(&record.pinned_by_node_id),
-        segment(&record.mode)
-    ))
-}
-fn convert_pin(root: &Path, path: &Path) -> Result<()> {
-    let bytes = bounded_read(path)?;
-    let mut value: Value = sobj::from_bytes(&bytes).map_err(error)?;
-    for field in ["file_system_id", "pinned_by_node_id"] {
-        value[field] = serde_json::to_value(source_id(&value, field)?).map_err(error)?;
-    }
-    if value.get("object_id").is_some_and(|id| !id.is_null()) {
-        value["object_id"] =
-            serde_json::to_value(source_id(&value, "object_id")?).map_err(error)?;
-    }
-    let record: DfsPinRecord = serde_json::from_value(value).map_err(error)?;
-    let current = pin_path(root, &record);
-    if current == path {
-        return Ok(());
-    }
-    let encoded = sobj::to_bytes(&record, 1, LengthMode::U32).map_err(error)?;
-    if current.exists() {
-        let existing: DfsPinRecord = sobj::from_bytes(&bounded_read(&current)?).map_err(error)?;
-        if existing != record {
-            return Err(error("retained pin conflicts with an existing current pin"));
-        }
-    } else {
-        write_file_atomic(
-            &current,
-            &encoded,
-            DurableAtomicFileOptions::new("conversion", "tmp").sync_all(),
-        )
-        .map_err(error)?;
-    }
-    archive(root, path)
-}
-fn convert_anti_entropy(root: &Path, path: &Path) -> Result<()> {
-    let value: Value = serde_json::from_slice(&bounded_read(path)?).map_err(error)?;
-    let file_system_id = source_id(&value, "file_system_id")?;
-    let current = root
-        .join("anti-entropy-cursors")
-        .join(format!("{}.sobj", segment(&file_system_id)));
-    if current.exists() {
-        let existing: DfsAntiEntropyCursorRecord =
-            sobj::from_bytes(&bounded_read(&current)?).map_err(error)?;
-        if existing.file_system_id != file_system_id {
-            return Err(error(
-                "current anti-entropy cursor changed filesystem identity",
-            ));
-        }
-    } else {
-        // The old walk cursor refers to the retired table layout. Restart the
-        // current bounded walk instead of skipping unvisited native rows.
-        let record = DfsAntiEntropyCursorRecord {
-            file_system_id,
-            next_cursor: None,
+/// Refuses `directory` when a file below it is a record written before the
+/// current format: a `.sobj` file that is an earlier document or, where
+/// `json_is_earlier`, a `.json` file. Lock files and the other files a node
+/// keeps beside its records are no records, and neither is an entry removed
+/// while its directory is read. An entry that is neither a file nor a
+/// directory cannot be examined and is refused.
+fn require_current_records(root: &Path, directory: &Path, json_is_earlier: bool) -> Result<()> {
+    let mut pending = vec![directory.to_owned()];
+    while let Some(next) = pending.pop() {
+        let entries = match fs::read_dir(&next) {
+            Ok(entries) => entries,
+            Err(failed) if failed.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(failed) => return Err(error(failed)),
         };
-        write_file_atomic(
-            &current,
-            &sobj::to_bytes(&record, 1, LengthMode::U32).map_err(error)?,
-            DurableAtomicFileOptions::new("conversion", "tmp").sync_all(),
-        )
-        .map_err(error)?;
-    }
-    archive(root, path)
-}
-fn archive(root: &Path, path: &Path) -> Result<()> {
-    let relative = path.strip_prefix(root).map_err(error)?;
-    let bytes = bounded_read(path)?;
-    let destination = root
-        .join("migration-retained/local-state")
-        .join(blake3::hash(&bytes).to_hex().as_str())
-        .join(relative);
-    fs::create_dir_all(
-        destination
-            .parent()
-            .ok_or_else(|| error("archive has no parent"))?,
-    )
-    .map_err(error)?;
-    if destination.exists() {
-        if bounded_read(&destination)? != bytes {
-            return Err(error("retained local source evidence changed"));
+        for entry in entries {
+            let entry = entry.map_err(error)?;
+            let path = entry.path();
+            let kind = entry.file_type().map_err(error)?;
+            if kind.is_dir() {
+                pending.push(path);
+                continue;
+            }
+            if !kind.is_file() {
+                return Err(error(format!(
+                    "{} is neither a file nor a directory",
+                    path.display()
+                )));
+            }
+            let earlier = match path.extension().and_then(|extension| extension.to_str()) {
+                Some("sobj") => earlier_document(&path)?,
+                Some("json") => json_is_earlier,
+                _ => false,
+            };
+            if earlier {
+                return Err(error(format!(
+                    "{} holds {}, which was written before the current format; earlier formats have no conversion, so this node's local state must be recreated",
+                    root.display(),
+                    path.strip_prefix(root).unwrap_or(&path).display()
+                )));
+            }
         }
-        sync_archive_parents(root, &destination)?;
-        fs::remove_file(path).map_err(error)?;
-    } else {
-        fs::rename(path, &destination).map_err(error)?;
-        sync_archive_parents(root, &destination)?;
     }
-    sync_directory(path.parent().ok_or_else(|| error("source has no parent"))?).map_err(error)?;
     Ok(())
 }
-
-fn sync_archive_parents(root: &Path, destination: &Path) -> Result<()> {
-    let mut parent = destination.parent();
-    while let Some(directory) = parent {
-        sync_directory(directory).map_err(error)?;
-        if directory == root {
-            return Ok(());
-        }
-        parent = directory.parent();
-    }
-    Err(error("source archive escaped its owned root"))
+/// Whether the file at `path` is a document written before the current
+/// format: its first bytes carry another magic or format version than a
+/// document of the current format does. A file removed since its directory
+/// was read is no document.
+fn earlier_document(path: &Path) -> Result<bool> {
+    let mut head = Vec::new();
+    match fs::File::open(path) {
+        Ok(file) => file
+            .take(DOCUMENT_HEAD_BYTES)
+            .read_to_end(&mut head)
+            .map_err(error)?,
+        Err(failed) if failed.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(failed) => return Err(error(failed)),
+    };
+    Ok(matches!(
+        document_header(&head),
+        Err(DocumentError::InvalidMagic | DocumentError::UnsupportedFormatVersion(_))
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sinomo_dfs::{DfsPinMode, LocalDfsPinStore};
+    use sinomo_core::object::{LengthMode, serde_ext};
+    use sinomo_dfs::{DfsAntiEntropyCursorRecord, DfsPinMode, DfsPinRecord, LocalDfsPinStore};
     use time::OffsetDateTime;
 
-    #[test]
-    fn a_root_with_a_legacy_repair_queue_converts_without_reading_it() {
-        let dir = sinomo_testdir::TestDir::new("local-state-legacy-repair-queue");
-        let root = dir.path().join("dfs");
-        let maintenance = root.join("maintenance");
-        fs::create_dir_all(&maintenance).unwrap();
-        // Rows, custody and births of the removed node-local queue, in its old
-        // snapshot and log, plus a partial earlier conversion copy.
-        fs::write(
-            maintenance.join("repair-attempts.sobj"),
-            b"not a current format",
-        )
-        .unwrap();
-        fs::write(
-            maintenance.join("repair-attempts.active.slog"),
-            b"old frames",
-        )
-        .unwrap();
-        let retained = root.join("migration-retained/local-state/repair-v8");
-        fs::create_dir_all(&retained).unwrap();
-        fs::write(retained.join("progress.json"), b"{}").unwrap();
-        let converter = LocalStateConverter::default();
-        assert!(matches!(
-            converter.prepare(&root, 16).unwrap(),
-            DfsStoragePreparation::Ready
-        ));
-        assert!(root.join(MARKER).exists());
-        assert!(matches!(
-            converter.prepare(&root, 16).unwrap(),
-            DfsStoragePreparation::Ready
-        ));
+    /// The first bytes of a document of format version 1.
+    const EARLIER_DOCUMENT: &[u8] = b"SOBJ\x01\x00\x04\x00\x10\x00\x00\x00\x00\x00\x00\x00";
+
+    fn prepare(root: &Path) -> Result<DfsStoragePreparation> {
+        LocalStateConverter.prepare(root, sinomo_dfs::DFS_STORAGE_PREPARATION_RECORD_BUDGET)
     }
 
-    fn old_pin(root: &Path) -> (PathBuf, DfsPinRecord) {
-        let record = DfsPinRecord {
-            file_system_id: sinomo_core::Id::from_legacy_named("local-state-fs").unwrap(),
+    #[test]
+    fn a_root_that_holds_no_record_receives_its_marker() {
+        let dir = sinomo_testdir::TestDir::new("local-state-no-record");
+        let root = dir.path().join("dfs");
+        assert_eq!(prepare(&root).unwrap(), DfsStoragePreparation::Ready);
+        assert!(!root.exists(), "an absent root stays absent");
+        // What a node creates below its root before its first record.
+        let outbox = root.join("mounted-mutation-outbox");
+        fs::create_dir_all(outbox.join("sessions")).unwrap();
+        fs::create_dir_all(outbox.join("operations")).unwrap();
+        fs::write(outbox.join("outbox.lock"), b"").unwrap();
+        assert!(!current(&root).unwrap());
+        assert_eq!(prepare(&root).unwrap(), DfsStoragePreparation::Ready);
+        assert_eq!(fs::read(root.join(MARKER)).unwrap(), MARKER_BYTES);
+        assert!(current(&root).unwrap());
+        assert_eq!(prepare(&root).unwrap(), DfsStoragePreparation::Ready);
+    }
+
+    #[test]
+    fn records_of_the_current_format_are_admitted_without_a_marker() {
+        let dir = sinomo_testdir::TestDir::new("local-state-current-records");
+        let root = dir.path().join("dfs");
+        let file_system_id = sinomo_dfs::sifs_file_system_id();
+        let pin = DfsPinRecord {
+            file_system_id: file_system_id.clone(),
             path: "/users/pinned".into(),
             object_id: None,
-            pinned_by_node_id: sinomo_core::Id::from_legacy_named("local-state-node").unwrap(),
+            pinned_by_node_id: sinomo_core::node::NodeId::generate(),
             mode: DfsPinMode::Content,
             created_at: OffsetDateTime::UNIX_EPOCH,
         };
-        let path = root.join("pins").join(format!(
-            "{}-{}-{}.sobj",
-            segment(&record.file_system_id),
-            blake3::hash(record.path.trim_matches('/').as_bytes()).to_hex(),
-            segment(&record.pinned_by_node_id)
-        ));
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, sobj::to_bytes(&record, 1, LengthMode::U32).unwrap()).unwrap();
-        (path, record)
-    }
-    #[test]
-    fn partial_conversion_resumes_without_exposing_retired_pins_or_cursor_positions() {
-        let root = sinomo_testdir::TestDir::new("local-state-conversion-resume");
-        let (old, record) = old_pin(&root);
-        assert!(
-            LocalDfsPinStore::new(root.join("pins"))
-                .list_pins(None)
-                .is_err()
-        );
-        let cursor = root.join("metadata-replication-cursors/peer/root.json");
+        LocalDfsPinStore::new(root.join("pins"))
+            .put_pin(&pin)
+            .unwrap();
+        let cursor = root.join("anti-entropy-cursors").join("sifs.sobj");
         fs::create_dir_all(cursor.parent().unwrap()).unwrap();
-        fs::write(&cursor,serde_json::to_vec(&serde_json::json!({"target_node_id":record.pinned_by_node_id,"shard_id":"root","next_after_sequence":91})).unwrap()).unwrap();
-        let converter = LocalStateConverter::default();
-        assert!(matches!(
-            converter.prepare(&root, 1).unwrap(),
-            DfsStoragePreparation::Pending {
-                processed_records: 1
-            }
-        ));
-        drop(converter);
-        let converter = LocalStateConverter::default();
-        for _ in 0..20 {
-            if converter.prepare(&root, 1).unwrap() == DfsStoragePreparation::Ready {
-                break;
-            }
-        }
-        assert_eq!(
-            converter.prepare(&root, 1).unwrap(),
-            DfsStoragePreparation::Ready
-        );
-        assert!(!old.exists());
-        assert!(!cursor.exists());
+        fs::write(
+            &cursor,
+            serde_ext::to_bytes(
+                &DfsAntiEntropyCursorRecord {
+                    file_system_id,
+                    next_cursor: None,
+                },
+                1,
+                LengthMode::U32,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(prepare(&root).unwrap(), DfsStoragePreparation::Ready);
+        assert!(current(&root).unwrap());
         assert_eq!(
             LocalDfsPinStore::new(root.join("pins"))
                 .list_pins(None)
                 .unwrap(),
-            vec![record]
+            vec![pin]
         );
-        assert!(root.join("migration-retained/local-state").is_dir());
     }
+
     #[test]
-    fn conversion_preserves_both_inputs_when_current_pin_disagrees() {
-        let root = sinomo_testdir::TestDir::new("local-state-pin-collision");
-        let (old, mut record) = old_pin(&root);
-        record.created_at = OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1);
-        LocalDfsPinStore::new(root.join("pins"))
-            .put_pin(&record)
-            .unwrap();
-        assert!(LocalStateConverter::default().prepare(&root, 16).is_err());
-        assert!(old.exists());
-        assert!(pin_path(&root, &record).exists());
-        assert!(!root.join(MARKER).exists());
+    fn a_record_written_before_the_current_format_is_refused() {
+        for (directory, name, bytes) in [
+            ("pins", "earlier-pin.sobj", EARLIER_DOCUMENT),
+            (
+                "mounted-mutation-outbox/operations/operation",
+                "state.sobj",
+                EARLIER_DOCUMENT,
+            ),
+            ("anti-entropy-cursors", "earlier-cursor.json", b"{}".as_slice()),
+            (
+                "metadata-replication-cursors/peer",
+                "root.json",
+                b"{}".as_slice(),
+            ),
+        ] {
+            let dir = sinomo_testdir::TestDir::new("local-state-earlier-record");
+            let root = dir.path().join("dfs");
+            let record = root.join(directory).join(name);
+            fs::create_dir_all(record.parent().unwrap()).unwrap();
+            fs::write(&record, bytes).unwrap();
+            let refusal = prepare(&root).unwrap_err().to_string();
+            assert!(
+                refusal.contains(name) && refusal.contains("written before the current format"),
+                "{refusal}"
+            );
+            assert!(!root.join(MARKER).exists());
+            assert!(!current(&root).unwrap());
+            assert_eq!(fs::read(&record).unwrap(), bytes);
+        }
+    }
+
+    fn earlier_pin(root: &Path) -> std::path::PathBuf {
+        let record = root.join("pins").join("earlier-pin.sobj");
+        fs::create_dir_all(record.parent().unwrap()).unwrap();
+        fs::write(&record, EARLIER_DOCUMENT).unwrap();
+        record
+    }
+
+    #[test]
+    fn a_marker_of_the_format_before_is_replaced_when_the_root_holds_no_record() {
+        let dir = sinomo_testdir::TestDir::new("local-state-earlier-marker");
+        let root = dir.path().join("dfs");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join(MARKER), EARLIER_MARKER_BYTES).unwrap();
+        assert!(!current(&root).unwrap());
+        assert_eq!(prepare(&root).unwrap(), DfsStoragePreparation::Ready);
+        assert_eq!(fs::read(root.join(MARKER)).unwrap(), MARKER_BYTES);
+        assert!(current(&root).unwrap());
+    }
+
+    #[test]
+    fn a_marker_of_the_format_before_does_not_admit_an_earlier_record() {
+        let dir = sinomo_testdir::TestDir::new("local-state-earlier-marker-record");
+        let root = dir.path().join("dfs");
+        let record = earlier_pin(&root);
+        fs::write(root.join(MARKER), EARLIER_MARKER_BYTES).unwrap();
+        let refusal = prepare(&root).unwrap_err().to_string();
+        assert!(
+            refusal.contains("earlier-pin.sobj")
+                && refusal.contains("written before the current format"),
+            "{refusal}"
+        );
+        assert_eq!(fs::read(root.join(MARKER)).unwrap(), EARLIER_MARKER_BYTES);
+        assert!(!current(&root).unwrap());
+        assert_eq!(fs::read(&record).unwrap(), EARLIER_DOCUMENT);
+    }
+
+    #[test]
+    fn a_current_marker_is_ready_without_examining_records() {
+        let dir = sinomo_testdir::TestDir::new("local-state-current-marker");
+        let root = dir.path().join("dfs");
+        // A record the examination refuses shows that none takes place.
+        let record = earlier_pin(&root);
+        fs::write(root.join(MARKER), MARKER_BYTES).unwrap();
+        assert!(current(&root).unwrap());
+        assert_eq!(prepare(&root).unwrap(), DfsStoragePreparation::Ready);
+        assert_eq!(fs::read(root.join(MARKER)).unwrap(), MARKER_BYTES);
+        assert_eq!(fs::read(&record).unwrap(), EARLIER_DOCUMENT);
+    }
+
+    #[test]
+    fn a_marker_of_any_other_content_is_an_error() {
+        let dir = sinomo_testdir::TestDir::new("local-state-malformed-marker");
+        let root = dir.path().join("dfs");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join(MARKER), b"dfs-local-state\n").unwrap();
+        assert!(current(&root).is_err());
+        assert!(prepare(&root).is_err());
+        assert_eq!(fs::read(root.join(MARKER)).unwrap(), b"dfs-local-state\n");
     }
 }

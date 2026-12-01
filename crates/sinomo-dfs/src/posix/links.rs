@@ -143,8 +143,9 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                             )
                     }) =>
             {
-                // A repeat of this link's creation that committed.
-                return self.committed_write_stat(&link_path);
+                // A repeat of this link's creation that committed: the entry
+                // read above is its commit.
+                return self.stat_object_for_path(&object, &link_path);
             }
             Some(object) if object.kind != DfsObjectKind::Tombstone => {
                 return Err(DfsPosixError::AlreadyExists { path: link_path });
@@ -203,7 +204,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 requesting_node_id: self.node_id.clone(),
             },
             target.as_bytes().to_vec(),
-            candidates,
+            candidates.clone(),
             options.policy,
             options.foreground_replica_repair,
             operation_id.map(str::to_owned),
@@ -227,7 +228,24 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             outcome
         };
         match outcome {
-            NetworkedDfsWriteOutcome::Committed { .. } => self.committed_write_stat(&link_path),
+            NetworkedDfsWriteOutcome::Committed {
+                intent_id,
+                version,
+                content_hash,
+                repair_jobs,
+                ..
+            } => {
+                let answered = self.take_committed_object(&intent_id);
+                let committed = super::metadata::committed_write_object(
+                    &object,
+                    version,
+                    content_hash,
+                    Some(target.len() as u64),
+                    candidates,
+                    &repair_jobs,
+                );
+                self.committed_write_answer(&committed, answered, &link_path)
+            }
             NetworkedDfsWriteOutcome::Pending {
                 intent_id,
                 durable_receipts,

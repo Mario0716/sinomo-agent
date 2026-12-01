@@ -111,6 +111,29 @@ use std::io::{Cursor, Read};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+/// Counts the bytes a write sends: the size of the content its commit names.
+struct SentBytes<R> {
+    inner: R,
+    size_bytes: u64,
+}
+
+impl<R> SentBytes<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            size_bytes: 0,
+        }
+    }
+}
+
+impl<R: Read> Read for SentBytes<R> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        let read = self.inner.read(out)?;
+        self.size_bytes += read as u64;
+        Ok(read)
+    }
+}
+
 struct RangedWriteOverlayReader<R> {
     current: Vec<u8>,
     patch: R,
@@ -375,18 +398,6 @@ fn no_link_write_condition_error(error: DfsPosixError) -> DfsPosixError {
         },
         other => other,
     }
-}
-
-/// What a committed write hands back before its stat is reported. A caller
-/// without a metadata store holds no committed record, so its stat is a
-/// separate read at the authorities which a caller discarding it never pays.
-enum PosixWriteCommit {
-    Stat(DfsStat),
-    AuthorityHead {
-        file_system_id: crate::DfsFileSystemId,
-        object_id: DfsObjectId,
-        path: String,
-    },
 }
 
 impl<T: DfsMessageTransport> NetworkedDfsService<T> {
@@ -3519,26 +3530,20 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 exclusive_create,
                 follow_final_for_exclusive_create,
                 operation_id,
-                true,
             )
         };
-        let written = if operation_id.is_some() {
+        if operation_id.is_some() {
             // Every change goes under the caller's id: a mounted call's next
             // run answers it again, and its record waits are handed back.
             self.with_replayable_mounted_effects(|service| write(service, operation_id))
         } else {
             write(self, operation_id)
-        };
-        written?.ok_or_else(|| DfsPosixError::Conflict {
-            path: path.to_string(),
-            reason: "committed write did not report its stat".into(),
-        })
+        }
     }
 
     /// Commit a write whose caller discards the resulting stat. The commit,
     /// its parent validation and its durability are those of
-    /// [`Self::posix_write_file`]; only the report is omitted, which for a
-    /// caller without a metadata store is a separate authoritative read.
+    /// [`Self::posix_write_file`]; only the report is omitted.
     pub(crate) fn posix_write_file_committed(
         &mut self,
         path: &str,
@@ -3547,13 +3552,12 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
     ) -> Result<()> {
         let _namespace_plan = self.namespace_execution.begin_planning();
         self.posix_write_file_bytes_checked_parent_attempts(
-            path, bytes, options, true, true, true, None, false, false, None, false,
+            path, bytes, options, true, true, true, None, false, false, None,
         )
         .map(drop)
     }
 
-    /// Run write attempts until one commits. `report_stat` selects whether the
-    /// committed head is reported; `None` is returned exactly when it is not.
+    /// Run write attempts until one commits, and answer what it committed.
     #[allow(clippy::too_many_arguments)]
     fn posix_write_file_bytes_checked_parent_attempts(
         &mut self,
@@ -3567,8 +3571,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         exclusive_create: bool,
         follow_final_for_exclusive_create: bool,
         operation_id: Option<String>,
-        report_stat: bool,
-    ) -> Result<Option<DfsStat>> {
+    ) -> Result<DfsStat> {
         let _namespace_plan = self.namespace_execution.begin_planning();
         if let Some(operation_id) = operation_id.as_deref() {
             crate::service_routed_write::validate_write_operation_id(operation_id)?;
@@ -3584,7 +3587,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 // within one attempt; every metadata mutation below clears the
                 // cache before later reads can observe stale state.
                 let attempt = self.with_metadata_lookup_cache_mut(|service| {
-                    let commit = service.posix_write_file_bytes_once_commit(
+                    service.posix_write_file_bytes_once_commit(
                         path,
                         bytes,
                         options.clone(),
@@ -3601,12 +3604,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                         Default::default(),
                         None,
                         None,
-                    )?;
-                    if report_stat {
-                        service.posix_write_commit_stat(commit).map(Some)
-                    } else {
-                        Ok(None)
-                    }
+                    )
                 });
                 match attempt {
                     Ok(stat) => return Ok(stat),
@@ -3702,7 +3700,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         publication: crate::DfsWritePublication,
     ) -> Result<DfsStat> {
         let _namespace_plan = self.namespace_execution.begin_planning();
-        let commit = self.posix_write_file_bytes_once_commit(
+        self.posix_write_file_bytes_once_commit(
             path,
             bytes,
             options,
@@ -3719,30 +3717,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             publication,
             None,
             None,
-        )?;
-        self.posix_write_commit_stat(commit)
-    }
-
-    /// The stat a committed write reports. A caller without a metadata store
-    /// reads the committed head and its link count from the authorities.
-    fn posix_write_commit_stat(&mut self, commit: PosixWriteCommit) -> Result<DfsStat> {
-        match commit {
-            PosixWriteCommit::Stat(stat) => Ok(stat),
-            PosixWriteCommit::AuthorityHead {
-                file_system_id,
-                object_id,
-                path,
-            } => self
-                .with_stat_deadline(|service| {
-                    let authoritative = service
-                        .current_object_from_authority(&file_system_id, &object_id)?
-                        .ok_or_else(|| DfsPosixError::NotFound { path: path.clone() })?;
-                    service.with_stat_read(|service| {
-                        service.stat_object_from_authorities(&authoritative, &path, None)
-                    })
-                })
-                .map_err(metadata::committed_write_observation_error),
-        }
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3764,9 +3739,10 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         publication: crate::DfsWritePublication,
         requester: Option<&NodeId>,
         staged: Option<crate::ContentStoreQuarantinedBlob>,
-    ) -> Result<PosixWriteCommit> {
+    ) -> Result<DfsStat> {
         let write_requester = requester.unwrap_or(&self.node_id).clone();
         let _namespace_plan = self.namespace_execution.begin_planning();
+        let mut write_phase = crate::service_trace::DfsPhaseTimer::new("posix-write");
         let (path, requires_directory) = normalize_posix_path_with_trailing_directory(path)?;
         let path = if resolve_links {
             self.resolve_posix_path_distributed(
@@ -3811,6 +3787,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 self.ensure_parent_directory(&path)?;
             }
         }
+        write_phase.mark("parent");
         let trace_started = Instant::now();
         let trace_path = path.clone();
         let content_size_bytes = staged
@@ -3952,6 +3929,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             exclusive_create,
             transient_create && !options.foreground_replica_repair,
         );
+        write_phase.mark("object");
         let candidates = match self.posix_replica_candidates_for_write_creation(
             &object,
             &options,
@@ -3967,6 +3945,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 return Err(error.into());
             }
         };
+        write_phase.mark("candidates");
         let committed_locations = candidates.clone();
         #[cfg(any(test, feature = "test-support"))]
         let mut observed_content_shard = None;
@@ -3991,6 +3970,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             && !options.foreground_replica_repair
             && !remote_metadata_primary;
         let streamed_remote_primary_write = remote_metadata_primary;
+        write_phase.mark("primary");
         let content_started = Instant::now();
         let manifest = if let Some(blob) = staged {
             if streamed_remote_primary_write {
@@ -4058,6 +4038,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 },
             );
         }
+        write_phase.mark("content");
         let content_elapsed = content_started.elapsed();
         let distributed_started = Instant::now();
         let request = DfsWriteRequest {
@@ -4152,6 +4133,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         } else {
             outcome
         };
+        write_phase.mark("distributed");
         let distributed_elapsed = distributed_started.elapsed();
         crate::dfs_perf_trace(format_args!(
             "posix-byte-write node={} path={} object={} version={} bytes={} materialized_routed={} content_ms={} distributed_ms={} total_ms={}",
@@ -4172,44 +4154,28 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 content_hash,
                 repair_jobs,
             } => {
+                let answered = self.take_committed_object(&intent_id);
+                let committed_object = metadata::committed_write_object(
+                    &object,
+                    version,
+                    content_hash,
+                    Some(content_size_bytes),
+                    committed_locations,
+                    &repair_jobs,
+                );
                 if self.transport.delegates_local_namespace_authority()
                     && (!remote_metadata_primary || self.metadata_backend.is_none())
                 {
                     // Main owns the committed object and parent update. Its
-                    // validated reply retired the planning overlay; use the
-                    // actual durable head rather than rebuilding that overlay.
-                    // A caller without a metadata store keeps no overlay of a
-                    // committed write either: the authority holds the head, and
-                    // nothing would retire an overlay once the object changes.
+                    // validated reply retired the planning overlay, which is
+                    // not rebuilt. A caller without a metadata store keeps no
+                    // overlay of a committed write either: nothing would
+                    // retire one once the object changes.
                     if self.metadata_backend.is_none() {
                         self.remove_transient_object_metadata(&object.object_id);
-                        return Ok(PosixWriteCommit::AuthorityHead {
-                            file_system_id: object.file_system_id,
-                            object_id: object.object_id,
-                            path,
-                        });
                     }
-                    let authoritative = self.stat_target_for_path(&path)?;
-                    return self
-                        .stat_object_for_path(&authoritative, &path)
-                        .map(PosixWriteCommit::Stat);
+                    return self.committed_write_answer(&committed_object, answered, &path);
                 }
-                let mut committed_object = object.clone();
-                committed_object.version = version;
-                committed_object.content_hash = Some(content_hash);
-                committed_object.current_locations = committed_locations
-                    .into_iter()
-                    .filter(|node_id| {
-                        !repair_jobs
-                            .iter()
-                            .any(|job| job.missing_replica_node_id == *node_id)
-                    })
-                    .collect();
-                committed_object.content_size_bytes = Some(content_size_bytes);
-                let now = now_unix_nanos();
-                committed_object.modified_at_unix_nanos = now;
-                committed_object.changed_at_unix_nanos = now;
-                committed_object.last_modified_by_event_id = Some(EventId::generate());
                 self.add_transient_object_metadata(committed_object.clone())?;
                 if transient_create
                     && touch_parent_on_create
@@ -4222,15 +4188,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 {
                     self.touch_parent_directory_modified(&path)?;
                 }
-                if !options.foreground_replica_repair {
-                    if transient_create && remote_metadata_primary {
-                        return self.committed_write_stat(&path).map(PosixWriteCommit::Stat);
-                    }
-                    return self
-                        .stat_object_for_path(&committed_object, &path)
-                        .map(PosixWriteCommit::Stat);
-                }
-                self.committed_write_stat(&path).map(PosixWriteCommit::Stat)
+                self.committed_write_answer(&committed_object, answered, &path)
             }
             NetworkedDfsWriteOutcome::Pending {
                 intent_id,
@@ -4266,7 +4224,6 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 }
                 let _ = (intent_id, durable_receipts, required_receipts);
                 self.stat_object_for_path(&pending_object, &path)
-                    .map(PosixWriteCommit::Stat)
             }
             NetworkedDfsWriteOutcome::Pending {
                 intent_id,
@@ -4281,7 +4238,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                         required_receipts,
                     });
                 }
-                Ok(PosixWriteCommit::Stat(DfsStat {
+                Ok(DfsStat {
                     file_system_id: object.file_system_id,
                     path,
                     object_id: object.object_id,
@@ -4301,7 +4258,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                         .map(|manifest| manifest.content_hash.clone()),
                     policy: object.policy,
                     current_locations: object.current_locations,
-                }))
+                })
             }
             NetworkedDfsWriteOutcome::Pending {
                 intent_id,
@@ -4846,6 +4803,8 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             &request.target_version,
             options.wait_for_commit,
         );
+        let mut sent = SentBytes::new(reader);
+        let mut restored_size_bytes = None;
         let outcome = if let Some(input) = restore_input {
             let operation_id = operation_id.ok_or_else(|| {
                 DfsPosixError::Dfs(DfsError::Metadata {
@@ -4853,28 +4812,31 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 })
             })?;
             match input.into_quarantined(&self.content) {
-                Ok(blob) => self.write_stable_quarantined_distributed_blob(
-                    request,
-                    (!transient_create).then(|| object.version.clone()),
-                    blob,
-                    candidates,
-                    options.policy,
-                    operation_id,
-                    DfsDistributedWriteOptions {
-                        touch_parent_on_create,
-                        creation: if exclusive_create {
-                            DfsWriteCreation::Exclusive
-                        } else {
-                            DfsWriteCreation::Upsert
+                Ok(blob) => {
+                    restored_size_bytes = Some(blob.size_bytes);
+                    self.write_stable_quarantined_distributed_blob(
+                        request,
+                        (!transient_create).then(|| object.version.clone()),
+                        blob,
+                        candidates,
+                        options.policy,
+                        operation_id,
+                        DfsDistributedWriteOptions {
+                            touch_parent_on_create,
+                            creation: if exclusive_create {
+                                DfsWriteCreation::Exclusive
+                            } else {
+                                DfsWriteCreation::Upsert
+                            },
+                            repair: if options.foreground_replica_repair {
+                                DfsWriteRepair::Foreground
+                            } else {
+                                DfsWriteRepair::Background
+                            },
+                            ..Default::default()
                         },
-                        repair: if options.foreground_replica_repair {
-                            DfsWriteRepair::Foreground
-                        } else {
-                            DfsWriteRepair::Background
-                        },
-                        ..Default::default()
-                    },
-                ),
+                    )
+                }
                 Err(source) => Err(source),
             }
         } else if exclusive_create || expected_existing.is_some() {
@@ -4887,7 +4849,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             self.write_stable_distributed_reader(
                 request,
                 (!transient_create).then(|| object.version.clone()),
-                reader,
+                &mut sent,
                 candidates,
                 options.policy,
                 operation_id,
@@ -4911,7 +4873,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             self.write_distributed_reader_with_base(
                 request,
                 (!transient_create).then(|| object.version.clone()),
-                reader,
+                &mut sent,
                 candidates,
                 options.policy,
                 DfsDistributedWriteOptions {
@@ -4958,42 +4920,20 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 content_hash,
                 repair_jobs,
             } => {
+                let answered = self.take_committed_object(&intent_id);
+                let committed_object = metadata::committed_write_object(
+                    &object,
+                    version,
+                    content_hash,
+                    Some(restored_size_bytes.unwrap_or(sent.size_bytes)),
+                    committed_locations,
+                    &repair_jobs,
+                );
                 if self.transport.delegates_local_namespace_authority()
                     && self.is_local_metadata_primary_for_object(&object)?
                 {
-                    if self.metadata_backend.is_none() {
-                        return self.with_stat_deadline(|service| {
-                            let authoritative = service
-                                .current_object_from_authority(
-                                    &object.file_system_id,
-                                    &object.object_id,
-                                )?
-                                .ok_or_else(|| DfsPosixError::NotFound { path: path.clone() })?;
-                            service.with_stat_read(|service| {
-                                service.stat_object_from_authorities(&authoritative, &path, None)
-                            })
-                        });
-                    }
-                    let authoritative = self.stat_target_for_path(&path)?;
-                    return self.stat_object_for_path(&authoritative, &path);
+                    return self.committed_write_answer(&committed_object, answered, &path);
                 }
-                let mut committed_object = object.clone();
-                committed_object.version = version;
-                committed_object.content_hash = Some(content_hash);
-                committed_object.current_locations = committed_locations
-                    .into_iter()
-                    .filter(|node_id| {
-                        !repair_jobs
-                            .iter()
-                            .any(|job| job.missing_replica_node_id == *node_id)
-                    })
-                    .collect();
-                committed_object.content_size_bytes =
-                    self.object_content_size_hint(&committed_object)?;
-                let now = now_unix_nanos();
-                committed_object.modified_at_unix_nanos = now;
-                committed_object.changed_at_unix_nanos = now;
-                committed_object.last_modified_by_event_id = Some(EventId::generate());
                 self.add_transient_object_metadata(committed_object.clone())?;
                 // A routed create's parent-mtime update is journaled by the
                 // metadata shard primary and arrives here through journal
@@ -5010,15 +4950,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 {
                     self.touch_parent_directory_modified(&path)?;
                 }
-                if !options.foreground_replica_repair {
-                    if transient_create {
-                        return self.committed_write_stat(&path);
-                    }
-                    return self.stat_object_for_path(&committed_object, &path);
-                }
-                // The local view may not show the committed object; its
-                // metadata authority does.
-                self.committed_write_stat(&path)
+                self.committed_write_answer(&committed_object, answered, &path)
             }
             NetworkedDfsWriteOutcome::Pending {
                 intent_id,
@@ -5124,7 +5056,8 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         if first_len == 0 {
             return self.posix_write_file_at(path, offset, &[], options);
         }
-        let mut reader = Cursor::new(first_byte[..first_len].to_vec()).chain(reader);
+        let mut reader =
+            SentBytes::new(Cursor::new(first_byte[..first_len].to_vec()).chain(reader));
         let (path, requires_directory) = normalize_posix_path_with_trailing_directory(path)?;
         let path = self.resolve_posix_path_distributed(&path, true)?;
         if requires_directory {
@@ -5195,8 +5128,26 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 outcome
             };
             return match outcome {
-                NetworkedDfsWriteOutcome::Committed { .. } => {
-                    self.committed_write_stat(&path)
+                NetworkedDfsWriteOutcome::Committed {
+                    intent_id,
+                    version,
+                    content_hash,
+                    repair_jobs,
+                    ..
+                } => {
+                    let answered = self.take_committed_object(&intent_id);
+                    let size_bytes = object.content_size_bytes.map(|current_size| {
+                        current_size.max(offset.saturating_add(reader.size_bytes))
+                    });
+                    let committed = metadata::committed_write_object(
+                        &object,
+                        version,
+                        content_hash,
+                        size_bytes,
+                        plan.desired_replica_nodes,
+                        &repair_jobs,
+                    );
+                    self.committed_write_answer(&committed, answered, &path)
                 }
                 NetworkedDfsWriteOutcome::Pending {
                     intent_id,
@@ -5243,7 +5194,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             request,
             Some(base_version),
             &mut overlay,
-            plan.desired_replica_nodes,
+            plan.desired_replica_nodes.clone(),
             options.policy,
             DfsDistributedWriteOptions {
                 publication: Default::default(),
@@ -5268,8 +5219,23 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             outcome
         };
         match outcome {
-            NetworkedDfsWriteOutcome::Committed { .. } => {
-                self.committed_write_stat(&path)
+            NetworkedDfsWriteOutcome::Committed {
+                intent_id,
+                version,
+                content_hash,
+                repair_jobs,
+                ..
+            } => {
+                let answered = self.take_committed_object(&intent_id);
+                let committed = metadata::committed_write_object(
+                    &object,
+                    version,
+                    content_hash,
+                    Some(result_size),
+                    plan.desired_replica_nodes,
+                    &repair_jobs,
+                );
+                self.committed_write_answer(&committed, answered, &path)
             }
             NetworkedDfsWriteOutcome::Pending {
                 intent_id,
@@ -5401,8 +5367,26 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 outcome
             };
             match outcome {
-                NetworkedDfsWriteOutcome::Committed { .. } => {
-                    return self.committed_write_stat(&path);
+                NetworkedDfsWriteOutcome::Committed {
+                    intent_id,
+                    version,
+                    content_hash,
+                    repair_jobs,
+                    ..
+                } => {
+                    let answered = self.take_committed_object(&intent_id);
+                    let size_bytes = object
+                        .content_size_bytes
+                        .map(|current_size| current_size.max(patch_end));
+                    let committed = metadata::committed_write_object(
+                        &object,
+                        version,
+                        content_hash,
+                        size_bytes,
+                        plan.desired_replica_nodes,
+                        &repair_jobs,
+                    );
+                    return self.committed_write_answer(&committed, answered, &path);
                 }
                 NetworkedDfsWriteOutcome::Pending {
                     intent_id,
@@ -5462,7 +5446,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             request,
             Some(base_version),
             current,
-            plan.desired_replica_nodes,
+            plan.desired_replica_nodes.clone(),
             options.policy,
             DfsDistributedWriteOptions {
                 publication: Default::default(),
@@ -5484,8 +5468,23 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             outcome
         };
         match outcome {
-            NetworkedDfsWriteOutcome::Committed { .. } => {
-                self.committed_write_stat(&path)
+            NetworkedDfsWriteOutcome::Committed {
+                intent_id,
+                version,
+                content_hash,
+                repair_jobs,
+                ..
+            } => {
+                let answered = self.take_committed_object(&intent_id);
+                let committed = metadata::committed_write_object(
+                    &object,
+                    version,
+                    content_hash,
+                    Some(result_size),
+                    plan.desired_replica_nodes,
+                    &repair_jobs,
+                );
+                self.committed_write_answer(&committed, answered, &path)
             }
             NetworkedDfsWriteOutcome::Pending {
                 intent_id,
@@ -5638,8 +5637,9 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             stable_write_target_version(&self.node_id, &object.object_id, operation_id)
         });
         if stable_target.as_ref() == Some(&object.version) {
-            // A repeat of a truncate that committed.
-            return self.committed_write_stat(&path);
+            // A repeat of a truncate that committed: the object read above
+            // is its commit.
+            return self.stat_object_for_path(&object, &path);
         }
         let base_version = object.version.clone();
         let mut current = match self.posix_patch_current_bytes(&path, &object)? {
@@ -5676,7 +5676,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             request,
             Some(base_version),
             current,
-            plan.desired_replica_nodes,
+            plan.desired_replica_nodes.clone(),
             options.policy,
             DfsDistributedWriteOptions {
                 publication: Default::default(),
@@ -5698,8 +5698,23 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             outcome
         };
         match outcome {
-            NetworkedDfsWriteOutcome::Committed { .. } => {
-                self.committed_write_stat(&path)
+            NetworkedDfsWriteOutcome::Committed {
+                intent_id,
+                version,
+                content_hash,
+                repair_jobs,
+                ..
+            } => {
+                let answered = self.take_committed_object(&intent_id);
+                let committed = metadata::committed_write_object(
+                    &object,
+                    version,
+                    content_hash,
+                    Some(len as u64),
+                    plan.desired_replica_nodes,
+                    &repair_jobs,
+                );
+                self.committed_write_answer(&committed, answered, &path)
             }
             NetworkedDfsWriteOutcome::Pending {
                 intent_id,

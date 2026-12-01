@@ -273,7 +273,6 @@ mod ancestry_ledger_tests {
         // No ACKs, cfg, native receipt or permission is created by this
         // filesystem-boundary fixture. The verifier tests only durable framing.
         MetadataSourceCut {
-            retained_placement_reservations: Vec::new(),
             source_root: root.to_owned(),
             source_identity: "ledger-fixture".into(),
             scope_shard: sinomo_dfs::DfsMetadataShardId::new("root"),
@@ -293,7 +292,6 @@ mod ancestry_ledger_tests {
             projection_assignments: Vec::new(),
             staged_root: root.join("current-image"),
             pending_operations: Vec::new(),
-            original_handoff: None,
         }
     }
     #[test]
@@ -301,7 +299,6 @@ mod ancestry_ledger_tests {
         let root = sinomo_testdir::TestDir::new("source-ancestry-cursor-gap");
         let mut verifier = crate::metadata::source_ancestry::SourceAncestryVerifier::new(
             &empty_cut(root.path()),
-            &[],
             &[],
         )
         .unwrap();
@@ -323,7 +320,6 @@ mod ancestry_ledger_tests {
         let mut verifier = crate::metadata::source_ancestry::SourceAncestryVerifier::new(
             &empty_cut(root.path()),
             &[],
-            &[],
         )
         .unwrap();
         assert!(
@@ -336,7 +332,6 @@ mod ancestry_ledger_tests {
         std::fs::write(root.join("00000000000000000000.sobj"), [0xff, 0x03, 0x01]).unwrap();
         let mut verifier = crate::metadata::source_ancestry::SourceAncestryVerifier::new(
             &empty_cut(root.path()),
-            &[],
             &[],
         )
         .unwrap();

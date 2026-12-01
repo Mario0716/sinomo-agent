@@ -1567,6 +1567,13 @@ pub(crate) fn execute_runtime_message_command_with_verified_fetch(
                 phase,
             )
         });
+    // A claim a completed phase handed to this command that no run of its job
+    // took ends with the command, as does the job it waited for.
+    service_lane
+        .service
+        .namespace_execution
+        .release_idle_job_claims();
+    service_lane.service.awaited_namespace_job = None;
     if remote_namespace_phase.is_none()
         && let Some(request_id) = served_namespace_request_id.as_deref()
     {
@@ -2072,6 +2079,7 @@ mod tests {
                     frame_id: 2,
                     message_id: 2,
                     message: DfsNetworkMessage::NamespaceResponse(DfsNamespaceResponse {
+                        answer_entries: Vec::new(),
                         request_id: "reactive-event-namespace".to_string(),
                         committed_work: Default::default(),
                         result,

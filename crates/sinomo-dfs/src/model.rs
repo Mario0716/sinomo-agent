@@ -35,7 +35,7 @@ pub struct WriteIntent {
     pub request: DfsWriteRequest,
     pub target_path: String,
     pub status: WriteIntentStatus,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_core::timestamp")]
     pub created_at: OffsetDateTime,
 }
 

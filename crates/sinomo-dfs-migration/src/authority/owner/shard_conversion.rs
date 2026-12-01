@@ -58,9 +58,6 @@ pub(in crate::authority) mod takeover;
 const ATTEMPT_VERSION: u16 = 1;
 /// The captured source facts of the attempt, as members receive them.
 const SOURCE_CUT: &str = "source-cut.json";
-/// The shard's share of the original placement goals the attempt's capture
-/// binds.
-const PLACEMENT_EVIDENCE: &str = "placement-evidence.json";
 const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 /// One shard's capture and count inputs are held in memory while its image
 /// is built.
@@ -232,16 +229,8 @@ pub(in crate::authority) trait ShardConversionEnv {
     /// Submit `request` exactly as given.
     fn submit(&self, request: &KvTxnRequest) -> Result<Submitted>;
     /// Capture the local copy of `shard` with the converter session, under
-    /// its source fence, binding the shard's [`Self::placement_evidence`].
+    /// its source fence.
     fn capture(&self, shard: &DfsMetadataShardConfig) -> Result<CaptureProgress>;
-    /// The shard's share of its filesystem's original placement goals, which
-    /// its capture binds; `None` while the goals are still being captured.
-    fn placement_evidence(
-        &self,
-        _shard: &DfsMetadataShardConfig,
-    ) -> Result<Option<Vec<crate::metadata::RetainedPlacementReservation>>> {
-        Ok(Some(Vec::new()))
-    }
     fn contribution_source(&self) -> &Self::Source;
     fn block_on<F: Future>(&self, future: F) -> Result<F::Output>;
     /// Send the sealed image of `attempt` to member `node`. `source` is the
@@ -328,7 +317,7 @@ struct SettledJobs {
     /// Jobs kept Running for the per-pair settlement of the rounds.
     #[serde(default)]
     pending_pairs: Vec<String>,
-    #[serde(default, with = "time::serde::rfc3339::option")]
+    #[serde(default, with = "sinomo_core::timestamp::option")]
     settled_at: Option<time::OffsetDateTime>,
 }
 
@@ -841,13 +830,6 @@ fn fix_attempt<E: ShardConversionEnv>(
             return Ok(Fixed::Capturing { processed_records: processed_records.max(1) });
         }
     };
-    // The capture binds the shard's share of the placement goals.
-    let Some(placement) = env.placement_evidence(&keys.shard)? else {
-        return Ok(Fixed::Capturing { processed_records: 1 });
-    };
-    if captured.source.retained_placement_reservations != placement {
-        return Err(error("the shard's capture omits or changes its share of the original placement goals"));
-    }
     let source = conversion_source(&captured)?;
     let shard = &keys.shard;
     let attempt_id = sinomo_dfs::metadata_shard_conversion_attempt_id(
@@ -893,7 +875,6 @@ fn fix_attempt<E: ShardConversionEnv>(
             )?;
         }
     }
-    files.write_once(PLACEMENT_EVIDENCE, &placement)?;
     // The source facts members reconcile their floors against at install.
     files.write_once(
         SOURCE_CUT,
@@ -1383,19 +1364,14 @@ impl<C: ContributionSource> ShardConversionEnv for OwnerConversionEnv<'_, C> {
     }
     fn capture(&self, shard: &DfsMetadataShardConfig) -> Result<CaptureProgress> {
         let physical = sinomo_dfs::DfsMetadataShardId::new(&shard.shard_id);
-        let Some(placement) = self.placement_evidence(shard)? else {
-            return Ok(CaptureProgress::Pending { processed_records: 1 });
-        };
         let destination = self.owner.metadata_root.join(&shard.shard_id);
-        // The shard's own copy, or the combined copy that holds its rows.
-        let source = crate::metadata::combined_root::shard_conversion_source(&destination, &physical)?
-            .ok_or_else(|| error("the shard has no copy to convert"))?;
+        if !crate::metadata::shard_copy_present(&destination)? {
+            return Err(error("the shard has no copy to convert"));
+        }
         let (progress, captured) = self.owner.metadata.capture_shard_conversion_source(
             &destination,
-            &source,
             &physical,
             &shard.file_system_id,
-            &placement,
             sinomo_dfs::DFS_STORAGE_PREPARATION_RECORD_BUDGET,
         )?;
         Ok(match (captured, progress) {
@@ -1407,26 +1383,6 @@ impl<C: ContributionSource> ShardConversionEnv for OwnerConversionEnv<'_, C> {
                 return Err(error("the shard's copy has no source to convert"));
             }
         })
-    }
-    /// Fixed by the first capture: the share recorded beside the capture,
-    /// otherwise the share of the goals captured now.
-    fn placement_evidence(
-        &self,
-        shard: &DfsMetadataShardConfig,
-    ) -> Result<Option<Vec<crate::metadata::RetainedPlacementReservation>>> {
-        let physical = sinomo_dfs::DfsMetadataShardId::new(&shard.shard_id);
-        let destination = self.owner.metadata_root.join(&shard.shard_id);
-        if let Some(recorded) = self.owner.metadata.recorded_placement_evidence(&destination, &physical)? {
-            return Ok(Some(recorded));
-        }
-        let Some(goals) = self
-            .owner
-            .authority
-            .capture_original_placement_goals(sinomo_dfs::DFS_STORAGE_PREPARATION_RECORD_BUDGET)?
-        else {
-            return Ok(None);
-        };
-        crate::authority::placement_work::shard_placement_share(&goals, &shard.file_system_id, &physical).map(Some)
     }
     fn contribution_source(&self) -> &C {
         &self.source
@@ -1552,12 +1508,9 @@ pub(super) enum MetadataUnitDispatch {
 /// - A native-genesis record names a shard born in the current format: it
 ///   holds no old storage, and its unit is Ready without a Converting record.
 /// - Every other shard runs the per-shard driver: a shard without a record
-///   holds old storage that migration owns, legacy or current format, as
-///   does a shard whose rows live only in the legacy combined `root` copy
-///   (`crate::metadata::combined_root`); a shard whose conversion already
-///   wrote a record continues it.
-///   The per-shard stage reconciles a legacy member's acknowledgement floors,
-///   including those only a local checkpoint capture anchors.
+///   holds storage that migration owns, and a shard whose conversion already
+///   wrote a record continues it. A copy in a storage format before the
+///   current one has no conversion and is refused.
 pub(super) fn metadata_unit_dispatch(record: Option<&DfsMetadataShardStorage>) -> MetadataUnitDispatch {
     match record {
         Some(DfsMetadataShardStorage {
@@ -1591,7 +1544,12 @@ impl MigrationOwner {
             .map(|entry| entry.decode::<DfsMetadataShardStorage>().map_err(error))
             .transpose()?;
         match metadata_unit_dispatch(record.as_ref()) {
-            MetadataUnitDispatch::Current => Ok(State::Ready),
+            MetadataUnitDispatch::Current => {
+                // No conversion replaces this copy, so one in another storage
+                // format is refused here.
+                crate::metadata::refuse_format_without_conversion(&self.metadata_root.join(&shard.0))?;
+                Ok(State::Ready)
+            }
             MetadataUnitDispatch::PerShard => self.advance_shard_unit(unit, shard, &file_system_id),
         }
     }
@@ -1608,7 +1566,7 @@ impl MigrationOwner {
     ) -> Result<sinomo_dfs::DfsStoragePreparation> {
         use sinomo_dfs::DfsStoragePreparation as State;
         let root = self.metadata_root.join(&shard.0);
-        if crate::metadata::combined_root::shard_conversion_source(&root, shard)?.is_none() {
+        if !crate::metadata::shard_copy_present(&root)? {
             return Ok(State::Pending { processed_records: 0 });
         }
         let file_system_id = file_system_id.clone();

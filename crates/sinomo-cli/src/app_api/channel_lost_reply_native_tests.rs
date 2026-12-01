@@ -136,9 +136,10 @@ fn actual_native_case(name: &str, cut: Cut) {
     )
     .unwrap()
     .expect("fresh native inspection handle exports its one physical Services cut");
-    let originals = snapshot
-        .tables
-        .prepared_operations_v7
+    // A commit leaves a write's outcome in the tables and its body in the
+    // journal: read both.
+    let recorded = backend.recorded_prepared_operations().unwrap();
+    let originals = recorded
         .iter()
         .filter(|record| {
             record.digest.operation_id.starts_with("write:")

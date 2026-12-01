@@ -1054,7 +1054,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 transaction,
                 super::cross_shard::HardlinkAliasMutation::Rename,
             )?;
-            return self.posix_stat_distributed(&source.path);
+            return self.stat_routed_namespace_result(&source.path, true);
         }
         self.apply_namespace_transaction(transaction)?;
         self.touch_parent_directory_modified(&from)?;

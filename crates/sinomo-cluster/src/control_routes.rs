@@ -213,7 +213,7 @@ pub struct ClusterControlInviteResponse {
     /// Authoritative expiry for operator display; compact URIs use an epoch
     /// placeholder until the stored invitation is resolved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[serde(with = "time::serde::rfc3339::option")]
+    #[serde(with = "sinomo_base::timestamp::option")]
     pub expires_at: Option<OffsetDateTime>,
 }
 

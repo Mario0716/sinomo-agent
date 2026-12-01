@@ -1,10 +1,12 @@
 //! Structured SOBJ editing. Field drafts address indices in the exact hex buffer
 //! they were opened against; navigation applies a valid draft before moving.
 use super::*;
+use sinomo_runtime::object::text::type_to_text;
 use sinomo_runtime::object::{
-    ArrayView, DecodeLimits, DecodeOptions, DocumentCursor, ElementCursor, ElementType,
-    PayloadCursor, Schema, SchemaType, TypeId, Value,
+    DecodeLimits, DecodeOptions, DocumentView, ElementView, Value, id_from_text, id_to_text,
+    rename_key, replace_scalar, timestamp_to_text,
 };
+use std::borrow::Cow;
 use sui::Signal;
 
 const PAGE: usize = 32;
@@ -74,19 +76,18 @@ fn tree_rows(
     node: &Node<'_>,
     key: &str,
     path: &mut Vec<usize>,
-    schema: &Schema,
     state: &TreeState,
     rows: &mut Vec<(ListItem, RowAction)>,
     editor: &mut Option<ListItem>,
     reader: &ThemeReader,
 ) -> Result<(), String> {
-    let count = node.len(schema);
+    let count = count(node);
     let branch = count.is_some_and(|n| n > 0) && path.len() < 48;
     let page = state.branches.get(path);
-    let value = node.scalar().and_then(|(id, data)| match id {
-        TypeId::Bytes => Some(formats::encode_hex(&data[..data.len().min(16)])),
-        TypeId::String => Some(std::str::from_utf8(data).ok()?.chars().take(60).collect()),
-        _ => display(id, data),
+    let value = scalar(node).and_then(|(id, data)| match id {
+        ScalarKind::Bytes => Some(formats::encode_hex(&data[..data.len().min(16)])),
+        ScalarKind::String => Some(std::str::from_utf8(&data).ok()?.chars().take(60).collect()),
+        _ => display(id, &data),
     });
     let indent = reader().metrics.tree_indent * path.len() as f32;
     let selected = state.selected.as_deref() == Some(path.as_slice());
@@ -102,7 +103,7 @@ fn tree_rows(
         if selected && state.editing && editor.is_some() {
             editor.take().unwrap()
         } else {
-            item(key, glyph, value, node.describe())
+            item(key, glyph, value, describe(node))
         },
         RowAction::Field(path.clone(), branch),
     ));
@@ -114,9 +115,9 @@ fn tree_rows(
                 RowAction::Page(path.clone(), page - 1),
             ));
         }
-        for (index, (key, child)) in node.page(start, schema)?.into_iter().enumerate() {
+        for (index, (key, child)) in children(node, start)?.into_iter().enumerate() {
             path.push(start + index);
-            tree_rows(&child, &key, path, schema, state, rows, editor, reader)?;
+            tree_rows(&child, &key, path, state, rows, editor, reader)?;
             path.pop();
         }
         if start + PAGE < count {
@@ -148,286 +149,178 @@ impl FieldDraft {
     }
 }
 
-fn parse(bytes: &[u8]) -> Result<DocumentCursor<'_>, String> {
-    DocumentCursor::parse_with_options(
-        bytes,
-        DecodeOptions::new(DecodeLimits {
-            max_document_bytes: FILE_DOCUMENT_MAX_BYTES,
-            max_nesting_depth: 48,
-            max_container_items: 65536,
-            max_schema_types: 256,
-            max_schema_fields_per_type: 1024,
-            ..DecodeLimits::standard()
-        }),
-    )
-    .map_err(|e| e.to_string())
+fn options() -> DecodeOptions {
+    DecodeOptions::new(DecodeLimits {
+        max_document_bytes: FILE_DOCUMENT_MAX_BYTES,
+        max_nesting_depth: 48,
+        max_container_items: 65536,
+        ..DecodeLimits::standard()
+    })
+}
+
+fn parse(bytes: &[u8]) -> Result<DocumentView<'_>, String> {
+    DocumentView::parse_with_options(bytes, options()).map_err(|e| e.to_string())
 }
 
 pub(super) fn can_inspect(bytes: &[u8]) -> bool {
     parse(bytes).is_ok()
 }
 
-enum Node<'a> {
-    Dynamic(ElementCursor<'a>),
-    Array(ArrayView<'a>),
-    Records(&'a SchemaType, usize, &'a [u8]),
-    Record(&'a SchemaType, &'a [u8]),
-    Fixed(TypeId, &'a [u8]),
-    Opaque(&'a [u8]),
+/// A value of the document: its element, or a value of an array, a typed
+/// list or a record.
+type Node<'a> = ElementView<'a>;
+
+/// The kinds of value a field edits as text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ScalarKind {
+    Boolean,
+    Uint8,
+    Int8,
+    Uint16,
+    Int16,
+    Uint32,
+    Int32,
+    Uint64,
+    Int64,
+    Float,
+    Double,
+    Id,
+    Timestamp,
+    String,
+    Bytes,
 }
 
-fn fixed_width(id: TypeId) -> Option<usize> {
-    Some(match id {
-        TypeId::Boolean | TypeId::Int8 | TypeId::Uint8 => 1,
-        TypeId::Int16 | TypeId::Uint16 => 2,
-        TypeId::Int32 | TypeId::Uint32 | TypeId::Float => 4,
-        TypeId::Int64 | TypeId::Uint64 | TypeId::Double => 8,
-        _ => return None,
-    })
+fn root<'a>(doc: &'a DocumentView<'_>) -> Result<Node<'a>, String> {
+    doc.root().map_err(|e| e.to_string())
 }
-fn schema_type(schema: &Schema, id: u16) -> Result<&SchemaType, String> {
-    schema
-        .types
-        .iter()
-        .find(|s| s.id == id)
-        .ok_or_else(|| format!("Unknown schema #{id}"))
+
+fn count(node: &Node<'_>) -> Option<usize> {
+    node.child_count().and_then(|n| usize::try_from(n).ok())
 }
-fn width(ty: &ElementType, schema: &Schema) -> Option<usize> {
-    match ty {
-        ElementType::Builtin(id) => fixed_width(*id),
-        ElementType::SchemaRef(id) => usize::try_from(schema_type(schema, *id).ok()?.payload_size)
-            .ok()
-            .filter(|n| *n > 0),
+
+/// One page of a value's children, from the one at `start`.
+fn children<'a>(node: &Node<'a>, start: usize) -> Result<Vec<(String, Node<'a>)>, String> {
+    node.children(start as u64, PAGE as u64)
+        .map_err(|e| e.to_string())
+}
+
+fn child<'a>(node: &Node<'a>, i: usize) -> Result<(String, Node<'a>), String> {
+    node.children(i as u64, 1)
+        .map_err(|e| e.to_string())?
+        .pop()
+        .ok_or_else(|| "Field is no longer available".into())
+}
+
+fn describe(node: &Node<'_>) -> String {
+    let fixed = |name: &str, bytes: usize| format!("{name} · {bytes} B");
+    match node {
+        ElementView::Null => "Null".into(),
+        ElementView::Boolean(_) => fixed("Boolean", 1),
+        ElementView::Uint8(_) => fixed("Uint8", 1),
+        ElementView::Int8(_) => fixed("Int8", 1),
+        ElementView::Uint16(_) => fixed("Uint16", 2),
+        ElementView::Int16(_) => fixed("Int16", 2),
+        ElementView::Uint32(_) => fixed("Uint32", 4),
+        ElementView::Int32(_) => fixed("Int32", 4),
+        ElementView::Uint64(_) => fixed("Uint64", 8),
+        ElementView::Int64(_) => fixed("Int64", 8),
+        ElementView::Float(_) => fixed("Float", 4),
+        ElementView::Double(_) => fixed("Double", 8),
+        ElementView::Id(_) => fixed("Id", 16),
+        ElementView::Timestamp(_) => fixed("Timestamp", 8),
+        ElementView::String(text) => fixed("String", text.len()),
+        ElementView::Bytes(bytes) => fixed("Bytes", bytes.len()),
+        ElementView::Some(_) => "Optional".into(),
+        ElementView::Object(object) => fixed("Object", object.encoded_len()),
+        ElementView::List(list) => match list.element_type() {
+            Some(ty) => format!(
+                "List<{}> · {} B",
+                type_to_text(ty),
+                list.encoded_values().len()
+            ),
+            None => fixed("List", list.encoded_values().len()),
+        },
+        ElementView::Array(array) => format!(
+            "Array<{}> {:?} · {} B",
+            type_to_text(&array.element_type),
+            array.dimensions,
+            array.data.len()
+        ),
+        ElementView::Record(record) => {
+            format!("{} · {} B", record.layout().name, record.data().len())
+        }
+        ElementView::Extension(extension) => {
+            format!("Extension {:#04x} · {} B", extension.tag, extension.data.len())
+        }
+    }
+}
+
+/// The kind of a value a field edits as text, and the bytes its text is made
+/// from: a number's little-endian bytes, a string's text, the bytes
+/// themselves.
+fn scalar<'a>(node: &Node<'a>) -> Option<(ScalarKind, Cow<'a, [u8]>)> {
+    let owned = |kind, bytes: &[u8]| Some((kind, Cow::Owned(bytes.to_vec())));
+    match node {
+        ElementView::Boolean(value) => owned(ScalarKind::Boolean, &[u8::from(*value)]),
+        ElementView::Uint8(value) => owned(ScalarKind::Uint8, &value.to_le_bytes()),
+        ElementView::Int8(value) => owned(ScalarKind::Int8, &value.to_le_bytes()),
+        ElementView::Uint16(value) => owned(ScalarKind::Uint16, &value.to_le_bytes()),
+        ElementView::Int16(value) => owned(ScalarKind::Int16, &value.to_le_bytes()),
+        ElementView::Uint32(value) => owned(ScalarKind::Uint32, &value.to_le_bytes()),
+        ElementView::Int32(value) => owned(ScalarKind::Int32, &value.to_le_bytes()),
+        ElementView::Uint64(value) => owned(ScalarKind::Uint64, &value.to_le_bytes()),
+        ElementView::Int64(value) => owned(ScalarKind::Int64, &value.to_le_bytes()),
+        ElementView::Float(value) => owned(ScalarKind::Float, &value.to_le_bytes()),
+        ElementView::Double(value) => owned(ScalarKind::Double, &value.to_le_bytes()),
+        ElementView::Id(value) => owned(ScalarKind::Id, value),
+        ElementView::Timestamp(value) => owned(ScalarKind::Timestamp, &value.to_le_bytes()),
+        ElementView::String(text) => Some((ScalarKind::String, Cow::Borrowed(text.as_bytes()))),
+        ElementView::Bytes(bytes) => Some((ScalarKind::Bytes, Cow::Borrowed(bytes))),
         _ => None,
     }
 }
-// Fixed-layout schemas carry a record stride, but no explicit field offsets.
-// Only expose typed offsets if the declared widths account for every byte.
-fn packed(record: &SchemaType, schema: &Schema) -> bool {
-    record.fields.iter().try_fold(0usize, |n, f| {
-        n.checked_add(width(&f.element_type, schema)?)
-    }) == usize::try_from(record.payload_size).ok()
-}
-fn fixed_node<'a>(ty: &ElementType, data: &'a [u8], schema: &'a Schema) -> Node<'a> {
-    match ty {
-        ElementType::Builtin(id) if fixed_width(*id) == Some(data.len()) => Node::Fixed(*id, data),
-        ElementType::SchemaRef(id)
-            if let Ok(s) = schema_type(schema, *id)
-                && s.payload_size == data.len() as u64 =>
-        {
-            Node::Record(s, data)
-        }
-        _ => Node::Opaque(data),
-    }
-}
-impl<'a> Node<'a> {
-    fn dynamic(c: ElementCursor<'a>) -> Result<Self, String> {
-        if c.type_id() == TypeId::Array {
-            Ok(Self::Array(c.as_array().map_err(|e| e.to_string())?))
-        } else {
-            Ok(Self::Dynamic(c))
-        }
-    }
-    fn root(doc: &'a DocumentCursor<'a>) -> Result<Self, String> {
-        match &doc.payload {
-            PayloadCursor::Dynamic(c) => Self::dynamic(c.clone()),
-            PayloadCursor::Schema {
-                root_schema_type_id,
-                root_count,
-                data,
-            } => {
-                let ty = schema_type(&doc.schema, *root_schema_type_id)?;
-                if ty.payload_size == 0 {
-                    Ok(Self::Opaque(data))
-                } else {
-                    Ok(Self::Records(ty, *root_count as usize, data))
-                }
-            }
-        }
-    }
-    fn len(&self, schema: &Schema) -> Option<usize> {
-        match self {
-            Self::Dynamic(c) => match c.type_id() {
-                TypeId::Object => Some(c.as_object().ok()?.field_count()),
-                TypeId::List => Some(c.as_list().ok()?.len()),
-                TypeId::Optional => Some(usize::from(c.optional_child().ok()?.is_some())),
-                _ => None,
-            },
-            Self::Array(a) => Some(a.data.len() / usize::try_from(a.element_size).ok()?.max(1)),
-            Self::Records(_, n, _) => Some(*n),
-            Self::Record(ty, _) if packed(ty, schema) => Some(ty.fields.len()),
-            _ => None,
-        }
-    }
-    fn page(&self, start: usize, schema: &'a Schema) -> Result<Vec<(String, Self)>, String> {
-        // A cursor walks variable-width fields sequentially. Scan to the page once.
-        if let Self::Dynamic(c) = self {
-            match c.type_id() {
-                TypeId::Object => {
-                    return c
-                        .as_object()
-                        .map_err(|e| e.to_string())?
-                        .iter()
-                        .skip(start)
-                        .take(PAGE)
-                        .map(|field| {
-                            let field = field.map_err(|e| e.to_string())?;
-                            Ok((field.key.into(), Self::dynamic(field.value)?))
-                        })
-                        .collect();
-                }
-                TypeId::List => {
-                    return c
-                        .as_list()
-                        .map_err(|e| e.to_string())?
-                        .iter()
-                        .skip(start)
-                        .take(PAGE)
-                        .enumerate()
-                        .map(|(i, child)| {
-                            Ok((
-                                format!("[{}]", start + i),
-                                Self::dynamic(child.map_err(|e| e.to_string())?)?,
-                            ))
-                        })
-                        .collect();
-                }
-                _ => {}
-            }
-        }
-        (start..self.len(schema).unwrap_or(0).min(start + PAGE))
-            .map(|i| self.child(i, schema))
-            .collect()
-    }
-    fn child(&self, i: usize, schema: &'a Schema) -> Result<(String, Self), String> {
-        if i >= self.len(schema).unwrap_or(0) {
-            return Err("Field is no longer available".into());
-        }
-        Ok(match self {
-            Self::Dynamic(c) => match c.type_id() {
-                TypeId::Object => {
-                    let f = c
-                        .as_object()
-                        .map_err(|e| e.to_string())?
-                        .iter()
-                        .nth(i)
-                        .ok_or("Missing field")?
-                        .map_err(|e| e.to_string())?;
-                    (f.key.into(), Self::dynamic(f.value)?)
-                }
-                TypeId::List => {
-                    let item = c
-                        .as_list()
-                        .map_err(|e| e.to_string())?
-                        .iter()
-                        .nth(i)
-                        .ok_or("Missing item")?
-                        .map_err(|e| e.to_string())?;
-                    (format!("[{i}]"), Self::dynamic(item)?)
-                }
-                TypeId::Optional => (
-                    "Value".into(),
-                    Self::dynamic(
-                        c.optional_child()
-                            .map_err(|e| e.to_string())?
-                            .ok_or("Absent optional")?,
-                    )?,
-                ),
-                _ => return Err("Not a container".into()),
-            },
-            Self::Array(a) => {
-                let w = a.element_size as usize;
-                (
-                    format!("[{i}]"),
-                    fixed_node(&a.element_type, &a.data[i * w..(i + 1) * w], schema),
-                )
-            }
-            Self::Records(ty, _, data) => {
-                let w = ty.payload_size as usize;
-                (
-                    format!("[{i}]"),
-                    Self::Record(ty, &data[i * w..(i + 1) * w]),
-                )
-            }
-            Self::Record(ty, data) => {
-                let f = &ty.fields[i];
-                let start = ty.fields[..i]
-                    .iter()
-                    .map(|f| width(&f.element_type, schema).unwrap())
-                    .sum::<usize>();
-                (
-                    f.name.clone(),
-                    fixed_node(
-                        &f.element_type,
-                        &data[start..start + width(&f.element_type, schema).unwrap()],
-                        schema,
-                    ),
-                )
-            }
-            _ => return Err("Not a container".into()),
-        })
-    }
-    fn describe(&self) -> String {
-        match self {
-            Self::Dynamic(c) => format!("{:?} · {} B", c.type_id(), c.encoded_value().len()),
-            Self::Array(a) => format!("Array {:?} · {} B", a.dimensions, a.data.len()),
-            Self::Records(ty, n, data) => format!("{} × {n} · {} B", ty.name, data.len()),
-            Self::Record(ty, data) => format!("{} · {} B", ty.name, data.len()),
-            Self::Fixed(id, data) => format!("{id:?} · {} B", data.len()),
-            Self::Opaque(data) => format!("Raw payload · {} B", data.len()),
-        }
-    }
-    fn scalar(&self) -> Option<(TypeId, &[u8])> {
-        match self {
-            Self::Dynamic(c) => match c.type_id() {
-                TypeId::String => Some((TypeId::String, c.as_str().ok()?.as_bytes())),
-                TypeId::Bytes => Some((TypeId::Bytes, c.as_bytes().ok()?)),
-                id if fixed_width(id).is_some() => Some((id, c.encoded_value())),
-                _ => None,
-            },
-            Self::Fixed(id, data) => Some((*id, data)),
-            _ => None,
-        }
-    }
-}
-fn locate<'a>(doc: &'a DocumentCursor<'a>, path: &[usize]) -> Result<(String, Node<'a>), String> {
-    let mut node = Node::root(doc)?;
+
+fn locate<'a>(doc: &'a DocumentView<'_>, path: &[usize]) -> Result<(String, Node<'a>), String> {
+    let mut node = root(doc)?;
     let mut names = vec!["Payload".to_owned()];
     for &index in path {
-        let (name, child) = node.child(index, &doc.schema)?;
+        let (name, next) = child(&node, index)?;
         names.push(name);
-        node = child;
+        node = next;
     }
     Ok((names.join(" / "), node))
 }
-pub(super) fn display(id: TypeId, data: &[u8]) -> Option<String> {
+
+pub(super) fn display(id: ScalarKind, data: &[u8]) -> Option<String> {
     macro_rules! number {
         ($t:ty) => {
             <$t>::from_le_bytes(data.try_into().ok()?).to_string()
         };
     }
     Some(match id {
-        TypeId::String => std::str::from_utf8(data).ok()?.into(),
-        TypeId::Bytes => formats::encode_hex(data),
-        TypeId::Boolean => match data {
+        ScalarKind::String => std::str::from_utf8(data).ok()?.into(),
+        ScalarKind::Bytes => formats::encode_hex(data),
+        ScalarKind::Boolean => match data {
             [0] => "false".into(),
             [1] => "true".into(),
             _ => return None,
         },
-        TypeId::Uint8 => number!(u8),
-        TypeId::Int8 => number!(i8),
-        TypeId::Uint16 => number!(u16),
-        TypeId::Int16 => number!(i16),
-        TypeId::Uint32 => number!(u32),
-        TypeId::Int32 => number!(i32),
-        TypeId::Uint64 => number!(u64),
-        TypeId::Int64 => number!(i64),
-        TypeId::Float => number!(f32),
-        TypeId::Double => number!(f64),
-        _ => return None,
+        ScalarKind::Uint8 => number!(u8),
+        ScalarKind::Int8 => number!(i8),
+        ScalarKind::Uint16 => number!(u16),
+        ScalarKind::Int16 => number!(i16),
+        ScalarKind::Uint32 => number!(u32),
+        ScalarKind::Int32 => number!(i32),
+        ScalarKind::Uint64 => number!(u64),
+        ScalarKind::Int64 => number!(i64),
+        ScalarKind::Float => number!(f32),
+        ScalarKind::Double => number!(f64),
+        ScalarKind::Id => id_to_text(data.try_into().ok()?),
+        ScalarKind::Timestamp => timestamp_to_text(i64::from_le_bytes(data.try_into().ok()?)),
     })
 }
-fn replacement(id: TypeId, input: &str) -> Result<Value, String> {
+
+fn replacement(id: ScalarKind, input: &str) -> Result<Value, String> {
     macro_rules! number {
         ($t:ident) => {
             Value::$t(
@@ -439,20 +332,31 @@ fn replacement(id: TypeId, input: &str) -> Result<Value, String> {
         };
     }
     Ok(match id {
-        TypeId::String => Value::String(input.into()),
-        TypeId::Bytes => Value::Bytes(formats::document_bytes(DocumentFormat::Hex, input)?),
-        TypeId::Boolean => number!(Boolean),
-        TypeId::Uint8 => number!(Uint8),
-        TypeId::Int8 => number!(Int8),
-        TypeId::Uint16 => number!(Uint16),
-        TypeId::Int16 => number!(Int16),
-        TypeId::Uint32 => number!(Uint32),
-        TypeId::Int32 => number!(Int32),
-        TypeId::Uint64 => number!(Uint64),
-        TypeId::Int64 => number!(Int64),
-        TypeId::Float => number!(Float),
-        TypeId::Double => number!(Double),
-        _ => return Err("Use Hex editor for this field".into()),
+        ScalarKind::String => Value::String(input.into()),
+        ScalarKind::Bytes => Value::Bytes(formats::document_bytes(DocumentFormat::Hex, input)?),
+        ScalarKind::Boolean => number!(Boolean),
+        ScalarKind::Uint8 => number!(Uint8),
+        ScalarKind::Int8 => number!(Int8),
+        ScalarKind::Uint16 => number!(Uint16),
+        ScalarKind::Int16 => number!(Int16),
+        ScalarKind::Uint32 => number!(Uint32),
+        ScalarKind::Int32 => number!(Int32),
+        ScalarKind::Uint64 => number!(Uint64),
+        ScalarKind::Int64 => number!(Int64),
+        ScalarKind::Float => number!(Float),
+        ScalarKind::Double => number!(Double),
+        ScalarKind::Id => {
+            Value::Id(id_from_text(input.trim()).ok_or("Enter a valid Id value")?)
+        }
+        ScalarKind::Timestamp => Value::Timestamp(
+            time::OffsetDateTime::parse(
+                input.trim(),
+                &time::format_description::well_known::Rfc3339,
+            )
+            .ok()
+            .and_then(|instant| i64::try_from(instant.unix_timestamp_nanos()).ok())
+            .ok_or("Enter a valid RFC 3339 timestamp")?,
+        ),
     })
 }
 
@@ -464,51 +368,42 @@ pub(super) fn draft_bytes(doc: &FilesDocument) -> Result<Vec<u8>, String> {
     let bytes = if let Some((old, new)) = &edit.key
         && old != new
     {
-        let parsed = parse(&bytes)?;
         let (index, parent) = edit
             .path
             .split_last()
             .ok_or("The payload root has no key")?;
-        let (_, Node::Dynamic(object)) = locate(&parsed, parent)? else {
-            return Err("Schema fields cannot be renamed".into());
-        };
-        object
-            .rename_field(*index, old, new)
-            .map_err(|e| e.to_string())?
+        {
+            let parsed = parse(&bytes)?;
+            let (_, object) = locate(&parsed, parent)?;
+            if !matches!(object, ElementView::Object(_)) {
+                return Err("Only the keys of an object can be renamed".into());
+            }
+            if &child(&object, *index)?.0 != old {
+                return Err("Field changed since editing began".into());
+            }
+        }
+        rename_key(&bytes, parent, *index, new, options()).map_err(|e| e.to_string())?
     } else {
         bytes
     };
     if edit.input == edit.original {
         return Ok(bytes);
     }
-    let parsed = parse(&bytes)?;
-    let (_, node) = locate(&parsed, &edit.path)?;
-    let (id, original) = node
-        .scalar()
-        .ok_or("The selected field is no longer editable")?;
-    if edit.input.len() > 3 * FIELD_BYTES
-        || (id == TypeId::String && edit.input.len() > FIELD_BYTES)
-    {
-        return Err("Field input is too large. Use Hex editor.".into());
-    }
-    if display(id, original).as_deref() != Some(&edit.original) {
-        return Err("Field changed since editing began".into());
-    }
-    let value = replacement(id, &edit.input)?;
-    match node {
-        Node::Dynamic(c) => c.replace_leaf(&value).map_err(|e| e.to_string()),
-        Node::Fixed(_, slice) => {
-            let offset = slice.as_ptr() as usize - bytes.as_ptr() as usize;
-            let raw = value
-                .to_value_bytes(parsed.metadata.length_mode)
-                .map_err(|e| e.to_string())?;
-            let len = slice.len();
-            let mut result = bytes;
-            result[offset..offset + len].copy_from_slice(&raw);
-            Ok(result)
+    let value = {
+        let parsed = parse(&bytes)?;
+        let (_, node) = locate(&parsed, &edit.path)?;
+        let (id, original) = scalar(&node).ok_or("The selected field is no longer editable")?;
+        if edit.input.len() > 3 * FIELD_BYTES
+            || (id == ScalarKind::String && edit.input.len() > FIELD_BYTES)
+        {
+            return Err("Field input is too large. Use Hex editor.".into());
         }
-        _ => Err("Select a scalar to edit".into()),
-    }
+        if display(id, &original).as_deref() != Some(&edit.original) {
+            return Err("Field changed since editing began".into());
+        }
+        replacement(id, &edit.input)?
+    };
+    replace_scalar(&bytes, &edit.path, &value, options()).map_err(|e| e.to_string())
 }
 
 pub(super) fn apply_field(doc: &mut FilesDocument) -> Result<(), String> {
@@ -518,10 +413,8 @@ pub(super) fn apply_field(doc: &mut FilesDocument) -> Result<(), String> {
         if edit.original != edit.input {
             let parsed = parse(&bytes)?;
             let (_, updated) = locate(&parsed, &edit.path)?;
-            let (id, data) = updated
-                .scalar()
-                .ok_or("Edited field is no longer a scalar")?;
-            edit.original = display(id, data).ok_or("Invalid edited field")?;
+            let (id, data) = scalar(&updated).ok_or("Edited field is no longer a scalar")?;
+            edit.original = display(id, &data).ok_or("Invalid edited field")?;
             edit.input = edit.original.clone();
         }
         if let Some((old, new)) = &mut edit.key {
@@ -535,20 +428,18 @@ pub(super) fn apply_field(doc: &mut FilesDocument) -> Result<(), String> {
 pub(super) fn summary(hex: &str) -> Result<String, String> {
     let bytes = formats::document_bytes(DocumentFormat::Sobj, hex)?;
     let doc = parse(&bytes)?;
-    let root = Node::root(&doc)?;
+    let root = root(&doc)?;
     let mut lines = vec![format!(
         "SOBJ v{} · {}",
-        doc.metadata.version_id,
-        root.describe()
+        doc.version_id(),
+        describe(&root)
     )];
-    if let Some(n) = root.len(&doc.schema) {
-        for i in 0..n.min(8) {
-            let (name, child) = root.child(i, &doc.schema)?;
-            lines.push(format!(
-                "{} · {}",
-                middle_short(&name, 64),
-                child.describe()
-            ));
+    if let Some(n) = count(&root) {
+        for (name, child) in root
+            .children(0, 8)
+            .map_err(|e| e.to_string())?
+        {
+            lines.push(format!("{} · {}", middle_short(&name, 64), describe(&child)));
         }
         if n > 8 {
             lines.push(format!("{} more fields or items", n - 8));
@@ -562,7 +453,7 @@ fn inline_row(
     shared: &Shared,
     r: &ThemeReader,
     path: &[usize],
-    parsed: &DocumentCursor<'_>,
+    parsed: &DocumentView<'_>,
     state: &Signal<TreeState>,
 ) -> Result<Option<ListItem>, String> {
     if !doc.editable() {
@@ -571,18 +462,17 @@ fn inline_row(
     let (_, node) = locate(parsed, path)?;
     let key = if let Some((&i, parent)) = path.split_last() {
         let (_, p) = locate(parsed, parent)?;
-        if matches!(&p,Node::Dynamic(c) if c.type_id()==TypeId::Object) {
-            Some(p.child(i, &parsed.schema)?.0)
+        if matches!(&p, ElementView::Object(_)) {
+            Some(child(&p, i)?.0)
         } else {
             None
         }
     } else {
         None
     };
-    let scalar = node
-        .scalar()
+    let scalar = scalar(&node)
         .filter(|(_, data)| data.len() <= FIELD_BYTES)
-        .and_then(|(id, data)| display(id, data));
+        .and_then(|(id, data)| display(id, &data));
     if key.is_none() && scalar.is_none() {
         return Ok(None);
     }
@@ -752,7 +642,7 @@ pub(super) fn view(doc: &FilesDocument, shared: &Shared, reader: &ThemeReader) -
         let render = || -> Result<WidgetPod, String> {
             let bytes = formats::document_bytes(DocumentFormat::Sobj, &doc.text)?;
             let parsed = parse(&bytes)?;
-            let root = Node::root(&parsed)?;
+            let root = root(&parsed)?;
             let mut rows = Vec::new();
             let mut editor = match state.selected.as_deref() {
                 Some(path) if state.editing => {
@@ -764,7 +654,6 @@ pub(super) fn view(doc: &FilesDocument, shared: &Shared, reader: &ThemeReader) -
                 &root,
                 "Payload",
                 &mut vec![],
-                &parsed.schema,
                 state,
                 &mut rows,
                 &mut editor,
@@ -845,10 +734,39 @@ pub(super) fn view(doc: &FilesDocument, shared: &Shared, reader: &ThemeReader) -
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sinomo_runtime::object::{Document, Field, LengthMode, List, Object, OptionalValue};
-    const FIXTURE: &[u8] = include_bytes!(
-        "../../../../sinomo-dfs-migration/tests/fixtures/original-carbon-mounted-latch-v1.sobj"
-    );
+    use sinomo_runtime::object::{
+        Document, Field, Layout, LayoutField, LengthMode, Object, Type, serde_ext,
+    };
+
+    #[derive(serde::Serialize)]
+    struct Work {
+        publish_metadata: bool,
+        publish_content: bool,
+    }
+
+    #[derive(serde::Serialize)]
+    struct Latch {
+        owner: String,
+        generation: u64,
+        committed_work: Work,
+    }
+
+    /// A document as a service stores one: a structure that holds another.
+    fn fixture() -> Vec<u8> {
+        serde_ext::to_bytes(
+            &Latch {
+                owner: "01m8mgn63y8qrt6f39pxyenb3s".into(),
+                generation: 7,
+                committed_work: Work {
+                    publish_metadata: true,
+                    publish_content: true,
+                },
+            },
+            1,
+            LengthMode::U32,
+        )
+        .unwrap()
+    }
 
     fn document(bytes: &[u8]) -> FilesDocument {
         let mut doc = FilesDocument::loading(
@@ -875,27 +793,21 @@ mod tests {
     }
 
     #[test]
-    fn sobj_nested_optional_edits_preserve_padding_and_original_types() {
-        let ty = ElementType::Builtin(TypeId::String);
+    fn sobj_nested_optional_edits_restore_the_exact_bytes() {
         let value = Value::Object(Object::new(vec![
             Field::new(
                 "names",
-                Value::list(List::new(
-                    ElementType::Optional(Box::new(ty.clone())),
-                    vec![Value::optional(OptionalValue::some(
-                        ty,
-                        Value::String("old".into()),
-                    ))],
-                )),
+                Value::List(vec![Value::some(Value::String("old".into()))]),
             ),
             Field::new("nan", Value::Double(f64::from_bits(0x7ff8000000000123))),
         ]));
         let mut bytes = Document::dynamic(99, LengthMode::U16, value)
             .to_bytes()
             .unwrap();
+        // Padding after the document's element stays where it is.
         bytes.push(0);
         let length = bytes.len() as u16;
-        bytes[8..10].copy_from_slice(&length.to_le_bytes());
+        bytes[10..12].copy_from_slice(&length.to_le_bytes());
         let mut doc = document(&bytes);
         doc.sobj_field = Some(FieldDraft {
             key: None,
@@ -904,6 +816,10 @@ mod tests {
             input: "longer λ".into(),
         });
         apply_field(&mut doc).unwrap();
+        assert_ne!(
+            formats::document_bytes(doc.format, &doc.text).unwrap(),
+            bytes
+        );
         let edit = doc.sobj_field.as_mut().unwrap();
         edit.input = "old".into();
         assert_eq!(draft_bytes(&doc).unwrap(), bytes);
@@ -911,7 +827,8 @@ mod tests {
 
     #[test]
     fn dynamic_keys_rename_by_parent_and_preserve_container_content() {
-        let mut doc = document(FIXTURE);
+        let fixture = fixture();
+        let mut doc = document(&fixture);
         let rename = |path: Vec<usize>, old: &str, new: &str| FieldDraft {
             path,
             key: Some((old.into(), new.into())),
@@ -922,7 +839,7 @@ mod tests {
         assert!(draft_bytes(&doc).unwrap_err().contains("duplicate"));
         assert_eq!(
             formats::document_bytes(doc.format, &doc.text).unwrap(),
-            FIXTURE
+            fixture
         );
         doc.sobj_field = Some(rename(vec![2], "committed_work", "pending λ"));
         apply_field(&mut doc).unwrap();
@@ -930,45 +847,35 @@ mod tests {
         let parsed = parse(&bytes).unwrap();
         assert!(locate(&parsed, &[2, 0]).unwrap().0.contains("pending λ"));
         doc.sobj_field = Some(rename(vec![2], "pending λ", "committed_work"));
-        assert_eq!(draft_bytes(&doc).unwrap(), FIXTURE);
+        assert_eq!(draft_bytes(&doc).unwrap(), fixture);
     }
 
     #[test]
-    fn sobj_packed_schema_and_array_edit_exact_elements() {
-        use sinomo_runtime::object::{Array, Metadata, Payload, SchemaField};
-        let ty = SchemaType {
-            id: 4,
-            name: "Pair".into(),
-            payload_size: 6,
-            fields: vec![
-                SchemaField {
-                    name: "x".into(),
-                    element_type: ElementType::Builtin(TypeId::Uint16),
-                },
-                SchemaField {
-                    name: "y".into(),
-                    element_type: ElementType::Builtin(TypeId::Uint32),
-                },
-            ],
-        };
-        let record = Document {
-            metadata: Metadata::new(1, LengthMode::U32),
-            schema: Schema { types: vec![ty] },
-            payload: Payload::Schema {
-                root_schema_type_id: 4,
-                root_count: 2,
-                data: vec![0; 12],
-            },
-        };
+    fn sobj_records_and_arrays_edit_exact_elements() {
+        let pair = std::sync::Arc::new(
+            Layout::new(
+                "Pair",
+                6,
+                1,
+                vec![
+                    LayoutField::new("x", Type::Uint16, 0),
+                    LayoutField::new("y", Type::Uint32, 2),
+                ],
+            )
+            .unwrap(),
+        );
+        let records = Document::dynamic(
+            1,
+            LengthMode::U32,
+            Value::array(Type::Record(pair), vec![2], vec![0; 12]),
+        );
         let array = Document::dynamic(
             1,
             LengthMode::U32,
-            Value::array(
-                Array::new(ElementType::Builtin(TypeId::Uint32), 4, vec![2], vec![0; 8]).unwrap(),
-            ),
+            Value::array(Type::Uint32, vec![2], vec![0; 8]),
         );
         for (document_bytes, path) in [
-            (record.to_bytes().unwrap(), vec![1, 1]),
+            (records.to_bytes().unwrap(), vec![1, 1]),
             (array.to_bytes().unwrap(), vec![1]),
         ] {
             let mut doc = document(&document_bytes);
@@ -991,7 +898,7 @@ mod tests {
             edit.key = Some(("y".into(), "renamed".into()));
             assert!(
                 draft_bytes(&doc).is_err(),
-                "schema fields and array indices are immutable"
+                "record fields and array indices are immutable"
             );
         }
     }
@@ -1001,9 +908,10 @@ mod tests {
         let backend = Backend::local_fallback();
         let browser = SifsBrowser::open(&backend.data_dir).unwrap();
         let path = "/test-editor.sobj";
-        browser.write_file(path, FIXTURE).unwrap();
+        let fixture = fixture();
+        browser.write_file(path, &fixture).unwrap();
         let load = load_sifs_text_document(&browser, path, FILE_DOCUMENT_MAX_BYTES).unwrap();
-        let mut doc = document(FIXTURE);
+        let mut doc = document(&fixture);
         doc.source = FilesSourceKind::Sifs;
         doc.path = path.into();
         doc.sifs_fingerprint = load.sifs_fingerprint;
@@ -1015,7 +923,7 @@ mod tests {
         });
         let expected = draft_bytes(&doc).unwrap();
         assert_eq!(
-            expected.iter().zip(FIXTURE).filter(|(a, b)| a != b).count(),
+            expected.iter().zip(&fixture).filter(|(a, b)| a != b).count(),
             1
         );
         let mut files = FilesState::new(&backend);
@@ -1038,14 +946,14 @@ mod tests {
         };
         save_sifs_text_document(&browser, &path, &version, &bytes).unwrap();
         assert_eq!(browser.read_file(&path).unwrap(), expected);
-        assert!(save_sifs_text_document(&browser, &path, &version, FIXTURE).is_err());
+        assert!(save_sifs_text_document(&browser, &path, &version, &fixture).is_err());
     }
 
     #[test]
     fn sobj_fields_hex_and_local_save_in_a_document_tab() -> sui::Result<()> {
         let tmp = sinomo_testdir::TestDir::new("sobj-editor");
         let path = tmp.join("latch.sobj");
-        fs::write(&path, FIXTURE).unwrap();
+        fs::write(&path, fixture()).unwrap();
         let path = path.to_str().unwrap();
         let load = load_local_text_document(path, FILE_DOCUMENT_MAX_BYTES).unwrap();
         let shared = Shared::new(crate::state::AppState::ready(Backend::local_fallback()));
@@ -1152,7 +1060,7 @@ mod tests {
         let parsed = parse(&hex).unwrap();
         let (name, field) = locate(&parsed, &[2, 0]).unwrap();
         assert!(name.ends_with("publish_override"));
-        assert_eq!(field.scalar().unwrap().1, &[0]);
+        assert_eq!(scalar(&field).unwrap().1.as_ref(), [0]);
         // Make a second independent edit in raw bytes, then return to Fields.
         let mut raw_doc = document(&hex);
         raw_doc.sobj_field = Some(FieldDraft {

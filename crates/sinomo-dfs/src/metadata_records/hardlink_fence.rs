@@ -12,11 +12,11 @@ pub struct DfsHardlinkTargetFence {
     pub root_path: String,
     pub target_path: Option<String>,
     pub processed_object_count: u64,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_core::timestamp")]
     pub created_at: OffsetDateTime,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_core::timestamp")]
     pub updated_at: OffsetDateTime,
-    #[serde(with = "time::serde::rfc3339::option")]
+    #[serde(with = "sinomo_core::timestamp::option")]
     pub completed_at: Option<OffsetDateTime>,
     pub failure_reason: Option<String>,
     pub source_path: String,
@@ -84,6 +84,7 @@ impl DfsHardlinkTargetFence {
             updated_at: self.updated_at,
             completed_at: self.completed_at,
             failure_reason: self.failure_reason,
+            answer_entries: Vec::new(),
         })
     }
 }
@@ -127,6 +128,7 @@ mod tests {
             updated_at: OffsetDateTime::UNIX_EPOCH,
             completed_at: Some(OffsetDateTime::UNIX_EPOCH),
             failure_reason: Some("retained-exact-context".into()),
+            answer_entries: Vec::new(),
         };
         let fence = DfsHardlinkTargetFence::from_job(job.clone()).unwrap();
         let wire = serde_json::to_vec(&fence).unwrap();

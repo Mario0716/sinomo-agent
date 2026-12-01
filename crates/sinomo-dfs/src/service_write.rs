@@ -2364,7 +2364,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 .metadata_backend
                 .as_ref()
                 .map(|backend| {
-                    backend.prepared_operation_digest(&format!("write:{}", intent.intent_id))
+                    backend.recorded_operation_digest(&format!("write:{}", intent.intent_id))
                 })
                 .transpose()?
                 .flatten()
@@ -3277,29 +3277,70 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             NetworkError::UnknownNode { .. } => Ok(false),
             error => Err(DfsError::from_network(error)),
         };
-        let sent = if let Some(bytes) = attachment_bytes {
-            let routed = self.next_dfs_routed_message(&primary, message);
-            self.transport
-                .send_routed_call(
-                    &primary,
-                    DfsRoutedCall::with_attachment(
-                        routed,
-                        DfsOutboundAttachment::from_shared_bytes_with_transport_integrity(bytes),
-                    ),
-                )
-                .map(|()| true)
-                .or_else(unknown_node)
-        } else if let Some(attachment) = patch_attachment {
-            let routed = self.next_dfs_routed_message(&primary, message);
-            let body = DfsOutboundAttachment::from_quarantined_patch(attachment.0)?;
-            self.transport
-                .send_routed_call(&primary, DfsRoutedCall::with_attachment(routed, body))
-                .map(|()| true)
-                .or_else(unknown_node)
-        } else {
-            self.send_dfs_message_if_routable(&primary, message)
-        };
+        let sent = self.with_resend_ended_by_answer_or_record(record, |service| {
+            if let Some(bytes) = attachment_bytes {
+                let routed = service.next_dfs_routed_message(&primary, message);
+                service
+                    .transport
+                    .send_routed_call(
+                        &primary,
+                        DfsRoutedCall::with_attachment(
+                            routed,
+                            DfsOutboundAttachment::from_shared_bytes_with_transport_integrity(
+                                bytes,
+                            ),
+                        ),
+                    )
+                    .map(|()| true)
+                    .or_else(unknown_node)
+            } else if let Some(attachment) = patch_attachment {
+                let routed = service.next_dfs_routed_message(&primary, message);
+                let body = DfsOutboundAttachment::from_quarantined_patch(attachment.0)?;
+                service
+                    .transport
+                    .send_routed_call(&primary, DfsRoutedCall::with_attachment(routed, body))
+                    .map(|()| true)
+                    .or_else(unknown_node)
+            } else {
+                service.send_dfs_message_if_routable(&primary, message)
+            }
+        });
         Ok((sent, previous))
+    }
+
+    /// Send a held write again with `send`, ended by an answer arriving for
+    /// this requester or by a record of the write's shard that names another
+    /// primary or epoch than `record`. The caller's settle then reads that
+    /// answer or follows that record: it is never held by a call that
+    /// neither can end. An ended send may have reached its primary, so it
+    /// is reported as possibly applied.
+    fn with_resend_ended_by_answer_or_record<R>(
+        &mut self,
+        record: &DfsMetadataShardConfig,
+        send: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let ended = crate::DfsCancellationFlag::linked(self.cancellation.iter().cloned());
+        let on_arrival: crate::service_state::DfsCancellationWaker = {
+            let ended = ended.clone();
+            std::sync::Arc::new(move || ended.cancel())
+        };
+        self.transport.set_incoming_arrival_waker(Some(on_arrival));
+        let watch = self
+            .follows_record_changes()
+            .then(|| {
+                self.control_plane
+                    .as_ref()
+                    .and_then(|control_plane| control_plane.watch_configuration_changes())
+            })
+            .flatten()
+            .map(|watch| DfsResendRecordWatch::start(watch, record.clone(), ended.clone()));
+        self.transport.set_send_cancellation(Some(ended));
+        let sent = send(self);
+        self.transport
+            .set_send_cancellation(self.cancellation.clone());
+        self.transport.set_incoming_arrival_waker(None);
+        drop(watch);
+        sent
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4644,4 +4685,55 @@ fn fresh_namespace_node_constraints_compare_as_sets() {
     assert!(placement_node_constraints_match(&[b.clone(), a.clone()], &[a.clone(), b.clone()]));
     assert!(!placement_node_constraints_match(&[a.clone(), b], &[a.clone(), c]));
     assert!(!placement_node_constraints_match(&[a], &[]));
+}
+
+/// Ends a held write's send once the write's shard has a record naming
+/// another primary or epoch than the one it was sent under. It waits on the
+/// configuration's own changes and stops when dropped.
+struct DfsResendRecordWatch {
+    stopped: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    wake: std::sync::Arc<dyn Fn() + Send + Sync>,
+}
+
+impl DfsResendRecordWatch {
+    fn start(
+        mut watch: Box<dyn crate::DfsConfigurationChangeWatch>,
+        sent_under: DfsMetadataShardConfig,
+        ended: crate::DfsCancellationFlag,
+    ) -> Self {
+        let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let wake = watch.waker();
+        let stop = std::sync::Arc::clone(&stopped);
+        std::thread::spawn(move || {
+            while !stop.load(std::sync::atomic::Ordering::Acquire) {
+                if watch
+                    .held_shard_record(&sent_under.file_system_id, &sent_under.shard_id)
+                    .is_some_and(|current| {
+                        current.epoch != sent_under.epoch
+                            || current.primary_node_id != sent_under.primary_node_id
+                    })
+                {
+                    ended.cancel();
+                    return;
+                }
+                // The wait ends on a change or on this watch stopping; its
+                // length only spaces the stop check.
+                if watch
+                    .wait_for_change(std::time::Duration::from_secs(3600))
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        });
+        Self { stopped, wake }
+    }
+}
+
+impl Drop for DfsResendRecordWatch {
+    fn drop(&mut self) {
+        self.stopped
+            .store(true, std::sync::atomic::Ordering::Release);
+        (self.wake)();
+    }
 }

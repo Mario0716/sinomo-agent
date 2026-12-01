@@ -187,16 +187,15 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             )?;
         }
         if !batched_publication {
-            let digest = self
-                .recorded_write_operation_for_retry(
-                    &intent,
-                    &pending.content_hash,
-                    pending.size_bytes,
-                )?
-                .ok_or_else(|| DfsError::Metadata {
+            if !self.replay_recorded_write_commit(
+                &intent,
+                &pending.content_hash,
+                pending.size_bytes,
+            )? {
+                return Err(DfsError::Metadata {
                     message: "write has no recorded prepared-operation outcome".into(),
-                })?;
-            self.commit_stored_prepared_operation(&digest)?;
+                });
+            }
             self.coordinator
                 .restore_recorded_committed_intent(intent_id)?;
             self.clear_active_replica_stage(&pending.object_id, &pending.version);
@@ -1774,11 +1773,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             });
         }
         drop(readiness_span);
-        if let Some(digest) =
-            self.recorded_write_operation_for_retry(intent, content_hash, content_size_bytes)?
-        {
-            let replay = self.commit_stored_prepared_operation(&digest)?;
-            debug_assert!(!replay.published);
+        if self.replay_recorded_write_commit(intent, content_hash, content_size_bytes)? {
             self.coordinator
                 .restore_recorded_committed_intent(&intent.intent_id)?;
             self.clear_active_replica_stage(&intent.object_id, &intent.target_version);
@@ -2333,30 +2328,61 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         self.put_metadata_intent_and_receipts(intent, hash, &receipts)
     }
 
-    fn recorded_write_operation_for_retry(
-        &self,
+    /// Whether the tables record this write as committed. A retry of a
+    /// committed write is answered from the rows its commit wrote: they are
+    /// compared with the retry, and the service's view of the object and of
+    /// the parent a create touched is read again from them. The write's
+    /// prepared body is not needed for it.
+    fn replay_recorded_write_commit(
+        &mut self,
         intent: &DistributedWriteIntent,
         content_hash: &str,
         content_size_bytes: u64,
-    ) -> Result<Option<DfsPreparedOperationDigest>, DfsError> {
+    ) -> Result<bool, DfsError> {
         let Some(backend) = self.metadata_backend.as_ref() else {
-            return Ok(None);
+            return Ok(false);
         };
         let Some(digest) =
-            backend.prepared_operation_digest(&format!("write:{}", intent.intent_id))?
+            backend.recorded_operation_digest(&format!("write:{}", intent.intent_id))?
         else {
-            return Ok(None);
+            return Ok(false);
         };
         if backend.committed_prepared_operation(&digest)?.is_none() {
-            return Ok(None);
+            return Ok(false);
         }
-        let payload = backend
-            .prepared_operation_payload(&digest.operation_id)?
+        let recorded = match backend.get_intent(&intent.object_id, &intent.intent_id)? {
+            Some(record) => record,
+            None => backend
+                .get_intent_receipt(&intent.object_id, &intent.intent_id)?
+                .map(|receipt| receipt.to_intent_record())
+                .ok_or_else(|| DfsError::Metadata {
+                    message: "recorded write outcome lost its terminal intent".into(),
+                })?,
+        };
+        let published = backend
+            .get_version(&intent.object_id, &intent.target_version)?
             .ok_or_else(|| DfsError::Metadata {
-                message: "recorded write outcome lost its immutable body".into(),
+                message: "recorded write has no exact target".into(),
             })?;
-        Self::validate_recorded_write_retry(&payload, intent, content_hash, content_size_bytes)?;
-        Ok(Some(digest))
+        Self::validate_recorded_write(
+            &recorded,
+            &published.version,
+            published.content_hash.as_deref(),
+            published.size_bytes,
+            intent,
+            content_hash,
+            content_size_bytes,
+        )?;
+        let mut object_ids = BTreeSet::from([intent.object_id.clone()]);
+        if intent.touch_parent_on_create
+            && let Some(created) = backend.get_object(&intent.object_id)?
+            && let Some(parent) = parent_posix_path(&created.path)
+            && let Some(parent) = backend.get_object_by_path(&intent.file_system_id, &parent)?
+        {
+            object_ids.insert(parent.object_id);
+        }
+        self.refresh_recorded_rows(&intent.file_system_id, object_ids)?;
+        Ok(true)
     }
 
     pub(crate) fn validate_recorded_write_retry(
@@ -2379,12 +2405,35 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             .ok_or_else(|| DfsError::Metadata {
                 message: "recorded write has no exact target".into(),
             })?;
+        Self::validate_recorded_write(
+            recorded,
+            &target.version,
+            target.content_hash.as_deref(),
+            target.content_size_bytes,
+            intent,
+            content_hash,
+            content_size_bytes,
+        )
+    }
+
+    /// `recorded` is the intent a write sealed, or the terminal row its
+    /// commit left; the published version, hash and size are those of the
+    /// object or version row it wrote.
+    fn validate_recorded_write(
+        recorded: &DfsWriteIntentRecord,
+        published_version: &DfsVersion,
+        published_hash: Option<&str>,
+        published_size_bytes: Option<u64>,
+        intent: &DistributedWriteIntent,
+        content_hash: &str,
+        content_size_bytes: u64,
+    ) -> Result<(), DfsError> {
         if crate::intent::DfsWriteIdentity::of_record(recorded)
             != crate::intent::DfsWriteIdentity::of_intent(intent)
             || recorded.content_hash.as_deref() != Some(content_hash)
-            || target.version != intent.target_version
-            || target.content_hash.as_deref() != Some(content_hash)
-            || target.content_size_bytes != Some(content_size_bytes)
+            || *published_version != intent.target_version
+            || published_hash != Some(content_hash)
+            || published_size_bytes != Some(content_size_bytes)
         {
             return Err(DfsError::Metadata {
                 message: "recorded write retry differs from its original input".into(),

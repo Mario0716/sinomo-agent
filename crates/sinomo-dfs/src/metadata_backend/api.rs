@@ -226,6 +226,25 @@ impl DfsMetadataBackend for LocalSobjMetadataBackend {
             .map(|record| record.map(|record| record.digest))
     }
 
+    fn recorded_operation_digest(
+        &self,
+        operation_id: &str,
+    ) -> Result<Option<crate::metadata_records::DfsPreparedOperationDigest>> {
+        let tables = self.current_tables_snapshot()?;
+        if let Some(record) = tables.prepared_operations_v7.get(operation_id) {
+            record.validate()?;
+            return Ok(Some(record.digest.clone()));
+        }
+        tables
+            .prepared_operation_evictions
+            .get(operation_id)
+            .map(|outcome| {
+                outcome.validate()?;
+                Ok(outcome.digest.clone())
+            })
+            .transpose()
+    }
+
     fn prepared_operation_payload(
         &self,
         operation_id: &str,
@@ -1736,14 +1755,14 @@ impl DfsMetadataBackend for LocalSobjMetadataBackend {
         &self,
         file_system_id: &DfsFileSystemId,
         root_path: &str,
-        target_path: &str,
+        target_path: Option<&str>,
         kinds: &[DfsNamespaceJobKind],
         created_at: OffsetDateTime,
         origin: &DfsNamespaceJobOrigin,
     ) -> Result<Option<DfsNamespaceJobReceipt>> {
         let tables = self.current_tables_snapshot()?;
         let root_path = normalize_path(root_path);
-        let target_path = normalize_path(target_path);
+        let target_path = target_path.map(normalize_path);
         Ok(tables
             .namespace_job_receipts
             .values()
@@ -1753,10 +1772,11 @@ impl DfsMetadataBackend for LocalSobjMetadataBackend {
                     && kinds.contains(&receipt.kind)
                     && receipt.created_at >= created_at
                     && normalize_path(&receipt.root_path) == root_path
-                    && receipt
-                        .target_path
-                        .as_deref()
-                        .is_some_and(|path| normalize_path(path) == target_path)
+                    && receipt.target_path.as_deref().is_some_and(|path| {
+                        target_path
+                            .as_ref()
+                            .is_none_or(|target_path| normalize_path(path) == *target_path)
+                    })
                     && receipt
                         .origin
                         .as_ref()

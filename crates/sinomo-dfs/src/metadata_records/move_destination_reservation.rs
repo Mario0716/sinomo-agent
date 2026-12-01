@@ -51,6 +51,7 @@ impl DfsNamespaceJobRecord {
             updated_at: self.created_at,
             completed_at: None,
             failure_reason: None,
+            answer_entries: Vec::new(),
         })
     }
 

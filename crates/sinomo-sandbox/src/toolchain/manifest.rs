@@ -167,7 +167,7 @@ pub struct SandboxToolchainManifest {
     pub provenance: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature: Option<String>,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_core::timestamp")]
     pub created_at: OffsetDateTime,
 }
 

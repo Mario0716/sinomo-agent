@@ -1467,6 +1467,16 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 _ => {}
             }
         }
+        self.refresh_recorded_rows(&payload.file_system_id, object_ids)
+    }
+
+    /// Read the service's view of `object_ids` again from the rows the
+    /// backend holds now.
+    pub(crate) fn refresh_recorded_rows(
+        &mut self,
+        file_system_id: &DfsFileSystemId,
+        object_ids: BTreeSet<DfsObjectId>,
+    ) -> Result<(), DfsError> {
         self.metadata_backend
             .as_mut()
             .expect("projection backend")
@@ -1485,7 +1495,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 } else {
                     self.metadata.remove_object(&object_id);
                     self.retire_replica_object_projections(vec![(
-                        payload.file_system_id.clone(),
+                        file_system_id.clone(),
                         object_id,
                     )]);
                 }

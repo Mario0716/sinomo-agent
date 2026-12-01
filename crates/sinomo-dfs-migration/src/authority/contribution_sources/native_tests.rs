@@ -227,7 +227,7 @@ fn capture(
     loop {
         let (progress, captured) = owner
             .metadata
-            .capture_shard_conversion_source(&root, &root, &id, fs, &[], 256)
+            .capture_shard_conversion_source(&root, &id, fs, 256)
             .unwrap();
         if let Some(captured) = captured {
             return captured;
@@ -484,6 +484,7 @@ fn legacy_creation_job(
         updated_at: now,
         completed_at: None,
         failure_reason: None,
+        answer_entries: Vec::new(),
     }
 }
 

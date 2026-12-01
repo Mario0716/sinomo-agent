@@ -4912,6 +4912,24 @@ impl DfsMetadataBackend for LocalShardedMetadataBackend {
         Ok(found)
     }
 
+    fn recorded_operation_digest(
+        &self,
+        operation_id: &str,
+    ) -> Result<Option<DfsPreparedOperationDigest>> {
+        let mut found = None;
+        for scanned in self.shards.scan() {
+            if let Some(digest) = scanned?.1.recorded_operation_digest(operation_id)? {
+                if found.is_some() {
+                    return Err(MetadataBackendError::Serde(
+                        "v7 operation identity occurs on multiple shards".into(),
+                    ));
+                }
+                found = Some(digest);
+            }
+        }
+        Ok(found)
+    }
+
     fn prepared_operation_payload(
         &self,
         operation_id: &str,
@@ -5003,22 +5021,25 @@ impl DfsMetadataBackend for LocalShardedMetadataBackend {
         guard: crate::publication_guard::DfsPublicationGuard,
     ) -> Result<DfsPreparedOperationCommitResult> {
         self.require_prepared_operation_shard(&digest.file_system_id, &digest.shard_id)?;
+        // Captured before the commit: a committed write's body leaves the
+        // tables with it. A replay of a recorded commit publishes nothing and
+        // has no body to capture.
         let payload = self
             .shard_backend(&digest.shard_id)?
-            .held_prepared_operation_payload(&digest.operation_id)
-            .ok_or_else(|| {
-                MetadataBackendError::Serde("v7 commit has no captured shard-local body".into())
-            })?;
+            .held_prepared_operation_payload(&digest.operation_id);
         let entry = self
             .shard_backend_mut(&digest.shard_id)?
             .commit_prepared_operation(digest, guard)?;
-        let object_ids = payload
-            .transaction
-            .objects
-            .iter()
-            .map(|object| object.object_id.clone())
-            .collect::<BTreeSet<_>>();
         if entry.published {
+            let payload = payload.ok_or_else(|| {
+                MetadataBackendError::Serde("v7 commit has no captured shard-local body".into())
+            })?;
+            let object_ids = payload
+                .transaction
+                .objects
+                .iter()
+                .map(|object| object.object_id.clone())
+                .collect::<BTreeSet<_>>();
             self.reconcile_object_shard_indexes(object_ids.iter())?;
         }
         Ok(entry)
@@ -7034,7 +7055,7 @@ impl DfsMetadataBackend for LocalShardedMetadataBackend {
         &self,
         file_system_id: &DfsFileSystemId,
         root_path: &str,
-        target_path: &str,
+        target_path: Option<&str>,
         kinds: &[DfsNamespaceJobKind],
         created_at: time::OffsetDateTime,
         origin: &DfsNamespaceJobOrigin,

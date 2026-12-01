@@ -918,6 +918,7 @@ pub(super) async fn handle_daemon_dfs_inspection_async(
         admit_daemon_dfs_foreground_message(&scheduler, &DfsMessageExecutionScope::GlobalExclusive)
             .await?;
     let inspection_runtime = runtime.clone();
+    let cleanup_scheduler = Arc::clone(&scheduler);
     tokio::task::spawn_blocking(move || {
         let _admission = admission;
         let _data_owner_lock = data_owner_lock;
@@ -979,13 +980,13 @@ pub(super) async fn handle_daemon_dfs_inspection_async(
             .then(|| lane.service.release_resident_metadata_backend())
             .transpose();
         drop(lane);
-        let allocator_trim_started = Instant::now();
-        let allocator_trimmed = release_daemon_dfs_idle_allocator_pages(&data_dir);
-        tracing::trace!(
-            target: "sinomo.dfs.perf",
-            allocator_trimmed,
-            allocator_trim_ms = allocator_trim_started.elapsed().as_millis(),
-            "dfs inspection allocator trim"
+        // The pages of a generation this inspection evicted go back to the
+        // system once DFS traffic is quiet; a trim here would hold the node's
+        // admission against the next request.
+        schedule_daemon_dfs_allocator_cleanup_on_runtime(
+            data_dir.clone(),
+            &inspection_runtime,
+            cleanup_scheduler,
         );
         release_result?;
         result
@@ -1412,6 +1413,15 @@ impl DfsDataPlaneHost for DaemonDfsDataPlaneHost {
                         } else {
                             command.batch.decoded()
                         };
+                        // Resolved before the batch applies: a commit takes
+                        // its write's body out of the tables.
+                        let payloads = logical
+                            .map_err(crate::DfsError::from)
+                            .and_then(|batch| {
+                                crate::metadata_replication::committed_payloads_for_batch(
+                                    backend, &batch,
+                                )
+                            });
                         let response = sinomo_dfs::process_dfs_metadata_journal_batch_with_content(
                             backend,
                             Some(context),
@@ -1425,13 +1435,6 @@ impl DfsDataPlaneHost for DaemonDfsDataPlaneHost {
                                 "ingress_elapsed_us": started.elapsed().as_micros(),
                             }), false);
                         }
-                        let payloads = logical
-                            .map_err(crate::DfsError::from)
-                            .and_then(|batch| {
-                                crate::metadata_replication::committed_payloads_for_batch(
-                                    backend, &batch,
-                                )
-                            });
                         if response.applied_entries > 0
                             && response.result == sinomo_dfs::DfsMetadataJournalBatchResult::Applied
                             && let Ok(payloads) = &payloads

@@ -36,8 +36,13 @@ pub(super) struct Discovery {
 impl Discovery {
     pub fn open(data_root: &Path, inventory_root: &Path) -> Result<Self> {
         let checkpoint = inventory_root.join("discovery.sobj");
-        let cursor = if checkpoint.exists() {
+        let recorded = if checkpoint.exists() {
             let bytes = sinomo_core::storage::durable_file::read_object_file_bytes(&checkpoint, 128 * 1024).map_err(error)?;
+            // A cursor of an earlier object format records an enumeration
+            // this one does not continue; every directory is enumerated again.
+            (!earlier_document(&bytes)).then_some(bytes)
+        } else { None };
+        let cursor = if let Some(bytes) = recorded {
             let cursor: Cursor = sinomo_core::object::serde_ext::from_bytes(&bytes).map_err(error)?;
             if cursor.version != 1 { return Err(error("unknown migration discovery cursor")); }
             for path in cursor.pending.iter().chain(cursor.unavailable.keys()) { validate_directory(path)?; }
@@ -108,16 +113,19 @@ impl Discovery {
                 self.cursor.unavailable.insert(relative.join(entry.file_name()), failure.to_string()); continue;
             }};
             if relative.starts_with("dfs/migration-owner/units") && kind.is_file() && entry.path().extension().is_some_and(|ext| ext == "sobj") {
-                let restored = (|| -> Result<UnitReference> {
+                let restored = (|| -> Result<Option<UnitReference>> {
                     let bytes = sinomo_core::storage::durable_file::read_object_file_bytes(&entry.path(), 64 * 1024).map_err(error)?;
+                    // A reference of an earlier object format names a unit of
+                    // storage that has no conversion; it is not restored.
+                    if earlier_document(&bytes) { return Ok(None); }
                     let reference: UnitReference = sinomo_core::object::serde_ext::from_bytes(&bytes).map_err(error)?;
                     reference.validate()?;
                     if entry.file_name() != std::ffi::OsString::from(format!("{}.sobj", reference.unit.id()?)) {
                         return Err(error("retained inventory file changed its exact unit key"));
                     }
-                    Ok(reference)
+                    Ok(Some(reference))
                 })();
-                match restored { Ok(reference) => { self.cursor.unavailable.remove(&relative.join(entry.file_name())); discovered.push(reference); }, Err(failure) => {
+                match restored { Ok(reference) => { self.cursor.unavailable.remove(&relative.join(entry.file_name())); discovered.extend(reference); }, Err(failure) => {
                     self.cursor.unavailable.insert(relative.join(entry.file_name()), failure.to_string());
                 }};
                 continue;
@@ -138,7 +146,7 @@ impl Discovery {
             }
             if child == Path::new("dfs/metadata/.metadata-retained") || child == Path::new("dfs/metadata/.metadata-conversion") { continue; }
             let physical = self.data_root.join(&child);
-            let job_root = !child.starts_with("dfs/migration-owner/units") && ["progress.json", "progress.sobj", "native-import-plan.json", "source-cut.json", "metadata-import-v7.json", "records/tables/snapshot.sobj", "content-reservations/00/batch-format-v1.sobj"]
+            let job_root = !child.starts_with("dfs/migration-owner/units") && ["progress.json", "progress.sobj", "native-import-plan.json", "source-cut.json", "metadata-import-v7.json", "records/tables/snapshot.sobj"]
                 .iter().any(|name| physical.join(name).is_file());
             if job_root {
                 discovered.push(UnitReference::discovered(UnitKey { relative_root: child, role: UnitRole::RetainedArtifact }));
@@ -197,8 +205,16 @@ impl Discovery {
     pub fn has_work(&self) -> bool { !self.seeds.is_empty() || !self.cursor.pending.is_empty() || (!self.cursor.unavailable.is_empty() && std::time::Instant::now() >= self.retry_at) }
     pub fn next_retry(&self) -> Option<std::time::Instant> { (!self.cursor.unavailable.is_empty()).then_some(self.retry_at) }
 }
+/// Whether `bytes` begin a document of an earlier object format, as a binary
+/// before the current storage format wrote its bookkeeping.
+fn earlier_document(bytes: &[u8]) -> bool {
+    matches!(
+        sinomo_core::object::document_header(bytes),
+        Err(sinomo_core::object::Error::UnsupportedFormatVersion(_))
+    )
+}
 fn managed_directories() -> Vec<PathBuf> {
-    ["dfs/migration-owner/units", "dfs/metadata", "dfs/metadata/.metadata-conversion", "dfs/metadata/.metadata-retained", "dfs/.content-retained", "dfs/.content-conversion-v2", "dfs/content/.content-conversion-v2", "daemon/dfs-migration/receivers"]
+    ["dfs/migration-owner/units", "dfs/metadata", "dfs/metadata/.metadata-conversion", "dfs/metadata/.metadata-retained", "daemon/dfs-migration/receivers"]
         .into_iter().map(PathBuf::from).collect()
 }
 fn validate_directory(path: &Path) -> Result<()> {

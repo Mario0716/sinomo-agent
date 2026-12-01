@@ -280,10 +280,13 @@ fn native_staged_overwrite_keeps_captured_metadata_after_real_prior_version_repa
             // Intent compaction can retain a terminal receipt while removing
             // the live intent row. The original committed preparation still
             // seals its exact terminal body and must remain the proof here.
-            let snapshot = backend
-                .export_shard_table_snapshot(&DfsMetadataShardId::new(&shard.shard_id))
-                .unwrap()
-                .unwrap();
+            let snapshot = sinomo_dfs::test_support::with_recorded_writes(
+                backend,
+                backend
+                    .export_shard_table_snapshot(&DfsMetadataShardId::new(&shard.shard_id))
+                    .unwrap()
+                    .unwrap(),
+            );
             let mut original = snapshot
                 .tables
                 .prepared_operations_v7
@@ -812,10 +815,13 @@ fn networked_dfs_replicates_configured_metadata_shard_to_replicas() {
         .metadata_primary_service(path)
         .expect("actual current owner");
     let backend = primary.metadata_backend().unwrap();
-    let expected = backend
-        .export_shard_table_snapshot(&root_shard)
-        .expect("owner snapshot")
-        .expect("root shard");
+    let expected = sinomo_dfs::test_support::with_recorded_writes(
+        backend,
+        backend
+            .export_shard_table_snapshot(&root_shard)
+            .expect("owner snapshot")
+            .expect("root shard"),
+    );
     let object = backend.get_object(&stat.object_id).unwrap().unwrap();
     assert_eq!(object.version, stat.version);
     assert_eq!(object.content_hash, stat.content_hash);
@@ -907,10 +913,13 @@ fn networked_dfs_replicates_configured_metadata_shard_to_replicas() {
                 backend.get_object(&stat.object_id).unwrap(),
                 Some(object.clone())
             );
-            let actual = backend
-                .export_shard_table_snapshot(&root_shard)
-                .unwrap()
-                .unwrap();
+            let actual = sinomo_dfs::test_support::with_recorded_writes(
+                &backend,
+                backend
+                    .export_shard_table_snapshot(&root_shard)
+                    .unwrap()
+                    .unwrap(),
+            );
             assert_eq!(
                 actual.prefix_proof, expected.prefix_proof,
                 "ACK survives receiver shutdown"
@@ -943,10 +952,13 @@ fn networked_dfs_replicates_configured_metadata_shard_to_replicas() {
             backend.get_object(&stat.object_id).unwrap(),
             Some(object.clone())
         );
-        let actual = backend
-            .export_shard_table_snapshot(&root_shard)
-            .unwrap()
-            .unwrap();
+        let actual = sinomo_dfs::test_support::with_recorded_writes(
+            &backend,
+            backend
+                .export_shard_table_snapshot(&root_shard)
+                .unwrap()
+                .unwrap(),
+        );
         assert_eq!(actual.prefix_proof, expected.prefix_proof);
         assert_eq!(
             actual.materialized_through_sequence,
@@ -3291,10 +3303,13 @@ fn native_whole_shard_healthy_w2_capture_uses_actual_receiver_and_full_metadata_
             backend
                 .receipts_for_version(&stat.object_id, &stat.version)
                 .unwrap(),
-            backend
-                .export_shard_table_snapshot(&DfsMetadataShardId::new("root"))
-                .unwrap()
-                .unwrap(),
+            sinomo_dfs::test_support::with_recorded_writes(
+                backend,
+                backend
+                    .export_shard_table_snapshot(&DfsMetadataShardId::new("root"))
+                    .unwrap()
+                    .unwrap(),
+            ),
         )
     };
     assert!(receipts.len() >= 2);

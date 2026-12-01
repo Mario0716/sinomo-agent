@@ -79,7 +79,11 @@ fn native_operator_status_reports_each_shards_storage_conversion() {
         );
     }
 
-    hold(&mut cluster, &[]);
+    // Services' conversion is held until every node runs. Its contribution
+    // rounds read the other shards from their primaries, and this fixture
+    // reports no reachability change for a member that starts later.
+    hold(&mut cluster, &["services"]);
+    release(&cluster, &owners(&cluster), "services");
     let deadline = Instant::now() + Duration::from_secs(120);
     let (attempt_id, reason) = loop {
         if let Some(State::Stopped {

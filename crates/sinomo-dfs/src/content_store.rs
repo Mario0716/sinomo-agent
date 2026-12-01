@@ -3,12 +3,6 @@
 mod accounting;
 mod fs_ops;
 mod initialization;
-#[cfg(feature = "storage-conversion")]
-mod import_blob;
-#[cfg(feature = "storage-conversion")]
-pub use import_blob::{
-    ContentImportBlobPublication, ContentImportBlobVerifier, ContentStoreVerifiedImportBlob,
-};
 mod preparation;
 use preparation::ContentInventoryState;
 mod inline_bindings;
@@ -30,8 +24,6 @@ use fs_ops::{
     write_file_create_new_atomic, write_files_create_new_relaxed, write_reader_to_file,
 };
 use fs2::FileExt;
-#[cfg(feature = "storage-conversion")]
-pub use inline_bindings::{ContentStoreStagingRow, ContentStoreStagingWriter};
 use inline_bindings::{InlineReservationState, InlineStoreLease, InlineVersionState};
 pub use readers::{BlobRangeReader, BlobReader, ObjectVersionReader};
 use serde::{Deserialize, Serialize};
@@ -108,7 +100,7 @@ pub enum ContentStoreError {
         root: PathBuf,
         processed_records: usize,
     },
-    #[error("unsupported content storage format at {root:?}; external conversion is required")]
+    #[error("unsupported content storage format at {root:?}; this store must be recreated")]
     UnsupportedStorageFormat { root: PathBuf },
     #[error("invalid content layout: {message}")]
     InvalidContentLayout { message: String },
@@ -1300,8 +1292,8 @@ impl LocalContentStore {
         Ok(store)
     }
 
-    /// Current initialization recognition for a converter's preparation boundary.
-    /// This grants neither ownership nor permission to mutate the root.
+    /// Current initialization recognition for the preparation provider that
+    /// admits this root. This grants neither ownership nor permission to mutate it.
     #[cfg(feature = "storage-conversion")]
     pub fn has_current_initialization(root: &Path) -> Result<bool> {
         initialization::pending(root)

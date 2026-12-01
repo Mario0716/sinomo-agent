@@ -26,6 +26,13 @@ pub(crate) fn prepared_payload_digest_count() -> usize {
     PREPARED_PAYLOAD_DIGEST_COUNT.with(|count| count.get())
 }
 
+thread_local! {
+    /// The document of the body whose digest a thread is taking, kept so that
+    /// a digest allocates nothing once the buffer has grown.
+    static PREPARED_PAYLOAD_DOCUMENT: std::cell::RefCell<Vec<u8>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 pub const DFS_PREPARED_OPERATION_PROTOCOL_VERSION: u8 = 7;
 const PREPARED_OPERATION_DIGEST_DOMAIN: &[u8] = b"sinomo.dfs.prepared-operation\0v7\0";
 
@@ -123,7 +130,7 @@ pub struct DfsPreparedOperationEviction {
 pub struct DfsPreparedOperationCommitReference {
     pub shard_id: DfsMetadataShardId,
     pub sequence: u64,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_core::timestamp")]
     pub created_at: time::OffsetDateTime,
     pub digest: DfsPreparedOperationDigest,
     /// The commit's unconfirmed named holders, exactly as its journal entry
@@ -297,10 +304,11 @@ fn deserialize_journal_sequence_precondition<'de, D: serde::Deserializer<'de>>(
     Option::<u64>::deserialize(deserializer)
 }
 
-// Ingest and replay own their decoded input until they return. Keep only one
-// successful immutable-body observation in that scope, never an authority,
-// terminal-state result or strong payload reference. Outside these scopes every
-// public validation still hashes normally and leaves Arc uniqueness unchanged.
+// Ingest, replay and one message's execution own their decoded input until
+// they return. Keep only one successful immutable-body observation in that
+// scope, never an authority, terminal-state result or strong payload reference.
+// Outside these scopes every public validation still hashes normally and leaves
+// Arc uniqueness unchanged.
 struct PreparedPayloadValidation {
     last: Option<(std::sync::Weak<DfsPreparedOperationPayload>, String)>,
 }
@@ -309,29 +317,48 @@ thread_local! {
 }
 
 pub(crate) fn with_prepared_payload_validation<R>(read: impl FnOnce() -> R) -> R {
-    // Nested projection/apply helpers borrow the same immutable body owner.
-    // Keep its one weak observation until the outer operation returns; mutable
-    // record fields and the digest's complete scope are still checked each time.
-    if PREPARED_PAYLOAD_VALIDATION
-        .try_with(|slot| slot.borrow().is_some())
-        .unwrap_or(false)
-    {
-        return read();
-    }
-    struct Restore(Option<PreparedPayloadValidation>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            let previous = self.0.take();
-            let _ = PREPARED_PAYLOAD_VALIDATION.try_with(|slot| slot.replace(previous));
+    let _scope = PreparedPayloadValidationScope::enter();
+    read()
+}
+
+/// One validation scope of the calling thread, open until the value drops.
+/// A long synchronous owner holds it in place of a closure around its body.
+pub(crate) struct PreparedPayloadValidationScope {
+    /// Whether this value opened the scope. A scope entered inside another
+    /// borrows the outer one and closes nothing.
+    opened: bool,
+    /// The scope belongs to its thread and never crosses an await.
+    _thread: std::marker::PhantomData<*const ()>,
+}
+
+impl PreparedPayloadValidationScope {
+    pub(crate) fn enter() -> Self {
+        // Nested projection/apply helpers borrow the same immutable body owner.
+        // Keep its one weak observation until the outer operation returns; mutable
+        // record fields and the digest's complete scope are still checked each time.
+        let opened = PREPARED_PAYLOAD_VALIDATION
+            .try_with(|slot| {
+                let mut slot = slot.borrow_mut();
+                if slot.is_some() {
+                    return false;
+                }
+                *slot = Some(PreparedPayloadValidation { last: None });
+                true
+            })
+            .unwrap_or(false);
+        Self {
+            opened,
+            _thread: std::marker::PhantomData,
         }
     }
-    let Ok(previous) = PREPARED_PAYLOAD_VALIDATION
-        .try_with(|slot| slot.replace(Some(PreparedPayloadValidation { last: None })))
-    else {
-        return read();
-    };
-    let _restore = Restore(previous);
-    read()
+}
+
+impl Drop for PreparedPayloadValidationScope {
+    fn drop(&mut self) {
+        if self.opened {
+            let _ = PREPARED_PAYLOAD_VALIDATION.try_with(|slot| slot.replace(None));
+        }
+    }
 }
 
 fn canonical_digest_in_validation_scope(
@@ -499,14 +526,49 @@ impl DfsPreparedOperationPayload {
         self.required_replica_node_ids.dedup();
     }
 
+    /// Whether the commit of this body leaves the operation's whole outcome
+    /// in rows, so that the tables keep its identity and commit slot in place
+    /// of the body. That holds for a content write: its commit records the
+    /// terminal intent, the version, the receipts, the object and the
+    /// request's completion, and a retry is answered from those rows. A body
+    /// that carries its own request row, or an effect other than the
+    /// filesystem it was admitted under, is read again by the request or the
+    /// job it belongs to and stays until history collection.
+    pub fn commit_leaves_outcome_in_rows(&self) -> bool {
+        self.terminal_intent.is_some()
+            && self.completed_request.is_none()
+            && self.metadata_effects.iter().all(|effect| {
+                matches!(
+                    effect,
+                    super::DfsPreparedMetadataEffect::PutFileSystem { .. }
+                )
+            })
+    }
+
     pub fn canonical_digest(&self) -> Result<String> {
         self.validate()?;
         #[cfg(test)]
         PREPARED_PAYLOAD_DIGEST_COUNT.with(|count| count.set(count.get() + 1));
         let mut hasher = blake3::Hasher::new();
         hasher.update(PREPARED_OPERATION_DIGEST_DOMAIN);
-        serde_json::to_writer(&mut hasher, self)
+        // The identity of a body is the digest of its object document. The
+        // document is written without shared definitions, so that the digest
+        // of a body does not depend on a set of names that grows.
+        PREPARED_PAYLOAD_DOCUMENT.with(|document| {
+            let mut scratch = Vec::new();
+            let mut held = document.try_borrow_mut().ok();
+            let document = held.as_deref_mut().unwrap_or(&mut scratch);
+            document.clear();
+            sinomo_core::object::serde_ext::append_bytes(
+                document,
+                self,
+                u16::from(DFS_PREPARED_OPERATION_PROTOCOL_VERSION),
+                sinomo_core::object::LengthMode::U32,
+            )
             .map_err(|error| MetadataBackendError::Serde(error.to_string()))?;
+            hasher.update(document);
+            Ok::<_, MetadataBackendError>(())
+        })?;
         Ok(format!(
             "dfs-prepared-operation-v7:blake3:{}",
             hasher.finalize().to_hex()

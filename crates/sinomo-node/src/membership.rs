@@ -120,9 +120,9 @@ pub struct ClusterIdentityRecord {
     pub local_node_display_name: String,
     pub term: u64,
     pub kv_revision: u64,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_base::timestamp")]
     pub initialized_at: OffsetDateTime,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_base::timestamp")]
     pub updated_at: OffsetDateTime,
 }
 
@@ -164,7 +164,7 @@ pub struct ClusterCapabilityPolicyRecord {
     pub capabilities: Vec<CapabilityName>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowed_capabilities: Vec<CapabilityName>,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_base::timestamp")]
     pub updated_at: OffsetDateTime,
 }
 
@@ -260,9 +260,9 @@ pub struct ClusterInvitationStateRecord {
     pub invite_id: Id,
     pub state: String,
     pub issuer_node_id: NodeId,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_base::timestamp")]
     pub expires_at: OffsetDateTime,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_base::timestamp")]
     pub updated_at: OffsetDateTime,
 }
 

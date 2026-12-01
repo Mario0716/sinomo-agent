@@ -20,7 +20,7 @@ pub struct SandboxOutputChunk {
 pub struct SandboxCheckpoint {
     pub checkpoint_id: SandboxCheckpointId,
     pub sandbox_id: SandboxId,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "sinomo_core::timestamp")]
     pub created_at: OffsetDateTime,
     pub manifest_ref: String,
 }

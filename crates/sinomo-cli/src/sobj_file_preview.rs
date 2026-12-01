@@ -4,7 +4,8 @@ use crate::file_manager::{
     FILE_MANAGER_PREVIEW_MAX_BYTES, FILE_MANAGER_PREVIEW_MAX_LINES, FileManagerEntry,
     FileManagerPreview, FileManagerPreviewer, FileManagerRead, format_file_size,
 };
-use sinomo_runtime::object::{DocumentView, ElementType, ElementView, PayloadView, SchemaType};
+use sinomo_runtime::object::text::type_to_text;
+use sinomo_runtime::object::{DocumentView, ElementView, id_to_text, timestamp_to_text};
 
 const SOBJ_PREVIEW_MAX_CONTAINER_ITEMS: usize = 32;
 const SOBJ_PREVIEW_MAX_STRING_CHARS: usize = 200;
@@ -67,75 +68,32 @@ fn sobj_file_preview(entry: &FileManagerEntry, read: &FileManagerRead) -> FileMa
 }
 
 fn format_sobj_document_preview(document: &DocumentView<'_>) -> Vec<String> {
+    let header = document.header();
     let mut lines = SobjPreviewLines::default();
     lines.push("SOBJ document");
-    lines.push(format!("version: {}", document.metadata.version_id));
-    lines.push(format!("length mode: {:?}", document.metadata.length_mode));
-    lines.push(format!("alignment: {:?}", document.metadata.alignment_hint));
+    lines.push(format!("format version: {}", header.format_version));
+    lines.push(format!("content version: {}", header.content_version));
+    lines.push(format!("length mode: {:?}", header.length_mode));
+    lines.push(format!("aligned: {}", header.aligned));
     lines.push(format!(
         "document size: {}",
-        format_file_size(document.metadata.document_length)
+        format_file_size(header.document_length)
     ));
-    write_sobj_schema_preview(&mut lines, &document.schema.types);
+    match document.shared_definitions() {
+        Some(shared) => lines.push(format!(
+            "shared definitions: #{} ({} names, {} templates)",
+            shared.id(),
+            shared.names().len(),
+            shared.templates().len()
+        )),
+        None => lines.push("shared definitions: none"),
+    }
     lines.push("payload:");
-    match &document.payload {
-        PayloadView::Dynamic(element) => write_sobj_element_preview(&mut lines, element, 1, 0),
-        PayloadView::Schema {
-            root_schema_type_id,
-            root_count,
-            data,
-        } => {
-            lines.push(format!("  schema root: #{root_schema_type_id}"));
-            lines.push(format!("  root count: {root_count}"));
-            lines.push(format!("  data: {}", format_sobj_bytes_summary(data)));
-        }
+    match document.root() {
+        Ok(element) => write_sobj_element_preview(&mut lines, &element, 1, 0),
+        Err(error) => lines.push(format!("  error: {error}")),
     }
     lines.finish()
-}
-
-fn write_sobj_schema_preview(lines: &mut SobjPreviewLines, schema_types: &[SchemaType]) {
-    if schema_types.is_empty() {
-        lines.push("schema: none");
-        return;
-    }
-
-    lines.push(format!("schema types: {}", schema_types.len()));
-    for schema_type in schema_types.iter().take(SOBJ_PREVIEW_MAX_CONTAINER_ITEMS) {
-        if lines.is_full() {
-            lines.mark_truncated();
-            return;
-        }
-        lines.push(format!(
-            "  #{} {} payload={} fields={}",
-            schema_type.id,
-            schema_type.name,
-            format_file_size(schema_type.payload_size),
-            schema_type.fields.len()
-        ));
-        for field in schema_type
-            .fields
-            .iter()
-            .take(SOBJ_PREVIEW_MAX_CONTAINER_ITEMS)
-        {
-            lines.push(format!(
-                "    {}: {}",
-                field.name,
-                format_sobj_element_type(&field.element_type)
-            ));
-        }
-        if schema_type.fields.len() > SOBJ_PREVIEW_MAX_CONTAINER_ITEMS {
-            lines.push(format!(
-                "    ... {} more fields",
-                schema_type.fields.len() - SOBJ_PREVIEW_MAX_CONTAINER_ITEMS
-            ));
-        }
-    }
-    if schema_types.len() > SOBJ_PREVIEW_MAX_CONTAINER_ITEMS {
-        lines.push(format!(
-            "  ... {} more schema types",
-            schema_types.len() - SOBJ_PREVIEW_MAX_CONTAINER_ITEMS
-        ));
-    }
 }
 
 fn write_sobj_element_preview(
@@ -158,18 +116,25 @@ fn write_sobj_element_preview(
 
     match element {
         ElementView::Object(object) => {
-            if object.fields.is_empty() {
+            if object.is_empty() {
                 lines.push(format!("{}{{}}", sobj_preview_indent(indent)));
                 return;
             }
             lines.push(format!("{}{{", sobj_preview_indent(indent)));
-            for field in object.fields.iter().take(SOBJ_PREVIEW_MAX_CONTAINER_ITEMS) {
+            for field in object.fields().take(SOBJ_PREVIEW_MAX_CONTAINER_ITEMS) {
                 if lines.is_full() {
                     lines.mark_truncated();
                     return;
                 }
-                let key = format!("{:?}", field.key);
-                if let Some(value) = format_sobj_inline_element(&field.value) {
+                let (key, value) = match field {
+                    Ok(field) => field,
+                    Err(error) => {
+                        lines.push(format!("{}error: {error}", sobj_preview_indent(indent + 1)));
+                        break;
+                    }
+                };
+                let key = format!("{key:?}");
+                if let Some(value) = format_sobj_inline_element(&value) {
                     lines.push(format!(
                         "{}{}: {}",
                         sobj_preview_indent(indent + 1),
@@ -178,28 +143,30 @@ fn write_sobj_element_preview(
                     ));
                 } else {
                     lines.push(format!("{}{}:", sobj_preview_indent(indent + 1), key));
-                    write_sobj_element_preview(lines, &field.value, indent + 2, depth + 1);
+                    write_sobj_element_preview(lines, &value, indent + 2, depth + 1);
                 }
             }
-            if object.fields.len() > SOBJ_PREVIEW_MAX_CONTAINER_ITEMS {
+            if object.len() > SOBJ_PREVIEW_MAX_CONTAINER_ITEMS as u64 {
                 lines.push(format!(
                     "{}... {} more fields",
                     sobj_preview_indent(indent + 1),
-                    object.fields.len() - SOBJ_PREVIEW_MAX_CONTAINER_ITEMS
+                    object.len() - SOBJ_PREVIEW_MAX_CONTAINER_ITEMS as u64
                 ));
             }
             lines.push(format!("{}}}", sobj_preview_indent(indent)));
         }
         ElementView::List(list) => {
-            lines.push(format!(
-                "{}list<{}>[{}]",
-                sobj_preview_indent(indent),
-                format_sobj_element_type(&list.element_type),
-                list.values.len()
-            ));
+            lines.push(match list.element_type() {
+                Some(element_type) => format!(
+                    "{}list<{}>[{}]",
+                    sobj_preview_indent(indent),
+                    type_to_text(element_type),
+                    list.len()
+                ),
+                None => format!("{}list[{}]", sobj_preview_indent(indent), list.len()),
+            });
             for (index, value) in list
-                .values
-                .iter()
+                .values()
                 .take(SOBJ_PREVIEW_MAX_CONTAINER_ITEMS)
                 .enumerate()
             {
@@ -207,34 +174,78 @@ fn write_sobj_element_preview(
                     lines.mark_truncated();
                     return;
                 }
-                if let Some(value) = format_sobj_inline_element(value) {
+                let value = match value {
+                    Ok(value) => value,
+                    Err(error) => {
+                        lines.push(format!("{}error: {error}", sobj_preview_indent(indent + 1)));
+                        break;
+                    }
+                };
+                if let Some(value) = format_sobj_inline_element(&value) {
                     lines.push(format!(
                         "{}[{index}]: {value}",
                         sobj_preview_indent(indent + 1)
                     ));
                 } else {
                     lines.push(format!("{}[{index}]:", sobj_preview_indent(indent + 1)));
-                    write_sobj_element_preview(lines, value, indent + 2, depth + 1);
+                    write_sobj_element_preview(lines, &value, indent + 2, depth + 1);
                 }
             }
-            if list.values.len() > SOBJ_PREVIEW_MAX_CONTAINER_ITEMS {
+            if list.len() > SOBJ_PREVIEW_MAX_CONTAINER_ITEMS as u64 {
                 lines.push(format!(
                     "{}... {} more values",
                     sobj_preview_indent(indent + 1),
-                    list.values.len() - SOBJ_PREVIEW_MAX_CONTAINER_ITEMS
+                    list.len() - SOBJ_PREVIEW_MAX_CONTAINER_ITEMS as u64
                 ));
             }
         }
-        ElementView::Optional(optional) => {
-            lines.push(format!(
-                "{}optional<{}>:",
-                sobj_preview_indent(indent),
-                format_sobj_element_type(&optional.element_type)
-            ));
-            match optional.value.as_deref() {
-                Some(value) => write_sobj_element_preview(lines, value, indent + 1, depth + 1),
-                None => lines.push(format!("{}none", sobj_preview_indent(indent + 1))),
+        ElementView::Some(present) => {
+            lines.push(format!("{}some:", sobj_preview_indent(indent)));
+            match present.get() {
+                Ok(value) => write_sobj_element_preview(lines, &value, indent + 1, depth + 1),
+                Err(error) => {
+                    lines.push(format!("{}error: {error}", sobj_preview_indent(indent + 1)))
+                }
             }
+        }
+        ElementView::Record(record) => {
+            let layout = record.layout().clone();
+            lines.push(format!(
+                "{}record<{}> {{",
+                sobj_preview_indent(indent),
+                layout.name
+            ));
+            for (field, value) in layout
+                .fields
+                .iter()
+                .zip(record.fields())
+                .take(SOBJ_PREVIEW_MAX_CONTAINER_ITEMS)
+            {
+                if lines.is_full() {
+                    lines.mark_truncated();
+                    return;
+                }
+                let key = format!("{:?}", field.name);
+                match value {
+                    Ok(value) => match format_sobj_inline_element(&value) {
+                        Some(value) => lines.push(format!(
+                            "{}{}: {}",
+                            sobj_preview_indent(indent + 1),
+                            key,
+                            value
+                        )),
+                        None => {
+                            lines.push(format!("{}{}:", sobj_preview_indent(indent + 1), key));
+                            write_sobj_element_preview(lines, &value, indent + 2, depth + 1);
+                        }
+                    },
+                    Err(error) => {
+                        lines.push(format!("{}error: {error}", sobj_preview_indent(indent + 1)));
+                        break;
+                    }
+                }
+            }
+            lines.push(format!("{}}}", sobj_preview_indent(indent)));
         }
         _ => lines.push(format!("{}{:?}", sobj_preview_indent(indent), element)),
     }
@@ -242,6 +253,7 @@ fn write_sobj_element_preview(
 
 fn format_sobj_inline_element(element: &ElementView<'_>) -> Option<String> {
     match element {
+        ElementView::Null => Some("null".to_string()),
         ElementView::Boolean(value) => Some(value.to_string()),
         ElementView::Uint8(value) => Some(value.to_string()),
         ElementView::Int8(value) => Some(value.to_string()),
@@ -253,44 +265,28 @@ fn format_sobj_inline_element(element: &ElementView<'_>) -> Option<String> {
         ElementView::Int64(value) => Some(value.to_string()),
         ElementView::Float(value) => Some(value.to_string()),
         ElementView::Double(value) => Some(value.to_string()),
+        ElementView::Id(value) => Some(format!("id({})", id_to_text(value))),
+        ElementView::Timestamp(value) => Some(format!("timestamp({})", timestamp_to_text(*value))),
         ElementView::String(value) => Some(format_sobj_string_preview(value)),
         ElementView::Bytes(value) => Some(format_sobj_bytes_summary(value)),
         ElementView::Array(array) => Some(format!(
             "array<{}> dims={} element_size={} data={}",
-            format_sobj_element_type(&array.element_type),
+            type_to_text(&array.element_type),
             format_sobj_dimensions(&array.dimensions),
             format_file_size(array.element_size),
             format_sobj_bytes_summary(array.data)
         )),
-        ElementView::Optional(optional) => match optional.value.as_deref() {
-            None => Some(format!(
-                "none<{}>",
-                format_sobj_element_type(&optional.element_type)
-            )),
-            Some(value) => format_sobj_inline_element(value).map(|value| {
-                format!(
-                    "some<{}>({value})",
-                    format_sobj_element_type(&optional.element_type)
-                )
-            }),
-        },
-        ElementView::Object(_) | ElementView::List(_) => None,
-    }
-}
-
-fn format_sobj_element_type(element_type: &ElementType) -> String {
-    match element_type {
-        ElementType::Builtin(type_id) => format!("{type_id:?}"),
-        ElementType::SchemaRef(id) => format!("schema#{id}"),
-        ElementType::List(inner) => format!("list<{}>", format_sobj_element_type(inner)),
-        ElementType::Array(inner) => format!("array<{}>", format_sobj_element_type(inner)),
-        ElementType::Object => "object".to_string(),
-        ElementType::Optional(inner) => format!("optional<{}>", format_sobj_element_type(inner)),
-        ElementType::Extension(extension) => format!(
-            "extension#{}({})",
-            extension.id,
+        ElementView::Some(present) => present
+            .get()
+            .ok()
+            .and_then(|value| format_sobj_inline_element(&value))
+            .map(|value| format!("some({value})")),
+        ElementView::Extension(extension) => Some(format!(
+            "extension#{:#04x}({})",
+            extension.tag,
             format_file_size(extension.data.len() as u64)
-        ),
+        )),
+        ElementView::Object(_) | ElementView::List(_) | ElementView::Record(_) => None,
     }
 }
 

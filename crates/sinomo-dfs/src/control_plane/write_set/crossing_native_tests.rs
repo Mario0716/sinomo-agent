@@ -392,7 +392,7 @@ fn routed_rename_once(
     node: &NodeId,
     from: &'static str,
     to: &'static str,
-) -> mpsc::Receiver<Result<(), crate::DfsPosixError>> {
+) -> mpsc::Receiver<Result<crate::DfsStat, crate::DfsPosixError>> {
     let data_dir = runtime.data_dir(node).clone();
     let (sender, receiver) = mpsc::channel();
     std::thread::spawn(move || {
@@ -405,7 +405,7 @@ fn routed_rename_once(
                 message: error.to_string(),
             })
         })
-        .and_then(|mut client| client.posix_rename(from, to).map(drop));
+        .and_then(|mut client| client.posix_rename(from, to));
         let _ = sender.send(renamed);
     });
     receiver
@@ -548,7 +548,8 @@ fn native_crossing_primaries_each_rename_into_the_other() {
 /// is moving into services. Each rename either commits or ends with a typed
 /// refusal well within the adopt deadline, never by waiting on the other. A
 /// refused move's durable job is then finished by maintenance, and the
-/// namespace ends in a state some order of the two renames explains.
+/// namespace ends in a state some order of the two renames explains, which
+/// each committed rename's answer reports.
 #[test]
 fn native_crossing_renames_that_collide_on_a_path_end_without_waiting() {
     let (runtime, service, users) =
@@ -573,6 +574,13 @@ fn native_crossing_renames_that_collide_on_a_path_end_without_waiting() {
     );
     write_settled(&runtime, &c, moved_in);
     write_settled(&runtime, &c, collided);
+    let stat = |path: &str| runtime.client(&c).unwrap().posix_stat_distributed(path);
+    let (moved_in_id, collided_id) = (
+        stat(moved_in).unwrap().object_id,
+        stat(collided).unwrap().object_id,
+    );
+    let parent_counts = || ["/users", "/services"].map(|parent| stat(parent).unwrap().link_count);
+    let parent_counts_before = parent_counts();
 
     runtime.checkpoint_rpc_observation_window().unwrap();
     let gate = hold_routes(&runtime, &a, &b, &[crate::DFS_DATA_NAMESPACE_ROUTE]);
@@ -615,7 +623,7 @@ fn native_crossing_renames_that_collide_on_a_path_end_without_waiting() {
         assert!(
             matches!(
                 result,
-                Ok(())
+                Ok(_)
                     | Err(crate::DfsPosixError::Dfs(crate::DfsError::Busy { .. }))
                     | Err(crate::DfsPosixError::Conflict { .. })
                     | Err(crate::DfsPosixError::NotFound { .. })
@@ -662,8 +670,12 @@ fn native_crossing_renames_that_collide_on_a_path_end_without_waiting() {
         !onto_ok || onto_took_effect,
         "a committed move took effect: {state:?}"
     );
+    // Both moves took effect in one of two orders: the move onto replaced
+    // the path's file and the move away carried the moved file on, or the
+    // move away ran first and the move onto the freed path followed.
+    let onto_first = onto_took_effect && away_ok && state.2.as_deref() == Some(moved_in);
     let expected = match (onto_took_effect, away_ok) {
-        // The move away ran first; the move onto the freed path followed.
+        (true, true) if onto_first => (None, None, Some(moved_in)),
         (true, true) => (None, Some(moved_in), Some(collided)),
         (false, true) => (Some(moved_in), None, Some(collided)),
         // The move onto the path replaced it; the move away found it gone.
@@ -676,6 +688,41 @@ fn native_crossing_renames_that_collide_on_a_path_end_without_waiting() {
         expected.2.map(str::to_string),
     );
     assert_eq!(state, expected, "outcomes {outcomes:?}");
+    // Each committed rename answers its own effect in that order.
+    if let Ok(answer) = &outcomes[0].as_ref().unwrap().0 {
+        assert_eq!(
+            (answer.path.as_str(), &answer.object_id),
+            (collided, &moved_in_id),
+            "the move onto the path answers the file it moved there"
+        );
+    }
+    if let Ok(answer) = &outcomes[1].as_ref().unwrap().0 {
+        let carried = if onto_first {
+            &moved_in_id
+        } else {
+            &collided_id
+        };
+        assert_eq!(
+            (answer.path.as_str(), carried),
+            (moved_out, &answer.object_id),
+            "the move away answers the file the path held when it ran (onto first: {onto_first})"
+        );
+    }
+    // No file is at two paths, each keeps its one link, and the parents'
+    // counts are as before.
+    let live = [moved_in, collided, moved_out]
+        .into_iter()
+        .filter_map(|path| stat(path).ok())
+        .collect::<Vec<_>>();
+    let mut ids = live
+        .iter()
+        .map(|file| file.object_id.to_string())
+        .collect::<Vec<_>>();
+    ids.sort();
+    ids.dedup();
+    assert_eq!(ids.len(), live.len(), "no file is at two paths: {live:?}");
+    assert!(live.iter().all(|file| file.link_count == 1), "{live:?}");
+    assert_eq!(parent_counts(), parent_counts_before);
     runtime.close().unwrap();
 }
 

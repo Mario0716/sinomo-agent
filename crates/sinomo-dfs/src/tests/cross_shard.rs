@@ -2877,8 +2877,13 @@ fn sifs_cluster_posix_hardlink_across_shard_primaries_links_and_promotes() {
             Ok(())
         }),
     );
+    let rename_operation = sinomo_core::Id::generate().to_string();
     let renamed_alias = replica
-        .posix_rename("/services/alias-for-rename", "/services/renamed-alias")
+        .posix_rename_with_operation_id(
+            "/services/alias-for-rename",
+            "/services/renamed-alias",
+            &rename_operation,
+        )
         .expect("rename alias through alias primary");
     drop(rename_hook);
     let rename_entries = rename_entry.lock().unwrap();
@@ -2897,6 +2902,17 @@ fn sifs_cluster_posix_hardlink_across_shard_primaries_links_and_promotes() {
         );
     }
     drop(rename_entries);
+    // A replay of the operation id answers what its first run answered.
+    assert_eq!(
+        replica
+            .posix_rename_with_operation_id(
+                "/services/alias-for-rename",
+                "/services/renamed-alias",
+                &rename_operation,
+            )
+            .expect("replay the alias rename"),
+        renamed_alias
+    );
     assert_eq!(renamed_alias.object_id, recreated_alias.object_id);
     assert_eq!(renamed_alias.link_count, 2);
     let canonical_after_alias_rename = replica
@@ -3459,6 +3475,85 @@ fn sifs_cluster_posix_directory_rename_across_shard_primaries_moves_subtree() {
     assert_eq!(users_view, listing(&cluster.services_primary_node));
     assert_eq!(users_view, listing(&cluster.replica_node));
 
+    cluster.close();
+}
+
+/// A caller's rename whose carrier fails leaves its job Running, and another
+/// driver, the coordinator's maintenance, completes that job: it adopts the
+/// destination and retires the source. The caller's retry under the same
+/// operation id is answered from that job with the move's result, not with
+/// the source being gone.
+#[test]
+fn sifs_cluster_same_id_rename_retry_after_another_driver_completed_its_job_answers_the_move() {
+    let mut cluster = sifs_two_primary_cluster("native-same-id-retry-after-driver");
+    let from = "/users/same-id-retry";
+    let to = "/services/same-id-retry";
+    let bytes = b"moved by another driver";
+    let written = cluster
+        .users_primary
+        .posix_write_file(
+            from,
+            bytes,
+            DfsWriteOptions::replicated_eventual(vec![cluster.users_primary_node.clone()]),
+        )
+        .unwrap();
+    let carrier_fault = fail_native_adoption_carrier(
+        &cluster._runtime,
+        &cluster.users_primary_node,
+        &cluster.services_primary_node,
+        from,
+        to,
+    );
+    let operation = sinomo_core::Id::generate().to_string();
+    cluster.users_primary.single_attempt_for_test(true);
+    let refused = cluster
+        .users_primary
+        .posix_rename_with_operation_id(from, to, &operation);
+    cluster.users_primary.single_attempt_for_test(false);
+    assert!(refused.is_err(), "the carrier is unavailable: {refused:?}");
+    carrier_fault.assert_observed();
+    drop(carrier_fault);
+    cluster._runtime.clear_faults();
+    let job = |cluster: &SifsTwoPrimaryCluster| {
+        cluster
+            ._runtime
+            .node_metadata(&cluster.users_primary_node)
+            .unwrap()
+            .list_namespace_jobs()
+            .unwrap()
+            .into_iter()
+            .find(|job| job.root_path == from && job.target_path.as_deref() == Some(to))
+            .expect("the move's durable job")
+    };
+    assert_eq!(job(&cluster).status, DfsNamespaceJobStatus::Running);
+    // Another driver completes the job.
+    let bound = sinomo_core::network::DEFAULT_NETWORK_TIMEOUT;
+    let deadline = Instant::now() + bound;
+    while job(&cluster).status != DfsNamespaceJobStatus::Completed {
+        assert!(
+            Instant::now() < deadline,
+            "the coordinator's maintenance completes the move: {:?}",
+            job(&cluster)
+        );
+        cluster
+            ._runtime
+            .maintenance_tick(&cluster.users_primary_node, bound)
+            .unwrap();
+    }
+    assert!(matches!(
+        cluster.replica.posix_stat_distributed(from),
+        Err(DfsPosixError::NotFound { .. })
+    ));
+    let moved = cluster
+        .users_primary
+        .posix_rename_with_operation_id(from, to, &operation)
+        .expect("the same-id retry is answered from its completed job");
+    assert_eq!(moved.object_id, written.object_id);
+    assert_eq!(moved.path, to);
+    assert_eq!(
+        cluster.replica.posix_read_file_distributed(to).unwrap(),
+        bytes
+    );
     cluster.close();
 }
 

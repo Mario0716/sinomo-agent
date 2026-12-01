@@ -1173,7 +1173,14 @@ impl TakeoverRole {
                     self.aligning.remove(&(key.clone(), member));
                 }
                 match result {
-                    Ok(aligned) => self.aligned_events(&key, shard_for(&key), &aligned),
+                    Ok(aligned) => {
+                        crate::write_set_keeping_signals::members_aligned(
+                            &self.local,
+                            &key.0,
+                            &key.1,
+                        );
+                        self.aligned_events(&key, shard_for(&key), &aligned)
+                    }
                     Err(error) => {
                         tracing::debug!(target: "sinomo.dfs.write_set", %error, shard = %key.1.0, "members not aligned");
                     }

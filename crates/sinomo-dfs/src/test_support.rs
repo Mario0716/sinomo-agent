@@ -51,7 +51,7 @@ pub use crate::test_runtime::{
     Partition as DfsTestPartition, RpcObservation as DfsTestRpcObservation,
     RpcOrigin as DfsTestRpcOrigin, RpcPhase as DfsTestRpcPhase,
     SourceAdoptionFaultPhase as DfsTestSourceAdoptionFaultPhase,
-    StageExchangeCapture as DfsTestStageExchangeCapture,
+    StageExchangeCapture as DfsTestStageExchangeCapture, with_recorded_writes,
 };
 use crate::*;
 use sinomo_core::DfsWriteRequest;
