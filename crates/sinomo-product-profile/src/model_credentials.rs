@@ -7,6 +7,7 @@ use std::{sync::Arc, time::Duration};
 pub(crate) fn factory() -> Result<StaticComponentFactory, ComponentError> {
     let requirement = ServiceRequirement::new("sinomo.vault", "1.0.0")
         .with_caller_capability("use")
+        .with_caller_capability("actions")
         .with_operation("use")
         .with_operation("actions");
     let descriptor = ComponentDescriptor::new(MODEL_HOST, env!("CARGO_PKG_VERSION"))

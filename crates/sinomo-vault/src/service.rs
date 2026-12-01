@@ -1103,10 +1103,10 @@ impl Service for VaultService {
                     _ => "cluster-member",
                 };
                 let descriptor = ServiceRoute::new(route, self.name());
-                let descriptor = if route == vault::USE {
-                    descriptor.require_capability("use")
-                } else {
-                    descriptor
+                let descriptor = match route {
+                    vault::USE => descriptor.require_capability("use"),
+                    vault::ACTIONS => descriptor.require_capability("actions"),
+                    _ => descriptor,
                 };
                 descriptor
                     .with_auth_scope(auth)

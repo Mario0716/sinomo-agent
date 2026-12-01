@@ -495,6 +495,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn model_host_can_discover_both_vault_operations() {
+        use sinomo_runtime::{api::vault, module::ComponentContext};
+        let root = tempfile::tempdir().unwrap();
+        let data = SinomoDataDir::new(root.path());
+        let catalog = base_component_catalog(&data, ProductComponentProfile::main(false)).unwrap();
+        let host = catalog.factory(vault::MODEL_HOST).unwrap();
+        let requirement = host
+            .descriptor()
+            .requirements
+            .iter()
+            .find(|r| r.interface_id == "sinomo.vault")
+            .unwrap();
+        let factory = catalog.factory("sinomo-vault").unwrap();
+        let scope = factory
+            .mount(&ComponentContext::new(Arc::new(data)))
+            .unwrap();
+        let routes = scope.services().route_categories();
+        for (operation, path) in [("use", vault::USE), ("actions", vault::ACTIONS)] {
+            let route = routes.iter().find(|r| r.route == path).unwrap();
+            assert!(requirement.operations.iter().any(|op| op == operation));
+            assert!(
+                requirement
+                    .caller_capabilities
+                    .iter()
+                    .any(|c| c == operation)
+            );
+            assert!(route.required_capabilities.iter().any(|c| c == operation));
+        }
+    }
+
+    #[test]
     fn app_use_follows_main_embedded_mobile_and_disable_profiles() {
         use sinomo_actions::desktop::DesktopModule;
         let root = SinomoDataDir::new(std::env::temp_dir().join(format!(
