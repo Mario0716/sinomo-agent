@@ -3837,6 +3837,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 &primary_node_id,
                 dispatch_authority_shard.as_ref(),
                 &authority_shards,
+                replay_journal_batches || apply_synced_path_object,
             )
         {
             let reason = format!("routed namespace response authority is stale: {error}");
@@ -4038,15 +4039,15 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         })
     }
 
-    /// Verify that a successful namespace response still comes from the
-    /// exact committed authority snapshot used to dispatch it. Namespace
-    /// reads and coordination responses can legitimately contain no journal
-    /// batches, so authority validation cannot live only in batch replay.
+    /// Bind the answer to its dispatch primary and every affected shard.
+    /// A replica-only change leaves the primary's answer valid. Installing
+    /// response data locally additionally requires the exact replica assignment.
     pub(crate) fn validate_routed_namespace_response_authority(
         &mut self,
         primary_node_id: &NodeId,
         dispatch_authority_shard: Option<&DfsMetadataShardConfig>,
         expected_authority_shards: &[DfsMetadataShardConfig],
+        installs_response_data: bool,
     ) -> Result<(), DfsError> {
         // Standalone/local services have no cluster authority view. A
         // clustered dispatch without an affected assignment cannot prove who
@@ -4092,7 +4093,9 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                     ),
                 });
             };
-            if current != *expected {
+            if current != *expected
+                && (installs_response_data || !current.same_namespace_authority(expected))
+            {
                 return Err(DfsError::Distributed {
                     message: format!(
                         "dispatch authority for namespace shard {} epoch {} is no longer current (current primary {}, epoch {})",

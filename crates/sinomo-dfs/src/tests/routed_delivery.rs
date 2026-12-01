@@ -850,6 +850,67 @@ fn unsent_namespace_retry_preserves_an_earlier_possible_commit() {
 }
 
 #[test]
+fn namespace_read_follows_replica_change_without_granting_replica_ingest() {
+    let (runtime, nodes) = DfsTestRuntime::start_cluster("namespace-replica-change", 3).unwrap();
+    let shard = runtime.root_shard().unwrap();
+    let requester = nodes
+        .iter()
+        .find(|node| **node != shard.primary_node_id)
+        .unwrap();
+    let mut client = runtime.client(requester).unwrap();
+    let mut earlier = shard.clone();
+    earlier.replica_node_ids.pop().expect("root has a replica");
+    let plan = std::slice::from_ref(&earlier);
+    let page = client
+        .query_metadata_authority_from_snapshot(
+            &earlier,
+            crate::DfsMetadataSelection::DirectoryPage {
+                path: "/".into(),
+                after: None,
+                limit: 8,
+            },
+            Some(plan),
+        )
+        .expect(
+            "the receiver refuses the old stamp and the same primary answers the refreshed page",
+        );
+    assert!(matches!(
+        page,
+        crate::DfsMetadataQueryResult::DirectoryPage { .. }
+    ));
+    let primary = &shard.primary_node_id;
+    assert!(
+        client
+            .validate_routed_namespace_response_authority(primary, Some(&earlier), plan, false)
+            .is_ok()
+    );
+    assert!(
+        client
+            .validate_routed_namespace_response_authority(primary, Some(&earlier), plan, true)
+            .is_err()
+    );
+    assert!(
+        client
+            .validate_routed_namespace_response_authority(requester, Some(&earlier), plan, false)
+            .is_err()
+    );
+    let mut other_epoch = earlier.clone();
+    other_epoch.epoch += 1;
+    assert!(
+        client
+            .validate_routed_namespace_response_authority(
+                primary,
+                Some(&other_epoch),
+                std::slice::from_ref(&other_epoch),
+                false
+            )
+            .is_err()
+    );
+    drop(client);
+    runtime.close().unwrap();
+}
+
+#[test]
 fn acknowledged_mkdir_answers_from_its_response_while_the_primary_is_unreachable() {
     check_failed_call_after_mkdir("namespace-acknowledged-answer", true);
 }

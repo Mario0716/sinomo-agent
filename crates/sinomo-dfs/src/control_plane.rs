@@ -1045,6 +1045,20 @@ pub struct DfsMetadataShardConfig {
     pub default_policy: DfsObjectPolicy,
 }
 
+impl DfsMetadataShardConfig {
+    /// A replica recruit or retirement leaves the same primary responsible
+    /// for the same namespace. This comparison grants no replica-ingest or
+    /// publication authority.
+    pub(crate) fn same_namespace_authority(&self, other: &Self) -> bool {
+        self.file_system_id == other.file_system_id
+            && self.shard_id == other.shard_id
+            && self.primary_node_id == other.primary_node_id
+            && self.epoch == other.epoch
+            && self.assignment == other.assignment
+            && self.default_policy == other.default_policy
+    }
+}
+
 /// Highest DFS metadata prefix known to be durable on a configured recovery
 /// quorum while the exact shard assignment and authority epoch were current.
 ///

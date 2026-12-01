@@ -4500,13 +4500,13 @@ fn run_write_latency(ctx: &mut SinomoTestContext) -> SinomoTestResult {
     for operation in ["create", "overwrite"] {
         let mut values = latency_us.remove(operation).unwrap_or_default();
         values.sort_unstable();
-        let p95 = percentile_value(&values, 95);
+        let max = values.last().copied();
+        let p95 = max.map(|_| percentile_value(&values, 95));
         summaries.insert(
             operation,
             serde_json::json!({
-                "count": values.len(), "p50_us": percentile_value(&values, 50),
-                "p95_us": p95, "max_us": values.last().copied().unwrap_or(0),
-                "mean_us": mean_value(&values),
+                "count": values.len(), "p50_us": max.map(|_| percentile_value(&values, 50)),
+                "p95_us": p95, "max_us": max, "mean_us": max.map(|_| mean_value(&values)),
             }),
         );
         if failure.is_none() && values.len() != iterations {
@@ -4515,7 +4515,10 @@ fn run_write_latency(ctx: &mut SinomoTestContext) -> SinomoTestResult {
                 values.len()
             ));
         }
-        if failure.is_none() && latency_reaches_exclusive_limit(p95, max_p95_us) {
+        if failure.is_none()
+            && let Some(p95) = p95
+            && latency_reaches_exclusive_limit(p95, max_p95_us)
+        {
             failure = Some(format!(
                 "{operation} p95={p95}us is not below {max_p95_us}us"
             ));
