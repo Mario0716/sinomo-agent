@@ -87,32 +87,24 @@ superseded source never publishes, and existing readers keep their pinned
 generation. Current metadata checkpoints use the shared checksummed stream
 codec for bounded SOBJ records.
 
-Retained older DFS formats are converted by `sinomo-dfs-migration`, the R1
-component that alone decodes older snapshot, journal, content, and local-state
-representations. Its component-scoped owner runs independently of ordinary DFS
-readiness. Main and Embedded hosts register that owner before DFS storage opens;
-Shadow hosts do not convert or publish.
+`sinomo-dfs-migration` is the R1 component that stands between stored DFS
+state and the current runtime. It converts a metadata shard that has no
+storage record. It refuses a metadata copy, content root, local-state record,
+routing cache or configuration record in a storage format that has no
+conversion, with an error that names it, and that state is recreated. No
+earlier storage format has a conversion. Its component-scoped owner runs
+independently of ordinary DFS readiness. Main and Embedded hosts register that
+owner before DFS storage opens; Shadow hosts do not convert or publish.
 
-Background discovery visits every managed storage unit, including cold data.
-An ordinary DFS access to an unavailable unit schedules that same owner's job
-with demand priority and returns `StoragePreparationPending`. Content conversion
-carries one absolute work deadline through enrollment, setup, inspection and
-payload work; it does not restart that deadline with the framework's optional
-`after_preparation` API. Qualified warm state avoids repeating unchanged setup
-barriers, while restart performs the full cold qualification. The callback does
+Background discovery visits every managed storage unit. An ordinary DFS
+access to an unavailable metadata, local-state or routing unit schedules that
+same owner's job with demand priority and returns `StoragePreparationPending`;
+a content root is admitted or refused at once. The callback does
 not perform conversion while a DFS caller holds its storage slot. Background
 and demand work share the original converter checkpoint and source custody;
 they do not maintain separate conversion cursors. Readiness notifications only
 wake callers to recheck their exact unit and generation. A caller's cancellation
 does not cancel the component owner or release its retained source.
-
-The current DFS runtime decodes only current representations. A current content
-root can expose imported immutable versions while its inventory remains pending.
-Already available versions remain readable; unknown versions require the owner
-to establish their presence or absence. Imports preserve newer current bindings
-and tombstones. Garbage collection and reservation reconciliation require
-completed inventory in addition to their existing native catalog and retention
-proofs. Inventory completion alone never authorizes deletion.
 
 Metadata generations bind their exact filesystem, shard, and native origin.
 Each metadata shard has a storage record naming the generation it serves and
@@ -159,7 +151,7 @@ an empty stream header is not a completed conversion or publication seal.
 
 Once the replay covers the whole source and its journal tail, the capture
 records the facts of the copy it captured: source identity, snapshot, journal
-head, filesystem, assignments and any original handoff reservation. A later
+head, filesystem and assignments. A later
 turn or a restart must find exactly those facts, or the capture fails. The
 captured unit then stays in the same slot, under the same physical source lock,
 for the shard's conversion to build its image from. A completed capture does
@@ -168,7 +160,7 @@ own transactions decide activation.
 
 Every check of a staged image reads the entire physical stream again, including
 the header, every framed record, record count, stream chain and terminal EOF,
-then compares the raw file hash. A member keeps the floors and captures it
+then compares the raw file hash. A member keeps the floors it
 recorded with an attempt's ancestry challenge, and a retry that finds them
 changed fails. Nothing decoded from an image grants writer permission, survives
 a process restart, or replaces source or target fences.
@@ -182,11 +174,6 @@ never an acknowledged batch. Restart independently replays the source/events,
 compares exact bytes, and syncs reused names before acknowledging progress.
 Unpublished abandoned files are not source evidence. Conflicting canonical or
 pending copies remain errors, and the original source writer fence stays held.
-
-Hidden native candidate frames retain their ordinary journal durability barrier.
-A commit still requires its exact durable prepare frame. The separately written
-journal head uses the existing derived-hint API; lost, stale or corrupt hints
-are recovered from the actual durable tail rather than authorizing a sequence.
 
 Cancellation between calls preserves this pending state. A process restart
 reconstructs the source projection under the original record budget and resumes
@@ -204,17 +191,16 @@ Its hidden canonical candidate contains current rows and proven compact terminal
 outcomes. No original preparation crosses into it: the converted journal starts
 at the conversion's own base and holds no frame to recover one from. A V7
 prepare whose outcome the copy does not record, a count-neutral metadata update
-included, is the shard's own crash-left work. Like unsupported namespace,
-parent, count, content and completion work, it stops that shard's conversion
+included, is the shard's own crash-left work. Like an unsettled namespace job
+or request, an unsettled write intent, a dangling alias, an absent parent
+directory and a fence that needs release, it stops that shard's conversion
 with a typed reason for operator repair, and the shard stays closed.
 Original bytes and historical journal frames remain in the source archive;
-conversion never relabels an old protocol body or invents a terminal outcome.
+conversion never invents a terminal outcome.
 Installation binds the captured source cut, the attempt's serving record,
 physical storage ownership, and exact comparisons of the shard's own keys
 through native authority. The migration owner must recheck the original source
-identities before publication. Old reservations,
-jobs, and proofs remain conversion data until current authority establishes their
-replacements; they never grant publication authority.
+identities before publication.
 
 The current DFS reader accepts only the current representation, and there is no
 mixed-version writer path: an incompatible daemon must be upgraded before it
@@ -243,5 +229,5 @@ corruption, truncation, cancellation, executor exclusion, source changes, and
 transaction checkpoint conflicts. The DFS compaction tests cover reopen, lost
 plan and job checkpoints, superseded sources, and reader generations. The
 `sinomo-dfs-migration` tests cover interrupted conversion and resume for
-metadata snapshots, journals with torn tails, content publication, and local
-state.
+metadata snapshots and journals with torn tails, and the refusal of metadata,
+content and local state in a format that has no conversion.

@@ -268,9 +268,7 @@ BLAKE3 and immutable manifests. Bytes enter a staging area, are verified, and
 become visible to metadata only after the relevant durability policy is met.
 
 Small contiguous objects may use a whole-blob fast path. Large or patched
-objects use extent manifests, bounded streaming I/O, and range reads. Retained
-packed-blob segments from older layouts are read only by
-`sinomo-dfs-migration` during content conversion.
+objects use extent manifests, bounded streaming I/O, and range reads.
 
 Content-store durability does not grant namespace authority. A node can possess
 the right bytes while its receipt is stale, its metadata view is behind, or its

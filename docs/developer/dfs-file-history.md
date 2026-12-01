@@ -96,9 +96,8 @@ ordering, object snapshots and independent named pin roots.
 `DfsRetainedRevisionDescriptor` is the core's bounded, owner-checked descriptor
 for a revision, current object and live pins. History queries decode their
 module payload after that core authorization. Unknown module metadata remains
-preserved. `sinomo-dfs-migration` converts legacy typed history fields into
-this generic representation; current DFS reads and writes only the generic
-form. No separate content database is introduced.
+preserved. Current DFS reads and writes only this generic representation. No
+separate content database is introduced.
 
 The default policy is empty. An enabled subtree rule atomically captures
 outgoing content during successful content replacement or deletion. A stored
@@ -162,10 +161,8 @@ CAS head; it cannot rewind the namespace to the data-write generation.
 ### Content Without a Recorded Plan
 
 Current DFS never infers a durability plan from surviving locations or older
-records. `sinomo-dfs-migration` converts retained legacy durability evidence:
-it restores only the grant that a version's committed write plan and original
-receipts in the same source record. A historical or already retained version
-without a complete plan is rejected until storage conversion supplies one.
+records. A historical or already retained version without a complete plan is
+rejected.
 
 A current visible file head without a recorded plan can still be captured.
 Explicit capture and rule capture establish a fresh grant under the current
@@ -298,10 +295,10 @@ before they participate. Retained publication has distinct wire variants that
 cannot be interpreted as canonical writes, and publication-purpose checks apply
 before durable authoring and replay.
 
-Retained storage formats, including earlier typed history columns, durability
-plans and snapshot containers, are converted by `sinomo-dfs-migration` through
-the shared [durable migration framework](storage-migrations.md). The DFS runtime
-opens only current storage. Conversion requires no filesystem reset or
+The DFS runtime opens only current storage. `sinomo-dfs-migration` handles
+every other storage format through the shared
+[durable migration framework](storage-migrations.md), and refuses a format
+that has no conversion. A conversion requires no filesystem reset or
 file-content rewrite; it preserves captured versions, pins, restore receipts
 and repair ownership, and never invents history or changes the canonical file
 head. A stored capture alone is not authoring authority.
@@ -313,7 +310,7 @@ retention and collection planning in
 [`metadata_history_gc.rs`](../../crates/sinomo-dfs/src/metadata_history_gc.rs).
 They cover capture ordering and expiry, W rejection and N-W repair, fresh
 current-policy grants, restore cancellation and reopen, exact replay, GC, and
-authority handoff. Retained-format conversion is tested in
+authority handoff. The refusal of other storage formats is tested in
 `sinomo-dfs-migration`.
 
 Run the affected crate suites and trust-boundary checks:
