@@ -209,7 +209,7 @@ impl SettingsSection {
 
     /// List-and-detail pages use the full content width instead of the reading column.
     fn uses_wide_page(self) -> bool {
-        matches!(self, SettingsSection::Agents)
+        matches!(self, SettingsSection::Agents | SettingsSection::Credentials)
     }
 
     pub fn title(self) -> &'static str {

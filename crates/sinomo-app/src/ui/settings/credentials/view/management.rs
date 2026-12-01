@@ -28,7 +28,7 @@ pub(super) fn create(s: &Shared, r: &ThemeReader, f: &CredentialForm) -> impl Wi
         (NewKind::Secret, "Secret"),
     ];
     let mut body = column()
-        .with_child(heading(s, "New credential"))
+        .gap(12.0)
         .with_child(picker(
             s,
             r,
@@ -81,16 +81,28 @@ pub(super) fn create(s: &Shared, r: &ThemeReader, f: &CredentialForm) -> impl Wi
             Action::Create
         }
     };
-    body.with_child(pass(s, r))
+    let form = body
+        .with_child(Separator::horizontal().theme_when(clone_reader(r)))
+        .with_child(pass(s, r))
         .with_child(bar(vec![
             btn(s, r, "Cancel", |s| {
                 change(s, |f| f.navigate(Page::Library, None, Detail::Access))
-            }),
+            })
+            .appearance(sui::ButtonAppearance::Ghost),
             action(s, r, "Save credential", save),
+        ]));
+    column()
+        .gap(14.0)
+        .max_width(640.0)
+        .with_child(heading(s, "New credential"))
+        .with_child(section_panel(r, form))
+        .with_child(bar(vec![
+            btn(s, r, "Add a provider account in Providers", |s| {
+                s.settings_mut().open_provider_add()
+            })
+            .icon(IconGlyph::Link)
+            .appearance(sui::ButtonAppearance::Ghost),
         ]))
-        .with_child(btn(s, r, "Add a provider account in Providers", |s| {
-            s.settings_mut().open_provider_add()
-        }))
 }
 pub(super) fn edit_panel(
     s: &Shared,
@@ -180,11 +192,8 @@ pub(super) fn edit_panel(
     }))
 }
 pub(super) fn settings(s: &Shared, r: &ThemeReader, f: &CredentialForm) -> impl Widget + use<> {
-    column()
-        .with_child(btn(s, r, "Back to library", |s| {
-            change(s, |f| f.navigate(Page::Library, None, Detail::Access))
-        }))
-        .with_child(heading(s, "Vault settings"))
+    let device = column()
+        .with_child(heading(s, "Device access"))
         .with_child(pass(s, r))
         .with_child(bar(vec![
             action(s, r, "Refresh library", Action::List),
@@ -192,11 +201,14 @@ pub(super) fn settings(s: &Shared, r: &ThemeReader, f: &CredentialForm) -> impl 
             action(s, r, "Unlock execution", Action::Unlock),
             action(s, r, "Lock this device", Action::Lock),
         ]))
+        .with_child(Separator::horizontal().theme_when(clone_reader(r)))
         .with_child(bar(vec![
             action(s, r, "Enable device unlock", Action::EnableDevice),
             action(s, r, "Unlock with device", Action::DeviceUnlock),
             action(s, r, "Disable device unlock", Action::DisableDevice),
-        ]))
+        ]));
+    let recovery = column()
+        .gap(12.0)
         .with_child(heading(s, "Recovery"))
         .with_child(text(
             s,
@@ -235,6 +247,7 @@ pub(super) fn settings(s: &Shared, r: &ThemeReader, f: &CredentialForm) -> impl 
                 Action::Backup,
             ),
         ]))
+        .with_child(Separator::horizontal().theme_when(clone_reader(r)))
         .with_child(text(
             s,
             r,
@@ -243,14 +256,27 @@ pub(super) fn settings(s: &Shared, r: &ThemeReader, f: &CredentialForm) -> impl 
             &f.approved_node,
             |f, v| f.approved_node = v,
         ))
-        .with_child(primary_label(
+        .with_child(muted_label(
             s,
             "Restore retires the archived source references and clears their grants.",
         ))
-        .with_child(action(
+        .with_child(bar(vec![action(
             s,
             r,
             "Approve restore on this node",
             Action::Restore,
-        ))
+        )]));
+    column()
+        .gap(14.0)
+        .max_width(680.0)
+        .with_child(bar(vec![
+            btn(s, r, "Back to library", |s| {
+                change(s, |f| f.navigate(Page::Library, None, Detail::Access))
+            })
+            .icon(IconGlyph::ChevronLeft)
+            .appearance(sui::ButtonAppearance::Ghost),
+        ]))
+        .with_child(heading(s, "Vault settings"))
+        .with_child(section_panel(r, device))
+        .with_child(section_panel(r, recovery))
 }

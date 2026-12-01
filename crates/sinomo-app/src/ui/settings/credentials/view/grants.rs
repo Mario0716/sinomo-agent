@@ -8,7 +8,7 @@ pub(super) fn review_panel(
     rev: &Review,
 ) -> impl Widget + use<> {
     let g = &rev.grant;
-    let (destination, field) = if g.operation == "record.field.submit" {
+    let (destination, field_name) = if g.operation == "record.field.submit" {
         sinomo_runtime::api::vault::records::split_field(&g.destination)
             .map_or((g.destination.as_str(), None), |(url, name)| {
                 (url, Some(name))
@@ -17,53 +17,51 @@ pub(super) fn review_panel(
         (g.destination.as_str(), None)
     };
     let node = lib.node_name(&g.source_node);
+    let operation = operation_name(&g.operation);
     let question = if rev.revoke {
-        format!(
-            "Withdraw {}’s permission to use {} from {node}?",
-            rev.subject, item.label
-        )
+        format!("Withdraw {}’s access to {}?", rev.subject, item.label)
     } else {
         let effect = match g.operation.as_str() {
             "record.invoice.lookup" => "look up an invoice".to_owned(),
-            "record.field.submit" => format!("submit the {} field", field.unwrap_or("selected")),
-            _ => format!("run “{}”", operation_name(&g.operation)),
+            "record.field.submit" => "submit a private field".to_owned(),
+            _ => format!("run “{operation}”"),
         };
-        let duration = match g.lifetime {
-            GrantLifetime::Once(_) => "once",
-            GrantLifetime::Session => "for this session",
-            GrantLifetime::Ongoing => "on an ongoing basis",
-        };
-        format!(
-            "Allow {} on {node} to {effect} {duration} using {}?",
-            rev.subject, item.label
-        )
+        format!("Allow {} to {effect} using {}?", rev.subject, item.label)
     };
-    let mut body = column()
-        .with_child(heading(
-            s,
-            if rev.revoke {
-                "Review revocation"
-            } else {
-                "Review use grant"
-            },
-        ))
-        .with_child(primary_label(s, question))
+    let fact = |name: &str, value: &str| field(s, name, primary_label(s, value));
+    let mut scope = column()
+        .gap(12.0)
         .with_child(
-            inline_row("Destination", primary_label(s, destination)).theme_when(clone_reader(r)),
-        );
+            Grid::new([GridTrack::Fraction(1.0), GridTrack::Fraction(1.0)])
+                .column_gap(12.0)
+                .with_child(fact("Requesting node", &node))
+                .with_child(fact("Duration", duration_name(&g.lifetime))),
+        )
+        .with_child(Separator::horizontal().theme_when(clone_reader(r)))
+        .with_child(fact("Destination", destination));
     if rev.revoke {
-        body = body.with_child(primary_label(
-            s,
-            format!(
-                "{} · {}",
-                operation_name(&g.operation),
-                duration_name(&g.lifetime)
-            ),
-        ));
+        scope = scope.with_child(fact("Action", &operation));
     }
-    if let Some(field) = field {
-        body = body.with_child(primary_label(s, format!("Field   {field}")));
+    if let Some(name) = field_name {
+        scope = scope.with_child(fact("Field", name));
     }
+    let mut body = column()
+        .gap(12.0)
+        .with_child(Separator::horizontal().theme_when(clone_reader(r)))
+        .with_child(
+            column()
+                .gap(4.0)
+                .with_child(heading(
+                    s,
+                    if rev.revoke {
+                        "Review revocation"
+                    } else {
+                        "Review use grant"
+                    },
+                ))
+                .with_child(primary_label(s, question)),
+        )
+        .with_child(inset(r, scope));
     if !rev.revoke
         && item.grants.iter().any(|old| {
             old.source_node == g.source_node
@@ -97,7 +95,8 @@ pub(super) fn review_panel(
     ))
     .with_child(pass(s, r))
     .with_child(bar(vec![
-        btn(s, r, "Cancel", |s| change(s, |f| f.review = None)),
+        btn(s, r, "Cancel", |s| change(s, |f| f.review = None))
+            .appearance(sui::ButtonAppearance::Ghost),
         action(
             s,
             r,
@@ -107,7 +106,12 @@ pub(super) fn review_panel(
                 "Approve grant"
             },
             Action::ConfirmGrant,
-        ),
+        )
+        .tone(if rev.revoke {
+            SemanticTone::Danger
+        } else {
+            SemanticTone::Accent
+        }),
     ]))
 }
 pub(super) fn grant_panel(
@@ -119,6 +123,7 @@ pub(super) fn grant_panel(
 ) -> impl Widget + use<> {
     let nodes = lib.nodes.clone();
     let mut body = column()
+        .with_child(Separator::horizontal().theme_when(clone_reader(r)))
         .with_child(heading(s, "Grant use"))
         .with_child(picker(
             s,
@@ -133,12 +138,15 @@ pub(super) fn grant_panel(
                 }
             },
         ));
-    body = body.with_child(action(
-        s,
-        r,
-        "Choose agent from conversations",
-        Action::Conversations,
-    ));
+    body = body.with_child(bar(vec![
+        action(
+            s,
+            r,
+            "Choose agent from conversations",
+            Action::Conversations,
+        )
+        .appearance(sui::ButtonAppearance::Outline),
+    ]));
     if !d.conversations.is_empty() {
         let ids = d
             .conversations
@@ -146,31 +154,29 @@ pub(super) fn grant_panel(
             .map(|c| c.id.clone())
             .collect::<Vec<_>>();
         let shared = s.clone();
-        body = body.with_child(
-            inline_row(
-                "Conversation",
-                Select::new("vault-grant-conversation")
-                    .options(
-                        d.conversations
-                            .iter()
-                            .map(|c| format!("{} · {}", c.title, c.id)),
-                    )
-                    .selected(
-                        ids.iter()
-                            .position(|id| Some(id) == d.conversation.as_ref()),
-                    )
-                    .theme_when(clone_reader(r))
-                    .on_change(move |i, _| {
-                        change(&shared, |f| {
-                            if let Some(d) = &mut f.draft {
-                                d.conversation = ids.get(i).cloned();
-                            }
-                        });
-                        submit(&shared, Action::Participants);
-                    }),
-            )
-            .theme_when(clone_reader(r)),
-        );
+        body = body.with_child(field(
+            s,
+            "Conversation",
+            Select::new("vault-grant-conversation")
+                .options(
+                    d.conversations
+                        .iter()
+                        .map(|c| format!("{} · {}", c.title, c.id)),
+                )
+                .selected(
+                    ids.iter()
+                        .position(|id| Some(id) == d.conversation.as_ref()),
+                )
+                .theme_when(clone_reader(r))
+                .on_change(move |i, _| {
+                    change(&shared, |f| {
+                        if let Some(d) = &mut f.draft {
+                            d.conversation = ids.get(i).cloned();
+                        }
+                    });
+                    submit(&shared, Action::Participants);
+                }),
+        ));
     }
     let mut subjects = Subject::services();
     subjects.extend_from_slice(&d.agents);
@@ -259,6 +265,8 @@ pub(super) fn grant_panel(
                     Err(e) => f.feedback = e,
                 }
             })
-        }),
+        })
+        .appearance(sui::ButtonAppearance::Filled)
+        .tone(SemanticTone::Accent),
     ]))
 }

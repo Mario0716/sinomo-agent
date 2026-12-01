@@ -191,6 +191,30 @@ fn library_screen(wide: bool) -> sui::Result<()> {
         lifetime: GrantLifetime::Ongoing,
     });
 
+    for (label, kind) in [
+        (
+            "Billing profile",
+            LibraryKind::Fields {
+                names: vec!["customer_id".into()],
+            },
+        ),
+        (
+            "OpenAI · Work",
+            LibraryKind::Subscription {
+                provider: "openai".into(),
+            },
+        ),
+    ] {
+        lib.items.push(ItemSummary {
+            label: label.into(),
+            kind,
+            reference: ItemRef {
+                item: Id::generate(),
+                owner_key: [7; 32],
+            },
+            ..lib.items[1].clone()
+        });
+    }
     shared.borrow_mut().active_tab = Tab::Settings;
     {
         let mut settings = shared.settings_mut();
@@ -201,29 +225,45 @@ fn library_screen(wide: bool) -> sui::Result<()> {
         let s = shared.clone();
         Rc::new(move || settings_control_theme(&s, ControlSize::Small))
     };
+    let viewport = Size::new(if wide { 1000.0 } else { 400.0 }, 840.0);
     let runtime = sui::Application::new()
+        .icon_set(sui_tabler::TablerIconSet)
         .window(
             sui::WindowBuilder::new()
                 .title("Credential library")
-                .initial_size(Size::new(if wide { 1000. } else { 420. }, 840.))
+                .initial_size(viewport)
                 .root(
-                    SizedBox::new()
-                        .size(Size::new(if wide { 1000. } else { 400. }, 850.))
-                        .child(view::section(&shared, &theme)),
+                    Surface::window(WidgetPadding::new(
+                        sui::Insets::all(12.0),
+                        view::section(&shared, &theme),
+                    ))
+                    .fill()
+                    .theme_when(clone_reader(&theme)),
                 ),
         )
         .build()?;
     let app = sui_testing::TestApp::from_runtime(runtime)?;
     let window = app.main_window()?;
+    app.run_until_idle()?;
+    window
+        .root()
+        .dispatch_event(Event::Window(sui::WindowEvent::Resized(viewport)))?;
+    app.run_until_idle()?;
     let search = window
         .get_by_role(sui::SemanticsRole::TextInput)
         .with_name("vault-search");
-    search.fill("billing")?;
+    search.fill("W")?;
     window
         .get_by_role(sui::SemanticsRole::ListItem)
         .with_name("Travel notes · Private note")
         .expect()
         .to_be_hidden()?;
+    search.press("Backspace")?;
+    window
+        .get_by_role(sui::SemanticsRole::ListItem)
+        .with_name("Travel notes · Private note")
+        .expect()
+        .to_be_visible()?;
     window
         .get_by_role(sui::SemanticsRole::ListItem)
         .with_name("Work billing · Login")
@@ -395,4 +435,88 @@ fn credential_library_uses_the_linked_provider_account_for_its_action_choices() 
             .iter()
             .any(|s| s.op == "provider.deepseek.chat")
     );
+}
+
+#[test]
+fn credential_library_review_fits_inside_the_settings_window_at_both_widths() -> sui::Result<()> {
+    let shared = Shared::new(AppState::ready(Backend::local_fallback()));
+    shared.borrow_mut().active_tab = Tab::Settings;
+    shared.borrow_mut().theme_mode = AppThemeMode::Light;
+    let (library, reference) = fixture();
+    let item = library.item(&reference).unwrap();
+    let draft = Draft {
+        node: Some(library.nodes[1].node.clone()),
+        subject: Some(Subject::services()[0].clone()),
+        scope: Some(library.scopes(item)[0].clone()),
+        ..Default::default()
+    };
+    let review = draft.review(&library, item).unwrap();
+    let destination = review.grant.destination.clone();
+    {
+        let mut settings = shared.settings_mut();
+        settings.open(SettingsSection::Credentials);
+        settings.credentials.install(library, Some(reference));
+        settings.credentials.review = Some(review);
+    }
+
+    let theme = shared.clone();
+    let runtime = sui::Application::new()
+        .icon_set(sui_tabler::TablerIconSet)
+        .window(
+            sui::WindowBuilder::new().root(
+                Surface::window(super::super::view(shared))
+                    .theme_when(move || theme.theme())
+                    .fill(),
+            ),
+        )
+        .build()?;
+    let app = sui_testing::TestApp::from_runtime(runtime)?;
+    let window = app.main_window()?;
+    for (width, file) in [
+        (1280.0, "vault-settings-wide-light.png"),
+        (360.0, "vault-settings-compact-light.png"),
+    ] {
+        window
+            .root()
+            .dispatch_event(Event::Window(sui::WindowEvent::Resized(Size::new(
+                width, 840.0,
+            ))))?;
+        app.run_until_idle()?;
+        let search = window
+            .get_by_role(SemanticsRole::TextInput)
+            .with_name("vault-search");
+        if width > 1000.0 {
+            search.expect().to_be_visible()?;
+        } else {
+            search.expect().to_be_hidden()?;
+        }
+        let snapshot = window.snapshot()?;
+        let bounds = |role, name: &str| {
+            snapshot
+                .accessibility
+                .nodes
+                .iter()
+                .find(|n| !n.state.hidden && n.role == role && n.name.as_deref() == Some(name))
+                .unwrap_or_else(|| panic!("missing {name} at {width}"))
+                .bounds
+        };
+        let address = bounds(SemanticsRole::Text, &destination);
+        let auth = bounds(SemanticsRole::TextInput, "vault-passphrase");
+        let approve = bounds(SemanticsRole::Button, "Approve grant");
+        assert!(
+            address.width() >= 170.0 && address.x() + address.width() <= width + 1.0,
+            "destination at {width}: {address:?}"
+        );
+        assert!(
+            auth.y() >= address.y() + address.height() && approve.y() >= auth.y() + auth.height()
+        );
+        assert!(approve.width() > 20.0 && approve.x() + approve.width() <= width + 1.0);
+        if let Some(dir) = std::env::var_os("SINOMO_APP_SHOTS") {
+            window
+                .capture_screenshot()?
+                .write_png(std::path::PathBuf::from(dir).join(file))
+                .expect("write synthetic Settings capture");
+        }
+    }
+    Ok(())
 }
