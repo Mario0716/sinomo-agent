@@ -264,6 +264,52 @@ holders, and `sinomo vault reveal "$ITEM"` to view a user-owned record after
 local reauthentication. Reveal uses the interactive terminal. Close the
 protected surface before enabling remote management.
 
+### Withdraw access when the owner is offline
+
+Prepare a separate enrolled device while the item owner and that device are
+available. In **Settings → Credentials**, open the item on its owner, select the
+device, verify its enrollment, and choose **Authorize withdrawal device**.
+The device receives a private directory of the item's permissions and authority
+to withdraw them. Storing or using the credential requires separate approval.
+Each item supports one withdrawal device. Authorizing a different device
+replaces the previous delegation.
+
+You can also prepare the device from a private terminal on the owner.
+
+```sh
+sinomo vault prepare-withdrawal-device "$ITEM" "$DEVICE"
+```
+
+Unlock the receiving device for delivery. On it, open **Withdrawal directory**
+or run `sinomo vault withdrawals` and verify the item and permissions you expect.
+Preparation upgrades an older item's authorization format. Use compatible
+vault daemons on the devices that need to serve it and refresh backups after
+the change. The directory records the last delivered private descriptions;
+the vault checks each selected permit against current cluster authority.
+
+When the owner is unavailable, authenticate on the prepared device, select
+the exact use grant or replica, and confirm withdrawal. You can use the same controls from the terminal.
+
+```sh
+sinomo vault withdrawals
+sinomo vault withdraw "$ITEM" "$PERMIT"
+sinomo vault status "$ITEM"
+```
+
+Withdrawal takes effect after quorum commits it. A removed replica can still
+request an operation from another device if its workload has a separate use
+grant. Withdraw that grant as well to stop those requests. **Re-encryption
+pending** means the surviving holders still need to publish a fresh encrypted
+copy. Transfers using the former recipient set are blocked. **Cleanup pending**
+means the removed vault has yet to confirm deletion through the displayed
+revision. Its device must reconnect and unlock to acknowledge cleanup.
+**Cleanup confirmed** covers the managed vault on that device. Rotate upstream
+keys or revoke provider sessions if a lost device may have exposed them.
+
+Use `sinomo vault disable-withdrawal-device "$ITEM"` on the owner to end the
+delegation. Keep recovery material separately for the case where all usable
+credential copies are lost.
+
 ## Vault unlock and recovery
 
 The vault starts locked by default. In **Settings → Credentials**, choose

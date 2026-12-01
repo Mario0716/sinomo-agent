@@ -13,6 +13,7 @@ use sinomo_runtime::api::{
 use sinomo_runtime::core::Id;
 #[derive(Default, Copy, Clone, Eq, PartialEq)]
 enum Page {
+    Withdrawals,
     #[default]
     Library,
     Create,
@@ -44,6 +45,10 @@ use zeroize::Zeroizing;
 #[derive(Default)]
 pub(super) struct CredentialForm {
     private_entry: Option<std::fs::File>,
+    directories: Vec<sinomo_runtime::api::vault::withdrawal::Directory>,
+    cleanup: Vec<sinomo_runtime::api::vault::withdrawal::CleanupStatus>,
+    rekey_pending: bool,
+    withdraw_permit: Option<Id>,
     passphrase: Zeroizing<String>,
     backup_path: String,
     identity_path: String,
@@ -85,6 +90,10 @@ pub(super) struct CredentialForm {
 
 #[derive(Copy, Clone)]
 enum Action {
+    Withdrawals,
+    Withdraw,
+    PrepareManager,
+    DisableManager,
     DeviceUnlock,
     EnableDevice,
     DisableDevice,
@@ -202,6 +211,29 @@ impl CredentialForm {
             Action::List => OperatorCommand::Library,
             Action::CheckEnrollment => OperatorCommand::CheckEnrollment {
                 node: self.candidate.clone().ok_or("Choose a node.")?,
+            },
+            Action::Withdrawals => OperatorCommand::WithdrawalDirectory,
+            Action::Withdraw => OperatorCommand::WithdrawPermit {
+                reference: reference()?,
+                permit: self
+                    .withdraw_permit
+                    .clone()
+                    .ok_or("Select a grant or replica.")?,
+            },
+            Action::PrepareManager => {
+                let (node, recipient) = self
+                    .checked
+                    .clone()
+                    .filter(|(n, _)| Some(n) == self.candidate.as_ref())
+                    .ok_or("Verify the device enrollment first.")?;
+                OperatorCommand::PrepareWithdrawalDevice {
+                    reference: reference()?,
+                    node,
+                    recipient,
+                }
+            }
+            Action::DisableManager => OperatorCommand::DisableWithdrawalDevice {
+                reference: reference()?,
             },
             Action::Status => OperatorCommand::PlacementStatus {
                 reference: reference()?,
@@ -471,6 +503,10 @@ impl CredentialForm {
         self.review = None;
         self.pending = None;
         self.replicas = None;
+        self.cleanup.clear();
+        self.rekey_pending = false;
+        self.withdraw_permit = None;
+        self.directories.clear();
         self.activity = None;
         self.candidate = None;
         self.checked = None;
@@ -636,8 +672,51 @@ impl CredentialForm {
                             "No matching enrollment.".into()
                         }
                     }
+                    Action::Withdrawals => {
+                        self.navigate(Page::Withdrawals, None, Detail::Replicas);
+                        self.directories = reply.directories;
+                        String::new()
+                    }
+                    Action::Withdraw => {
+                        if let (Some(reference), Some(id)) =
+                            (reply.reference, self.withdraw_permit.take())
+                            && let Some(d) = self
+                                .directories
+                                .iter_mut()
+                                .find(|d| d.reference == reference)
+                        {
+                            d.grants.retain(|grant| grant.id != id);
+                            d.replicas.retain(|_, permit| permit != &id);
+                        }
+                        self.cleanup.clear();
+                        self.rekey_pending = false;
+                        self.replicas = None;
+                        self.library = None;
+                        "Access withdrawn. Check cleanup for a removed replica.".into()
+                    }
+                    Action::PrepareManager | Action::DisableManager => {
+                        let prepared = matches!(action, Action::PrepareManager);
+                        if let Some(d) = self
+                            .directories
+                            .iter_mut()
+                            .find(|d| Some(&d.reference) == self.selected.as_ref())
+                        {
+                            d.manager = if prepared {
+                                self.candidate.clone()
+                            } else {
+                                None
+                            };
+                        }
+                        if prepared {
+                            "Withdrawal device prepared. Its private directory is available on that device.".into()
+                        } else {
+                            "Withdrawal delegation disabled.".into()
+                        }
+                    }
                     Action::Status => {
                         self.replicas = Some(reply.replicas);
+                        self.cleanup = reply.cleanup;
+                        self.rekey_pending = reply.rekey_pending;
                         String::new()
                     }
                     Action::Recent => {

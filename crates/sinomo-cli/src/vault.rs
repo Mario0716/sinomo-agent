@@ -62,6 +62,10 @@ enum Command {
     Lock,
     Identity,
     List,
+    WithdrawalDirectory,
+    PrepareDevice(ItemRef, Id),
+    DisableDevice(ItemRef),
+    Withdraw(ItemRef, Id),
     Status(ItemRef),
     Rotate(ItemRef),
     Edit(ItemRef, sinomo_runtime::api::vault::ItemEdit),
@@ -98,6 +102,10 @@ fn spec() -> CliCommandSpec {
             CliCommandSpec::new("add-note","save a private note").with_positionals([positional("label")]),
             CliCommandSpec::new("add-fields","save named private fields").with_positionals([positional("label"),positional("field").repeatable()]),
             CliCommandSpec::new("reveal","show an owned record on a private terminal").with_positionals([positional("reference")]),
+            CliCommandSpec::new("withdrawals","list this device's privately managed grants and replica permits"),
+            CliCommandSpec::new("prepare-withdrawal-device","authorize an enrolled device to withdraw access to this item and deliver its private directory").with_positionals([positional("reference"),positional("node")]),
+            CliCommandSpec::new("disable-withdrawal-device","withdraw this item's management delegation").with_positionals([positional("reference")]),
+            CliCommandSpec::new("withdraw","withdraw the exact grant or replica permit shown in the private directory").with_positionals([positional("reference"),positional("permit")]),
             CliCommandSpec::new("recent","inspect recent credential operations on approved holders").with_positionals([positional("reference")]),
             CliCommandSpec::new("approve-module","authorize an exact active module image to create private credentials").with_positionals([positional("module"),positional("artifact-hash")])
                 .with_options([CliOptionSpec::value("--isolated-recipient","public key held by the isolated module recipient",CliValueSpec::new("recipient","AGE_PUBLIC_KEY")), CliOptionSpec::value("--replace","extend the existing owner namespace to this approved replacement",CliValueSpec::new("previous","PREVIOUS_HASH"))]),
@@ -202,6 +210,12 @@ fn parse(m: &CliCommandMatches) -> Result<Command, CliParseError> {
     let args = m.positionals();
     let reference = || ItemRef::parse(args.first().ok_or_else(invalid)?).ok_or_else(invalid);
     Ok(match m.command_name() {
+        "withdrawals" => Command::WithdrawalDirectory,
+        "prepare-withdrawal-device" => {
+            Command::PrepareDevice(reference()?, args[1].parse().map_err(|_| invalid())?)
+        }
+        "disable-withdrawal-device" => Command::DisableDevice(reference()?),
+        "withdraw" => Command::Withdraw(reference()?, args[1].parse().map_err(|_| invalid())?),
         "device-unlock" => Command::DeviceUnlock,
         "disable-unlock" => Command::DisableUnlock,
         "configure-unlock" => Command::ConfigureUnlock {
@@ -579,6 +593,29 @@ fn run(command: Command) -> Result<(), CliCommandError> {
         Command::Unlock => OperatorCommand::Unlock,
         Command::Lock => OperatorCommand::Lock,
         Command::Identity => OperatorCommand::Identity,
+        Command::WithdrawalDirectory => OperatorCommand::WithdrawalDirectory,
+        Command::PrepareDevice(reference, node) => {
+            let reply = sinomo_client::vault::manage(
+                &data,
+                SecretValue::new(passphrase.expose_secret().into()),
+                OperatorCommand::CheckEnrollment { node: node.clone() },
+            )
+            .map_err(CliCommandError::new)?;
+            if reply.node.as_ref() != Some(&node) {
+                return Err(CliCommandError::new("Enrollment changed"));
+            }
+            OperatorCommand::PrepareWithdrawalDevice {
+                reference,
+                node,
+                recipient: reply
+                    .recipient
+                    .ok_or_else(|| CliCommandError::new("Missing signed enrollment"))?,
+            }
+        }
+        Command::DisableDevice(reference) => OperatorCommand::DisableWithdrawalDevice { reference },
+        Command::Withdraw(reference, permit) => {
+            OperatorCommand::WithdrawPermit { reference, permit }
+        }
         Command::List => OperatorCommand::List,
         Command::Status(reference) => OperatorCommand::PlacementStatus { reference },
         Command::Rotate(reference) => OperatorCommand::Edit {
@@ -614,6 +651,11 @@ fn run(command: Command) -> Result<(), CliCommandError> {
             }
         }
     };
+    let directory = matches!(action, OperatorCommand::WithdrawalDirectory);
+    let status = match &action {
+        OperatorCommand::PlacementStatus { reference } => Some(reference.encode()),
+        _ => None,
+    };
     let list = matches!(action, OperatorCommand::List);
     let recent = matches!(action, OperatorCommand::Recent { .. });
     let reply =
@@ -625,7 +667,62 @@ fn run(command: Command) -> Result<(), CliCommandError> {
         println!("{}",serde_json::to_string_pretty(&serde_json::json!({"events":reply.recent,"unavailable_nodes":reply.missing_audit_nodes})).map_err(|_|CliCommandError::new("Invalid vault audit"))?);
         return Ok(());
     }
-    if !reply.replicas.is_empty() {
+    if directory {
+        let rows = reply
+            .directories
+            .iter()
+            .map(|d| {
+                serde_json::json!({
+                    "reference":d.reference.encode(),
+                    "label":d.label,
+                    "revision":d.revision,
+                    "awaiting_descriptions":d.undescribed_grants,
+                    "withdrawal_device":d.manager,
+                    "grants":d.grants,
+                    "replicas":d.replicas
+                })
+            })
+            .collect::<Vec<_>>();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rows)
+                .map_err(|_| CliCommandError::new("Invalid withdrawal directory"))?
+        );
+        return Ok(());
+    }
+    if let Some(reference) = status {
+        if !reply.cleanup.is_empty()
+            && let Ok((config, _)) = sinomo_lm::vault::provider_configuration(&data)
+        {
+            let accounts = config
+                .accounts
+                .iter()
+                .filter(|a| a.credential_ref.as_ref() == Some(&reference))
+                .map(|a| format!("{} ({})", a.provider, a.account))
+                .collect::<Vec<_>>();
+            if !accounts.is_empty() {
+                println!(
+                    "If the device was lost, review upstream credential rotation and session revocation for {}.",
+                    accounts.join(", ")
+                );
+            }
+        }
+        if reply.rekey_pending {
+            println!("Access removed. Re-encryption pending.");
+        }
+        for row in reply.cleanup {
+            println!(
+                "{} · through revision {} · {}",
+                row.removal.node,
+                row.removal.through,
+                if row.confirmed {
+                    "cleanup confirmed"
+                } else {
+                    "cleanup pending"
+                }
+            );
+        }
+
         for (node, status) in reply.replicas {
             println!(
                 "{node} {}",

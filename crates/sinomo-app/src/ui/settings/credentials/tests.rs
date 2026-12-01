@@ -718,3 +718,75 @@ fn chat_request_without_a_field_requires_a_private_field_choice() {
     );
     assert!(grant.lifetime == GrantLifetime::Once(request.call));
 }
+
+#[test]
+fn private_withdrawal_review_selects_an_exact_permit_without_a_local_item() -> sui::Result<()> {
+    use sinomo_runtime::api::vault::withdrawal::{Directory, ManagedGrant};
+    let (lib, reference) = fixture();
+    let permit = Id::generate();
+    let grant = UseGrant {
+        workload: "agent/billing".into(),
+        lifetime: GrantLifetime::Ongoing,
+        source_node: lib.local.clone(),
+        source_member_key: "member".into(),
+        operation: "record.invoice.lookup".into(),
+        destination: "https://billing.example.test/status".into(),
+    };
+    let directory = Directory {
+        undescribed_grants: 0,
+        label: "Private withdrawal fixture".into(),
+        revision: 4,
+        reference: reference.clone(),
+        grants: vec![ManagedGrant {
+            id: permit.clone(),
+            grant,
+        }],
+        replicas: Default::default(),
+        manager: Some(lib.local),
+    };
+    let shared = Shared::new(AppState::ready(Backend::local_fallback()));
+    shared.borrow_mut().active_tab = Tab::Settings;
+    {
+        let mut st = shared.settings_mut();
+        st.open(SettingsSection::Credentials);
+        st.credentials.pending = Some(Action::Withdrawals);
+        st.credentials.complete(Ok(Output::Managed {
+            reply: OperatorReply {
+                directories: vec![directory],
+                ..Default::default()
+            },
+            refreshed: None,
+        }));
+    }
+    let reader: ThemeReader = {
+        let s = shared.clone();
+        Rc::new(move || settings_control_theme(&s, ControlSize::Small))
+    };
+    let runtime = sui::Application::new()
+        .window(
+            sui::WindowBuilder::new()
+                .initial_size(Size::new(950., 900.))
+                .root(view::section(&shared, &reader)),
+        )
+        .build()?;
+    let app = sui_testing::TestApp::from_runtime(runtime)?;
+    let w = app.main_window()?;
+    for name in ["withdraw-item", "withdraw-permit"] {
+        let control = w.get_by_role(sui::SemanticsRole::ComboBox).with_name(name);
+        control.click()?;
+        control.press("End")?;
+    }
+    w.get_by_role(sui::SemanticsRole::Button)
+        .with_name("Confirm withdrawal")
+        .click()?;
+    w.get_by_text("Enter your local vault passphrase.")
+        .expect()
+        .to_be_visible()?;
+    assert!(
+        matches!(shared.settings_mut().credentials.action(Action::Withdraw),Ok(OperatorCommand::WithdrawPermit{reference:r,permit:id}) if r==reference && id==permit)
+    );
+    assert!(
+        !format!("{:?}", settings_structure_key(&shared)).contains("Private withdrawal fixture")
+    );
+    Ok(())
+}

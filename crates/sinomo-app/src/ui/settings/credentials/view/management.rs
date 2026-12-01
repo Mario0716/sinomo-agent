@@ -210,6 +210,7 @@ pub(super) fn settings(s: &Shared, r: &ThemeReader, f: &CredentialForm) -> impl 
         .with_child(pass(s, r))
         .with_child(bar(vec![
             action(s, r, "Refresh library", Action::List),
+            action(s, r, "Withdrawal directory", Action::Withdrawals),
             action(s, r, "Enroll this device", Action::Enroll),
             action(s, r, "Unlock execution", Action::Unlock),
             action(s, r, "Lock this device", Action::Lock),

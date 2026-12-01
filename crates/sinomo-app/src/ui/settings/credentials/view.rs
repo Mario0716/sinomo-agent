@@ -3,6 +3,7 @@
 use super::*;
 use sui::{Grid, GridCell, GridTrack};
 mod grants;
+mod withdrawals;
 mod chat_request;
 mod management;
 use grants::{grant_panel, review_panel};
@@ -247,6 +248,9 @@ fn page(s: &Shared, r: &ThemeReader) -> impl Widget + use<> {
             change(s, CredentialForm::close)
         }));
     }
+    if f.page == Page::Withdrawals {
+        return body.with_child(withdrawals::directory(s, r, f));
+    }
     if f.page == Page::Settings {
         return body.with_child(settings(s, r, f));
     }
@@ -269,6 +273,7 @@ fn page(s: &Shared, r: &ThemeReader) -> impl Widget + use<> {
                 .with_child(pass(s, r))
                 .with_child(bar(vec![
                     action(s, r, "Open library", Action::List),
+                    action(s, r, "Withdrawal directory", Action::Withdrawals),
                     btn(s, r, "Vault settings", |s| {
                         change(s, |f| f.navigate(Page::Settings, None, Detail::Access))
                     })
@@ -724,6 +729,7 @@ fn detail(s: &Shared, r: &ThemeReader, f: &CredentialForm, lib: &Library) -> imp
                 "Check replica status",
                 Action::Status,
             ));
+            body = body.with_child(withdrawals::cleanup(s, f));
             if item.owned_here {
                 let others = item
                     .holders
@@ -755,7 +761,7 @@ fn detail(s: &Shared, r: &ThemeReader, f: &CredentialForm, lib: &Library) -> imp
                 let choices = lib
                     .nodes
                     .iter()
-                    .filter(|n| !item.holders.contains(&n.node))
+                    .filter(|n| n.node != lib.local)
                     .collect::<Vec<_>>();
                 if !choices.is_empty() {
                     let candidate_ids = choices.iter().map(|n| n.node.clone()).collect::<Vec<_>>();
@@ -788,12 +794,14 @@ fn detail(s: &Shared, r: &ThemeReader, f: &CredentialForm, lib: &Library) -> imp
                         .with_child(primary_label(
                             s,
                             format!(
-                                "Approve an encrypted copy on {}?\nRecipient key   {}",
+                                "Verified enrollment on {}\nRecipient key   {}",
                                 lib.node_name(target),
                                 key.wrapping_key
                             ),
                         ))
-                        .with_child(action(s, r, "Approve replica", Action::Approve));
+                        .with_child(action(s, r, "Approve replica", Action::Approve).enabled(!item.holders.contains(target)))
+                        .with_child(muted_label(s,"A withdrawal device receives private permission descriptions and can remove access to this item."))
+                        .with_child(action(s,r,"Authorize withdrawal device",Action::PrepareManager));
                 } else {
                     body = body
                         .with_child(text(
