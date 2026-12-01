@@ -7329,6 +7329,13 @@ impl DfsMetadataBackend for LocalShardedMetadataBackend {
         DfsMetadataBackend::journal_frames_for_batch(self.shard_backend(&batch.shard_id)?, batch)
     }
 
+    fn journal_frames_for_fanout(
+        &self,
+        batch: &DfsMetadataJournalBatch,
+    ) -> Result<Vec<DfsMetadataJournalFrameRecord>> {
+        DfsMetadataBackend::journal_frames_for_fanout(self.shard_backend(&batch.shard_id)?, batch)
+    }
+
     fn export_shard_snapshot_image(
         &self,
         shard_id: &DfsMetadataShardId,
@@ -7735,6 +7742,21 @@ impl DfsMetadataBackend for LocalShardedMetadataBackend {
             });
         }
         Ok(statuses)
+    }
+
+    fn persist_decoded_journal_frames(
+        &mut self,
+        permit: &DfsMetadataReplicaIngestPermit,
+        decoded: &crate::DfsDecodedJournalFrames<'_>,
+        authority: Option<(
+            &DfsMetadataPrefixProof,
+            &crate::DfsMetadataAuthorityOperation,
+        )>,
+    ) -> Result<DfsMetadataReplicaApplyReport> {
+        let shard = &decoded.batch().shard_id;
+        self.require_replica_ingest_permit_for_shard(permit, shard)?;
+        self.shard_backend_mut(shard)?
+            .persist_decoded_journal_frames(permit, decoded, authority)
     }
 
     fn persist_journal_frames_with_replica_permit_report(

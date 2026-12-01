@@ -844,7 +844,7 @@ pub use protocol::{
     DfsMessageCommand, DfsMessageResponse, DfsMetadataAuthorityOperation,
     DfsMetadataAuthorityProbe, DfsMetadataDurableReplication, DfsMetadataJournalBatchCommand,
     DfsMetadataJournalBatchResponse, DfsMetadataJournalBatchResult, DfsMetadataMemberAckView,
-    DfsMetadataMemberRecordView, DfsMetadataJournalFrameBatch, DfsMetadataPrefixProbe,
+    DfsMetadataMemberRecordView, DfsDecodedJournalFrames, DfsMetadataJournalFrameBatch, DfsMetadataPrefixProbe,
     DfsMetadataSnapshotInstallCommand, DfsMetadataSnapshotInstallResponse,
     DfsMetadataSnapshotInstallResult, DfsMkdirAtNoLinksWithAttrs, DfsNamespaceChangePollRequest,
     DfsNamespaceChangePollResponse, DfsNamespaceCommand, DfsNamespaceDestinationPrecondition,

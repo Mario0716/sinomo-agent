@@ -1872,6 +1872,18 @@ impl DfsMetadataBackend for LocalSobjMetadataBackend {
         )
     }
 
+    fn journal_frames_for_fanout(
+        &self,
+        batch: &DfsMetadataJournalBatch,
+    ) -> Result<Vec<DfsMetadataJournalFrameRecord>> {
+        self.require_replication_source_shard(&batch.shard_id)?;
+        if let Some(frames) = crate::metadata_journal::appended_frames_for_batch(&self.root, batch)
+        {
+            return Ok(frames);
+        }
+        self.journal_frames_for_batch(batch)
+    }
+
     fn journal_frames_for_batch(
         &self,
         batch: &DfsMetadataJournalBatch,
@@ -2310,6 +2322,25 @@ impl DfsMetadataBackend for LocalSobjMetadataBackend {
             replica_lag: Vec::new(),
             replay_cursors: self.replay_cursor_statuses()?,
         }])
+    }
+
+    fn persist_decoded_journal_frames(
+        &mut self,
+        permit: &DfsMetadataReplicaIngestPermit,
+        decoded: &crate::DfsDecodedJournalFrames<'_>,
+        authority: Option<(
+            &DfsMetadataPrefixProof,
+            &crate::DfsMetadataAuthorityOperation,
+        )>,
+    ) -> Result<DfsMetadataReplicaApplyReport> {
+        let (prefix, operation) = authority.unzip();
+        self.persist_journal_frames_with_replica_permit_report_internal(
+            permit,
+            decoded.batch(),
+            &decoded.carrier().journal_frames,
+            prefix,
+            operation,
+        )
     }
 
     fn persist_journal_frames_with_replica_permit_report(

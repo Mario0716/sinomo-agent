@@ -194,7 +194,7 @@ fn holder_content_fence(
 /// the acknowledgement.
 pub(crate) fn store_carried_holder_content(
     backend: &mut dyn DfsMetadataBackend,
-    frames: &[crate::DfsMetadataJournalFrameRecord],
+    entries: &[crate::DfsMetadataJournalEntry],
     probe: &crate::DfsMetadataAuthorityProbe,
     local_node_id: &NodeId,
     content: Option<&LocalContentStore>,
@@ -204,7 +204,7 @@ pub(crate) fn store_carried_holder_content(
     };
     let stored = (|| -> Result<(), String> {
         let content = content.ok_or("this member has no content store")?;
-        let write = probed_write_holders(backend, frames, &probe.operation)
+        let write = probed_write_holders(backend, entries, &probe.operation)
             .map_err(|error| error.to_string())?
             .ok_or("the probed operation prepares no content write")?;
         if carried.object_id != write.object_id
@@ -267,7 +267,7 @@ pub(crate) fn content_write_intent_id(operation_id: &str) -> Option<&str> {
 /// `None` when the operation is not a current content write.
 pub(crate) fn probed_write_holders(
     backend: &mut dyn DfsMetadataBackend,
-    frames: &[crate::DfsMetadataJournalFrameRecord],
+    entries: &[crate::DfsMetadataJournalEntry],
     operation: &DfsMetadataAuthorityOperation,
 ) -> Result<Option<DfsPreparedWriteHolders>, MetadataBackendError> {
     let DfsMetadataAuthorityOperation::PreparedOperation {
@@ -279,11 +279,10 @@ pub(crate) fn probed_write_holders(
     if content_write_intent_id(operation_id).is_none() {
         return Ok(None);
     }
-    if let Some(frame) = frames
+    if let Some(entry) = entries
         .iter()
-        .find(|frame| frame.sequence == *prepare_sequence)
+        .find(|entry| entry.sequence == *prepare_sequence)
     {
-        let entry = crate::metadata_journal::decode_metadata_journal_frame_record(frame)?;
         if let DfsMetadataMutation::PrepareOperationV7 { record, .. } = &entry.mutation
             && record.digest.operation_id == *operation_id
             && record.digest.payload_digest == *payload_digest
@@ -332,7 +331,7 @@ pub(crate) enum DfsHolderAnswer {
 /// probe takes its statement.
 pub(crate) fn holder_answer(
     backend: &mut dyn DfsMetadataBackend,
-    frames: &[crate::DfsMetadataJournalFrameRecord],
+    entries: &[crate::DfsMetadataJournalEntry],
     probe: &crate::DfsMetadataAuthorityProbe,
     local_node_id: &NodeId,
     content: Option<&LocalContentStore>,
@@ -340,7 +339,7 @@ pub(crate) fn holder_answer(
     Ok(
         match holder_acknowledgement_refusal(
             backend,
-            frames,
+            entries,
             &probe.operation,
             local_node_id,
             content,
@@ -364,12 +363,12 @@ pub(crate) fn holder_answer(
 /// content it lost since is found before the change commits.
 fn holder_acknowledgement_refusal(
     backend: &mut dyn DfsMetadataBackend,
-    frames: &[crate::DfsMetadataJournalFrameRecord],
+    entries: &[crate::DfsMetadataJournalEntry],
     operation: &DfsMetadataAuthorityOperation,
     local_node_id: &NodeId,
     content: Option<&LocalContentStore>,
 ) -> Result<Option<crate::DfsMetadataRejection>, MetadataBackendError> {
-    let Some(write) = probed_write_holders(backend, frames, operation)? else {
+    let Some(write) = probed_write_holders(backend, entries, operation)? else {
         return Ok(None);
     };
     // A change that names every holder after it confirmed comes from the

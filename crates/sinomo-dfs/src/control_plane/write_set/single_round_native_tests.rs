@@ -2417,7 +2417,12 @@ fn native_standalone_member_refuses_without_content_and_stores_only_named_conten
         )
         .expect("the standalone owner answers")
     };
+    let before = crate::metadata_journal::WIRE_FRAME_DECODES.get();
     let refused = answer(&frames_only);
+    assert_eq!(
+        crate::metadata_journal::WIRE_FRAME_DECODES.get() - before,
+        frames_only.batch.journal_frames.len()
+    );
     assert_eq!(
         refused.result.rejection_code(),
         Some(crate::DfsMetadataRejectionCode::HolderContentMissing),
@@ -2509,9 +2514,15 @@ fn native_service_member_refuses_without_content_and_acknowledges_with_it() {
     );
     let (with_content, _) =
         probe_command(&runtime, &config, &b, &stored_record, "content", true, Some(with));
+    let expected_decodes = with_content.batch.journal_frames.len();
+    let before = crate::metadata_journal::WIRE_FRAME_DECODES.get();
     let acknowledged = service
         .handle_metadata_journal_batch(p.clone(), with_content)
         .expect("the member answers");
+    assert_eq!(
+        crate::metadata_journal::WIRE_FRAME_DECODES.get() - before,
+        expected_decodes
+    );
     assert!(
         matches!(
             &acknowledged,

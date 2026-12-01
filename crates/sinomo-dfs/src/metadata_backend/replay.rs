@@ -29,20 +29,6 @@ impl LocalSobjMetadataBackend {
                 batch.shard_id.0
             )));
         }
-        if let Some(expected_target_prefix) = expected_target_prefix
-            && (!expected_target_prefix.is_well_formed()
-                || expected_target_prefix.journal_sequence != batch.next_after_sequence)
-        {
-            return Err(MetadataBackendError::Serde(format!(
-                "metadata shard {} authority ingest has an invalid expected prefix at sequence {}",
-                batch.shard_id.0, batch.next_after_sequence
-            )));
-        }
-        if expected_target_prefix.is_some() != expected_operation.is_some() {
-            return Err(MetadataBackendError::Serde(
-                "authority ingest requires both the current cut and original operation".into(),
-            ));
-        }
         let decode_started = Instant::now();
         let entries = frames
             .iter()
@@ -80,6 +66,20 @@ impl LocalSobjMetadataBackend {
         expected_target_prefix: Option<&DfsMetadataPrefixProof>,
         expected_operation: Option<&crate::DfsMetadataAuthorityOperation>,
     ) -> Result<DfsMetadataReplicaApplyReport> {
+        if let Some(expected_target_prefix) = expected_target_prefix
+            && (!expected_target_prefix.is_well_formed()
+                || expected_target_prefix.journal_sequence != batch.next_after_sequence)
+        {
+            return Err(MetadataBackendError::Serde(format!(
+                "metadata shard {} authority ingest has an invalid expected prefix at sequence {}",
+                batch.shard_id.0, batch.next_after_sequence
+            )));
+        }
+        if expected_target_prefix.is_some() != expected_operation.is_some() {
+            return Err(MetadataBackendError::Serde(
+                "authority ingest requires both the current cut and original operation".into(),
+            ));
+        }
         self.require_replication_source_shard(&batch.shard_id)?;
         if self.replica_repair_only {
             // A repair-only handle has no qualified current serving image.
@@ -92,7 +92,10 @@ impl LocalSobjMetadataBackend {
         }
         validate_replicated_journal_batch_entry_order(batch)?;
         if batch.entries.is_empty() {
-            return Ok(DfsMetadataReplicaApplyReport::default());
+            return Err(MetadataBackendError::Serde(format!(
+                "metadata shard {} exact-frame ingest requires one carrier",
+                batch.shard_id.0
+            )));
         }
         let trace_started = Instant::now();
         let validation_started = Instant::now();

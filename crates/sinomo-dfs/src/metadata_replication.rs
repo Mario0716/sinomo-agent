@@ -7770,8 +7770,18 @@ pub fn process_dfs_metadata_journal_batch_with_content(
     command: DfsMetadataJournalBatchCommand,
     content: Option<&crate::LocalContentStore>,
 ) -> DfsMetadataJournalBatchResponse {
+    process_journal_batch_observing(backend, context, command, content, |_, _| {})
+}
+
+pub(crate) fn process_journal_batch_observing(
+    backend: &mut dyn DfsMetadataBackend,
+    context: Option<&DfsMetadataReplicaShardContext>,
+    command: DfsMetadataJournalBatchCommand,
+    content: Option<&crate::LocalContentStore>,
+    before_apply: impl FnOnce(&dyn DfsMetadataBackend, &DfsMetadataJournalBatch),
+) -> DfsMetadataJournalBatchResponse {
     let mut response = crate::metadata_records::with_prepared_payload_validation(|| {
-        process_dfs_metadata_journal_batch_inner(backend, context, command, content)
+        process_dfs_metadata_journal_batch_inner(backend, context, command, content, before_apply)
     });
     // The backend's typed refusals (a fenced epoch, a required alignment)
     // carry this member's record view like the source checks' do.
@@ -7844,6 +7854,7 @@ fn process_dfs_metadata_journal_batch_inner(
     context: Option<&DfsMetadataReplicaShardContext>,
     command: DfsMetadataJournalBatchCommand,
     content: Option<&crate::LocalContentStore>,
+    before_apply: impl FnOnce(&dyn DfsMetadataBackend, &DfsMetadataJournalBatch),
 ) -> DfsMetadataJournalBatchResponse {
     if let Err(reason) = validate_durable_metadata_journal_frames(&command) {
         return dfs_metadata_journal_rejection_response(&command, reason);
@@ -7851,12 +7862,17 @@ fn process_dfs_metadata_journal_batch_inner(
     if let Some(response) = validate_dfs_metadata_journal_batch_source(context, &command) {
         return response;
     }
+    let decoded = match command.batch.decode_for_ingest() {
+        Ok(decoded) => decoded,
+        Err(error) => return dfs_metadata_journal_rejection_response(&command, error.to_string()),
+    };
+    before_apply(backend, decoded.batch());
     if let (Some(context), Some(probe)) = (context, command.authority_probe.as_ref()) {
         // The content precedes the frames. Content that is not stored is
         // answered by the holder check below, which then finds it missing.
         crate::single_round::store_carried_holder_content(
             backend,
-            &command.batch.journal_frames,
+            &decoded.batch().entries,
             probe,
             &context.local_node_id,
             content,
@@ -8023,22 +8039,11 @@ fn process_dfs_metadata_journal_batch_inner(
     let native_before = native_trace.as_ref().and_then(|_| {
         backend.native_held_snapshot_for_scope(&context.shard.file_system_id, &shard_id)
     });
-    let header = command.batch.header();
-    let apply_result = if let Some(probe) = command.authority_probe.as_ref() {
-        backend.persist_authority_journal_frames_with_replica_permit_report(
-            &permit,
-            &header,
-            &command.batch.journal_frames,
-            &probe.prepared_prefix,
-            &probe.operation,
-        )
-    } else {
-        backend.persist_journal_frames_with_replica_permit_report(
-            &permit,
-            &header,
-            &command.batch.journal_frames,
-        )
-    };
+    let authority = command
+        .authority_probe
+        .as_ref()
+        .map(|probe| (&probe.prepared_prefix, &probe.operation));
+    let apply_result = backend.persist_decoded_journal_frames(&permit, &decoded, authority);
     match apply_result {
         Ok(apply_report) => {
             let applied_entries = apply_report.applied_entries();
@@ -8106,7 +8111,7 @@ fn process_dfs_metadata_journal_batch_inner(
                 // withholds its acknowledgement from one that does not.
                 holder_content_missing = match crate::single_round::holder_answer(
                     backend,
-                    &command.batch.journal_frames,
+                    &decoded.batch().entries,
                     probe,
                     &context.local_node_id,
                     content,
