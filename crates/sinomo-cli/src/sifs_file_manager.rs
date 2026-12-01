@@ -9150,10 +9150,14 @@ mod tests {
             fixture.with_native(|native, _| {
                 native.checkpoint_rpc_observation_window().unwrap();
             });
+            // Content larger than one message is transferred to its named
+            // holders before the change names them, on the routes denied here.
+            let uncommitted =
+                vec![0x5a_u8; sinomo_runtime::dfs::DFS_SINGLE_ROUND_CONTENT_MAX_BYTES as usize + 1];
             let started = Instant::now();
             let result = backend.write_file_with_deadline(
                 path,
-                b"not yet committed",
+                &uncommitted,
                 started + Duration::from_millis(300),
             );
             let completed_after = started.elapsed();

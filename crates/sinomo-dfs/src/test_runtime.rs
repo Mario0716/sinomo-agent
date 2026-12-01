@@ -29,7 +29,7 @@ use tokio::sync::{Notify, Semaphore};
 /// are shown in full beside the bodies its tables still hold. A commit takes
 /// a write's body out of the tables and leaves its outcome; `backend` reads
 /// the body back from the prepare frame its journal holds.
-pub(crate) fn with_recorded_writes(
+pub fn with_recorded_writes(
     backend: &(impl DfsMetadataBackend + ?Sized),
     mut snapshot: DfsMetadataTableSnapshot,
 ) -> DfsMetadataTableSnapshot {
