@@ -91,22 +91,33 @@ pub(crate) async fn reserve(
     invocation: &Id,
 ) -> Result<()> {
     let slot = available(cluster, reference, head, base, id).await?;
+    let mut transaction = KvTxn {
+        compares: vec![
+            KvCompare::ModifyRevisionEquals {
+                key: reference.key(),
+                revision: head.modify_revision,
+            },
+            KvCompare::ModifyRevisionEquals {
+                key: slot.key.clone(),
+                revision: slot.modify_revision,
+            },
+        ],
+        success: vec![KvOp::put_serde(slot.key, invocation, None).map_err(|_| Error::Invalid)?],
+        failure: vec![],
+    };
+    crate::withdrawal::fence(
+        &mut transaction,
+        head,
+        base,
+        &base
+            .withdrawal
+            .as_ref()
+            .map(|p| p.withdrawn.clone())
+            .unwrap_or_default(),
+    )?;
     let tx = KvTxnRequest::new(
         sinomo_core::kv::KvRequestId(invocation.clone()),
-        KvTxn {
-            compares: vec![
-                KvCompare::ModifyRevisionEquals {
-                    key: reference.key(),
-                    revision: head.modify_revision,
-                },
-                KvCompare::ModifyRevisionEquals {
-                    key: slot.key.clone(),
-                    revision: slot.modify_revision,
-                },
-            ],
-            success: vec![KvOp::put_serde(slot.key, invocation, None).map_err(|_| Error::Invalid)?],
-            failure: vec![],
-        },
+        transaction,
     );
     let receipt = cluster
         .kv_commit_compact_async(tx)

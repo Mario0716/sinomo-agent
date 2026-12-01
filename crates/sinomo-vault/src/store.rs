@@ -3,6 +3,8 @@ pub(crate) mod modules;
 #[path = "store_unlock.rs"]
 mod unlock;
 use crate::{Error, Item, MAX_ENVELOPE_BYTES, Result, Revision, RevisionExt, crypto};
+use zeroize::Zeroizing;
+use ring::signature::KeyPair;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use sinomo_core::{Id, local::SinomoDataDir};
 use std::{fs, path::PathBuf, time::Duration};
@@ -145,6 +147,18 @@ impl ReplicaStore {
         Ok(())
     }
 
+    pub(crate) fn reconcile_floor(&self, node: &Id, r: &Revision) -> Result<()> {
+        if let Some(floor) = r.withdrawal.as_ref().and_then(|p| p.purge_floors.get(node)) {
+            self.purge_through(&r.placement.item_ref(), *floor)?;
+        }
+        Ok(())
+    }
+    pub(crate) fn decrypt_directory(&self, sealed: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+        Ok(Zeroizing::new(
+            age::decrypt(&self.keys.as_ref().ok_or(Error::Locked)?.identity, sealed)
+                .map_err(|_| Error::Crypto)?,
+        ))
+    }
     pub(crate) fn storage_key(&self) -> Result<&[u8; 32]> {
         self.keys
             .as_ref()
@@ -176,11 +190,28 @@ impl ReplicaStore {
         operation: Option<&Id>,
     ) -> Result<()> {
         let keys = self.keys.as_ref().ok_or(Error::Locked)?;
-        revision.decode(keys, node, envelope)?;
+        self.reconcile_floor(node, revision)?;
+        let item = revision.decode(keys, node, envelope)?;
         let sealed = crypto::seal(&keys.storage, &revision.ciphertext_digest, envelope)?;
         // Rewriting the same verified content also repairs a damaged local copy.
         let mut db = self.connect(false)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS purge_floors(item TEXT PRIMARY KEY,epoch INTEGER NOT NULL) WITHOUT ROWID")?;
+        let floor: Option<i64> = tx
+            .query_row(
+                "SELECT epoch FROM purge_floors WHERE item=?1",
+                [revision.placement.item_ref().encode()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if floor.is_some_and(|v| v >= 0 && revision.placement.revision <= v as u64) {
+            return Err(Error::Stale);
+        }
+        if revision.withdrawal.is_some()
+            && self.signer()?.public_key().as_ref() == revision.placement.owner_key
+        {
+            self.remember_owner_directory(&tx, revision, &item)?;
+        }
         tx.execute(
             "INSERT INTO revisions(digest,item,version,sealed) VALUES(?1,?2,?3,?4)
              ON CONFLICT(digest) DO UPDATE SET sealed=excluded.sealed,item=excluded.item",
@@ -265,19 +296,65 @@ impl ReplicaStore {
         Ok(())
     }
 
+    pub(crate) fn rewrap(
+        &self,
+        node: &Id,
+        base: &Revision,
+        placement: &crate::Placement,
+    ) -> Result<(Revision, Vec<u8>)> {
+        use crate::PlacementExt;
+        let content = base.open_content(
+            self.keys.as_ref().ok_or(Error::Locked)?,
+            node,
+            &self.envelope(base)?,
+        )?;
+        let (mut next, bytes) = placement.seal_item(&content.item, content.nonce)?;
+        next.withdrawal = base.withdrawal.clone();
+        Ok((next, bytes))
+    }
     pub(crate) fn item(&self, node: &Id, revision: &Revision) -> Result<Item> {
+        self.reconcile_floor(node, revision)?;
         let envelope = self.envelope(revision)?;
         revision.decode(self.keys.as_ref().ok_or(Error::Locked)?, node, &envelope)
     }
 
-    pub(crate) fn purge_through(&self, item: &crate::ItemRef, version: u64) -> Result<()> {
-        self.connect(false)?.execute(
-            "DELETE FROM revisions WHERE item=?1 AND version<=?2",
+    pub(crate) fn purge_retained_copy(&self, item: &crate::ItemRef, version: u64) -> Result<()> {
+        let exists: bool = self.connect(false)?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM revisions WHERE item=?1 AND version<=?2)",
             params![
                 item.encode(),
                 i64::try_from(version).map_err(|_| Error::Invalid)?
             ],
+            |r| r.get(0),
         )?;
+        if exists {
+            self.purge_through(item, version)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn purge_through(&self, item: &crate::ItemRef, version: u64) -> Result<()> {
+        let version = i64::try_from(version).map_err(|_| Error::Invalid)?;
+        let mut db = self.connect(false)?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS purge_floors(item TEXT PRIMARY KEY,epoch INTEGER NOT NULL) WITHOUT ROWID")?;
+        let prior: Option<i64> = tx
+            .query_row(
+                "SELECT epoch FROM purge_floors WHERE item=?1",
+                [item.encode()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if prior.is_some_and(|v| v >= version) {
+            return Ok(());
+        }
+        self.purge_imports(&tx, item, version as u64)?;
+        tx.execute("INSERT INTO purge_floors VALUES(?1,?2) ON CONFLICT(item) DO UPDATE SET epoch=excluded.epoch WHERE excluded.epoch>epoch",params![item.encode(),version])?;
+        tx.execute(
+            "DELETE FROM revisions WHERE item=?1 AND version<=?2",
+            params![item.encode(), version],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 

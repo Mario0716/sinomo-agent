@@ -1,6 +1,5 @@
 use crate::{
-    Error, Item, ItemRef, Placement, PlacementExt, Recipient, ReplicaStore, Result, SecretValue,
-    UseGrant,
+    Error, Item, ItemRef, Placement, Recipient, ReplicaStore, Result, SecretValue, UseGrant,
     authority::{self, ItemRefExt},
     module_bridge::BoundInvocation,
     service::VaultService,
@@ -352,7 +351,7 @@ impl VaultService {
                     namespace: permit.namespace.clone(),
                     isolated_recipient: recipient,
                 };
-                let item = Item {
+                let mut item = Item {
                     record: None,
                     module_owner: Some(owner),
                     label: name.clone(),
@@ -360,8 +359,8 @@ impl VaultService {
                     grants,
                     renewal,
                 };
-                let mut placement = if let Some((rev, _)) = current {
-                    rev.placement
+                let mut placement = if let Some((rev, _)) = &current {
+                    rev.placement.clone()
                 } else {
                     let live = self.live.lock().map_err(|_| Error::Storage)?;
                     let mut local = Recipient {
@@ -389,7 +388,22 @@ impl VaultService {
                 };
                 authority::validate_recipients(cluster, &cluster_id, &placement.recipients).await?;
                 placement.revision = predecessor.version.0.checked_add(1).ok_or(Error::Stale)?;
-                let (rev, envelope) = placement.encrypt(&item)?;
+                if let Some(policy) = current.as_ref().and_then(|(r, _)| r.withdrawal.as_ref()) {
+                    let retired = crate::withdrawal::retired_module_grants(policy);
+                    for grant in item.grants.clone() {
+                        if retired
+                            .contains(&crate::withdrawal::grant_tag(&signer, &placement, &grant)?)
+                        {
+                            item.grants.remove(&grant);
+                        }
+                    }
+                }
+                let (rev, envelope) = self
+                    .live
+                    .lock()
+                    .map_err(|_| Error::Storage)?
+                    .store
+                    .encrypt_owned(&placement, &item, current.as_ref().map(|c| &c.0))?;
                 if caller.authorize(self)? != permit {
                     return Err(Error::Denied);
                 }

@@ -35,6 +35,8 @@ pub struct Recipient {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Revision {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub withdrawal: Option<withdrawal::Policy>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub claims: Vec<records::ClaimSlot>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -151,6 +153,20 @@ pub struct OperatorRequest {
 
 #[derive(Serialize, Deserialize)]
 pub enum OperatorCommand {
+    PrepareWithdrawalDevice {
+        reference: ItemRef,
+        node: Id,
+        recipient: Recipient,
+    },
+    DisableWithdrawalDevice {
+        reference: ItemRef,
+    },
+    WithdrawPermit {
+        reference: ItemRef,
+        permit: Id,
+    },
+    WithdrawalDirectory,
+
     VerifyLocal,
     EnableUnlock {
         policy: unlock::UnlockPolicy,
@@ -269,6 +285,13 @@ pub enum OperatorCommand {
 
 #[derive(Default, Serialize, Deserialize)]
 pub struct OperatorReply {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub directories: Vec<withdrawal::Directory>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cleanup: Vec<withdrawal::CleanupStatus>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rekey_pending: bool,
+
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub grant_nodes: Vec<GrantNode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -720,6 +743,7 @@ pub struct ForegroundCall {
 
 pub mod channel;
 pub mod records;
+pub mod withdrawal;
 pub mod provider;
 pub mod unlock;
 

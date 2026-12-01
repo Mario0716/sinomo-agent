@@ -2,7 +2,7 @@
 //! A recovery transaction retires those originals while publishing grantless
 //! replacements. This keeps a rotating token under a single authority.
 use crate::{
-    Error, Item, ItemRef, Placement, PlacementExt, Recipient, ReplicaStore, Result, SecretValue,
+    Error, Item, ItemRef, Placement, Recipient, ReplicaStore, Result, SecretValue,
     authority::{self, ItemRefExt},
     service::VaultService,
 };
@@ -36,6 +36,8 @@ struct Backup {
 }
 #[derive(Serialize, Deserialize)]
 struct Record {
+    #[serde(default)]
+    withdrawn: std::collections::BTreeMap<Id, u64>,
     source: ItemRef,
     head: u64,
     token: Option<u64>,
@@ -126,11 +128,19 @@ impl VaultService {
             if size > LIMIT {
                 return Err(Error::BackupLimit);
             }
-            let retire = authority::prepare_publish(&cluster, &r, &head, &signer, None, None)?;
+            let withdrawn = rev
+                .withdrawal
+                .as_ref()
+                .map(|p| p.withdrawn.clone())
+                .unwrap_or_default();
+            observed.extend(crate::withdrawal::observations(&head, &rev)?);
+            let retire =
+                authority::prepare_checked(&cluster, &r, &head, &signer, None, None, Some(&rev))?;
             let Some(KvOp::Put { value, .. }) = retire.success.first() else {
                 return Err(Error::Invalid);
             };
             records.push(Record {
+                withdrawn,
                 source: r,
                 head: head.modify_revision.0,
                 token,
@@ -299,6 +309,16 @@ impl VaultService {
                 return Err(Error::SourceChanged);
             }
             let original = authority::current(db, &cluster, old).await?;
+            if record.withdrawn
+                != original
+                    .withdrawal
+                    .as_ref()
+                    .map(|p| p.withdrawn.clone())
+                    .unwrap_or_default()
+            {
+                return Err(Error::SourceChanged);
+            }
+            crate::withdrawal::fence(&mut tx, &source, &original, &record.withdrawn)?;
             if original.renewal != record.item.renewal {
                 return Err(Error::Stale);
             }
@@ -339,7 +359,7 @@ impl VaultService {
                 revision: 2,
                 recipients: recipients.clone(),
             };
-            let (rev, envelope) = placement.encrypt(&record.item)?;
+            let (rev, envelope) = store.encrypt_owned(&placement, &record.item, None)?;
             staged.push((rev.clone(), envelope));
             let update =
                 authority::prepare_publish(&cluster, &target, &pending, &signer, Some(rev), None)?;
@@ -397,83 +417,16 @@ impl VaultService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::PlacementExt;
     use age::secrecy::ExposeSecret;
-    use crate::{renewal::tests::Authority, service::renewal_test_service, UseGrant};
-    use sinomo_api::vault::{RenewalProtocol, records::GrantLifetime};
-    use sinomo_core::{
-        ClusterBootstrapState, ClusterMemberRecord, local::SinomoDataDir, network::ClusterPaths,
-        node::load_or_create_main_node_identity,
+    use crate::{
+        renewal::tests::Authority,
+        test_nodes::{node, Node},
+        UseGrant,
     };
+    use sinomo_api::vault::{RenewalProtocol, records::GrantLifetime};
+    use sinomo_core::ClusterMemberRecord;
     use std::sync::Arc;
-    struct Node {
-        _root: tempfile::TempDir,
-        node: Id,
-        local: Recipient,
-        store: ReplicaStore,
-        service: VaultService,
-    }
-    fn node(db: Arc<Authority>, cluster: &Id) -> Node {
-        let root = tempfile::tempdir().unwrap();
-        let data = SinomoDataDir::new(root.path());
-        let identity = load_or_create_main_node_identity(&data.root()).unwrap();
-        let node = Id::generate();
-        let at = time::OffsetDateTime::UNIX_EPOCH;
-        let member = ClusterMemberRecord::local_voter(
-            cluster.clone(),
-            node.clone(),
-            "fixture",
-            identity.public_key.clone(),
-            at,
-        );
-        db.0.lock()
-            .unwrap()
-            .put_serde(cluster_member_key(&node), &member, None)
-            .unwrap();
-        sinomo_core::cluster::write_cluster_state(
-            &ClusterPaths::new(&data),
-            &ClusterBootstrapState {
-                cluster_id: cluster.clone(),
-                cluster_name: "recovery".into(),
-                local_node_id: node.clone(),
-                local_node_display_name: "fixture".into(),
-                term: 1,
-                kv_revision: 1,
-                members: vec![member],
-                initialized_at: at,
-                updated_at: at,
-            },
-        )
-        .unwrap();
-        let mut store = ReplicaStore::new(&data);
-        let wrapping_key = store.initialize(b"synthetic local passphrase").unwrap();
-        store.enroll(cluster, &node, &identity.public_key).unwrap();
-        let mut local = Recipient {
-            wrapping_key,
-            member_key: identity.public_key.clone(),
-            enrollment_signature: vec![],
-        };
-        local.enrollment_signature = identity
-            .key_pair()
-            .unwrap()
-            .sign(&local.enrollment_message(cluster, &node).unwrap())
-            .as_ref()
-            .to_vec();
-        let mut live = ReplicaStore::new(&data);
-        live.unlock(b"synthetic local passphrase").unwrap();
-        let mut service = renewal_test_service(
-            data,
-            live,
-            Arc::new(|_, _| panic!("backup cannot refresh an upstream credential")),
-        );
-        service.cluster = Some(db);
-        Node {
-            _root: root,
-            node,
-            local,
-            store,
-            service,
-        }
-    }
     async fn create(db: &Authority, cluster: &Id, n: &Node) -> ItemRef {
         let source = ItemRef::new(&n.store).unwrap();
         let pending = authority::reserve(db, &source).await.unwrap();

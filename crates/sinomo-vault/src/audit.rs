@@ -59,6 +59,15 @@ use sinomo_core::service::ClusterAccess;
 use ring::signature::KeyPair;
 pub(crate) fn change(command: &OperatorCommand) -> Option<(Option<ItemRef>, &'static str)> {
     Some(match command {
+        OperatorCommand::WithdrawPermit { reference, .. } => {
+            (Some(reference.clone()), "vault.access.withdraw")
+        }
+        OperatorCommand::PrepareWithdrawalDevice { reference, .. } => {
+            (Some(reference.clone()), "vault.withdrawal.authorize")
+        }
+        OperatorCommand::DisableWithdrawalDevice { reference } => {
+            (Some(reference.clone()), "vault.withdrawal.disable")
+        }
         OperatorCommand::ConnectProvider { .. } => (None, "vault.provider.connect"),
         OperatorCommand::Create { .. } => (None, "vault.item.create"),
         OperatorCommand::ImportProvider { .. } => (None, "vault.item.import"),

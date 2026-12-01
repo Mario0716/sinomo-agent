@@ -1,5 +1,8 @@
 //! Trusted custody of encrypted credential revisions.
 mod authority;
+mod withdrawal;
+#[cfg(test)]
+mod test_nodes;
 mod claims;
 mod records;
 mod audit;
@@ -59,6 +62,12 @@ pub enum Error {
     Passphrase,
     #[error("vault recipient is invalid or unapproved")]
     InvalidRecipient,
+    #[error("replica access withdrawn; re-encryption pending")]
+    RekeyPending,
+    #[error(
+        "withdrawal device authorized; private directory delivery pending. Unlock the receiving device and retry preparation."
+    )]
+    DirectoryPending,
     #[error("credential revision has not been synchronized")]
     MissingRevision,
     #[error("credential vault authority is unavailable or stale")]
@@ -100,6 +109,8 @@ impl From<rusqlite::Error> for Error {
 #[derive(Serialize, Deserialize)]
 struct ProtectedItem<T> {
     format: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    nonce: Option<[u8; 32]>,
     placement: Placement,
     item: T,
 }
@@ -109,7 +120,10 @@ const MAX_ENVELOPE_BYTES: usize = MAX_RECORD_BYTES + 64 * 1024;
 
 trait PlacementExt {
     fn validate(&self) -> Result<()>;
-    fn encrypt(&self, item: &Item) -> Result<(Revision, Vec<u8>)>;
+    fn encrypt(&self, item: &Item) -> Result<(Revision, Vec<u8>)> {
+        self.seal_item(item, None)
+    }
+    fn seal_item(&self, item: &Item, nonce: Option<[u8; 32]>) -> Result<(Revision, Vec<u8>)>;
 }
 impl PlacementExt for Placement {
     fn validate(&self) -> Result<()> {
@@ -126,11 +140,12 @@ impl PlacementExt for Placement {
         Ok(())
     }
 
-    fn encrypt(&self, item: &Item) -> Result<(Revision, Vec<u8>)> {
+    fn seal_item(&self, item: &Item, nonce: Option<[u8; 32]>) -> Result<(Revision, Vec<u8>)> {
         self.validate()?;
         crate::records::validate_record(item)?;
         let content = ProtectedItem {
             format: 1,
+            nonce,
             placement: self.clone(),
             item,
         };
@@ -160,6 +175,7 @@ impl PlacementExt for Placement {
             return Err(Error::Invalid);
         }
         let revision = Revision {
+            withdrawal: None,
             claims,
             delegated: item.record.is_some() && !item.grants.is_empty(),
             renewal: item.renewal,
@@ -171,10 +187,27 @@ impl PlacementExt for Placement {
 }
 
 trait RevisionExt {
+    fn open_content(
+        &self,
+        keys: &crypto::Keys,
+        node: &Id,
+        envelope: &[u8],
+    ) -> Result<ProtectedItem<Item>>;
     fn decode(&self, keys: &crypto::Keys, node: &Id, envelope: &[u8]) -> Result<Item>;
 }
 impl RevisionExt for Revision {
     fn decode(&self, keys: &crypto::Keys, node: &Id, envelope: &[u8]) -> Result<Item> {
+        let content = self.open_content(keys, node, envelope)?;
+        let mut item = content.item;
+        withdrawal::filter_grants(self, &mut item)?;
+        Ok(item)
+    }
+    fn open_content(
+        &self,
+        keys: &crypto::Keys,
+        node: &Id,
+        envelope: &[u8],
+    ) -> Result<ProtectedItem<Item>> {
         self.placement.validate()?;
         if self.placement.recipients.get(node).map(|r| &r.wrapping_key)
             != Some(&keys.identity.to_public().to_string())
@@ -199,7 +232,13 @@ impl RevisionExt for Revision {
         {
             return Err(Error::Stale);
         }
-        Ok(content.item)
+        if let Some(p) = &self.withdrawal
+            && withdrawal::commitment(content.nonce.ok_or(Error::Stale)?, &content.item)?
+                != p.commitment
+        {
+            return Err(Error::Stale);
+        }
+        Ok(content)
     }
 }
 

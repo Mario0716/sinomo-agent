@@ -39,11 +39,15 @@ impl ItemRefExt for ItemRef {
 
 #[derive(Serialize, Deserialize)]
 struct Head {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cleanup_manager: Option<sinomo_api::vault::withdrawal::Manager>,
     cluster: Id,
     reference: ItemRef,
     creation: u64,
     version: u64,
     revision: Option<Revision>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    removals: Vec<sinomo_api::vault::withdrawal::Removal>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -55,13 +59,26 @@ struct SignedHead {
 
 impl Head {
     fn message(&self) -> Result<Vec<u8>> {
-        serde_json::to_vec(&("sinomo.vault.head.v1", self)).map_err(|_| Error::Invalid)
+        serde_json::to_vec(&(
+            if self
+                .revision
+                .as_ref()
+                .is_some_and(|r| r.withdrawal.is_some())
+                || !self.removals.is_empty()
+            {
+                "sinomo.vault.head.v2"
+            } else {
+                "sinomo.vault.head.v1"
+            },
+            self,
+        ))
+        .map_err(|_| Error::Invalid)
     }
 }
 
 fn verify_head(entry: &KvEntry, cluster: &Id, reference: &ItemRef) -> Result<Head> {
     let signed: SignedHead = entry.decode().map_err(|_| Error::Stale)?;
-    let head = signed.head;
+    let mut head = signed.head;
     if entry.key != reference.key()
         || head.reference != *reference
         || &head.cluster != cluster
@@ -84,6 +101,12 @@ fn verify_head(entry: &KvEntry, cluster: &Id, reference: &ItemRef) -> Result<Hea
             return Err(Error::Stale);
         }
         p.validate()?;
+    }
+    if let Some(p) = head.revision.as_mut().and_then(|r| r.withdrawal.as_mut()) {
+        for c in &head.removals {
+            let floor = p.purge_floors.entry(c.node.clone()).or_default();
+            *floor = (*floor).max(c.through);
+        }
     }
     Ok(head)
 }
@@ -145,13 +168,19 @@ pub(crate) async fn publish_with_renewal(
     revision: Option<Revision>,
     expected_renewal: Option<&KvEntry>,
 ) -> Result<()> {
-    let txn = prepare_publish(
+    let retired = if revision.is_none() {
+        policy_state(cluster, cluster_id, reference).await?.1
+    } else {
+        None
+    };
+    let txn = prepare_checked(
         cluster_id,
         reference,
         predecessor,
         signer,
         revision,
         expected_renewal,
+        retired.as_ref(),
     )?;
     let result = cluster
         .kv_commit_compact_async(KvTxnRequest::generated(txn))
@@ -171,15 +200,27 @@ pub(crate) fn prepare_publish(
     revision: Option<Revision>,
     expected_renewal: Option<&KvEntry>,
 ) -> Result<KvTxn> {
+    prepare_checked(
+        cluster_id,
+        reference,
+        predecessor,
+        signer,
+        revision,
+        expected_renewal,
+        None,
+    )
+}
+pub(super) fn prepare_checked(
+    cluster_id: &Id,
+    reference: &ItemRef,
+    predecessor: &KvEntry,
+    signer: &signature::Ed25519KeyPair,
+    revision: Option<Revision>,
+    expected_renewal: Option<&KvEntry>,
+    retired: Option<&Revision>,
+) -> Result<KvTxn> {
     if signer.public_key().as_ref() != reference.owner_key || predecessor.key != reference.key() {
         return Err(Error::Denied);
-    }
-    if predecessor.version.0 != 1
-        && verify_head(predecessor, cluster_id, reference)?
-            .revision
-            .is_none()
-    {
-        return Err(Error::Stale);
     }
     let version = predecessor.version.0.checked_add(1).ok_or(Error::Stale)?;
     if revision.as_ref().is_some_and(|r| {
@@ -189,38 +230,91 @@ pub(crate) fn prepare_publish(
     }) {
         return Err(Error::Stale);
     }
-    let previous = if predecessor.version.0 > 1 {
-        verify_head(predecessor, cluster_id, reference)?.revision
+    let old = if predecessor.version.0 > 1 {
+        let old = verify_head(predecessor, cluster_id, reference)?;
+        if old.revision.is_none() {
+            return Err(Error::Stale);
+        }
+        Some(old)
     } else {
         None
     };
     let mut revision = revision;
+    let previous = old.as_ref().and_then(|h| h.revision.as_ref());
+    let observed = retired
+        .and_then(|r| r.withdrawal.as_ref())
+        .map(|p| p.withdrawn.clone())
+        .or_else(|| {
+            revision
+                .as_mut()
+                .and_then(|r| r.withdrawal.as_mut())
+                .map(|p| std::mem::take(&mut p.withdrawn))
+        })
+        .unwrap_or_default();
+    let mut removals = old.as_ref().map(|h| h.removals.clone()).unwrap_or_default();
+    if let Some(prev) = previous {
+        if prev.withdrawal.is_some() && revision.as_ref().is_some_and(|r| r.withdrawal.is_none()) {
+            return Err(Error::Denied);
+        }
+        for (node, recipient) in &prev.placement.recipients {
+            if revision
+                .as_ref()
+                .and_then(|r| r.placement.recipients.get(node))
+                != Some(recipient)
+                || prev
+                    .withdrawal
+                    .as_ref()
+                    .and_then(|p| p.replicas.get(node))
+                    .is_some_and(|id| observed.contains_key(id))
+            {
+                let id = prev
+                    .withdrawal
+                    .as_ref()
+                    .and_then(|p| p.replicas.get(node))
+                    .cloned()
+                    .unwrap_or_else(Id::generate);
+                removals.retain(|c| &c.node != node || &c.recipient != recipient);
+                removals.push(sinomo_api::vault::withdrawal::Removal {
+                    id,
+                    node: node.clone(),
+                    recipient: recipient.clone(),
+                    through: prev.placement.revision,
+                });
+            }
+        }
+    }
     if let Some(next) = revision.as_mut() {
-        crate::claims::carry(predecessor, previous.as_ref(), next)?;
+        crate::claims::carry(predecessor, previous, next)?;
+        crate::withdrawal::carry(predecessor, previous, next)?;
     }
     let claims = revision
         .as_ref()
         .map(|r| r.claims.clone())
         .unwrap_or_default();
     let renewable = revision.as_ref().is_some_and(|r| r.renewal.is_some());
+    let cleanup_manager = if revision.is_none() {
+        previous.and_then(|r| r.withdrawal.as_ref()?.manager.clone())
+    } else {
+        None
+    };
     let head = Head {
+        cleanup_manager,
         cluster: cluster_id.clone(),
         reference: reference.clone(),
         creation: predecessor.create_revision.0,
         version,
         revision,
+        removals,
     };
     let signature = signer.sign(&head.message()?).as_ref().to_vec();
     let key = reference.key();
+    let signed = SignedHead { head, signature };
     let mut txn = KvTxn {
         compares: vec![KvCompare::ModifyRevisionEquals {
             key: key.clone(),
             revision: predecessor.modify_revision,
         }],
-        success: vec![
-            KvOp::put_serde(key, &SignedHead { head, signature }, None)
-                .map_err(|_| Error::Invalid)?,
-        ],
+        success: vec![KvOp::put_serde(key, &signed, None).map_err(|_| Error::Invalid)?],
         failure: vec![],
     };
     if renewable {
@@ -232,11 +326,14 @@ pub(crate) fn prepare_publish(
         );
     }
     crate::claims::initialize(&mut txn, reference, &claims)?;
-    if predecessor.version.0 > 1
-        && verify_head(predecessor, cluster_id, reference)?
-            .revision
-            .is_some_and(|r| r.renewal.is_some())
-    {
+    if let Some(next) = &signed.head.revision {
+        crate::withdrawal::initialize(&mut txn, reference, next)?;
+    }
+    if let Some(prev) = previous {
+        crate::withdrawal::fence(&mut txn, predecessor, prev, &observed)?;
+    }
+
+    if previous.is_some_and(|r| r.renewal.is_some()) {
         txn.success.push(KvOp::Delete {
             key: crate::renewal::slot_key(reference, predecessor.version.0),
         });
@@ -272,7 +369,7 @@ pub(crate) async fn resolve(
         .value
         .into_iter();
     let entry = rows.next().flatten().ok_or(Error::Stale)?;
-    let revision = verify_head(&entry, cluster_id, reference)?
+    let mut revision = verify_head(&entry, cluster_id, reference)?
         .revision
         .ok_or(Error::Denied)?;
     let member = |entry: Option<Option<KvEntry>>, node: &Id| -> Result<ClusterMemberRecord> {
@@ -306,6 +403,11 @@ pub(crate) async fn resolve(
             return Err(Error::Denied);
         }
     }
+    crate::withdrawal::observe(cluster, &entry, &mut revision).await?;
+    crate::withdrawal::effective(cluster, &mut revision).await?;
+    if !revision.placement.recipients.contains_key(local_node) {
+        return Err(Error::Denied);
+    }
     Ok((entry, revision))
 }
 
@@ -314,6 +416,16 @@ pub(crate) async fn validate_recipients(
     cluster_id: &Id,
     recipients: &std::collections::BTreeMap<Id, crate::Recipient>,
 ) -> Result<()> {
+    recipient_fences(cluster, cluster_id, recipients)
+        .await
+        .map(|_| ())
+}
+
+pub(super) async fn recipient_fences(
+    cluster: &dyn ClusterAccess,
+    cluster_id: &Id,
+    recipients: &std::collections::BTreeMap<Id, crate::Recipient>,
+) -> Result<Vec<KvCompare>> {
     if recipients.is_empty() || recipients.len() > crate::crypto::MAX_RECIPIENTS {
         return Err(Error::InvalidRecipient);
     }
@@ -326,6 +438,7 @@ pub(crate) async fn validate_recipients(
     if rows.len() != recipients.len() {
         return Err(Error::Denied);
     }
+    let mut fences = Vec::with_capacity(rows.len());
     for ((node, recipient), row) in recipients.iter().zip(rows) {
         use base64::Engine as _;
         let key = base64::engine::general_purpose::URL_SAFE_NO_PAD
@@ -349,8 +462,9 @@ pub(crate) async fn validate_recipients(
         {
             return Err(Error::Denied);
         }
+        fences.push(crate::cutover::at_revision(&row));
     }
-    Ok(())
+    Ok(fences)
 }
 
 /// Report only existence of references already known to the caller. A locked or
@@ -406,7 +520,12 @@ pub(crate) async fn current_binding(
         .map_err(|_| Error::Stale)?
         .value
         .ok_or(Error::Stale)?;
-    Ok(verify_head(&row, cluster_id, reference)?.revision)
+    let mut revision = verify_head(&row, cluster_id, reference)?.revision;
+    if let Some(r) = &mut revision {
+        crate::withdrawal::observe(cluster, &row, r).await?;
+        crate::withdrawal::effective(cluster, r).await?;
+    }
+    Ok(revision)
 }
 
 /// Discovery supplies candidates only. Each record must verify against its own
@@ -430,6 +549,36 @@ pub(crate) async fn heads(
         }
     }
     Ok(result)
+}
+
+pub(super) fn retired_manager(
+    head: &KvEntry,
+    cluster: &Id,
+    r: &ItemRef,
+) -> Result<Option<sinomo_api::vault::withdrawal::Manager>> {
+    Ok(verify_head(head, cluster, r)?.cleanup_manager)
+}
+pub(super) async fn policy_state(
+    db: &dyn ClusterAccess,
+    cluster: &Id,
+    r: &ItemRef,
+) -> Result<(
+    KvEntry,
+    Option<Revision>,
+    Vec<sinomo_api::vault::withdrawal::Removal>,
+)> {
+    let entry = db
+        .kv_get_authoritative_async(&r.key())
+        .await
+        .map_err(|_| Error::Stale)?
+        .value
+        .ok_or(Error::Stale)?;
+    let mut h = verify_head(&entry, cluster, r)?;
+    if let Some(rev) = &mut h.revision {
+        crate::withdrawal::observe(db, &entry, rev).await?;
+        h.removals.extend(crate::withdrawal::removed(rev));
+    }
+    Ok((entry, h.revision, h.removals))
 }
 
 pub(crate) async fn revision_floor(
@@ -464,11 +613,13 @@ mod tests {
         let reference = ItemRef::new(&store).unwrap();
         let cluster = Id::generate();
         let head = Head {
+            cleanup_manager: None,
             cluster: cluster.clone(),
             reference: reference.clone(),
             creation: 11,
             version: 2,
             revision: None,
+            removals: vec![],
         };
         let signature = store
             .signer()

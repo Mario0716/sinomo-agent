@@ -212,6 +212,7 @@ impl VaultService {
             &local,
             &revision.placement.recipients[&local].member_key,
         )?;
+        live.store.reconcile_floor(&local, &revision)?;
         live.store.envelope(&revision)?;
         Ok(revision.ciphertext_digest)
     }
@@ -397,12 +398,12 @@ impl VaultService {
             source: origin.clone(),
             workload: workload.into(),
             item: input.reference.clone(),
-            policy_revision: revision.placement.revision,
+            policy_revision: crate::withdrawal::effect_epoch(&head, &revision),
         };
         let guard = || -> vault::CredentialGuardFuture<'_> {
             Box::pin(async {
                 let deny = |_| vault::CredentialEffectError::Invalid;
-                let (current, _) = authority::resolve(
+                let (current, checked) = authority::resolve(
                     cluster,
                     &cluster_id,
                     &input.reference,
@@ -411,7 +412,7 @@ impl VaultService {
                 )
                 .await
                 .map_err(deny)?;
-                if current != head {
+                if current != head || checked != revision {
                     return Err(vault::CredentialEffectError::Invalid);
                 }
                 self.live
@@ -448,7 +449,7 @@ impl VaultService {
         let (slot, token) = self
             .wait_token(cluster, &input.reference, &local, &head, &revision)
             .await?;
-        let (confirmed, _) = authority::resolve(
+        let (confirmed, checked) = authority::resolve(
             cluster,
             &cluster_id,
             &input.reference,
@@ -456,7 +457,7 @@ impl VaultService {
             Some((origin, origin_key)),
         )
         .await?;
-        if confirmed != head {
+        if confirmed != head || checked != revision {
             return Err(Error::Denied);
         }
         self.live
@@ -492,7 +493,7 @@ impl VaultService {
                     Ok(()) | Err(Error::Stale) => (),
                     Err(e) => return Err(e),
                 }
-                let (current, _) = authority::resolve(
+                let (current, checked) = authority::resolve(
                     cluster,
                     &cluster_id,
                     &input.reference,
@@ -500,7 +501,7 @@ impl VaultService {
                     Some((origin, origin_key)),
                 )
                 .await?;
-                if current != head {
+                if current != head || checked != revision {
                     return Err(Error::Denied);
                 }
                 let (latest, actual) = self

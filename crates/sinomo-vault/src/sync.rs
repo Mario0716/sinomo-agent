@@ -29,6 +29,7 @@ impl VaultService {
             &node,
             &revision.placement.recipients[&node].member_key,
         )?;
+        live.store.reconcile_floor(&node, &revision)?;
         live.store.envelope(&revision).map(Into::into)
     }
 
@@ -45,12 +46,63 @@ impl VaultService {
         }
         let (cluster_id, local) = self.local_ids()?;
         let mut pending = false;
-        for (reference, head) in authority::heads(cluster, &cluster_id).await? {
+        for (reference, _) in authority::heads(cluster, &cluster_id).await? {
+            let (entry, mut head, removals) =
+                match authority::policy_state(cluster, &cluster_id, &reference).await {
+                    Ok(s) => s,
+                    Err(_) => {
+                        pending = true;
+                        continue;
+                    }
+                };
+            if let Some(r) = &head
+                && self.refresh_directory(r).await.is_err()
+            {
+                pending = true;
+            }
+            for c in removals.iter().filter(|c| c.node == local) {
+                if head.as_ref().is_none_or(|r| {
+                    !r.placement.recipients.contains_key(&local)
+                        || crate::withdrawal::removed(r)
+                            .iter()
+                            .any(|m| m.node == local)
+                }) {
+                    self.executor.invalidate(Some(&reference), None);
+                }
+                if self
+                    .purge_removal(cluster, &cluster_id, &reference, c)
+                    .await
+                    .is_err()
+                {
+                    pending = true;
+                }
+            }
+            if let Some(r) = head.as_ref()
+                && crate::withdrawal::pending(r)
+            {
+                if removals
+                    .iter()
+                    .any(|c| c.node == local && c.through == r.placement.revision)
+                {
+                    continue;
+                }
+                if !r.placement.recipients.contains_key(&local) {
+                    continue;
+                }
+                match self.rekey(cluster, &entry, r, &local).await {
+                    Ok(fresh) => head = Some(fresh),
+                    Err(_) => {
+                        pending = true;
+                        continue;
+                    }
+                }
+            }
+
             self.executor.invalidate(
                 Some(&reference),
                 head.as_ref()
                     .filter(|r| r.placement.recipients.contains_key(&local))
-                    .map(|r| r.placement.revision),
+                    .map(|r| crate::withdrawal::effect_epoch(&entry, r)),
             );
             let Some(revision) = head.filter(|r| r.placement.recipients.contains_key(&local))
             else {
@@ -62,7 +114,7 @@ impl VaultService {
                         .lock()
                         .map_err(|_| Error::Storage)?
                         .store
-                        .purge_through(&reference, floor)?;
+                        .purge_retained_copy(&reference, floor)?;
                 }
                 continue;
             };

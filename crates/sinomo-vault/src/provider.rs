@@ -1,7 +1,7 @@
 //! The account's opaque binding and the operator-approved provider use grants
 //! become visible in the same quorum transaction.
 use super::{
-    Error, Item, ItemRef, Placement, PlacementExt, ReplicaStore, Result,
+    Error, Item, ItemRef, Placement, ReplicaStore, Result,
     authority::{self, ItemRefExt},
     cutover::{self, PROVIDERS, at_revision},
     service::VaultService,
@@ -165,7 +165,7 @@ impl VaultService {
             }
         }
         let grants = vault::provider_use_grants(&node, &local.member_key, scopes);
-        let (r, head, mut placement, mut item, prior_token, changed) = match credential {
+        let (r, head, mut placement, mut item, prior_token, changed, previous) = match credential {
             ProviderCredential::New(value) => {
                 if value.expose_secret().trim().is_empty() {
                     return Err(Error::Invalid);
@@ -188,7 +188,7 @@ impl VaultService {
                     value,
                     grants: Default::default(),
                 };
-                (r, head, placement, item, None, true)
+                (r, head, placement, item, None, true, None)
             }
             ProviderCredential::Saved {
                 reference: r,
@@ -196,7 +196,7 @@ impl VaultService {
             } => {
                 let (head, current) =
                     authority::resolve(cluster, &cluster_id, &r, &node, None).await?;
-                if current.placement.revision != revision {
+                if crate::withdrawal::effect_epoch(&head, &current) != revision {
                     return Err(Error::ReviewChanged);
                 }
                 let mut item = store.item(&node, &current)?;
@@ -219,7 +219,15 @@ impl VaultService {
                 } else {
                     None
                 };
-                (r, head, current.placement, item, prior_token, changed)
+                (
+                    r,
+                    head,
+                    current.placement.clone(),
+                    item,
+                    prior_token,
+                    changed,
+                    Some(current),
+                )
             }
         };
         let mut staged = None;
@@ -234,7 +242,7 @@ impl VaultService {
             item.grants.extend(grants);
             placement.revision = head.version.0.checked_add(1).ok_or(Error::Invalid)?;
             authority::validate_recipients(cluster, &cluster_id, &placement.recipients).await?;
-            let (next, sealed) = placement.encrypt(&item)?;
+            let (next, sealed) = store.encrypt_owned(&placement, &item, previous.as_ref())?;
             let tx = authority::prepare_publish(
                 &cluster_id,
                 &r,
@@ -253,6 +261,18 @@ impl VaultService {
                 failure: vec![],
             }
         };
+        if !changed && let Some(prev) = &previous {
+            crate::withdrawal::fence(
+                &mut tx,
+                &head,
+                prev,
+                &prev
+                    .withdrawal
+                    .as_ref()
+                    .map(|p| p.withdrawn.clone())
+                    .unwrap_or_default(),
+            )?;
+        }
         tx.compares.push(at_revision(member));
         if source.is_none() {
             tx.compares

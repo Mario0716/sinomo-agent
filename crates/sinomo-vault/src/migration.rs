@@ -1,7 +1,7 @@
 //! Durable import before replacing a legacy provider reference. The source is
 //! owned by the importer; a vault acknowledgment alone never deletes it.
 use crate::{
-    Error, Item, ItemRef, Placement, PlacementExt, Recipient, ReplicaStore, Result, Revision,
+    Error, Item, ItemRef, Placement, Recipient, ReplicaStore, Result, Revision,
     authority::{self, ItemRefExt},
     crypto,
 };
@@ -28,6 +28,41 @@ fn private_hash<T: Serialize>(key: &[u8; 32], context: &str, input: &T) -> Resul
 }
 
 impl ReplicaStore {
+    pub(super) fn purge_imports(
+        &self,
+        db: &rusqlite::Connection,
+        r: &ItemRef,
+        floor: u64,
+    ) -> Result<()> {
+        if !db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='provider_imports')",
+            [],
+            |q| q.get::<_, bool>(0),
+        )? {
+            return Ok(());
+        }
+        let mut query = db.prepare("SELECT slot,prepared FROM provider_imports")?;
+        let mut remove = vec![];
+        for row in query.query_map([], |q| {
+            Ok((q.get::<_, Vec<u8>>(0)?, q.get::<_, Vec<u8>>(1)?))
+        })? {
+            let (slot, sealed) = row?;
+            let p: Prepared =
+                serde_json::from_slice(&crypto::open(self.storage_key()?, &slot, &sealed)?)
+                    .map_err(|_| Error::Crypto)?;
+            if &p.reference == r && p.revision.placement.revision <= floor {
+                remove.push(slot);
+            }
+        }
+        for slot in remove {
+            db.execute_batch(
+                "CREATE TABLE IF NOT EXISTS retired_imports(slot BLOB PRIMARY KEY) WITHOUT ROWID",
+            )?;
+            db.execute("INSERT OR IGNORE INTO retired_imports VALUES(?1)", [&slot])?;
+            db.execute("DELETE FROM provider_imports WHERE slot=?1", [&slot])?;
+        }
+        Ok(())
+    }
     fn prepare_import(
         &self,
         cluster: &Id,
@@ -45,6 +80,17 @@ impl ReplicaStore {
             slot BLOB PRIMARY KEY, prepared BLOB NOT NULL, anchor INTEGER
         ) WITHOUT ROWID;",
         )?;
+        if tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='retired_imports')",
+            [],
+            |q| q.get::<_, bool>(0),
+        )? && tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM retired_imports WHERE slot=?1)",
+            [slot.as_slice()],
+            |q| q.get::<_, bool>(0),
+        )? {
+            return Err(Error::SourceChanged);
+        }
         let existing: Option<Vec<u8>> = tx
             .query_row(
                 "SELECT prepared FROM provider_imports WHERE slot=?1",
@@ -68,7 +114,7 @@ impl ReplicaStore {
             revision: 2,
             recipients,
         };
-        let (revision, envelope) = placement.encrypt(item)?;
+        let (revision, envelope) = self.encrypt_owned(&placement, item, None)?;
         let prepared = Prepared {
             fingerprint,
             reference,

@@ -60,6 +60,15 @@ async fn read_slot(
     head: &KvEntry,
     base: &Revision,
 ) -> Result<(KvEntry, Option<State>)> {
+    read_slot_inner(cluster, reference, head, base, false).await
+}
+async fn read_slot_inner(
+    cluster: &dyn ClusterAccess,
+    reference: &ItemRef,
+    head: &KvEntry,
+    base: &Revision,
+    rewrap: bool,
+) -> Result<(KvEntry, Option<State>)> {
     let key = slot_key(reference, base.placement.revision);
     let rows = cluster
         .kv_get_authoritative_exact_set_async(vec![reference.key(), key.clone()])
@@ -101,8 +110,31 @@ async fn read_slot(
             signature::UnparsedPublicKey::new(&signature::ED25519, public)
                 .verify(&message(&claim)?, &proof)
                 .map_err(|_| Error::Denied)?;
+            if rewrap
+                && base
+                    .withdrawal
+                    .as_ref()
+                    .and_then(|p| {
+                        p.replicas
+                            .get(&claim.signer)
+                            .and_then(|id| p.withdrawn.get(id))
+                    })
+                    .is_some_and(|v| entry.modify_revision.0 >= *v)
+            {
+                return Err(Error::Denied);
+            }
             if let State::Ready { revision } = &claim.state
-                && (revision.placement != base.placement || revision.renewal != base.renewal)
+                && (revision.renewal != base.renewal
+                    || (revision.placement != base.placement
+                        && !(rewrap
+                            && revision.placement.cluster == base.placement.cluster
+                            && revision.placement.item_ref() == base.placement.item_ref()
+                            && revision.placement.revision == base.placement.revision
+                            && revision
+                                .placement
+                                .recipients
+                                .iter()
+                                .all(|(n, r)| base.placement.recipients.get(n) == Some(r)))))
             {
                 return Err(Error::Stale);
             }
@@ -114,6 +146,44 @@ async fn read_slot(
 }
 
 impl VaultService {
+    pub(super) async fn rewrap_token(
+        &self,
+        db: &dyn ClusterAccess,
+        head: &KvEntry,
+        base: &Revision,
+        placement: &crate::Placement,
+        node: &Id,
+    ) -> Result<KvTxn> {
+        let r = base.placement.item_ref();
+        let (slot, state) = read_slot_inner(db, &r, head, base, true).await?;
+        let state = match state {
+            None => {
+                return Ok(KvTxn {
+                    compares: vec![
+                        KvCompare::ModifyRevisionEquals {
+                            key: slot.key,
+                            revision: slot.modify_revision,
+                        },
+                        KvCompare::ModifyRevisionEquals {
+                            key: head.key.clone(),
+                            revision: head.modify_revision,
+                        },
+                    ],
+                    success: vec![],
+                    failure: vec![],
+                });
+            }
+            Some(State::Ready { revision }) => {
+                let live = self.live.lock().map_err(|_| Error::Storage)?;
+                let (next, bytes) = live.store.rewrap(node, &revision, placement)?;
+                live.store.accept(node, &next, &bytes)?;
+                State::Ready { revision: next }
+            }
+            Some(State::Refreshing { .. } | State::Reconnect) => State::Reconnect,
+        };
+        self.token_transaction(db, &r, head, base, &slot, state, node)
+            .await
+    }
     async fn write_slot(
         &self,
         cluster: &dyn ClusterAccess,
@@ -124,6 +194,29 @@ impl VaultService {
         state: State,
         local: &Id,
     ) -> Result<()> {
+        let tx = self
+            .token_transaction(cluster, reference, head, base, previous, state, local)
+            .await?;
+        let receipt = cluster
+            .kv_commit_compact_async(KvTxnRequest::generated(tx))
+            .await
+            .map_err(|_| Error::UnknownOutcome)?;
+        if receipt.txn_response.is_some_and(|r| r.succeeded) {
+            Ok(())
+        } else {
+            Err(Error::Stale)
+        }
+    }
+    async fn token_transaction(
+        &self,
+        cluster: &dyn ClusterAccess,
+        reference: &ItemRef,
+        head: &KvEntry,
+        base: &Revision,
+        previous: &KvEntry,
+        state: State,
+        local: &Id,
+    ) -> Result<KvTxn> {
         let identity =
             load_or_create_main_node_identity(&self.data.root()).map_err(|_| Error::Crypto)?;
         if base.placement.recipients.get(local).map(|h| &h.member_key) != Some(&identity.public_key)
@@ -161,7 +254,7 @@ impl VaultService {
             .sign(&message(&claim)?)
             .as_ref()
             .to_vec();
-        let request = KvTxnRequest::generated(KvTxn {
+        let mut tx = KvTxn {
             compares: vec![
                 KvCompare::ModifyRevisionEquals {
                     key: reference.key(),
@@ -188,16 +281,18 @@ impl VaultService {
                 .map_err(|_| Error::Invalid)?,
             ],
             failure: vec![],
-        });
-        let receipt = cluster
-            .kv_commit_compact_async(request)
-            .await
-            .map_err(|_| Error::UnknownOutcome)?;
-        if receipt.txn_response.is_some_and(|r| r.succeeded) {
-            Ok(())
-        } else {
-            Err(Error::Stale)
-        }
+        };
+        crate::withdrawal::fence(
+            &mut tx,
+            head,
+            base,
+            &base
+                .withdrawal
+                .as_ref()
+                .map(|p| p.withdrawn.clone())
+                .unwrap_or_default(),
+        )?;
+        Ok(tx)
     }
 
     pub(crate) async fn fetch_renewal(
@@ -377,7 +472,7 @@ impl VaultService {
         key: &str,
         local: &Id,
     ) -> Result<()> {
-        let (live, _) = authority::resolve(
+        let (live, checked) = authority::resolve(
             cluster,
             &base.placement.cluster,
             reference,
@@ -385,7 +480,7 @@ impl VaultService {
             Some((origin, key)),
         )
         .await?;
-        if &live != head {
+        if &live != head || &checked != base {
             return Err(Error::Denied);
         }
         let protocol = base.renewal.ok_or(Error::Reauthenticate)?;
@@ -418,6 +513,17 @@ impl VaultService {
                 )
         };
         check()?;
+        let (live, checked) = authority::resolve(
+            cluster,
+            &base.placement.cluster,
+            reference,
+            local,
+            Some((origin, key)),
+        )
+        .await?;
+        if &live != head || &checked != base {
+            return Err(Error::Denied);
+        }
         let new_token = match (self.refresher)(protocol, token).await {
             Ok(value) => value,
             Err(error) => {

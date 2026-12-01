@@ -1,5 +1,5 @@
 use crate::{
-    Error, ItemRef, Placement, PlacementExt, Recipient, ReplicaStore, Result,
+    Error, ItemRef, Placement, Recipient, ReplicaStore, Result,
     authority::{self, ItemRefExt},
 };
 use age::x25519;
@@ -85,6 +85,7 @@ pub fn component_factory(
 ) -> std::result::Result<StaticComponentFactory, ComponentError> {
     let peer_offer = ServiceOffer::new("credential-replicas", "sinomo.vault.replica", "1.0.0")
         .cluster_visible()
+        .with_route(vault::withdrawal::INSTALL)
         .with_route(vault::REPLICA)
         .with_route(vault::FORWARD)
         .with_route(vault::CONFIRM)
@@ -182,6 +183,8 @@ pub fn component_factory(
                 sinomo_core::cluster::subscribe_cluster_kv_committed_deltas(&paths, move |delta| {
                     if delta.events.iter().any(|e| {
                         (e.key.starts_with("/vault/items/")
+                            || e.key.starts_with("/vault/rekeys/")
+                            || e.key.starts_with("/vault/policy/")
                             || e.key.starts_with("/vault/renewals/"))
                             || e.key.starts_with("/cluster/members/")
                     }) {
@@ -441,6 +444,29 @@ impl VaultService {
                 let audit = crate::audit::change(&command);
                 match command {
                     OperatorCommand::Enroll | OperatorCommand::Identity => (),
+                    OperatorCommand::WithdrawalDirectory => {
+                        reply.directories = self.directories(cluster, &store).await?
+                    }
+                    OperatorCommand::WithdrawPermit { reference, permit } => {
+                        self.withdraw_permit(cluster, &store, &local, &reference, &permit)
+                            .await?;
+                        reply.reference = Some(reference);
+                    }
+                    OperatorCommand::PrepareWithdrawalDevice {
+                        reference,
+                        node,
+                        recipient,
+                    } => {
+                        self.prepare_device(cluster, &store, &reference, Some((node, recipient)))
+                            .await?;
+                        reply.reference = Some(reference);
+                    }
+                    OperatorCommand::DisableWithdrawalDevice { reference } => {
+                        self.prepare_device(cluster, &store, &reference, None)
+                            .await?;
+                        reply.reference = Some(reference);
+                    }
+
                     OperatorCommand::ConnectProvider {
                         target,
                         credential,
@@ -644,7 +670,7 @@ impl VaultService {
                             revision: 2,
                             recipients,
                         };
-                        let (revision, envelope) = placement.encrypt(&item)?;
+                        let (revision, envelope) = store.encrypt_owned(&placement, &item, None)?;
                         store.accept(&node, &revision, &envelope)?;
                         authority::publish(
                             cluster,
@@ -680,35 +706,75 @@ impl VaultService {
                     }
                     OperatorCommand::PlacementStatus { ref reference } => {
                         use futures_util::StreamExt;
-                        let current = authority::current(cluster, &cluster_id, reference).await?;
-                        if store.signer()?.public_key().as_ref() != reference.owner_key
-                            && current.placement.recipients.get(&node) != Some(&local)
+                        let (head, revision, removals) =
+                            authority::policy_state(cluster, &cluster_id, reference).await?;
+                        crate::withdrawal::current_member(
+                            cluster,
+                            &cluster_id,
+                            &node,
+                            &local.member_key,
+                        )
+                        .await?;
+                        let manages_retired = revision.is_none()
+                            && authority::retired_manager(&head, &cluster_id, reference)?
+                                .is_some_and(|m| m.node == node && m.recipient == local);
+                        if !manages_retired
+                            && store.signer()?.public_key().as_ref() != reference.owner_key
+                            && !revision.as_ref().is_some_and(|r| {
+                                (r.placement.recipients.get(&node) == Some(&local)
+                                    && !removals.iter().any(|c| {
+                                        c.node == node && c.through == r.placement.revision
+                                    }))
+                                    || r.withdrawal
+                                        .as_ref()
+                                        .and_then(|p| p.manager.as_ref())
+                                        .is_some_and(|m| m.node == node && m.recipient == local)
+                            })
                         {
                             return Err(Error::Denied);
                         }
-                        let results =
-                            futures_util::stream::iter(current.placement.recipients.into_keys())
-                                .map(|target| {
-                                    let here = target == node;
-                                    async move {
-                                        let state = if here {
-                                            self.replica_state(cluster, reference, None).await
-                                        } else {
-                                            self.protected_rpc(
-                                                &target,
-                                                vault::READY,
-                                                reference.clone(),
-                                                Duration::from_secs(2),
-                                            )
-                                            .await
-                                            .unwrap_or(vault::ReplicaState::Unavailable)
-                                        };
-                                        (target, state)
-                                    }
-                                })
-                                .buffer_unordered(8)
-                                .collect::<Vec<_>>()
-                                .await;
+                        reply.cleanup = self
+                            .cleanup_status(cluster, &cluster_id, reference, &removals)
+                            .await?;
+                        let recipients = if let Some(mut r) = revision {
+                            if crate::withdrawal::pending(&r) {
+                                match crate::withdrawal::effective(cluster, &mut r).await {
+                                    Ok(()) => (),
+                                    Err(Error::RekeyPending) => reply.rekey_pending = true,
+                                    Err(e) => return Err(e),
+                                }
+                            }
+                            r.placement.recipients.retain(|n, _| {
+                                !removals
+                                    .iter()
+                                    .any(|c| &c.node == n && c.through == head.version.0)
+                            });
+                            r.placement.recipients
+                        } else {
+                            Default::default()
+                        };
+                        let results = futures_util::stream::iter(recipients.into_keys())
+                            .map(|target| {
+                                let here = target == node;
+                                async move {
+                                    let state = if here {
+                                        self.replica_state(cluster, reference, None).await
+                                    } else {
+                                        self.protected_rpc(
+                                            &target,
+                                            vault::READY,
+                                            reference.clone(),
+                                            Duration::from_secs(2),
+                                        )
+                                        .await
+                                        .unwrap_or(vault::ReplicaState::Unavailable)
+                                    };
+                                    (target, state)
+                                }
+                            })
+                            .buffer_unordered(8)
+                            .collect::<Vec<_>>()
+                            .await;
                         reply.replicas = results.into_iter().collect();
                     }
                     OperatorCommand::List | OperatorCommand::Library => {
@@ -738,9 +804,19 @@ impl VaultService {
                                 continue;
                             }
                             // Each item is reauthorized at the effect boundary before returning private labels.
-                            let (head, current) =
-                                authority::resolve(cluster, &cluster_id, &reference, &node, None)
-                                    .await?;
+                            let (head, current) = match authority::resolve(
+                                cluster,
+                                &cluster_id,
+                                &reference,
+                                &node,
+                                None,
+                            )
+                            .await
+                            {
+                                Ok(current) => current,
+                                Err(Error::RekeyPending | Error::Denied) => continue,
+                                Err(e) => return Err(e),
+                            };
                             let Ok(item) = store.item(&node, &current) else {
                                 continue;
                             };
@@ -767,7 +843,7 @@ impl VaultService {
                                 }),
                                 reference,
                                 label: item.label,
-                                revision: current.placement.revision,
+                                revision: crate::withdrawal::effect_epoch(&head, &current),
                                 holders: current.placement.recipients.into_keys().collect(),
                                 grants: item.grants.into_iter().collect(),
                             });
@@ -891,12 +967,60 @@ impl VaultService {
         edit: Option<vault::ItemEdit>,
     ) -> Result<()> {
         use vault::ItemEdit;
+        if let Some(ItemEdit::Revoke(_) | ItemEdit::Remove { .. }) = &edit {
+            let (head, r, _) = authority::policy_state(cluster, cluster_id, reference).await?;
+            let r = r.ok_or(Error::Denied)?;
+            if expected_revision.is_some_and(|v| v != crate::withdrawal::effect_epoch(&head, &r)) {
+                return Err(Error::ReviewChanged);
+            }
+            if let Some(p) = &r.withdrawal {
+                let signer = store.signer()?;
+                if ring::signature::KeyPair::public_key(&signer).as_ref() != reference.owner_key {
+                    return Err(Error::Denied);
+                }
+                let id = match &edit {
+                    Some(ItemEdit::Revoke(g)) => {
+                        let tag = crate::withdrawal::grant_tag(&signer, &r.placement, g)?;
+                        let matched = p.grants.iter().find(|s| s.tag == tag).map(|s| s.id.clone());
+                        let id = if matched.is_none() && expected_revision.is_none() {
+                            store
+                                .owner_directory(&r)?
+                                .and_then(|d| {
+                                    d.grants.into_iter().find(|old| same_grant(&old.grant, g))
+                                })
+                                .map(|old| old.id)
+                        } else {
+                            matched
+                        };
+                        id
+                    }
+                    Some(ItemEdit::Remove { node }) => p.replicas.get(node).cloned(),
+                    _ => unreachable!(),
+                }
+                .ok_or(Error::ReviewChanged)?;
+                let local = self.signed_recipient(store, cluster_id, node)?;
+                crate::withdrawal::withdraw(
+                    cluster,
+                    &r,
+                    &head,
+                    &id,
+                    node,
+                    &local.member_key,
+                    &signer,
+                )
+                .await?;
+                self.wake.notify_one();
+                return Ok(());
+            }
+        }
         let source = grant
             .as_ref()
             .map(|g| (&g.source_node, g.source_member_key.as_str()));
         let (predecessor, current) =
             authority::resolve(cluster, cluster_id, reference, node, source).await?;
-        if expected_revision.is_some_and(|r| r != current.placement.revision) {
+        if expected_revision
+            .is_some_and(|r| r != crate::withdrawal::effect_epoch(&predecessor, &current))
+        {
             return Err(Error::ReviewChanged);
         }
         let signer = store.signer()?;
@@ -932,7 +1056,7 @@ impl VaultService {
                 Err(error) => return Err(error),
             }
         }
-        let mut placement = current.placement;
+        let mut placement = current.placement.clone();
         match (grant, edit) {
             (Some(grant), None) => {
                 if !crate::records::permits_operation(&item, &grant) {
@@ -974,7 +1098,7 @@ impl VaultService {
         }
         authority::validate_recipients(cluster, cluster_id, &placement.recipients).await?;
         placement.revision = predecessor.version.0.checked_add(1).ok_or(Error::Stale)?;
-        let (next, envelope) = placement.encrypt(&item)?;
+        let (next, envelope) = store.encrypt_owned(&placement, &item, Some(&current))?;
         store.accept(node, &next, &envelope)?;
         authority::publish_with_renewal(
             cluster,
@@ -1014,6 +1138,7 @@ impl VaultService {
         if latest != revision {
             return Err(Error::Stale);
         }
+        store.reconcile_floor(node, &revision)?;
         let transfer = Transfer {
             reference,
             envelope: store.envelope(&revision)?,
@@ -1069,6 +1194,7 @@ impl Service for VaultService {
     }
     fn routes(&self) -> &'static [&'static str] {
         &[
+            vault::withdrawal::INSTALL,
             vault::provider::BINDING_STATUS,
             vault::unlock::INFO,
             vault::FOREGROUND,
@@ -1118,6 +1244,18 @@ impl Service for VaultService {
     fn handle(&self, mut ctx: ServiceContext, request: ObjectRpcRequest) -> ServiceFuture<'_> {
         Box::pin(async move {
             match request.route.as_str() {
+                vault::withdrawal::INSTALL
+                    if ctx.routed_protection() == Some(RoutedSessionProtection::Aead)
+                        && ctx.signer.cluster_identity().is_some() =>
+                {
+                    let packet: crate::withdrawal::Packet = ctx
+                        .decode_request_body_bounded(&request, MAX_COMMAND)
+                        .await?;
+                    let cluster = ctx.require_cluster(&request.route)?;
+                    let epoch = self.accept_directory(cluster.as_ref(), packet).await?;
+                    ctx.respond_value(&request.route, epoch)?;
+                }
+
                 vault::provider::BINDING_STATUS if ctx.signer.is_local() => {
                     let refs: Vec<ItemRef> =
                         ctx.decode_request_body_bounded(&request, 64 * 1024).await?;
