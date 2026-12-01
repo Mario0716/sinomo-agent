@@ -235,3 +235,31 @@ pub fn use_foreground(
     serde_json::from_slice::<Result<serde_json::Value, String>>(&plain)
         .map_err(|_| "Invalid foreground result.")?
 }
+
+/// Reference-only liveness from signed quorum state; no holder unlock is needed.
+pub fn binding_states(
+    data: &SinomoDataDir,
+    refs: &[vault::ItemRef],
+) -> Result<Vec<vault::provider::BindingStatus>, String> {
+    if refs.is_empty() {
+        return Ok(vec![]);
+    }
+    let daemon = api::DaemonApiClient::connect_for_paths(&api::DaemonPaths::new(data))
+        .map_err(|_| "Local vault unavailable.")?;
+    let mut result = Vec::with_capacity(refs.len());
+    for batch in refs.chunks(128) {
+        let request =
+            ObjectRpcRequest::encode_body(vault::provider::BINDING_STATUS, "vault", &batch)
+                .map_err(|_| "Invalid credential references.")?;
+        let response = api::send_daemon_rpc(daemon.address(), &request, Duration::from_secs(5))
+            .map_err(|_| "Vault status unavailable.")?;
+        let statuses: Vec<vault::provider::BindingStatus> = response
+            .decode_body()
+            .map_err(|_| "Cannot verify credential status.")?;
+        if statuses.len() != batch.len() {
+            return Err("Incomplete vault status response.".into());
+        }
+        result.extend(statuses);
+    }
+    Ok(result)
+}

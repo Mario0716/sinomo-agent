@@ -422,7 +422,11 @@ fn credential_library_uses_the_linked_provider_account_for_its_action_choices() 
     ]})).unwrap();
     lib.bind_accounts(config);
     let item = lib.item(&r).unwrap();
-    assert_eq!(lib.kind(item), "Provider account");
+    assert_eq!(lib.kind(item), "Secret");
+    assert_eq!(
+        lib.accounts[&r.encode()].links,
+        [("openai".into(), "finance".into())]
+    );
     assert!(lib.matches(item, "finance"));
     assert!(
         lib.scopes(item)
@@ -519,4 +523,58 @@ fn credential_library_review_fits_inside_the_settings_window_at_both_widths() ->
         }
     }
     Ok(())
+}
+
+#[test]
+fn provider_item_link_opens_the_exact_item_and_returns_to_its_account() {
+    let backend = Backend::local_fallback();
+    let (mut lib, r) = fixture();
+    lib.items[0].kind = LibraryKind::Secret;
+    add_provider_account(
+        backend.config.as_ref(),
+        "openai",
+        "work",
+        &r.encode(),
+        "gpt-5",
+        "",
+    )
+    .unwrap();
+    lib.bind_accounts(
+        crate::backend::config::load_provider_config(backend.config.as_ref()).unwrap(),
+    );
+    let mut st = SettingsState::new(&backend);
+    st.open(SettingsSection::Providers);
+    let index = st
+        .provider_forms
+        .iter()
+        .position(|form| form.account == "work")
+        .unwrap();
+    st.manage_linked_item(index);
+    assert_eq!(st.selected, Some(SettingsSection::Credentials));
+    assert!(st.credentials.library.is_none());
+    st.credentials.pending = Some(Action::List);
+    st.credentials.complete(Err("Incorrect passphrase".into()));
+    st.credentials.pending = Some(Action::List);
+    st.credentials.complete(Ok(Output::Library(lib)));
+    assert_eq!(st.credentials.selected, Some(r.clone()));
+    let (provider, account) =
+        st.credentials.library.as_ref().unwrap().accounts[&r.encode()].links[0].clone();
+    st.open_used_account(&provider, &account);
+    assert_eq!(st.selected, Some(SettingsSection::Providers));
+    assert_eq!(
+        st.provider_detail_expanded,
+        [provider_account_key("openai", "work")]
+    );
+    assert!(st.credentials.library.is_none());
+    crate::backend::config::apply_provider_bindings(
+        &mut st.provider_forms,
+        &[(
+            r.encode(),
+            sinomo_runtime::api::vault::provider::BindingStatus::Missing,
+        )]
+        .into(),
+    );
+    let form = &st.provider_forms[index];
+    assert_eq!(provider_auth_summary(form), "Reauthentication required");
+    assert!(!form.signed_in && form.enabled);
 }

@@ -19,16 +19,16 @@ use std::{
 };
 use serde_json::{json, Value};
 
-const PROVIDERS: &str = "/config/lm/providers";
+pub(super) const PROVIDERS: &str = "/config/lm/providers";
 
-fn document(entry: Option<&KvEntry>) -> Result<Value> {
+pub(super) fn document(entry: Option<&KvEntry>) -> Result<Value> {
     let Some(entry) = entry else {
         return Ok(json!({"key":"lm.providers","value":{"accounts":[]},"updated_at":""}));
     };
     let value: Value = entry.decode().map_err(|_| Error::Invalid)?;
     document_value(value)
 }
-fn document_value(value: Value) -> Result<Value> {
+pub(super) fn document_value(value: Value) -> Result<Value> {
     if value.get("key").is_some() {
         if value["key"] != "lm.providers" || !value["value"].is_object() {
             return Err(Error::Invalid);
@@ -40,7 +40,7 @@ fn document_value(value: Value) -> Result<Value> {
         Err(Error::Invalid)
     }
 }
-fn account_identity(account: &Value) -> Result<(String, String)> {
+pub(super) fn account_identity(account: &Value) -> Result<(String, String)> {
     let name = account.get("account").and_then(Value::as_str);
     let provider = account
         .get("provider")
@@ -694,7 +694,7 @@ fn constant_time_equal(left: &[u8], right: &[u8]) -> bool {
     bool::from(left.ct_eq(right))
 }
 
-fn at_revision(entry: &KvEntry) -> KvCompare {
+pub(super) fn at_revision(entry: &KvEntry) -> KvCompare {
     KvCompare::ModifyRevisionEquals {
         key: entry.key.clone(),
         revision: entry.modify_revision,

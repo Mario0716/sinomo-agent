@@ -441,10 +441,14 @@ fn catalog(s: &Shared, r: &ThemeReader) -> impl Widget + use<> {
             let rows = matches
                 .iter()
                 .map(|i| {
+                    let detail = lib.accounts.get(&i.reference.encode()).map_or_else(
+                        || lib.kind(i).to_string(),
+                        |a| format!("{} · Used by {}", lib.kind(i), a.title),
+                    );
                     ListItem::new(i.label.clone())
                         .leading_icon(kind_icon(lib, i))
-                        .detail(lib.kind(i))
-                        .semantic_name(format!("{} · {}", i.label, lib.kind(i)))
+                        .detail(detail.clone())
+                        .semantic_name(format!("{} · {detail}", i.label))
                 })
                 .collect::<Vec<_>>();
             let selected = matches
@@ -494,7 +498,20 @@ fn detail(s: &Shared, r: &ThemeReader, f: &CredentialForm, lib: &Library) -> imp
         identity,
     ));
     if let Some(account) = lib.accounts.get(&item.reference.encode()) {
-        body = body.with_child(primary_label(s, account.title.clone()));
+        body = body.with_child(muted_label(s, "Used by provider accounts"));
+        body = body.with_child(bar(account
+            .links
+            .iter()
+            .map(|(provider, name)| {
+                let provider = provider.clone();
+                let name = name.clone();
+                let label = format!("{} · {name}", provider_display_name(&provider));
+                btn(s, r, &label, move |s| {
+                    s.settings_mut().open_used_account(&provider, &name)
+                })
+                .icon(IconGlyph::Link)
+            })
+            .collect()));
     }
     if let Some(owner) = &item.module_workload {
         let module = owner

@@ -59,6 +59,7 @@ use sinomo_core::service::ClusterAccess;
 use ring::signature::KeyPair;
 pub(crate) fn change(command: &OperatorCommand) -> Option<(Option<ItemRef>, &'static str)> {
     Some(match command {
+        OperatorCommand::ConnectProvider { .. } => (None, "vault.provider.connect"),
         OperatorCommand::Create { .. } => (None, "vault.item.create"),
         OperatorCommand::ImportProvider { .. } => (None, "vault.item.import"),
         OperatorCommand::ReviewGrant {

@@ -7,6 +7,7 @@ mod backup;
 mod crypto;
 mod cutover;
 mod migration;
+mod provider;
 mod module_bridge;
 mod module_ops;
 pub use module_bridge::ModuleVaultHost;
@@ -34,6 +35,10 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Debug, Serialize, Deserialize, thiserror::Error)]
 pub enum Error {
+    #[error(
+        "The provider account or its credential binding changed. Refresh Providers and try again."
+    )]
+    BindingChanged,
     #[error("The credential changed. Reopen the library and review its current access.")]
     ReviewChanged,
     #[error("backup exceeds the archive limit; select fewer items")]

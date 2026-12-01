@@ -53,6 +53,9 @@ impl SettingsState {
     }
 
     pub(super) fn select_settings_node(&mut self, node_id: String) {
+        if self.provider_editor_active() {
+            self.close_provider_editor();
+        }
         self.node_selection_epoch.fetch_add(1, Ordering::AcqRel);
         let keys = self
             .config_items

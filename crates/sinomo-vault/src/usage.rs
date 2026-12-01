@@ -116,7 +116,15 @@ impl VaultService {
             (None, _) => format!("component/{component}"),
         };
         let (cluster_id, local) = self.local_ids()?;
-        let revision = authority::current(cluster, &cluster_id, &request.reference).await?;
+        let revision = authority::current_binding(cluster, &cluster_id, &request.reference)
+            .await?
+            .ok_or_else(|| {
+                if request.action.operation().starts_with("provider.") {
+                    Error::Reauthenticate
+                } else {
+                    Error::Denied
+                }
+            })?;
         let pinned = match &request.action {
             vault::VaultAction::Voice {
                 handle: Some(h), ..

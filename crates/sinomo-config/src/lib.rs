@@ -2513,7 +2513,8 @@ fn invalid_type<T>(key: &ConfigKey, expected: &str) -> Result<T, ConfigError> {
     })
 }
 
-fn config_timestamp_now() -> String {
+/// Timestamp for a configuration document published in a larger transaction.
+pub fn config_timestamp_now() -> String {
     OffsetDateTime::now_utc()
         .format(&Rfc3339)
         .unwrap_or_else(|_| "unknown".to_string())

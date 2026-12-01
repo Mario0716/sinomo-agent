@@ -130,6 +130,19 @@ pub(super) fn edit_panel(
         }))
         .with_child(pass(s, r));
     if f.confirm_delete {
+        if let Some(account) = f
+            .library
+            .as_ref()
+            .and_then(|l| l.accounts.get(&item.reference.encode()))
+        {
+            body = body.with_child(primary_label(
+                s,
+                format!(
+                    "Reauthentication will be required for {}. All provider settings will be kept.",
+                    account.title
+                ),
+            ));
+        }
         return body
             .with_child(primary_label(
                 s,

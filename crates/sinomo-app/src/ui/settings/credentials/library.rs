@@ -3,7 +3,7 @@ use super::*;
 use sinomo_runtime::api::{
     self,
     vault::{
-        ApiKeyProvider, GrantNode, ItemSummary, LibraryKind, RenewalProtocol,
+        ApiKeyProvider, GrantNode, ItemSummary, LibraryKind,
         records::{field_destination, GrantLifetime},
     },
 };
@@ -15,6 +15,7 @@ pub(super) struct Scope {
     pub dest: String,
 }
 pub(super) struct Account {
+    pub links: Vec<(String, String)>,
     pub title: String,
     pub scopes: Vec<Scope>,
 }
@@ -65,48 +66,31 @@ impl Library {
             let Some(key) = account.credential_ref else {
                 continue;
             };
-            let matching_type = self
-                .items
-                .iter()
-                .find(|i| i.reference.encode() == key)
-                .is_some_and(|i| match &i.kind {
-                    LibraryKind::Secret => ApiKeyProvider::from_id(&account.provider).is_some(),
-                    LibraryKind::Subscription { provider } => &account.provider == provider,
-                    _ => false,
-                });
-            if !matching_type {
+            let Some(item) = self.items.iter().find(|i| i.reference.encode() == key) else {
                 continue;
-            }
-            let model = sinomo_runtime::api::lm::effective_model_name(
-                &account.provider,
-                account
-                    .default_model
-                    .as_deref()
-                    .unwrap_or(sinomo_lm::PROVIDER_DEFAULT_MODEL),
-            );
-            let scopes = if let Some(p) = ApiKeyProvider::from_id(&account.provider) {
-                let base = account
-                    .api_base_url
-                    .unwrap_or_else(|| sinomo_lm::vault::api_key_provider_base(p));
-                sinomo_lm::vault::api_key_grant_scopes(p, &base, &model)
-                    .into_iter()
-                    .map(|(op, dest)| Scope { op, dest })
-                    .collect::<Vec<_>>()
-            } else if let Some(p) = RenewalProtocol::from_provider(&account.provider) {
-                let Some(base) = account
-                    .api_base_url
-                    .or_else(|| sinomo_lm::vault::oauth_base(p).ok())
-                else {
-                    continue;
+            };
+            let provider =
+                api::lm::normalize_model_provider(&account.provider).unwrap_or(account.provider);
+            let scopes = if api::vault::provider::compatible(&provider, &item.kind) {
+                let target = api::vault::provider::ProviderAccountTarget {
+                    provider: provider.clone(),
+                    account: account.account.clone(),
+                    base: account.api_base_url,
+                    model: account.default_model,
+                    expected: api::vault::provider::AccountExpectation::Existing {
+                        reference: Some(key.clone()),
+                    },
                 };
-                sinomo_lm::vault::oauth_grants(p, &base, &model)
+                sinomo_lm::vault::provider_connection_scopes(&target)
+                    .unwrap_or_default()
                     .into_iter()
                     .map(|(op, dest)| Scope { op, dest })
                     .collect()
             } else {
-                continue;
+                Vec::new()
             };
             let row = self.accounts.entry(key).or_insert_with(|| Account {
+                links: vec![],
                 title: String::new(),
                 scopes: vec![],
             });
@@ -115,8 +99,12 @@ impl Library {
             }
             row.title.push_str(&format!(
                 "{} · {}",
-                provider_display_name(&account.provider),
+                provider_display_name(&provider),
                 account.account
+            ));
+            row.links.push((
+                provider,
+                api::lm::normalize_provider_account_name(Some(&account.account)),
             ));
             row.scopes.extend(scopes);
             row.scopes.sort();
@@ -128,8 +116,8 @@ impl Library {
     }
     pub fn kind(&self, i: &ItemSummary) -> &'static str {
         match &i.kind {
-            LibraryKind::Secret if !self.accounts.contains_key(&i.reference.encode()) => "Secret",
-            LibraryKind::Secret | LibraryKind::Subscription { .. } => "Provider account",
+            LibraryKind::Secret => "Secret",
+            LibraryKind::Subscription { .. } => "OAuth credential",
             LibraryKind::Login { .. } => "Login",
             LibraryKind::Fields { .. } => "Private fields",
             LibraryKind::Note => "Private note",
@@ -217,7 +205,6 @@ impl Library {
     }
 }
 fn supported_provider_scope(operation: &str, destination: &str) -> bool {
-    use api::vault::{HostedOperation, OAuthOperation};
     let mut parts = operation.split('.');
     let (Some("provider"), Some(provider), Some(action), None) =
         (parts.next(), parts.next(), parts.next(), parts.next())
@@ -236,31 +223,7 @@ fn supported_provider_scope(operation: &str, destination: &str) -> bool {
     }) {
         return false;
     }
-    voice
-        || ApiKeyProvider::from_id(provider).is_some_and(|p| {
-            operation == p.chat_operation()
-                || operation == p.models_operation()
-                || (p == ApiKeyProvider::Openai
-                    && [
-                        HostedOperation::Image,
-                        HostedOperation::ImageEdit,
-                        HostedOperation::Search,
-                    ]
-                    .iter()
-                    .any(|k| k.operation() == operation))
-        })
-        || RenewalProtocol::from_provider(provider).is_some_and(|p| {
-            [
-                OAuthOperation::Chat,
-                OAuthOperation::Models,
-                OAuthOperation::Usage,
-                OAuthOperation::Image,
-                OAuthOperation::ImageEdit,
-                OAuthOperation::Search,
-            ]
-            .iter()
-            .any(|&k| p.operation(k) == operation)
-        })
+    api::vault::provider::supports_operation(provider, operation)
 }
 pub fn display_id(name: &str, id: &Id) -> String {
     if name.trim().is_empty() {

@@ -1,5 +1,6 @@
 use super::*;
 mod library;
+pub(super) use library::{display_id, operation_name};
 mod view;
 pub(super) use view::section;
 use library::{Library, Draft, Review, Subject};
@@ -50,6 +51,7 @@ pub(super) struct CredentialForm {
     field: String,
     library: Option<Library>,
     selected: Option<ItemRef>,
+    requested_item: Option<ItemRef>,
     page: Page,
     detail: Detail,
     new_kind: NewKind,
@@ -413,7 +415,24 @@ pub(super) enum Output {
     },
 }
 
+impl Output {
+    pub(super) fn changes_library(&self) -> bool {
+        matches!(
+            self,
+            Self::Managed {
+                refreshed: Some(_),
+                ..
+            }
+        )
+    }
+}
+
 impl CredentialForm {
+    pub(super) fn request_item(&mut self, r: ItemRef) {
+        self.close();
+        self.requested_item = Some(r);
+        self.feedback = "Open the local library to manage the linked provider credential.".into();
+    }
     fn item(&self) -> Option<&ItemSummary> {
         self.library.as_ref()?.item(self.selected.as_ref()?)
     }
@@ -492,7 +511,9 @@ impl CredentialForm {
             Ok(out) => out,
             Err(e) => {
                 if matches!(action, Action::List | Action::ConfirmGrant) {
+                    let requested_item = self.requested_item.take();
                     self.close();
+                    self.requested_item = requested_item;
                 }
                 self.feedback = if matches!(action, Action::CheckEnrollment) {
                     format!(
@@ -505,7 +526,14 @@ impl CredentialForm {
             }
         };
         match output {
-            Output::Library(lib) => self.install(lib, None),
+            Output::Library(lib) => {
+                let requested = self.requested_item.take();
+                let absent = requested.as_ref().is_some_and(|r| lib.item(r).is_none());
+                self.install(lib, requested);
+                if absent {
+                    self.feedback="The linked item is unavailable in this device’s library. Use an approved holder to manage it.".into();
+                }
+            }
             Output::Conversations(rows) => {
                 if let Some(d) = self.draft.as_mut() {
                     d.conversations = rows;
@@ -647,7 +675,13 @@ fn submit(shared: &Shared, action: Action) {
         };
         let passphrase = SecretValue::new(std::mem::take(&mut *form.passphrase));
         if matches!(action, Action::Lock | Action::List) {
+            let requested = if matches!(action, Action::List) {
+                form.requested_item.take()
+            } else {
+                None
+            };
             form.close();
+            form.requested_item = requested;
         }
         if matches!(action, Action::Conversations | Action::Participants)
             && let Some(d) = &mut form.draft

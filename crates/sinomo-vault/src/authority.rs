@@ -353,20 +353,60 @@ pub(crate) async fn validate_recipients(
     Ok(())
 }
 
+/// Report only existence of references already known to the caller. A locked or
+/// remote holder does not require reauthentication. Corrupt evidence is unavailable.
+pub(crate) async fn binding_status(
+    cluster: &dyn ClusterAccess,
+    id: &Id,
+    refs: &[ItemRef],
+) -> Result<Vec<sinomo_api::vault::provider::BindingStatus>> {
+    use sinomo_api::vault::provider::BindingStatus::*;
+    if refs.len() > 256 {
+        return Err(Error::Invalid);
+    }
+    let rows = cluster
+        .kv_get_authoritative_exact_set_async(refs.iter().map(ItemRefExt::key).collect())
+        .await
+        .map_err(|_| Error::Stale)?
+        .value;
+    if rows.len() != refs.len() {
+        return Err(Error::Stale);
+    }
+    Ok(refs
+        .iter()
+        .zip(rows)
+        .map(|(r, row)| match row {
+            None => Missing,
+            Some(e) => match verify_head(&e, id, r) {
+                Ok(h) if h.revision.is_some() => Present,
+                Ok(_) => Missing,
+                Err(_) => Unavailable,
+            },
+        })
+        .collect())
+}
+
 pub(crate) async fn current(
     cluster: &dyn ClusterAccess,
     cluster_id: &Id,
     reference: &ItemRef,
 ) -> Result<Revision> {
+    current_binding(cluster, cluster_id, reference)
+        .await?
+        .ok_or(Error::Denied)
+}
+pub(crate) async fn current_binding(
+    cluster: &dyn ClusterAccess,
+    cluster_id: &Id,
+    reference: &ItemRef,
+) -> Result<Option<Revision>> {
     let row = cluster
         .kv_get_authoritative_async(&reference.key())
         .await
         .map_err(|_| Error::Stale)?
         .value
         .ok_or(Error::Stale)?;
-    verify_head(&row, cluster_id, reference)?
-        .revision
-        .ok_or(Error::Denied)
+    Ok(verify_head(&row, cluster_id, reference)?.revision)
 }
 
 /// Discovery supplies candidates only. Each record must verify against its own

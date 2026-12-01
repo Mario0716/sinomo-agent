@@ -1112,6 +1112,7 @@ pub const CONFIGURABLE_PROVIDERS: &[&str] = &[
     "kimi",
     "codex",
     "github-copilot",
+    "claude",
     OLLAMA_PROVIDER_ID,
     LM_STUDIO_PROVIDER_ID,
 ];
@@ -1123,6 +1124,7 @@ pub fn provider_requires_api_key(provider: &str) -> bool {
     provider != sinomo_lm::AGY_PROVIDER_ID
         && provider != OLLAMA_PROVIDER_ID
         && provider != LM_STUDIO_PROVIDER_ID
+        && provider != "claude"
         && !provider_uses_device_login(&provider)
 }
 
@@ -1130,23 +1132,12 @@ pub fn provider_uses_device_login(provider: &str) -> bool {
     matches!(provider, "codex" | "github-copilot")
 }
 
-fn provider_signed_in(provider: &str) -> bool {
-    match provider {
-        "codex" => sinomo_lm::codex_provider()
-            .ok()
-            .and_then(|(_, path)| std::fs::metadata(path).ok())
-            .is_some_and(|metadata| metadata.len() > 0),
-        "github-copilot" => sinomo_lm::github_copilot_provider()
-            .ok()
-            .and_then(|(_, path)| std::fs::metadata(path).ok())
-            .is_some_and(|metadata| metadata.len() > 0),
-        _ => false,
-    }
-}
-
 /// A provider's editable configuration, flattened for the Settings UI.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProviderForm {
+    /// Public binding. The private item label stays on a protected surface.
+    pub credential_ref: Option<String>,
+    pub binding_status: Option<sinomo_runtime::api::vault::provider::BindingStatus>,
     pub provider: String,
     pub account: String,
     pub display_name: String,
@@ -1207,14 +1198,16 @@ pub fn provider_forms(client: &dyn ConfigClient) -> Vec<ProviderForm> {
         let signed_in = if provider == sinomo_lm::AGY_PROVIDER_ID {
             SinomoDataDir::from_env_or_home()
                 .is_ok_and(|data| sinomo_lm::agy_account_signed_in(&data, &account_name))
-        } else if uses_device_login {
-            account.credential_ref.is_some() || provider_signed_in(&provider)
+        } else if uses_device_login || provider == "claude" {
+            account.credential_ref.is_some()
         } else if requires_api_key {
             has_api_key
         } else {
             true
         };
         forms.push(ProviderForm {
+            credential_ref: account.credential_ref.clone(),
+            binding_status: None,
             provider: provider.clone(),
             account: account_name.clone(),
             display_name: provider_account_display_name(
@@ -1411,66 +1404,95 @@ pub fn test_provider_connection(
     Ok(snapshot)
 }
 
+pub fn provider_binding_statuses(
+    data: &SinomoDataDir,
+    keys: Vec<String>,
+) -> std::collections::BTreeMap<String, sinomo_runtime::api::vault::provider::BindingStatus> {
+    use sinomo_runtime::api::vault::{ItemRef, provider::BindingStatus};
+    let mut result = std::collections::BTreeMap::new();
+    let mut refs = vec![];
+    for key in keys {
+        if let Some(reference) = ItemRef::parse(&key) {
+            refs.push((key, reference));
+        } else {
+            result.insert(key, BindingStatus::Missing);
+        }
+    }
+    let batch = refs.iter().map(|(_, r)| r.clone()).collect::<Vec<_>>();
+    let states = sinomo_client::vault::binding_states(data, &batch)
+        .unwrap_or_else(|_| vec![BindingStatus::Unavailable; batch.len()]);
+    result.extend(
+        refs.into_iter()
+            .zip(states)
+            .map(|((key, _), state)| (key, state)),
+    );
+    result
+}
+pub fn apply_provider_bindings(
+    forms: &mut [ProviderForm],
+    states: &std::collections::BTreeMap<
+        String,
+        sinomo_runtime::api::vault::provider::BindingStatus,
+    >,
+) {
+    use sinomo_runtime::api::vault::provider::BindingStatus;
+    for form in forms {
+        if let Some(state) = form.credential_ref.as_ref().and_then(|key| states.get(key)) {
+            form.binding_status = Some(*state);
+            form.has_api_key = *state != BindingStatus::Missing;
+            form.signed_in = *state == BindingStatus::Present;
+        }
+    }
+}
+pub fn provider_binding_keys(forms: &[ProviderForm]) -> Vec<String> {
+    forms
+        .iter()
+        .filter_map(|f| f.credential_ref.clone())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+pub fn provider_forms_for_node(
+    client: &dyn ConfigClient,
+    data: &SinomoDataDir,
+) -> Vec<ProviderForm> {
+    let mut forms = provider_forms(client);
+    let states = provider_binding_statuses(data, provider_binding_keys(&forms));
+    apply_provider_bindings(&mut forms, &states);
+    forms
+}
+
 /// Run a provider's OAuth device-login flow (codex / github-copilot). Blocks while polling — call
 /// it off the UI thread. `on_prompt(verification_uri, user_code)` is invoked once the device code
 /// is issued so the UI can show it.
 pub fn run_provider_device_login(
     data: &SinomoDataDir,
-    config_client: &dyn ConfigClient,
-    provider: &str,
-    account: &str,
+    target: sinomo_runtime::api::vault::provider::ProviderAccountTarget,
     passphrase: sinomo_runtime::api::vault::SecretValue,
     on_prompt: impl FnOnce(String, String),
 ) -> Result<(), String> {
     use sinomo_runtime::api::vault::{RenewalProtocol, SecretValue, OperatorCommand};
-    if !sinomo_client::vault::private_entry_available(data) {
-        return Err("Use an enrolled private node for sign-in.".into());
-    }
+    let _private = sinomo_client::vault::private_entry(data)?;
     let protocol =
-        RenewalProtocol::from_provider(provider).ok_or("Unsupported provider sign-in.")?;
-    let before = editable_provider_config(config_client)?;
-    let original = before
-        .accounts
-        .iter()
-        .find(|a| a.provider == provider && a.account == account)
-        .cloned();
+        RenewalProtocol::from_provider(&target.provider).ok_or("Unsupported provider sign-in.")?;
     sinomo_client::vault::manage(
         data,
         SecretValue::new(passphrase.expose_secret().into()),
         OperatorCommand::Identity,
     )?;
     let token = sinomo_lm::vault::acquire_device_credential(protocol, on_prompt)?;
-    let mut config = editable_provider_config(config_client)?;
-    let existing = config
-        .accounts
-        .iter()
-        .find(|a| a.provider == provider && a.account == account);
-    if existing != original.as_ref() {
-        return Err("The account changed during sign-in. Review its configuration.".into());
-    }
-    let base = existing
-        .and_then(|a| a.api_base_url.clone())
-        .map(Ok)
-        .unwrap_or_else(|| sinomo_lm::vault::oauth_base(protocol))
-        .map_err(|_| "Invalid provider")?;
-    let model = sinomo_lm::effective_model_name(
-        provider,
-        existing
-            .and_then(|a| a.default_model.as_deref())
-            .unwrap_or(sinomo_lm::PROVIDER_DEFAULT_MODEL),
-    );
-    let reference = sinomo_client::vault::store_oauth_account(
+    use sinomo_runtime::api::vault::provider::ProviderCredential;
+    let scopes = sinomo_lm::vault::provider_connection_scopes(&target)?;
+    sinomo_client::vault::manage(
         data,
         passphrase,
-        existing.and_then(|a| a.credential_ref.as_deref()),
-        format!("{provider} {account}"),
-        protocol,
-        sinomo_lm::vault::oauth_grants(protocol, &base, &model),
-        token,
+        OperatorCommand::ConnectProvider {
+            target,
+            scopes,
+            credential: ProviderCredential::New(token),
+        },
     )?;
-    sinomo_lm::bind_vault_provider_account(&mut config, provider, Some(account), &reference)
-        .map_err(|e| e.to_string())?;
-    write_provider_config(config_client, &config)
+    Ok(())
 }
 
 /// Toggle a provider account enabled/disabled in `lm.providers`.

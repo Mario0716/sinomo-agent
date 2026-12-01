@@ -1,0 +1,96 @@
+//! Nonsecret account identity and the private operator command used to connect it.
+use super::{ApiKeyProvider, ItemRef, LibraryKind, RenewalProtocol, SecretValue};
+use serde::{Deserialize, Serialize};
+
+pub const BINDING_STATUS: &str = "/vault/v1/provider/binding-status";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BindingStatus {
+    Present,
+    Missing,
+    Unavailable,
+}
+
+/// Compare the binding and destination shown in Providers before committing.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AccountExpectation {
+    New,
+    Existing { reference: Option<String> },
+}
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderAccountTarget {
+    pub provider: String,
+    pub account: String,
+    pub base: Option<String>,
+    pub model: Option<String>,
+    pub expected: AccountExpectation,
+}
+#[derive(Serialize, Deserialize)]
+pub enum ProviderCredential {
+    Saved { reference: ItemRef, revision: u64 },
+    New(SecretValue),
+}
+
+pub fn compatible(provider: &str, kind: &LibraryKind) -> bool {
+    match kind {
+        LibraryKind::Secret => ApiKeyProvider::from_id(provider).is_some(),
+        LibraryKind::Subscription { provider: issuer } => {
+            issuer == provider
+                && matches!(RenewalProtocol::from_provider(provider), Some(p) if p != RenewalProtocol::GoogleCloud)
+        }
+        _ => false,
+    }
+}
+
+pub fn supports_operation(provider: &str, op: &str) -> bool {
+    use super::{OAuthOperation, HostedOperation};
+    if let Some(p) = ApiKeyProvider::from_id(provider) {
+        return op == p.chat_operation()
+            || op == p.models_operation()
+            || (p == ApiKeyProvider::Openai
+                && (op == "provider.openai.voice"
+                    || [
+                        HostedOperation::Image,
+                        HostedOperation::ImageEdit,
+                        HostedOperation::Search,
+                    ]
+                    .iter()
+                    .any(|k| k.operation() == op)));
+    }
+    if let Some(p) =
+        RenewalProtocol::from_provider(provider).filter(|p| *p != RenewalProtocol::GoogleCloud)
+    {
+        return op.starts_with(&format!("provider.{provider}."))
+            && ((p == RenewalProtocol::Codex && op == "provider.codex.voice")
+                || [
+                    OAuthOperation::Chat,
+                    OAuthOperation::Models,
+                    OAuthOperation::Usage,
+                    OAuthOperation::Image,
+                    OAuthOperation::ImageEdit,
+                    OAuthOperation::Search,
+                ]
+                .iter()
+                .any(|&k| p.operation(k) == op));
+    }
+    false
+}
+
+impl ProviderAccountTarget {
+    pub fn for_config(config: &crate::lm::ModelConfig, provider: &str, account: &str) -> Self {
+        let account = crate::lm::normalize_provider_account_name(Some(account));
+        let existing = config.accounts.iter().find(|a| {
+            crate::lm::normalize_model_provider(&a.provider).as_deref() == Some(provider)
+                && crate::lm::normalize_provider_account_name(Some(&a.account)) == account
+        });
+        Self {
+            provider: provider.into(),
+            account,
+            base: existing.and_then(|a| a.api_base_url.clone()),
+            model: existing.and_then(|a| a.default_model.clone()),
+            expected: existing.map_or(AccountExpectation::New, |a| AccountExpectation::Existing {
+                reference: a.credential_ref.clone(),
+            }),
+        }
+    }
+}

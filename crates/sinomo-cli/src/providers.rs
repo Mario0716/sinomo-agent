@@ -192,7 +192,7 @@ fn auth_oauth_account(
     if !sinomo_client::vault::private_entry_available(&data) {
         return Err(err("Use an enrolled private node for sign-in.".into()));
     }
-    let (mut config, _) = load_model_config_for_node(&data)?;
+    let (config, _) = load_model_config_for_node(&data)?;
     if config.accounts.iter().any(|a| a.api_key.is_some()) {
         return Err(err(
             "Complete the provider configuration cutover before sign-in.".into(),
@@ -232,35 +232,14 @@ fn auth_oauth_account(
         })
         .map_err(err)?
     };
-    let existing = provider_account_config(&config, protocol.provider(), Some(account));
-    let model = sinomo_lm::effective_model_name(
-        protocol.provider(),
-        existing
-            .and_then(|a| a.default_model.as_deref())
-            .unwrap_or(sinomo_lm::PROVIDER_DEFAULT_MODEL),
-    );
-    let base = existing
-        .and_then(|a| a.api_base_url.clone())
-        .map(Ok)
-        .unwrap_or_else(|| sinomo_lm::vault::oauth_base(protocol))
-        .map_err(|_| err("Unsupported OAuth provider.".into()))?;
-    let reference = sinomo_client::vault::store_oauth_account(
+    let reference = connect_fresh_provider_credential(
         &data,
-        passphrase,
-        existing.and_then(|a| a.credential_ref.as_deref()),
-        format!("{} {account}", protocol.provider()),
-        protocol,
-        sinomo_lm::vault::oauth_grants(protocol, &base, &model),
-        value,
-    )
-    .map_err(err)?;
-    sinomo_lm::bind_vault_provider_account(
-        &mut config,
+        &config,
         protocol.provider(),
-        Some(account),
-        &reference,
+        account,
+        passphrase,
+        value,
     )?;
-    write_model_config_for_node(&data, &config)?;
     println!("Account connected. Vault reference {}", reference.encode());
     Ok(())
 }
@@ -466,97 +445,63 @@ fn auth_api_key_provider(
     provider_id: &str,
     account: &str,
 ) -> Result<(), CliError> {
-    use sinomo_runtime::api::vault::{
-        ApiKeyProvider, Item, ItemEdit, ItemRef, OperatorCommand, SecretValue,
-    };
+    use sinomo_runtime::api::vault::ApiKeyProvider;
     let error = |detail: String| CliError::AuthProvider { detail };
-    let provider = ApiKeyProvider::from_id(provider_id)
+    ApiKeyProvider::from_id(provider_id)
         .ok_or_else(|| error("This provider does not use an API key.".into()))?;
     let data = SinomoDataDir::from_env_or_home()?;
     if !sinomo_client::vault::private_entry_available(&data) {
         return Err(error("Use a trusted node for provider setup.".into()));
     }
-    let (mut config, _) = load_model_config_for_node(&data)?;
+    let (config, _) = load_model_config_for_node(&data)?;
     if config.accounts.iter().any(|a| a.api_key.is_some()) {
         return Err(error(
             "Existing inline account keys require migration before updating this configuration."
                 .into(),
         ));
     }
-    let existing = provider_account_config(&config, provider_id, Some(account)).cloned();
-    let record = existing.unwrap_or_else(|| ProviderAccountConfig {
-        provider: provider_id.into(),
-        account: normalize_provider_account_name(Some(account)),
-        default_model: None,
-        api_base_url: None,
-        credential_ref: None,
-        api_key: None,
-        enabled: true,
-        options: Default::default(),
-        model_options: vec![],
-    });
     let passphrase = vault::prompt("Vault passphrase: ").map_err(|e| error(e.to_string()))?;
     let value =
         vault::prompt(&format!("{provider_name} API key: ")).map_err(|e| error(e.to_string()))?;
     if value.expose_secret().is_empty() {
         return Err(error("Empty API key.".into()));
     }
-    let command = if let Some(encoded) = &record.credential_ref {
-        let reference = ItemRef::parse(encoded)
-            .ok_or_else(|| error("Invalid existing vault reference.".into()))?;
-        OperatorCommand::Edit {
-            reference,
-            change: ItemEdit::Rotate(value),
-        }
-    } else {
-        let identity = sinomo_client::vault::manage(
-            &data,
-            SecretValue::new(passphrase.expose_secret().into()),
-            OperatorCommand::Identity,
-        )
-        .map_err(error)?;
-        let node = identity
-            .node
-            .ok_or_else(|| error("This node is not enrolled.".into()))?;
-        let recipient = identity
-            .recipient
-            .ok_or_else(|| error("This node is not enrolled.".into()))?;
-        let base = record
-            .api_base_url
-            .clone()
-            .unwrap_or_else(|| sinomo_lm::vault::api_key_provider_base(provider));
-        let model = sinomo_lm::effective_model_name(
-            provider_id,
-            record
-                .default_model
-                .as_deref()
-                .unwrap_or(sinomo_lm::PROVIDER_DEFAULT_MODEL),
-        );
-        let grants =
-            sinomo_lm::vault::account_grants(provider, &base, &model, &node, &recipient.member_key);
-        OperatorCommand::Create {
-            item: Item {
-                record: None,
-                module_owner: None,
-                renewal: None,
-                label: format!("{provider_name} {}", record.account),
-                value,
-                grants,
-            },
-            recipients: [(node, recipient)].into(),
-        }
-    };
-    let reply = sinomo_client::vault::manage(&data, passphrase, command).map_err(error)?;
-    let reference = reply
-        .reference
-        .ok_or_else(|| error("Vault returned no item reference.".into()))?;
-    sinomo_lm::bind_vault_provider_account(&mut config, provider_id, Some(account), &reference)?;
-    write_model_config_for_node(&data, &config)?;
+    let reference =
+        connect_fresh_provider_credential(&data, &config, provider_id, account, passphrase, value)?;
     println!(
         "{provider_name} account saved. Vault reference {}",
         reference.encode()
     );
     Ok(())
+}
+
+fn connect_fresh_provider_credential(
+    data: &SinomoDataDir,
+    config: &sinomo_runtime::api::lm::ModelConfig,
+    provider: &str,
+    account: &str,
+    passphrase: sinomo_runtime::api::vault::SecretValue,
+    value: sinomo_runtime::api::vault::SecretValue,
+) -> Result<sinomo_runtime::api::vault::ItemRef, CliError> {
+    use sinomo_runtime::api::vault::{
+        OperatorCommand,
+        provider::{ProviderAccountTarget, ProviderCredential},
+    };
+    let error = |detail: String| CliError::AuthProvider { detail };
+    let target = ProviderAccountTarget::for_config(config, provider, account);
+    let scopes = sinomo_lm::vault::provider_connection_scopes(&target).map_err(error)?;
+    sinomo_client::vault::manage(
+        data,
+        passphrase,
+        OperatorCommand::ConnectProvider {
+            target,
+            credential: ProviderCredential::New(value),
+            scopes,
+        },
+    )
+    .map_err(error)?
+    .reference
+    .ok_or_else(|| error("Vault returned no provider binding.".into()))
 }
 
 fn test_api_key_provider(

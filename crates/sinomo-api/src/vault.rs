@@ -260,6 +260,11 @@ pub enum OperatorCommand {
         reference: ItemRef,
         target: Id,
     },
+    ConnectProvider {
+        target: provider::ProviderAccountTarget,
+        credential: provider::ProviderCredential,
+        scopes: Vec<(String, String)>,
+    },
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -715,6 +720,7 @@ pub struct ForegroundCall {
 
 pub mod channel;
 pub mod records;
+pub mod provider;
 pub mod unlock;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

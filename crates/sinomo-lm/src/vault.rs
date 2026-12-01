@@ -920,17 +920,8 @@ pub fn provider_configuration(
     let reply = api::send_daemon_rpc(daemon.address(), &req, std::time::Duration::from_secs(10))
         .map_err(|_| fail())?;
     reply.error_detail().map_err(|_| fail())?;
-    let read: kv::KvAuthoritativeRead<Vec<Option<kv::KvEntry>>> =
-        reply.decode_body().map_err(|_| fail())?;
-    if read.value.len() != 2
-        || read
-            .value
-            .iter()
-            .zip(&keys)
-            .any(|(r, k)| r.as_ref().is_some_and(|e| &e.key != k))
-    {
-        return Err(fail());
-    }
+    let read = kv::decode_cluster_kv_authoritative_entries_rpc_body(&reply.body, &keys)
+        .map_err(|_| fail())?;
     let floor = match &read.value[1] {
         None => false,
         Some(e)
@@ -1158,4 +1149,38 @@ pub fn use_record(
         reference: binding.reference,
         action,
     })
+}
+
+/// Exact actions and destinations reviewed when connecting an account in Providers.
+pub fn provider_connection_scopes(
+    target: &sinomo_runtime::api::vault::provider::ProviderAccountTarget,
+) -> Result<Vec<(String, String)>, String> {
+    let model = crate::effective_model_name(
+        &target.provider,
+        target
+            .model
+            .as_deref()
+            .unwrap_or(crate::PROVIDER_DEFAULT_MODEL),
+    );
+    let scopes = if let Some(p) = ApiKeyProvider::from_id(&target.provider) {
+        let base = target
+            .base
+            .clone()
+            .unwrap_or_else(|| api_key_provider_base(p));
+        api_key_grant_scopes(p, &base, &model)
+    } else if let Some(p) = RenewalProtocol::from_provider(&target.provider) {
+        let base = target
+            .base
+            .clone()
+            .map(Ok)
+            .unwrap_or_else(|| oauth_base(p))
+            .map_err(|_| "Unsupported subscription.")?;
+        oauth_grants(p, &base, &model)
+    } else {
+        return Err("This provider uses its own connection flow.".into());
+    };
+    if scopes.is_empty() {
+        return Err("No supported provider actions.".into());
+    }
+    Ok(scopes)
 }

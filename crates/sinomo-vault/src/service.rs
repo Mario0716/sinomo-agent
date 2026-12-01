@@ -441,6 +441,18 @@ impl VaultService {
                 let audit = crate::audit::change(&command);
                 match command {
                     OperatorCommand::Enroll | OperatorCommand::Identity => (),
+                    OperatorCommand::ConnectProvider {
+                        target,
+                        credential,
+                        scopes,
+                    } => {
+                        reply.reference = Some(
+                            self.connect_provider(
+                                cluster, &store, &local, target, credential, scopes,
+                            )
+                            .await?,
+                        );
+                    }
                     OperatorCommand::Backup {
                         references,
                         recipient,
@@ -1057,6 +1069,7 @@ impl Service for VaultService {
     }
     fn routes(&self) -> &'static [&'static str] {
         &[
+            vault::provider::BINDING_STATUS,
             vault::unlock::INFO,
             vault::FOREGROUND,
             vault::CHALLENGE,
@@ -1082,9 +1095,11 @@ impl Service for VaultService {
             .map(|&route| {
                 let auth = match route {
                     vault::USE | vault::ACTIONS => "component",
-                    vault::unlock::INFO | vault::FOREGROUND | vault::CHALLENGE | vault::MANAGE => {
-                        "local-command"
-                    }
+                    vault::provider::BINDING_STATUS
+                    | vault::unlock::INFO
+                    | vault::FOREGROUND
+                    | vault::CHALLENGE
+                    | vault::MANAGE => "local-command",
                     _ => "cluster-member",
                 };
                 let descriptor = ServiceRoute::new(route, self.name());
@@ -1103,6 +1118,14 @@ impl Service for VaultService {
     fn handle(&self, mut ctx: ServiceContext, request: ObjectRpcRequest) -> ServiceFuture<'_> {
         Box::pin(async move {
             match request.route.as_str() {
+                vault::provider::BINDING_STATUS if ctx.signer.is_local() => {
+                    let refs: Vec<ItemRef> =
+                        ctx.decode_request_body_bounded(&request, 64 * 1024).await?;
+                    let cluster = ctx.require_cluster(&request.route)?;
+                    let (id, _) = self.local_ids()?;
+                    let statuses = authority::binding_status(cluster.as_ref(), &id, &refs).await?;
+                    ctx.respond_value(&request.route, statuses)?;
+                }
                 vault::unlock::INFO if ctx.signer.is_local() => {
                     let (): () = ctx.decode_request_body_bounded(&request, 32).await?;
                     let store = ReplicaStore::new(&self.data);
@@ -1399,7 +1422,7 @@ impl VaultService {
     }
 }
 
-fn same_grant(a: &crate::UseGrant, b: &crate::UseGrant) -> bool {
+pub(super) fn same_grant(a: &crate::UseGrant, b: &crate::UseGrant) -> bool {
     a.source_node == b.source_node
         && a.source_member_key == b.source_member_key
         && a.workload == b.workload

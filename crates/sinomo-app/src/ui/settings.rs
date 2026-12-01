@@ -73,13 +73,13 @@ use crate::backend::config::{
     CONFIGURABLE_PROVIDERS, ConfigEditKind, ConfigItem, ProviderForm, REASONING_EFFORT_OPTIONS,
     TEXT_VERBOSITY_OPTIONS, add_provider_account, cluster_provider_summaries, load_provider_health,
     mark_provider_health_stale, provider_capabilities, provider_default_model,
-    provider_display_name, provider_forms, provider_requires_api_key, provider_uses_device_login,
+    provider_display_name, provider_requires_api_key, provider_uses_device_login,
     reasoning_effort_index, remove_provider_account, remove_provider_health, resolve_items,
-    run_provider_device_login, set_bool, set_provider_api_key,
-    set_provider_auto_compact_token_limit, set_provider_base_url, set_provider_chat_default,
-    set_provider_effort, set_provider_enabled, set_provider_max_context_tokens, set_provider_model,
-    set_provider_reasoning_budget, set_provider_text_verbosity, set_provider_vendor_options,
-    set_value, test_provider_connection, text_verbosity_index,
+    run_provider_device_login, set_bool, set_provider_auto_compact_token_limit,
+    set_provider_base_url, set_provider_chat_default, set_provider_effort, set_provider_enabled,
+    set_provider_max_context_tokens, set_provider_model, set_provider_reasoning_budget,
+    set_provider_text_verbosity, set_provider_vendor_options, set_value, test_provider_connection,
+    text_verbosity_index,
 };
 use crate::backend::modules::{ModuleConfigSnapshot, ModuleObservedState, module_ids_match};
 use crate::backend::mounts::{
@@ -328,10 +328,10 @@ pub struct SettingsState {
     pub provider_add_open: bool,
     pub provider_add_provider_index: usize,
     pub provider_add_account: String,
-    pub provider_add_api_key: String,
     credentials: credentials::CredentialForm,
-    provider_login_passphrase: zeroize::Zeroizing<String>,
-    provider_login_reset: u64,
+    provider_editor: Option<provider_credentials::Editor>,
+    provider_status_checked: Option<Instant>,
+    provider_editor_epoch: u64,
     pub provider_add_model: String,
     pub provider_add_base_url: String,
     pub provider_add_error: Option<String>,
@@ -604,7 +604,6 @@ struct SettingsProviderStructure {
 enum ProviderAddAuth {
     #[default]
     DeviceLogin,
-    ApiKey,
     None,
     Agy,
     Vault,
@@ -614,10 +613,9 @@ impl ProviderAddAuth {
     fn index(self) -> usize {
         match self {
             ProviderAddAuth::DeviceLogin => 0,
-            ProviderAddAuth::ApiKey => 1,
-            ProviderAddAuth::None => 2,
-            ProviderAddAuth::Agy => 3,
-            ProviderAddAuth::Vault => 4,
+            ProviderAddAuth::None => 1,
+            ProviderAddAuth::Agy => 2,
+            ProviderAddAuth::Vault => 3,
         }
     }
 }
@@ -732,7 +730,8 @@ struct SettingsFeedbackStructure {
 #[derive(Clone, Debug, PartialEq)]
 struct SettingsStructureSnapshot {
     credential_reset: u64,
-    provider_login_reset: u64,
+    provider_editor_epoch: u64,
+    provider_editor_open: bool,
     credential_filter: u64,
     node_target: (Option<String>, bool, Option<String>),
     selected: Option<SettingsSection>,
@@ -798,7 +797,9 @@ pub(crate) fn settings_structure_key(shared: &Shared) -> SettingsStructureKey {
         let providers = SettingsProviderStructure {
             add_open: settings.provider_add_open,
             add_provider_index: settings.provider_add_provider_index,
-            add_auth: if settings.provider_add_uses_device_login() {
+            add_auth: if settings.provider_add_uses_device_login()
+                || settings.provider_add_provider() == "claude"
+            {
                 ProviderAddAuth::DeviceLogin
             } else if sinomo_runtime::api::vault::ApiKeyProvider::from_id(
                 settings.provider_add_provider(),
@@ -806,8 +807,6 @@ pub(crate) fn settings_structure_key(shared: &Shared) -> SettingsStructureKey {
             .is_some()
             {
                 ProviderAddAuth::Vault
-            } else if settings.provider_add_requires_api_key() {
-                ProviderAddAuth::ApiKey
             } else if settings.provider_add_provider() == sinomo_lm::AGY_PROVIDER_ID {
                 ProviderAddAuth::Agy
             } else {
@@ -974,7 +973,8 @@ pub(crate) fn settings_structure_key(shared: &Shared) -> SettingsStructureKey {
         };
         SettingsStructureSnapshot {
             credential_reset: settings.credentials.reset,
-            provider_login_reset: settings.provider_login_reset,
+            provider_editor_epoch: settings.provider_editor_epoch,
+            provider_editor_open: settings.provider_editor.is_some(),
             credential_filter: settings.credentials.filter_version,
             node_target: (
                 settings.module_selected_node_id.clone(),
@@ -1113,6 +1113,8 @@ enum SettingsOperationDomain {
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 enum SettingsOperationScope {
+    ProviderBindings,
+    ProviderCredentials,
     Vault,
     ConfigField(String),
     Providers,
@@ -1131,7 +1133,9 @@ impl SettingsOperationScope {
     fn domain(&self) -> SettingsOperationDomain {
         match self {
             Self::ConfigField(_) => SettingsOperationDomain::Config,
-            Self::Vault | Self::Providers => SettingsOperationDomain::Providers,
+            Self::ProviderBindings | Self::ProviderCredentials | Self::Vault | Self::Providers => {
+                SettingsOperationDomain::Providers
+            }
             Self::Agents => SettingsOperationDomain::Agents,
             Self::Modules => SettingsOperationDomain::Modules,
             Self::SifsMount => SettingsOperationDomain::SifsMount,
@@ -1175,6 +1179,8 @@ struct SettingsOperationRequest {
 }
 
 enum SettingsOperation {
+    CheckProviderBindings(Vec<String>),
+    ProviderCredentials(provider_credentials::Request),
     Vault {
         passphrase: sinomo_runtime::api::vault::SecretValue,
         command: credentials::Management,
@@ -1198,7 +1204,6 @@ enum SettingsOperation {
     AddProvider {
         provider: String,
         account: String,
-        api_key: String,
         model: String,
         base_url: String,
         uses_device_login: bool,
@@ -1328,6 +1333,8 @@ struct SettingsOperationResult {
 }
 
 enum SettingsOperationPayload {
+    ProviderBindings(BTreeMap<String, sinomo_runtime::api::vault::provider::BindingStatus>),
+    ProviderChoices(Result<provider_credentials::Choices, String>),
     Vault(Result<credentials::Output, String>),
     Config(Result<ConfigOperationSuccess, String>),
     Providers(Result<ProviderOperationSuccess, String>),
@@ -1586,7 +1593,6 @@ impl AgentMcpServerForm {
 /// A text-editable field of a provider in the Providers section.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ProviderField {
-    ApiKey,
     Model,
     BaseUrl,
     ReasoningBudget,
@@ -1835,7 +1841,8 @@ impl SettingsState {
             Ok(_) => (resolve_items(config.as_ref()), None),
             Err(error) => (Vec::new(), Some(error.to_string())),
         };
-        let provider_forms = provider_forms(config.as_ref());
+        let provider_forms =
+            crate::backend::config::provider_forms_for_node(config.as_ref(), &backend.data_dir);
         let provider_health = provider_health_states(load_provider_health(config.as_ref()));
         let data_dir = backend.data_dir.clone();
         let skills_include_all = true;
@@ -1943,10 +1950,10 @@ impl SettingsState {
             provider_add_open: false,
             provider_add_provider_index: 0,
             provider_add_account: "default".to_string(),
-            provider_add_api_key: String::new(),
             credentials: Default::default(),
-            provider_login_passphrase: Default::default(),
-            provider_login_reset: 0,
+            provider_editor: None,
+            provider_editor_epoch: 0,
+            provider_status_checked: None,
             provider_add_model: provider_default_model(CONFIGURABLE_PROVIDERS[0]),
             provider_add_base_url: String::new(),
             provider_add_error: None,
@@ -2070,10 +2077,10 @@ impl SettingsState {
             provider_add_open: false,
             provider_add_provider_index: 0,
             provider_add_account: "default".to_string(),
-            provider_add_api_key: String::new(),
             credentials: Default::default(),
-            provider_login_passphrase: Default::default(),
-            provider_login_reset: 0,
+            provider_editor: None,
+            provider_editor_epoch: 0,
+            provider_status_checked: None,
             provider_add_model: provider_default_model(CONFIGURABLE_PROVIDERS[0]),
             provider_add_base_url: String::new(),
             provider_add_error: None,
@@ -2207,6 +2214,10 @@ impl SettingsState {
     pub(crate) fn rebind_backend(&mut self, backend: &Backend) {
         let retry_message = "Connection changed while the action was in flight; verify refreshed state before retrying.";
         self.operation_epoch.fetch_add(1, Ordering::AcqRel);
+        if self.provider_editor.is_some() {
+            self.close_provider_editor();
+        }
+        self.provider_status_checked = None;
         let pending_scopes = self.pending_operations.keys().cloned().collect::<Vec<_>>();
         let preserve_permission_write = self.pending_operations.keys().any(|scope| {
             matches!(
@@ -2217,6 +2228,10 @@ impl SettingsState {
         });
         for scope in &pending_scopes {
             match scope {
+                SettingsOperationScope::ProviderBindings => (),
+                SettingsOperationScope::ProviderCredentials => {
+                    self.install_choices(Err(retry_message.into()))
+                }
                 SettingsOperationScope::Vault => {
                     self.credentials.complete(Err(retry_message.to_string()));
                 }
@@ -2425,9 +2440,9 @@ impl SettingsState {
     }
 
     fn domain_pending(&self, domain: SettingsOperationDomain) -> bool {
-        self.pending_operations
-            .keys()
-            .any(|scope| scope.domain() == domain)
+        self.pending_operations.keys().any(|scope| {
+            scope != &SettingsOperationScope::ProviderBindings && scope.domain() == domain
+        })
     }
 
     fn sifs_mount_pending(&self) -> bool {
@@ -2616,7 +2631,9 @@ impl SettingsState {
 
     fn mark_operation_pending(&mut self, operation: &SettingsOperation) {
         match operation {
-            SettingsOperation::Vault { .. } => {}
+            SettingsOperation::CheckProviderBindings(_)
+            | SettingsOperation::ProviderCredentials(_)
+            | SettingsOperation::Vault { .. } => {}
             SettingsOperation::SetConfigValue { draft_key, .. } => {
                 self.field_errors
                     .insert(draft_key.clone(), "Saving…".to_string());
@@ -2780,6 +2797,10 @@ impl SettingsState {
     }
 
     fn apply_operation_queue_error(&mut self, scope: &SettingsOperationScope, error: String) {
+        if matches!(scope, SettingsOperationScope::ProviderCredentials) {
+            self.install_choices(Err(error));
+            return;
+        }
         if matches!(scope, SettingsOperationScope::Vault) {
             self.credentials.complete(Err(error));
             return;
@@ -2857,7 +2878,20 @@ impl SettingsState {
             effects.changed = true;
             let domain = result.scope.domain();
             match result.payload {
+                SettingsOperationPayload::ProviderBindings(statuses) => {
+                    crate::backend::config::apply_provider_bindings(
+                        &mut self.provider_forms,
+                        &statuses,
+                    )
+                }
+                SettingsOperationPayload::ProviderChoices(reply) => self.install_choices(reply),
                 SettingsOperationPayload::Vault(reply) => {
+                    if reply
+                        .as_ref()
+                        .is_ok_and(credentials::Output::changes_library)
+                    {
+                        self.provider_refresh_needed = true;
+                    }
                     if self.selected == Some(SettingsSection::Credentials) {
                         self.credentials.complete(reply);
                     }
@@ -2896,12 +2930,16 @@ impl SettingsState {
                     self.apply_operation_queue_error(&result.scope, error);
                 }
                 SettingsOperationPayload::Providers(Ok(success)) => {
+                    if result.scope == SettingsOperationScope::ProviderCredentials {
+                        self.close_provider_editor();
+                    }
                     self.server_generations
                         .bump(SettingsOperationDomain::Config);
                     self.server_generations
                         .bump(SettingsOperationDomain::Providers);
                     self.merge_config_scope(success.items, false);
                     self.config_error = None;
+                    self.provider_status_checked = Some(Instant::now());
                     self.provider_forms = success.forms;
                     self.provider_health = success.health;
                     effects.chat_providers = Some(success.chat_providers);
@@ -2917,7 +2955,6 @@ impl SettingsState {
                             if self.draft_generations.providers == result.draft_generation {
                                 self.close_provider_add();
                                 self.provider_add_account = "default".to_string();
-                                self.provider_add_api_key.clear();
                                 self.provider_add_base_url.clear();
                                 self.provider_add_model =
                                     provider_default_model(self.provider_add_provider());
@@ -3242,6 +3279,12 @@ impl SettingsState {
 
     /// Open a section's detail page.
     pub fn open(&mut self, section: SettingsSection) {
+        if section == SettingsSection::Providers && self.selected != Some(section) {
+            self.provider_refresh_needed = true;
+        }
+        if section != SettingsSection::Providers && self.provider_editor.is_some() {
+            self.close_provider_editor();
+        }
         if section == SettingsSection::Credentials {
             self.credentials.protect(&self.data_dir);
         }
@@ -3249,10 +3292,6 @@ impl SettingsState {
             && section != SettingsSection::Credentials
         {
             self.leave_credentials();
-        }
-        if section != SettingsSection::Providers {
-            self.provider_login_passphrase = Default::default();
-            self.provider_login_reset = self.provider_login_reset.wrapping_add(1);
         }
         self.selected = Some(section);
     }
@@ -3747,35 +3786,18 @@ impl SettingsState {
         provider_uses_device_login(self.provider_add_provider())
     }
 
-    fn provider_add_requires_api_key(&self) -> bool {
-        provider_requires_api_key(self.provider_add_provider())
-    }
-
-    fn provider_add_can_submit(&self) -> bool {
-        !self.provider_add_requires_api_key()
-            || sinomo_runtime::api::vault::ItemRef::parse(self.provider_add_api_key.trim())
-                .is_some()
-    }
-
     fn set_provider_add_provider(&mut self, index: usize) {
         if index >= CONFIGURABLE_PROVIDERS.len() {
             return;
         }
         self.provider_add_provider_index = index;
         self.provider_add_model = provider_default_model(self.provider_add_provider());
-        self.provider_add_api_key.clear();
         self.provider_add_error = None;
         self.mark_draft_changed(SettingsOperationDomain::Providers);
     }
 
     fn set_provider_add_account(&mut self, value: String) {
         self.provider_add_account = value;
-        self.mark_draft_changed(SettingsOperationDomain::Providers);
-        self.provider_add_error = None;
-    }
-
-    fn set_provider_add_api_key(&mut self, value: String) {
-        self.provider_add_api_key = value;
         self.mark_draft_changed(SettingsOperationDomain::Providers);
         self.provider_add_error = None;
     }
@@ -3801,6 +3823,9 @@ impl SettingsState {
     }
     /// Return to the menu level (narrow layout).
     fn back_to_menu(&mut self) {
+        if self.provider_editor.is_some() {
+            self.close_provider_editor();
+        }
         if self.selected == Some(SettingsSection::Credentials) {
             self.leave_credentials();
         }
@@ -3814,6 +3839,10 @@ impl SettingsState {
     /// section menu. Wide layouts normally have no back affordance, but clearing
     /// `selected` is harmless because the wide view always supplies a fallback.
     pub(crate) fn navigate_back(&mut self) -> bool {
+        if self.provider_editor.is_some() {
+            self.close_provider_editor();
+            return true;
+        }
         if self.selected == Some(SettingsSection::Credentials) && self.credentials.back() {
             return true;
         }
@@ -4177,7 +4206,6 @@ impl SettingsState {
             .get(&draft_key)
             .cloned()
             .unwrap_or_else(|| match field {
-                ProviderField::ApiKey => String::new(),
                 ProviderField::Model => form.default_model.clone(),
                 ProviderField::BaseUrl => form.api_base_url.clone(),
                 ProviderField::ReasoningBudget => form
@@ -4234,43 +4262,28 @@ impl SettingsState {
     /// Start a provider's OAuth device-login flow on a background thread. Progress + the result
     /// arrive via a channel drained on the UI wake (`pump_device_login`); `waker` lets the worker
     /// refresh the UI as it proceeds.
-    fn begin_device_login(&mut self, index: usize, waker: Option<sui::UiHandle>) {
-        let Some(form) = self.provider_forms.get(index) else {
-            return;
-        };
-        if !form.uses_device_login {
-            return;
-        }
-        let provider = form.provider.clone();
-        let account = form.account.clone();
+    fn begin_device_login(
+        &mut self,
+        target: sinomo_runtime::api::vault::provider::ProviderAccountTarget,
+        passphrase: sinomo_runtime::api::vault::SecretValue,
+        waker: Option<sui::UiHandle>,
+    ) {
+        let provider = target.provider.clone();
+        let account = target.account.clone();
         if !self.selected_settings_node_is_local()
             || !sinomo_client::vault::private_entry_available(&self.data_dir)
         {
             self.provider_action_error = Some("Sign in on the enrolled local node.".into());
             return;
         }
-        if self.provider_login_passphrase.is_empty() {
-            self.provider_action_error =
-                Some("Enter the vault passphrase for provider sign-in.".into());
-            return;
-        }
-        let passphrase = sinomo_runtime::api::vault::SecretValue::new(std::mem::take(
-            &mut *self.provider_login_passphrase,
-        ));
-        self.provider_login_reset = self.provider_login_reset.wrapping_add(1);
         let data = self.data_dir.clone();
-        let config = self.config.clone();
-        let worker_account = account.clone();
         let (tx, rx) = std::sync::mpsc::channel();
-        let worker_provider = provider.clone();
         let spawned = std::thread::Builder::new()
             .name("sinomo-app-device-login".to_string())
             .spawn(move || {
                 let result = run_provider_device_login(
                     &data,
-                    config.as_ref(),
-                    &worker_provider,
-                    &worker_account,
+                    target,
                     passphrase,
                     |verification_uri, user_code| {
                         let _ = tx.send(DeviceLoginEvent::Prompt {
@@ -4358,7 +4371,8 @@ impl SettingsOperation {
     fn is_slow(&self) -> bool {
         matches!(
             self,
-            SettingsOperation::Vault { .. }
+            SettingsOperation::ProviderCredentials(_)
+                | SettingsOperation::Vault { .. }
                 | SettingsOperation::TestProviderConnection { .. }
                 | SettingsOperation::TestAgent { .. }
                 | SettingsOperation::CreateClusterInvite
@@ -4414,6 +4428,12 @@ fn execute_settings_operation(
     operation: SettingsOperation,
 ) -> SettingsOperationPayload {
     match operation {
+        SettingsOperation::CheckProviderBindings(keys) => {
+            SettingsOperationPayload::ProviderBindings(
+                crate::backend::config::provider_binding_statuses(&backend.data_dir, keys),
+            )
+        }
+        SettingsOperation::ProviderCredentials(req) => req.execute(backend),
         SettingsOperation::Vault {
             passphrase,
             command,
@@ -4482,7 +4502,6 @@ fn execute_settings_operation(
         SettingsOperation::AddProvider {
             provider,
             account,
-            api_key,
             model,
             base_url,
             uses_device_login,
@@ -4491,7 +4510,7 @@ fn execute_settings_operation(
                 backend.config.as_ref(),
                 &provider,
                 &account,
-                &api_key,
+                "",
                 &model,
                 &base_url,
             )?;
@@ -4567,9 +4586,6 @@ fn execute_settings_operation(
             draft_key,
         } => SettingsOperationPayload::Providers((|| {
             match field {
-                ProviderField::ApiKey => {
-                    set_provider_api_key(backend.config.as_ref(), &provider, &account, &raw)
-                }
                 ProviderField::Model => {
                     set_provider_model(backend.config.as_ref(), &provider, &account, &raw)
                 }
@@ -4975,7 +4991,10 @@ fn provider_operation_success(
         .map_err(|error| error.to_string())?;
     Ok(ProviderOperationSuccess {
         items: resolve_items(backend.config.as_ref()),
-        forms: provider_forms(backend.config.as_ref()),
+        forms: crate::backend::config::provider_forms_for_node(
+            backend.config.as_ref(),
+            &backend.data_dir,
+        ),
         chat_providers: cluster_provider_summaries(backend.config.as_ref()),
         health: provider_health_states(load_provider_health(backend.config.as_ref())),
         effect,
@@ -5565,7 +5584,6 @@ fn schema_default_number(range: Option<&sinomo_runtime::config::ConfigNumberRang
 /// Field-error map key for a provider text field (Providers section).
 fn provider_field_key(provider: &str, account: &str, field: ProviderField) -> String {
     let suffix = match field {
-        ProviderField::ApiKey => "api_key",
         ProviderField::Model => "model",
         ProviderField::BaseUrl => "base_url",
         ProviderField::ReasoningBudget => "reasoning_budget_tokens",
@@ -5578,7 +5596,6 @@ fn provider_field_key(provider: &str, account: &str, field: ProviderField) -> St
 
 fn provider_field_saved_message(field: ProviderField) -> &'static str {
     match field {
-        ProviderField::ApiKey => "API key saved to lm.providers",
         ProviderField::Model => "Default model saved to lm.providers",
         ProviderField::BaseUrl => "API base URL saved to lm.providers",
         ProviderField::ReasoningBudget => "Reasoning budget saved to lm.providers",
@@ -6042,7 +6059,10 @@ fn provider_capabilities_summary(provider: &str) -> String {
 }
 
 fn provider_credential_note(form: &ProviderForm) -> &'static str {
-    if form.uses_device_login || form.provider == sinomo_lm::AGY_PROVIDER_ID {
+    if form.provider == "claude"
+        || form.uses_device_login
+        || form.provider == sinomo_lm::AGY_PROVIDER_ID
+    {
         "sign-in required"
     } else if provider_requires_api_key(&form.provider) {
         "API key required"
@@ -6712,6 +6732,31 @@ fn queue_settings_operation(
 }
 
 pub(crate) fn pump_background_operations(shared: &Shared) -> bool {
+    if shared.active_tab() == Tab::Settings {
+        let keys = {
+            let mut st = shared.settings_mut_unpublished();
+            if st.selected == Some(SettingsSection::Providers)
+                && st.provider_editor.is_none()
+                && !st.provider_refresh_needed
+                && !st.domain_pending(SettingsOperationDomain::Providers)
+                && st
+                    .provider_status_checked
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(30))
+            {
+                st.provider_status_checked = Some(Instant::now());
+                crate::backend::config::provider_binding_keys(&st.provider_forms)
+            } else {
+                vec![]
+            }
+        };
+        if !keys.is_empty() {
+            queue_settings_operation(
+                shared,
+                SettingsOperationScope::ProviderBindings,
+                SettingsOperation::CheckProviderBindings(keys),
+            );
+        }
+    }
     let (refresh_providers, invalidate_health) = {
         let mut settings = shared.settings_mut_unpublished();
         (
@@ -6733,7 +6778,6 @@ pub(crate) fn pump_background_operations(shared: &Shared) -> bool {
         }
         return false;
     }
-    let waker = shared.borrow().waker.clone();
     for scope in shared.workspace_scopes() {
         if scope.workspace_kind() != Some(crate::state::WorkspaceTabKind::Chat) {
             continue;
@@ -6760,7 +6804,12 @@ pub(crate) fn pump_background_operations(shared: &Shared) -> bool {
                 .iter()
                 .position(|form| form.provider == provider && form.account == account);
             if let Some(index) = index {
-                ready.settings.begin_device_login(index, waker);
+                if ready.settings.selected == Some(SettingsSection::Providers) {
+                    ready.settings.open_used_account(&provider, &account);
+                    ready
+                        .settings
+                        .edit_credential(index, provider_credentials::Mode::SignIn);
+                }
             }
         }
     }
@@ -9695,7 +9744,25 @@ fn provider_card(
         )
     };
     let health = card.select_named("settings provider health", |card| {
-        provider_health_presentation(&card.health)
+        if card.form.binding_status
+            == Some(sinomo_runtime::api::vault::provider::BindingStatus::Missing)
+        {
+            ProviderHealthPresentation {
+                label: "Reauthentication required",
+                tone: SemanticTone::Warning,
+                icon: IconGlyph::Lock,
+            }
+        } else if card.form.binding_status
+            == Some(sinomo_runtime::api::vault::provider::BindingStatus::Unavailable)
+        {
+            ProviderHealthPresentation {
+                label: "Credential status unavailable",
+                tone: SemanticTone::Neutral,
+                icon: IconGlyph::Lock,
+            }
+        } else {
+            provider_health_presentation(&card.health)
+        }
     });
     let health_label = derived(health.clone(), "settings provider health label", |health| {
         health.label.to_string()
@@ -9906,6 +9973,9 @@ fn provider_card(
                     card.form.default_model.clone(),
                     !card.model_options().is_empty(),
                     card.form.uses_device_login,
+                    card.form.credential_ref.clone(),
+                    card.form.binding_status
+                        == Some(sinomo_runtime::api::vault::provider::BindingStatus::Missing),
                     card.form.supports_reasoning,
                 )
             }),
@@ -10039,105 +10109,14 @@ fn provider_advanced_settings(
             .build(shared),
     );
     body = body.with_child(provider_subsection_heading(shared, reader, "Credentials"));
-    if form.uses_device_login {
-        let button = {
-            let s = shared.clone();
-            let label = shared.clone();
-            sui::Button::new(if form.signed_in {
-                "Re-authenticate"
-            } else {
-                "Sign in"
-            })
-            .label_when(move || {
-                let signed_in = label
-                    .settings()
-                    .provider_forms
-                    .get(index)
-                    .is_some_and(|form| form.signed_in);
-                if signed_in {
-                    "Re-authenticate"
-                } else {
-                    "Sign in"
-                }
-                .to_string()
-            })
-            .theme_when(clone_reader(reader))
-            .on_press(move || {
-                let waker = s.borrow().waker.clone();
-                s.settings_mut().begin_device_login(index, waker);
-            })
-        };
-        let resets = settings_projection(shared, "provider sign-in credential cleared", |s| {
-            s.provider_login_reset
-        });
-        let ready = sinomo_client::vault::private_entry_available(&shared.settings().data_dir)
-            && shared.settings().selected_settings_node_is_local();
-        let secret_field = if ready {
-            let shared = shared.clone();
-            let reader = reader.clone();
-            widgets::Boxed::new(RebuildOnChange::key_from(resets, move |_| {
-                let s = shared.clone();
-                WidgetPod::new(
-                    PasswordInput::new("provider-sign-in-vault-passphrase")
-                        .placeholder("Vault passphrase")
-                        .theme_when(clone_reader(&reader))
-                        .on_change(move |v| {
-                            s.settings_mut().provider_login_passphrase = zeroize::Zeroizing::new(v)
-                        }),
-                )
-            }))
-        } else {
-            widgets::Boxed::new(Label::new("Sign in on an enrolled private node."))
-        };
-        let auth = Stack::vertical()
-            .gap(6.0)
-            .alignment(Alignment::Stretch)
-            .with_child(secret_field)
-            .with_child(status_reflector(shared, index, reader))
-            .with_child(Stack::horizontal().with_child(button));
-        body = body.with_child(
-            FormRow::new("Sign-in", auth)
-                .stacked()
-                .theme_when(clone_reader(reader)),
-        );
-    } else if provider_requires_api_key(&form.provider) {
-        let api_key = provider_field_key(&form.provider, &form.account, ProviderField::ApiKey);
-        let api_value = shared.settings().field_draft_or(&api_key, String::new);
-        let on_change = {
-            let s = shared.clone();
-            move |value: String| {
-                s.settings_mut()
-                    .set_provider_field_draft(index, ProviderField::ApiKey, value);
-            }
-        };
-        let has_key = card.select_named("settings provider has API key", |card| {
-            card.form.has_api_key
-        });
-        body = body.with_child(password_save_inline_row(
-            shared,
-            reader,
-            &format!("provider-{index}-api-key"),
-            if sinomo_runtime::api::vault::ApiKeyProvider::from_id(&form.provider).is_some() {
-                "Vault reference"
-            } else {
-                "API key"
-            },
-            api_key,
-            api_value,
-            has_key,
-            on_change,
-            {
-                let s = shared.clone();
-                move || {
-                    let operation = s
-                        .settings()
-                        .provider_field_operation(index, ProviderField::ApiKey);
-                    if let Some(operation) = operation {
-                        queue_settings_operation(&s, SettingsOperationScope::Providers, operation);
-                    }
-                }
-            },
-        ));
+    if form.provider == "claude"
+        || form.uses_device_login
+        || sinomo_runtime::api::vault::ApiKeyProvider::from_id(&form.provider).is_some()
+    {
+        body = body.with_child(provider_credentials::buttons(shared, reader, index, &form));
+        if form.uses_device_login {
+            body = body.with_child(status_reflector(shared, index, reader));
+        }
     } else {
         body = body.with_child(value_row(
             shared,
@@ -10596,34 +10575,6 @@ where
     inline_row(label, FieldWithAction::new(input, save).gap(6.0)).theme_when(clone_reader(reader))
 }
 
-fn password_save_inline_row<C, S>(
-    shared: &Shared,
-    reader: &ThemeReader,
-    name: &str,
-    label: &str,
-    draft_key: String,
-    value: impl Into<String>,
-    stored: impl Observable<bool> + 'static,
-    on_change: C,
-    on_save: S,
-) -> FormRow
-where
-    C: FnMut(String) + 'static,
-    S: FnMut() + 'static,
-{
-    // The placeholder says whether a key is stored; a save updates it without replacing the field.
-    let input = Restyle::new(
-        PasswordInput::new(name)
-            .value(value)
-            .theme_when(clone_reader(reader))
-            .on_change(on_change),
-        stored,
-        |input, stored| input.placeholder(if *stored { "Configured" } else { "Not set" }),
-    );
-    let save = provider_save_button(shared, reader, label, draft_key, on_save);
-    inline_row(label, FieldWithAction::new(input, save).gap(6.0)).theme_when(clone_reader(reader))
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ProviderHealthPresentation {
     label: &'static str,
@@ -10706,7 +10657,16 @@ fn provider_model_text_row(
 }
 
 fn provider_auth_summary(form: &ProviderForm) -> &'static str {
-    if form.uses_device_login || form.provider == sinomo_lm::AGY_PROVIDER_ID {
+    use sinomo_runtime::api::vault::provider::BindingStatus;
+    match form.binding_status {
+        Some(BindingStatus::Missing) => return "Reauthentication required",
+        Some(BindingStatus::Unavailable) => return "Credential status unavailable",
+        _ => (),
+    }
+    if form.provider == "claude"
+        || form.uses_device_login
+        || form.provider == sinomo_lm::AGY_PROVIDER_ID
+    {
         if form.signed_in {
             "Credential stored"
         } else {
@@ -11055,13 +11015,18 @@ fn provider_management_row(
 /// The account list and the add form stay mounted side by side; opening or closing the form
 /// only switches between them, so neither loses its scroll, fields, or focus.
 fn section_providers(shared: &Shared, reader: &ThemeReader) -> impl Widget + use<> {
-    let add_open = settings_projection(shared, "settings providers add open", |snapshot| {
-        usize::from(snapshot.providers.add_open)
+    let selection = settings_projection(shared, "provider settings page", |snapshot| {
+        if snapshot.provider_editor_open {
+            2
+        } else {
+            usize::from(snapshot.providers.add_open)
+        }
     });
     SwitchView::new()
         .with_child(provider_list_view(shared, reader))
         .with_child(provider_add_view(shared, reader))
-        .selected_from(add_open)
+        .with_child(provider_credentials::view(shared, reader))
+        .selected_from(selection)
 }
 
 #[cfg(test)]
@@ -11273,39 +11238,16 @@ fn provider_add_view(shared: &Shared, reader: &ThemeReader) -> impl Widget + use
         )
         .theme_when(clone_reader(reader))
     };
-    let api_key = {
-        let s = shared.clone();
-        let current = shared.clone();
-        let input = PasswordInput::new("provider-add-api-key")
-            .value(shared.settings().provider_add_api_key.clone())
-            .placeholder("Paste API key")
-            .theme_when(clone_reader(reader))
-            .on_change(move |value| s.settings_mut().set_provider_add_api_key(value));
-        let input = Restyle::new(input, resets.clone(), move |mut input, _| {
-            let value = current.settings().provider_add_api_key.clone();
-            if input.current_value() != value {
-                input.set_value(value);
-            }
-            input
-        });
-        inline_row("API key", input).theme_when(clone_reader(reader))
-    };
     let auth = SwitchView::new()
-        .with_child(value_row(
-            shared,
-            reader,
-            "Authentication",
-            "Device login after add",
-        ))
         .with_child(
             Column::new(reader, |_| 8.0)
-                .with_child(api_key)
                 .with_child(value_row(
                     shared,
                     reader,
-                    "Requirement",
-                    "API key required before adding.",
-                )),
+                    "Authentication",
+                    "Sign in with the provider or choose a saved subscription.",
+                ))
+                .with_child(provider_credentials::new_saved_button(shared, reader)),
         )
         .with_child(value_row(
             shared,
@@ -11319,17 +11261,11 @@ fn provider_add_view(shared: &Shared, reader: &ThemeReader) -> impl Widget + use
         ))
         .with_child(
             Column::new(reader, |_| 8.0)
-                .with_child(field(
-                    "provider-add-vault-reference",
-                    "Vault reference",
-                    "Saved credential reference",
-                    |settings| settings.provider_add_api_key.clone(),
-                    SettingsState::set_provider_add_api_key,
-                ))
                 .with_child(muted_label(
                     shared,
-                    "Copy a vault reference from Credentials → Manage to add this account.",
-                )),
+                    "Enter a new API key or choose a saved credential.",
+                ))
+                .with_child(provider_credentials::new_saved_button(shared, reader)),
         )
         .selected_from(settings_projection(
             shared,
@@ -11388,7 +11324,15 @@ fn provider_add_view(shared: &Shared, reader: &ThemeReader) -> impl Widget + use
         let label = shared.clone();
         sui::Button::new(ADD_PROVIDER_LABEL)
             .label_when(move || {
-                if label.settings().provider_add_uses_device_login() {
+                if sinomo_runtime::api::vault::ApiKeyProvider::from_id(
+                    label.settings().provider_add_provider(),
+                )
+                .is_some()
+                {
+                    "Enter API key and add"
+                } else if label.settings().provider_add_uses_device_login()
+                    || label.settings().provider_add_provider() == "claude"
+                {
                     "Add and sign in"
                 } else {
                     ADD_PROVIDER_LABEL
@@ -11400,19 +11344,30 @@ fn provider_add_view(shared: &Shared, reader: &ThemeReader) -> impl Widget + use
             .enabled_when({
                 let s = s.clone();
                 move || {
-                    s.settings().provider_add_can_submit()
-                        && !s
-                            .settings()
-                            .domain_pending(SettingsOperationDomain::Providers)
+                    !s.settings()
+                        .domain_pending(SettingsOperationDomain::Providers)
                 }
             })
             .on_press(move || {
+                if sinomo_runtime::api::vault::ApiKeyProvider::from_id(
+                    s.settings().provider_add_provider(),
+                )
+                .is_some()
+                {
+                    s.settings_mut()
+                        .pick_for_new_account(provider_credentials::Mode::NewKey);
+                    return;
+                }
+                if s.settings().provider_add_provider() == "claude" {
+                    s.settings_mut()
+                        .pick_for_new_account(provider_credentials::Mode::SignIn);
+                    return;
+                }
                 let operation = {
                     let settings = s.settings();
                     SettingsOperation::AddProvider {
                         provider: settings.provider_add_provider().to_string(),
                         account: settings.provider_add_account.trim().to_string(),
-                        api_key: settings.provider_add_api_key.clone(),
                         model: settings.provider_add_model.clone(),
                         base_url: settings.provider_add_base_url.clone(),
                         uses_device_login: settings.provider_add_uses_device_login(),
@@ -17322,7 +17277,7 @@ mod tests {
     }
 
     use super::*;
-    use crate::backend::Backend;
+    use crate::backend::{Backend, config::provider_forms};
     use crate::state::{AppState, Shared};
     use crate::ui::chat::{ActivityTone, ChatActivityEntry};
 
@@ -17879,7 +17834,7 @@ mod tests {
         let providers_key = provider_section_signature(&shared);
         shared
             .settings_mut()
-            .set_provider_add_api_key("secret".to_string());
+            .set_provider_add_account("work".to_string());
         assert_eq!(
             provider_section_signature(&shared),
             providers_key,
@@ -18732,15 +18687,6 @@ mod tests {
             );
             assert!(state.config_value_operation(idx).is_none());
         }
-    }
-
-    #[test]
-    fn provider_api_key_field_seeds_blank() {
-        // The API-key TextInput is seeded with an empty value (the stored key is never surfaced).
-        // This mirrors the build-time seed used by the add-provider form and provider cards.
-        let backend = Backend::local_fallback();
-        let state = SettingsState::new(&backend);
-        assert!(state.provider_add_api_key.is_empty());
     }
 
     #[test]
@@ -20857,52 +20803,6 @@ mod tests {
     }
 
     #[test]
-    fn provider_add_requires_api_key_for_key_based_providers() {
-        let backend = Backend::local_fallback();
-        let mut state = SettingsState::new(&backend);
-        state.open_provider_add();
-        state.set_provider_add_provider(
-            CONFIGURABLE_PROVIDERS
-                .iter()
-                .position(|provider| provider_requires_api_key(provider))
-                .expect("api-key provider"),
-        );
-
-        assert!(
-            !state.provider_add_can_submit(),
-            "API-key providers should not be addable with an empty credential"
-        );
-
-        state.set_provider_add_api_key(fixture_vault_reference("work"));
-        assert!(
-            state.provider_add_can_submit(),
-            "a valid vault reference should enable the add action"
-        );
-
-        state.set_provider_add_provider(
-            CONFIGURABLE_PROVIDERS
-                .iter()
-                .position(|provider| provider_uses_device_login(provider))
-                .expect("device-login provider"),
-        );
-        assert!(
-            state.provider_add_can_submit(),
-            "device-login providers collect credentials after the account is added"
-        );
-
-        state.set_provider_add_provider(
-            CONFIGURABLE_PROVIDERS
-                .iter()
-                .position(|provider| *provider == sinomo_runtime::api::lm::OLLAMA_PROVIDER_ID)
-                .expect("Ollama provider"),
-        );
-        assert!(
-            state.provider_add_can_submit(),
-            "local Responses providers should not require an API key"
-        );
-    }
-
-    #[test]
     fn provider_capabilities_surface_hosted_realtime_and_local_features() {
         let openai = provider_capabilities_summary("openai");
         assert!(openai.contains("Responses API"));
@@ -21960,12 +21860,10 @@ mod tests {
         );
         assert!(
             window
-                .get_by_text(
-                    "Copy a vault reference from Credentials → Manage to add this account."
-                )
+                .get_by_text("Enter a new API key or choose a saved credential.")
                 .count()?
                 >= 1,
-            "API-key provider add form should explain why the primary action starts disabled"
+            "API-key provider setup should offer direct entry and saved credentials"
         );
 
         Ok(())
@@ -23279,6 +23177,7 @@ mod tests {
 }
 
 mod credentials;
+mod provider_credentials;
 mod usage_settings;
 pub(crate) fn open_usage_skill(shared: &Shared, id: &str, version: &str) {
     let selected = (id.to_string(), version.to_string());
