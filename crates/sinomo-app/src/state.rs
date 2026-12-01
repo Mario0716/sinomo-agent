@@ -21,6 +21,8 @@ use sinomo_runtime::local::SinomoDataDir;
 
 use crate::backend::{Backend, Connection, app_config, probe_runtime_connection};
 use crate::rendering::{AppRenderMode, resolve_render_options};
+use crate::backend::app_config::WorkspaceMode;
+use crate::system_appearance::SystemAppearance;
 use crate::theme::{AppTextScale, AppThemeMode, resolve_theme_with_preferences};
 use crate::ui::chat::{ChatState, ChatStructureKey};
 use crate::ui::cluster::{ClusterState, ClusterStructureKey};
@@ -30,7 +32,16 @@ use crate::ui::settings::{
     SettingsSection, SettingsState, SettingsStructureKey, settings_structure_key,
 };
 
+mod layouts;
+mod modules;
 mod tabs;
+pub(crate) use modules::{
+    MODULE_COMMAND_PREFIX, MODULE_PANEL_BASE, MODULE_PANEL_END, ModuleCatalog, ModuleCommandResult,
+    ModulePanel,
+};
+#[cfg(test)]
+pub(crate) use modules::fixtures as modules_fixtures;
+pub(crate) use layouts::{LayoutId, LayoutSet};
 pub(crate) use tabs::{WorkspaceSelection, WorkspaceTab};
 pub use tabs::{WorkspaceTabId, WorkspaceTabKind};
 
@@ -261,7 +272,10 @@ impl HealthIssue {
 /// Everything that requires a resolved backend — populated once connected.
 pub struct ReadyState {
     pub backend: Backend,
-    pub chat: ChatState,
+    /// The chat built while connecting, so the chat engine is running by the time the
+    /// window is ready. The UI thread opens it as the first chat tab. `None` when the
+    /// restored workspace brings its own chat tabs.
+    pub(crate) initial_chat: Option<ChatState>,
     pub cluster: ClusterState,
     pub evolution: EvolutionState,
     pub files: FilesState,
@@ -307,22 +321,39 @@ impl ReadyState {
         let restored = crate::restoration::load(&backend.data_dir);
         let restored_workspace = restored.as_ref().ok().cloned().flatten();
         progress("Starting the chat engine…");
-        let chat = ChatState::new_with_restoration(&backend, waker, restored);
+        // A workspace saved with its chats as tabs restores them on the UI thread.
+        let restores_chat_tabs = restored_workspace.as_ref().is_some_and(|snapshot| {
+            snapshot.chat.is_none()
+                && snapshot
+                    .tabs
+                    .iter()
+                    .any(|tab| matches!(tab, crate::restoration::OpenTabSnapshot::Chat(_)))
+        });
+        let initial_chat = (!restores_chat_tabs)
+            .then(|| ChatState::new_with_restoration(&backend, waker, restored));
         progress("Reading cluster status…");
-        let cluster = ClusterState::new(&backend);
+        let mut cluster = ClusterState::new(&backend);
         progress("Preparing the file browser…");
         let files = FilesState::new(&backend);
         progress("Reading evolution goals…");
         let evolution = EvolutionState::new(&backend);
         progress("Reading settings…");
-        let settings = if interactive {
+        let mut settings = if interactive {
             SettingsState::new_lightweight(&backend)
         } else {
             SettingsState::new(&backend)
         };
+        if let Some(snapshot) = restored_workspace.as_ref() {
+            if let Some(subview) = snapshot.cluster_subview {
+                cluster.subview = subview;
+            }
+            if let Some(section) = snapshot.settings_section {
+                settings.open(section);
+            }
+        }
         Self {
             backend,
-            chat,
+            initial_chat,
             cluster,
             evolution,
             files,
@@ -340,11 +371,47 @@ pub struct AppState {
     pub(crate) updates: crate::updates::AppUpdates,
     pub active_tab: Tab,
     pub(crate) workspace_tabs: Vec<Rc<WorkspaceTab>>,
+    /// The state of every chat tab. Chats live here rather than inside their tabs so a
+    /// handle with no chat of its own can reach the current chat through one borrow.
+    pub(crate) chats: Vec<ChatSlot>,
     pub(crate) active_workspace_tab: Option<WorkspaceTabId>,
+    /// The chat tab that was selected last: the current chat.
     pub(crate) last_chat_tab: Option<WorkspaceTabId>,
     pub(crate) next_workspace_tab_id: u64,
+    /// Whether surfaces are shown one at a time or as docked panels.
+    pub workspace_mode: WorkspaceMode,
+    /// Whether the window is too narrow for panels side by side. A compact window shows one
+    /// surface at a time whatever the chosen workspace.
+    pub(crate) compact_window: bool,
+    /// The surfaces on screen in the docked workspace. `None` in the tabbed workspace, where
+    /// exactly the selected surface is on screen.
+    pub(crate) visible_surfaces: Option<Vec<WorkspaceSelection>>,
+    /// The tool panels on screen in the docked workspace.
+    pub(crate) visible_tools: Vec<crate::ui::dock::ToolPanel>,
+    /// Every layout, and which one is active.
+    pub(crate) layouts: LayoutSet,
+    /// The mounted docked workspace, for commands that show or hide a panel.
+    pub(crate) dock: Option<sui::DockWorkspaceState>,
+    /// The drag scope panels travel in: between the docked workspace, the panel drawer, and
+    /// the title bar's layout tabs and destination buttons.
+    pub(crate) panel_drag_scope: sui::DragDropScope,
+    /// The panel being dragged, from when its drag starts until the workspace has settled
+    /// where it ended up.
+    pub(crate) panel_drag: Option<crate::ui::dock::PanelDrag>,
+    /// A panel dropped on a layout's tab or destination button, to be placed in that layout
+    /// once the workspace shows it.
+    pub(crate) pending_panel_drop: Option<sui::DockPanelId>,
+    /// What the active modules contribute to the shell.
+    pub(crate) modules: ModuleCatalog,
     pub theme_mode: AppThemeMode,
+    /// The operating system's light or dark preference, which the System theme follows. `None`
+    /// where the platform reports none and in headless rendering, which stays deterministic.
+    pub system_appearance: Option<SystemAppearance>,
+    /// Changes of the OS preference from the appearance watcher (drained by the shell on wake).
+    pub(crate) system_appearance_rx: Option<Receiver<Option<SystemAppearance>>>,
     pub text_scale: AppTextScale,
+    pub(crate) accent: crate::theme::AppAccent,
+    pub(crate) density: crate::theme::AppDensity,
     pub render_mode: AppRenderMode,
     pub data_dir: Arc<SinomoDataDir>,
     /// Live status line for the title-bar indicator while connecting.
@@ -372,7 +439,8 @@ impl AppState {
     pub fn connecting() -> Self {
         let data_dir = Arc::new(app_config::default_data_dir());
         let theme_mode = app_config::load_theme(&data_dir);
-        let text_scale = app_config::load_text_scale(&data_dir);
+        let preferences = app_config::load_theme_preferences(&data_dir);
+        let text_scale = preferences.text_scale;
         let render_mode = app_config::load_render_mode(&data_dir);
         Self {
             #[cfg(all(feature="desktop", any(target_os="linux",target_os="windows",target_os="macos")))]
@@ -385,11 +453,26 @@ impl AppState {
                 .unwrap_or_default(),
             active_tab: Tab::Sinomo,
             workspace_tabs: Vec::new(),
+            chats: Vec::new(),
             active_workspace_tab: None,
             last_chat_tab: None,
             next_workspace_tab_id: 1,
+            workspace_mode: app_config::load_workspace_mode(&data_dir),
+            compact_window: false,
+            visible_surfaces: None,
+            visible_tools: Vec::new(),
+            layouts: LayoutSet::default(),
+            dock: None,
+            panel_drag_scope: sui::DragDropScope::new(),
+            panel_drag: None,
+            pending_panel_drop: None,
+            modules: ModuleCatalog::default(),
             theme_mode,
+            system_appearance: crate::system_appearance::detect(),
+            system_appearance_rx: None,
             text_scale,
+            accent: preferences.accent,
+            density: preferences.density,
             render_mode,
             data_dir,
             status: "Starting…".to_string(),
@@ -407,7 +490,8 @@ impl AppState {
     pub fn ready(backend: Backend) -> Self {
         let data_dir = backend.data_dir.clone();
         let theme_mode = app_config::load_theme(&data_dir);
-        let text_scale = app_config::load_text_scale(&data_dir);
+        let preferences = app_config::load_theme_preferences(&data_dir);
+        let text_scale = preferences.text_scale;
         let render_mode = app_config::load_render_mode(&data_dir);
         let connection_health = ConnectionHealth::from_backend(&backend);
         Self {
@@ -417,11 +501,26 @@ impl AppState {
             window_placement: crate::restoration::WindowPlacement::default(),
             active_tab: Tab::Sinomo,
             workspace_tabs: Vec::new(),
+            chats: Vec::new(),
             active_workspace_tab: None,
             last_chat_tab: None,
             next_workspace_tab_id: 1,
+            workspace_mode: app_config::load_workspace_mode(&data_dir),
+            compact_window: false,
+            visible_surfaces: None,
+            visible_tools: Vec::new(),
+            layouts: LayoutSet::default(),
+            dock: None,
+            panel_drag_scope: sui::DragDropScope::new(),
+            panel_drag: None,
+            pending_panel_drop: None,
+            modules: ModuleCatalog::default(),
             theme_mode,
+            system_appearance: None,
+            system_appearance_rx: None,
             text_scale,
+            accent: preferences.accent,
+            density: preferences.density,
             render_mode,
             data_dir,
             status: backend.mode_label(),
@@ -434,9 +533,33 @@ impl AppState {
         }
     }
 
+    /// The workspace on screen. Docked panels need room side by side, so a compact window
+    /// shows one surface at a time whatever was chosen.
+    pub fn presented_workspace_mode(&self) -> WorkspaceMode {
+        if self.compact_window {
+            WorkspaceMode::Tabs
+        } else {
+            self.workspace_mode
+        }
+    }
+
+    /// The appearance being drawn: the chosen mode, with System resolved to the OS preference.
+    pub fn effective_theme_mode(&self) -> AppThemeMode {
+        self.theme_mode.resolved(self.system_appearance)
+    }
+
     /// The resolved widget theme for the current mode.
     pub fn theme(&self) -> DefaultTheme {
-        resolve_theme_with_preferences(self.theme_mode, self.text_scale)
+        resolve_theme_with_preferences(self.effective_theme_mode(), self.theme_preferences())
+    }
+
+    /// The text scale, accent, and density the theme is drawn with.
+    pub(crate) fn theme_preferences(&self) -> crate::theme::ThemePreferences {
+        crate::theme::ThemePreferences {
+            text_scale: self.text_scale,
+            accent: self.accent,
+            density: self.density,
+        }
     }
 
     pub fn render_options(&self) -> WindowRenderOptions {
@@ -446,6 +569,40 @@ impl AppState {
     pub fn is_ready(&self) -> bool {
         self.ready.is_some()
     }
+
+    /// The current chat's tab: the chat selected last, or the first one open.
+    pub(crate) fn current_chat_id(&self) -> Option<WorkspaceTabId> {
+        self.last_chat_tab
+            .filter(|id| self.chats.iter().any(|slot| slot.id == *id))
+            .or_else(|| self.chats.first().map(|slot| slot.id))
+    }
+
+    /// The chat of tab `id`, or the current chat when `id` names none.
+    pub(crate) fn chat_slot(&self, id: Option<WorkspaceTabId>) -> Option<&ChatState> {
+        let id = id
+            .filter(|id| self.chats.iter().any(|slot| slot.id == *id))
+            .or_else(|| self.current_chat_id())?;
+        self.chats
+            .iter()
+            .find(|slot| slot.id == id)
+            .map(|slot| &slot.state)
+    }
+
+    pub(crate) fn chat_slot_mut(&mut self, id: Option<WorkspaceTabId>) -> Option<&mut ChatState> {
+        let id = id
+            .filter(|id| self.chats.iter().any(|slot| slot.id == *id))
+            .or_else(|| self.current_chat_id())?;
+        self.chats
+            .iter_mut()
+            .find(|slot| slot.id == id)
+            .map(|slot| &mut slot.state)
+    }
+}
+
+/// One chat tab's state.
+pub(crate) struct ChatSlot {
+    pub id: WorkspaceTabId,
+    pub state: ChatState,
 }
 
 /// Cheap, cloneable handle to the shared application state.
@@ -468,6 +625,26 @@ pub struct AppSignals {
     pub(crate) workspace_selection: Signal<WorkspaceSelection>,
     pub(crate) workspace_tabs: Signal<Vec<WorkspaceTabId>>,
     pub(crate) workspace_titles: Signal<Vec<String>>,
+    /// The active layout, with a revision that changes when its arrangement is replaced.
+    pub(crate) active_layout: Signal<(LayoutId, u64)>,
+    /// The custom layouts in title-bar order, with their tab titles.
+    pub(crate) layout_tabs: Signal<Vec<(u64, String)>>,
+    /// The workspace being presented: the chosen one, or tabs in a compact window.
+    pub(crate) workspace_mode: Signal<WorkspaceMode>,
+    /// Changes whenever a different set of panels is on screen in the docked workspace.
+    pub(crate) workspace_visibility: Signal<u64>,
+    /// Changes when a panel drag ends, so the docked workspace settles where the panel went.
+    pub(crate) panel_drag_ended: Signal<u64>,
+    /// Whether the panel drawer is open.
+    pub(crate) panel_drawer_open: Signal<bool>,
+    /// The shortcut editor's state: a revision that changes whenever the saved shortcuts
+    /// do, and the command whose new shortcut is being typed. App shortcuts are held back
+    /// while one is.
+    pub(crate) shortcut_editor: Signal<(u64, Option<String>)>,
+    /// The custom layout being renamed, while its prompt is open.
+    pub(crate) layout_rename: Signal<Option<u64>>,
+    /// Changes when the modules' panels, commands, or notice do.
+    pub(crate) modules: Signal<u64>,
     pub ready: Signal<bool>,
     pub status_text: Signal<String>,
     pub connection: Signal<ConnectionHealthView>,
@@ -494,6 +671,18 @@ impl AppSignals {
             ),
             workspace_tabs: Signal::named("workspace tabs", Vec::new()),
             workspace_titles: Signal::named("workspace titles", Vec::new()),
+            active_layout: Signal::named(
+                "active layout",
+                (state.layouts.active, state.layouts.revision),
+            ),
+            layout_tabs: Signal::named("layout tabs", Vec::new()),
+            workspace_mode: Signal::named("workspace mode", state.presented_workspace_mode()),
+            workspace_visibility: Signal::named("workspace panels on screen", 0),
+            panel_drag_ended: Signal::named("panel drags ended", 0),
+            panel_drawer_open: Signal::named("panel drawer open", false),
+            layout_rename: Signal::named("layout being renamed", None),
+            modules: Signal::named("module contributions", 0),
+            shortcut_editor: Signal::named("shortcut editor", (0, None)),
             ready: Signal::named("app ready", state.is_ready()),
             status_text: Signal::named("app status text", status_text_for(state)),
             connection: Signal::named(
@@ -542,11 +731,7 @@ impl AppSignals {
             settings_structure: Signal::named("settings structure", SettingsStructureKey::empty()),
             chat_structure: Signal::named(
                 "chat structure",
-                ChatStructureKey::new(
-                    state.theme_mode,
-                    state.text_scale,
-                    state.ready.as_ref().map(|ready| &ready.chat),
-                ),
+                ChatStructureKey::new(state.theme_mode, state.text_scale, state.chat_slot(None)),
             ),
         }
     }
@@ -663,7 +848,13 @@ impl<T> Drop for PublishedRefMut<'_, T> {
 }
 
 impl Shared {
-    pub fn new(state: AppState) -> Self {
+    pub fn new(mut state: AppState) -> Self {
+        // A state built on a destination starts in that destination's layout.
+        if state.active_workspace_tab.is_none()
+            && matches!(state.layouts.active, LayoutId::Builtin(_))
+        {
+            state.layouts.active = LayoutId::Builtin(state.active_tab);
+        }
         let signals = Rc::new(AppSignals::from_state(&state));
         let shared = Self {
             state: Rc::new(RefCell::new(state)),
@@ -671,6 +862,8 @@ impl Shared {
             scope: None,
         };
         if shared.is_ready() {
+            shared.open_initial_chat();
+            shared.ensure_chat_layout();
             shared.publish_all_surface_signals();
         }
         shared.publish_health_signals();
@@ -702,7 +895,11 @@ impl Shared {
     /// The current theme at a contextual control size.
     pub fn theme_sized(&self, size: sui::ControlSize) -> DefaultTheme {
         let state = self.state.borrow();
-        crate::theme::resolve_sized_theme(state.theme_mode, state.text_scale, size)
+        crate::theme::resolve_sized_theme(
+            state.effective_theme_mode(),
+            state.theme_preferences(),
+            size,
+        )
     }
 
     pub fn render_options(&self) -> WindowRenderOptions {
@@ -747,26 +944,36 @@ impl Shared {
         }
     }
 
-    /// Borrow the chat sub-state directly. Only valid once [`is_ready`](Self::is_ready) — the
-    /// shell builds the tab views only after the connection resolves, so callers (the views)
-    /// never run before then.
+    /// This handle's chat tab, if it is scoped to one.
+    fn chat_tab_id(&self) -> Option<WorkspaceTabId> {
+        self.scope
+            .as_ref()
+            .filter(|tab| tab.kind == WorkspaceTabKind::Chat)
+            .map(|tab| tab.id)
+    }
+
+    /// Borrow a chat: this handle's own if it is scoped to a chat tab, otherwise the
+    /// current chat. Only valid once [`is_ready`](Self::is_ready), from when a chat is
+    /// always open; the shell builds the views only after the connection resolves, so
+    /// callers (the views) never run before then.
     pub fn chat(&self) -> Ref<'_, ChatState> {
-        if let Some(chat) = self.scope.as_ref().and_then(|tab| tab.chat()) {
-            return chat.borrow();
-        }
+        let id = self.chat_tab_id();
         Ref::map(self.state.borrow(), |s| {
-            &s.ready.as_ref().expect("app is ready").chat
+            s.chat_slot(id).expect("a chat is open")
         })
     }
 
     pub fn chat_mut(&self) -> PublishedRefMut<'_, ChatState> {
-        let shared = self.clone();
-        if let Some(chat) = self.scope.as_ref().and_then(|tab| tab.chat()) {
-            return PublishedRefMut::new(chat.borrow_mut(), move || shared.publish_chat_signals());
-        }
+        // A handle with no chat of its own writes to the current chat, and the change is
+        // published where that chat's views listen.
+        let shared = match self.chat_tab_id() {
+            Some(_) => self.clone(),
+            None => self.current_chat_scope(),
+        };
+        let id = shared.chat_tab_id();
         PublishedRefMut::new(
             RefMut::map(self.state.borrow_mut(), |s| {
-                &mut s.ready.as_mut().expect("app is ready").chat
+                s.chat_slot_mut(id).expect("a chat is open")
             }),
             move || shared.publish_chat_signals(),
         )
@@ -863,6 +1070,25 @@ impl Shared {
     /// action. Signal delivery happens only after every mutable application-state borrow is
     /// released.
     pub fn set_active_tab(&self, tab: Tab) -> bool {
+        // Going to a destination opens its layout; selecting a surface inside the layout that
+        // is already open does not.
+        let opened = self.open_builtin_layout(tab);
+        let focused = self.focus_tab(tab);
+        if opened && !focused {
+            self.publish_shell_signals();
+        }
+        opened || focused
+    }
+
+    /// Select a destination's surface in the active layout and perform its activation side
+    /// effects.
+    pub(crate) fn focus_tab(&self, tab: Tab) -> bool {
+        // Chat has no surface of its own: it is its layout's chat tab.
+        if tab == Tab::Sinomo
+            && let Some(chat) = self.chat_layout_chat()
+        {
+            return self.focus_workspace_tab(chat);
+        }
         let changed = {
             let mut state = self.state.borrow_mut();
             if state.active_tab == tab && state.active_workspace_tab.is_none() {
@@ -870,9 +1096,6 @@ impl Shared {
             } else {
                 state.active_tab = tab;
                 state.active_workspace_tab = None;
-                if tab == Tab::Sinomo {
-                    state.last_chat_tab = None;
-                }
                 true
             }
         };
@@ -968,10 +1191,17 @@ impl Shared {
     pub fn publish_chat_signals(&self) {
         let key = {
             let state = self.state.borrow();
-            let chat = self.is_ready().then(|| self.chat());
-            ChatStructureKey::new(state.theme_mode, state.text_scale, chat.as_deref())
+            let chat = state.chat_slot(self.chat_tab_id());
+            ChatStructureKey::new(state.theme_mode, state.text_scale, chat)
         };
-        if self.signals().chat_structure.set(key) {
+        let mut changed = self.signals().chat_structure.set(key.clone());
+        // Views that follow the current chat rather than one tab listen on the app's own
+        // signal.
+        let current = self.state.borrow().current_chat_id();
+        if self.chat_tab_id().is_some() && self.chat_tab_id() == current {
+            changed |= self.signals.chat_structure.set(key);
+        }
+        if changed {
             self.publish_health_signals();
         }
         self.publish_workspace_signals();
@@ -1054,6 +1284,8 @@ impl Shared {
         };
         self.signals.active_tab.set(active_tab);
         self.publish_workspace_signals();
+        let workspace_mode = self.state.borrow().presented_workspace_mode();
+        self.signals.workspace_mode.set(workspace_mode);
         self.signals.ready.set(ready);
         self.signals.status_text.set(status_text);
         self.signals.connection.set(connection);
@@ -1112,12 +1344,17 @@ impl Shared {
                 ConnectEvent::Connected(mut ready) => {
                     let data_dir = ready.backend.data_dir.clone();
                     let theme_mode = app_config::load_theme(&data_dir);
-                    let text_scale = app_config::load_text_scale(&data_dir);
+                    let preferences = app_config::load_theme_preferences(&data_dir);
+                    let text_scale = preferences.text_scale;
                     let render_mode = app_config::load_render_mode(&data_dir);
                     let connection_health = ConnectionHealth::from_backend(&ready.backend);
+                    let workspace_mode = app_config::load_workspace_mode(&data_dir);
                     let mut state = self.state.borrow_mut();
+                    state.workspace_mode = workspace_mode;
                     state.theme_mode = theme_mode;
                     state.text_scale = text_scale;
+                    state.accent = preferences.accent;
+                    state.density = preferences.density;
                     state.render_mode = render_mode;
                     restored_workspace = ready.restored_workspace.take();
                     if let Some(snapshot) = restored_workspace.as_ref() {
@@ -1135,9 +1372,11 @@ impl Shared {
             }
         }
         if became_ready {
+            self.open_initial_chat();
             if let Some(snapshot) = restored_workspace {
                 self.restore_workspace_tabs(snapshot);
             }
+            self.ensure_chat_layout();
             self.publish_all_surface_signals();
         }
         if loading_step_changed {
@@ -1280,7 +1519,6 @@ impl Shared {
                                 .begin_initial_load(backend.clone(), waker.clone());
                             ready.cluster.rebind_backend(backend.clone(), waker.clone());
                         }
-                        ready.chat.rebind_backend(&backend);
                         ready.files.rebind_backend(&backend, waker);
                         // These labels are server-owned summary fields. Drafts and in-progress
                         // Settings actions stay untouched while the live connection summary
@@ -1290,10 +1528,10 @@ impl Shared {
                         (label, detail)
                     };
                     let backend = state.ready.as_ref().expect("ready").backend.clone();
+                    for slot in &mut state.chats {
+                        slot.state.rebind_backend(&backend);
+                    }
                     for tab in &state.workspace_tabs {
-                        if let Some(chat) = tab.chat() {
-                            chat.borrow_mut().rebind_backend(&backend);
-                        }
                         if let Some(files) = tab.files() {
                             files
                                 .borrow_mut()
@@ -1356,7 +1594,11 @@ impl Shared {
                 state.connection_health.detail.clone(),
             ));
         }
-        if !daemon_down && let Some(detail) = ready.chat.connection_attention_detail_full() {
+        if !daemon_down
+            && let Some(detail) = state
+                .chat_slot(None)
+                .and_then(ChatState::connection_attention_detail_full)
+        {
             issues.push(HealthIssue::new(HealthSurface::Chat, detail));
         }
         let files_need_daemon = ready.files.source == crate::ui::files::FilesSourceKind::Sifs;
@@ -1442,6 +1684,124 @@ impl Shared {
         self.publish_all_surface_signals();
     }
 
+    /// Switch between the tabbed and the docked workspace, and remember the choice.
+    pub fn set_workspace_mode(&self, mode: WorkspaceMode) {
+        let data_dir = {
+            let mut state = self.state.borrow_mut();
+            if state.workspace_mode == mode {
+                return;
+            }
+            state.workspace_mode = mode;
+            state.data_dir.clone()
+        };
+        if let Err(error) = app_config::save_workspace_mode(&data_dir, mode) {
+            tracing::warn!(%error, "failed to persist the workspace mode");
+        }
+        let presented = self.state.borrow().presented_workspace_mode();
+        self.signals.workspace_mode.set(presented);
+    }
+
+    /// Record whether the window is compact, which presents the tabbed workspace.
+    pub(crate) fn set_compact_window(&self, compact: bool) {
+        let presented = {
+            let mut state = self.state.borrow_mut();
+            if state.compact_window == compact {
+                return;
+            }
+            state.compact_window = compact;
+            state.presented_workspace_mode()
+        };
+        self.signals.workspace_mode.set(presented);
+    }
+
+    /// The surface commands and the title bar act on.
+    pub(crate) fn current_selection(&self) -> WorkspaceSelection {
+        let state = self.state.borrow();
+        state
+            .active_workspace_tab
+            .map(WorkspaceSelection::Open)
+            .unwrap_or(WorkspaceSelection::Pinned(state.active_tab))
+    }
+
+    /// Whether a surface is on screen. In the tabbed workspace that is the selected surface;
+    /// in the docked workspace it is every surface showing in a group.
+    pub(crate) fn surface_visible(&self, surface: WorkspaceSelection) -> bool {
+        if let Some(visible) = &self.state.borrow().visible_surfaces {
+            return visible.contains(&surface);
+        }
+        self.current_selection() == surface
+    }
+
+    /// Whether one of the five destinations is on screen.
+    pub(crate) fn tab_visible(&self, tab: Tab) -> bool {
+        self.surface_visible(WorkspaceSelection::Pinned(tab))
+    }
+
+    /// Whether a tool panel is on screen in the docked workspace.
+    pub(crate) fn tool_visible(&self, tool: crate::ui::dock::ToolPanel) -> bool {
+        self.state.borrow().visible_tools.contains(&tool)
+    }
+
+    /// Record what the docked workspace shows and how it is arranged. `None` returns to the
+    /// tabbed workspace's rule that only the selected surface is on screen.
+    pub(crate) fn set_docked_surfaces(
+        &self,
+        visible: Option<Vec<WorkspaceSelection>>,
+        tools: Vec<crate::ui::dock::ToolPanel>,
+        layout: Option<sui::DockWorkspaceSnapshot>,
+    ) {
+        let changed = {
+            let mut state = self.state.borrow_mut();
+            let changed = state.visible_surfaces != visible || state.visible_tools != tools;
+            state.visible_surfaces = visible;
+            state.visible_tools = tools;
+            changed
+        };
+        if let Some(layout) = layout {
+            self.store_active_arrangement(layout);
+        }
+        if changed {
+            // Work that runs only while its panel is on screen starts and stops with it.
+            let revision = self.signals.workspace_visibility.get().wrapping_add(1);
+            self.signals.workspace_visibility.set(revision);
+        }
+        if changed && self.is_ready() {
+            self.sync_chat_tab_visibility();
+            crate::ui::cluster::request_observation(self);
+        }
+    }
+
+    /// Adopt a new OS light or dark preference. Only the System theme draws differently.
+    pub fn set_system_appearance(&self, appearance: Option<SystemAppearance>) -> bool {
+        {
+            let mut state = self.state.borrow_mut();
+            if state.system_appearance == appearance {
+                return false;
+            }
+            let before = state.effective_theme_mode();
+            state.system_appearance = appearance;
+            if state.effective_theme_mode() == before {
+                return false;
+            }
+        }
+        self.signals.theme.set(self.theme());
+        self.publish_all_surface_signals();
+        true
+    }
+
+    /// Drain OS preference changes reported by the appearance watcher. Returns whether the
+    /// drawn theme changed.
+    pub fn pump_system_appearance(&self) -> bool {
+        let latest = {
+            let state = self.state.borrow();
+            match &state.system_appearance_rx {
+                Some(rx) => rx.try_iter().last(),
+                None => None,
+            }
+        };
+        latest.is_some_and(|appearance| self.set_system_appearance(appearance))
+    }
+
     pub fn set_render_mode(&self, mode: AppRenderMode) {
         let data_dir = {
             let mut state = self.state.borrow_mut();
@@ -1467,6 +1827,46 @@ impl Shared {
         };
         if let Err(error) = app_config::save_text_scale(&data_dir, scale) {
             tracing::warn!(%error, "failed to persist app text-scale preference");
+        }
+        self.signals.theme.set(self.theme());
+        self.publish_all_surface_signals();
+    }
+
+    pub(crate) fn accent(&self) -> crate::theme::AppAccent {
+        self.state.borrow().accent
+    }
+
+    pub(crate) fn set_accent(&self, accent: crate::theme::AppAccent) {
+        let data_dir = {
+            let mut state = self.state.borrow_mut();
+            if state.accent == accent {
+                return;
+            }
+            state.accent = accent;
+            state.data_dir.clone()
+        };
+        if let Err(error) = app_config::save_accent(&data_dir, accent) {
+            tracing::warn!(%error, "failed to persist app accent preference");
+        }
+        self.signals.theme.set(self.theme());
+        self.publish_all_surface_signals();
+    }
+
+    pub(crate) fn density(&self) -> crate::theme::AppDensity {
+        self.state.borrow().density
+    }
+
+    pub(crate) fn set_density(&self, density: crate::theme::AppDensity) {
+        let data_dir = {
+            let mut state = self.state.borrow_mut();
+            if state.density == density {
+                return;
+            }
+            state.density = density;
+            state.data_dir.clone()
+        };
+        if let Err(error) = app_config::save_density(&data_dir, density) {
+            tracing::warn!(%error, "failed to persist app density preference");
         }
         self.signals.theme.set(self.theme());
         self.publish_all_surface_signals();
@@ -1799,5 +2199,27 @@ mod tests {
             .expect("provider Settings issue");
         assert!(provider.needs_authorization());
         assert_eq!(provider.title, "Settings · Providers");
+    }
+
+    #[test]
+    fn only_the_system_theme_follows_the_os_preference() {
+        use crate::system_appearance::SystemAppearance;
+
+        let shared = Shared::new(AppState::ready(Backend::local_fallback()));
+        shared.set_theme_mode(AppThemeMode::System);
+        assert!(shared.theme().surfaces.dark, "no OS preference draws dark");
+
+        assert!(shared.set_system_appearance(Some(SystemAppearance::Light)));
+        assert!(!shared.theme().surfaces.dark);
+        assert!(!shared.signals().theme.get().surfaces.dark);
+        assert!(!shared.set_system_appearance(Some(SystemAppearance::Light)));
+
+        shared.set_theme_mode(AppThemeMode::Void);
+        assert!(
+            !shared.set_system_appearance(Some(SystemAppearance::Dark)),
+            "an explicit choice ignores the OS"
+        );
+        assert_eq!(shared.theme().colors.name, "void");
+        assert_eq!(shared.borrow().theme_mode, AppThemeMode::Void);
     }
 }

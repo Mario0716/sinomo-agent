@@ -484,6 +484,7 @@ fn legacy_creation_job(
         updated_at: now,
         completed_at: None,
         failure_reason: None,
+        answer_entries: Vec::new(),
     }
 }
 

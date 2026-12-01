@@ -867,7 +867,13 @@ pub(super) async fn prepare_daemon_dfs_metadata_publish_with_replanning(
                     sinomo_core::cluster::read_cluster_state_without_kv_cached_shared(&planning_cluster_paths)
                         .map(|state| daemon_dfs_maintenance_execution_exclusions(&planning_cluster_paths, &state))
                         .unwrap_or_default();
-                let plan = sinomo_dfs::prepare_cluster_dfs_metadata_shard_publish_with_backend_and_authority(
+                // A writer that holds the shard's journal fence refuses the
+                // plan, and this attempt fails as before. That writer's
+                // release asks for the lane again, so the release, not the
+                // scheduler's retry timer, publishes what it refused.
+                let shard_root = backend.shard_root().to_path_buf();
+                let releases = crate::metadata_lock::metadata_write_release_generation(&shard_root);
+                let plan = match sinomo_dfs::prepare_cluster_dfs_metadata_shard_publish_with_backend_and_authority(
                     &planning_data_dir,
                     &peer_snapshot.local_node_id,
                     peer_snapshot.peer_node_ids.clone(),
@@ -877,7 +883,25 @@ pub(super) async fn prepare_daemon_dfs_metadata_publish_with_replanning(
                     &mut backend,
                     &execution_exclusions,
                     replication_options,
-                ).map_err(|error| error.to_string())?;
+                ) {
+                    Err(sinomo_dfs::DfsError::Busy { path })
+                        if std::path::Path::new(&path) == shard_root =>
+                    {
+                        request_lane_on_writer_release(
+                            &planning_data_dir,
+                            &planning_cluster_paths,
+                            &planning_runtime,
+                            DaemonDfsMutationLaneKey {
+                                file_system_id: file_system_id.clone(),
+                                shard_id: shard_id.clone(),
+                            },
+                            &shard_root,
+                            releases,
+                        );
+                        return Err(sinomo_dfs::DfsError::Busy { path }.to_string());
+                    }
+                    plan => plan.map_err(|error| error.to_string())?,
+                };
                 Ok(sinomo_dfs::DfsMetadataPublishPlanningAttempt::Complete(Ok(plan)))
             },
         )
@@ -937,6 +961,45 @@ pub(super) async fn prepare_daemon_dfs_metadata_publish_with_replanning(
         }
     }
     unreachable!("bounded publication planning always returns")
+}
+
+/// Ask for `lane`'s publication again once the writer in this process that
+/// holds the shard's journal fence at `root` releases it after `since`, the
+/// release generation read before the refused attempt. The wait holds no
+/// admission or owner and ends with the host's stop. A writer in another
+/// process has no release edge here; the scheduler's retry covers it.
+fn request_lane_on_writer_release(
+    data_dir: &SinomoDataDir,
+    cluster_paths: &ClusterPaths,
+    runtime: &tokio::runtime::Handle,
+    lane: DaemonDfsMutationLaneKey,
+    root: &std::path::Path,
+    since: u64,
+) {
+    let Some(released) = crate::metadata_lock::metadata_write_release_after(root, since) else {
+        return;
+    };
+    let Ok(stopping) = dfs_runtime_host(data_dir).map(|host| host.shutting_down.clone()) else {
+        return;
+    };
+    let (data_dir, cluster_paths, publish_runtime) =
+        (data_dir.clone(), cluster_paths.clone(), runtime.clone());
+    let owner_data_dir = data_dir.clone();
+    let task = runtime.spawn(async move {
+        // A release the node's stop brings asks for nothing.
+        tokio::select! {
+            () = released => {}
+            () = stopping.cancelled() => return,
+        }
+        schedule_daemon_dfs_metadata_publish_lane_on_runtime(
+            data_dir,
+            cluster_paths,
+            &publish_runtime,
+            None,
+            lane,
+        );
+    });
+    own_dfs_publish_task(&owner_data_dir, Some(task));
 }
 
 pub(super) async fn ensure_daemon_dfs_metadata_publish_resident_generation(

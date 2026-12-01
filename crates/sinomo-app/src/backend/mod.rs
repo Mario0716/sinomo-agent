@@ -212,6 +212,24 @@ pub struct Backend {
 }
 
 impl Backend {
+    pub(crate) fn module_resource_owner(&self) -> Option<String> {
+        match &self.connection {
+            Connection::Daemon(status) | Connection::AppOwnedDaemon(status) => {
+                Some(match &status.cluster {
+                    Some(cluster) => format!("cluster-{}", cluster.cluster_id),
+                    None => {
+                        use sinomo_runtime::network::{
+                            cached_daemon_signing_public_key, local_object_rpc_node_id,
+                        };
+                        let key = cached_daemon_signing_public_key(&self.data_dir).ok()?;
+                        format!("node-{}", local_object_rpc_node_id(&key))
+                    }
+                })
+            }
+            Connection::LocalFallback { .. } => None,
+        }
+    }
+
     /// Probe for a daemon and, failing that, start an app-owned daemon for this surface. This
     /// blocks during readiness, so it is meant to run off the UI thread; `progress` reports each
     /// step for the launch status indicator.

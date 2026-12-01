@@ -1,0 +1,13 @@
+<!doctype html><meta charset="utf-8" /><title>Google sign-in</title>
+<p>Return to the Publications window to continue.</p>
+<script>
+  const p = new URLSearchParams(location.search),
+    state = p.get("state");
+  if (state && /^[A-Za-z0-9_-]{43}$/.test(state)) {
+    const channel = new BroadcastChannel("sinomo-oauth-" + state);
+    channel.postMessage({ state, code: p.get("code"), error: p.get("error") });
+    history.replaceState(null, "", "/");
+    channel.close();
+    window.close();
+  }
+</script>

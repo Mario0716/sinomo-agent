@@ -2192,6 +2192,7 @@ mod tests {
                 updated_at: at,
                 completed_at: None,
                 failure_reason: None,
+                answer_entries: Vec::new(),
             }
         };
         vec![

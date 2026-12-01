@@ -322,6 +322,10 @@ impl std::fmt::Debug for DfsPublicationExecutionProvider {
     }
 }
 impl DfsPublicationExecutionProvider {
+    pub(crate) fn data_root(&self) -> &std::path::Path {
+        &self.data_root
+    }
+
     pub(crate) fn metadata_sync_flights(
         &self,
     ) -> &Arc<crate::service_sync_flights::DfsMetadataSyncFlights> {

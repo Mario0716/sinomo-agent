@@ -176,10 +176,6 @@ impl Default for CodexCliProvider {
     }
 }
 
-pub(crate) fn inferred_context_window_tokens(model: &str) -> Option<usize> {
-    crate::codex::inferred_context_window_tokens(model)
-}
-
 impl LanguageModelProvider for CodexCliProvider {
     fn info(&self) -> LanguageModelProviderInfo {
         LanguageModelProviderInfo {

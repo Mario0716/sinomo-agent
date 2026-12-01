@@ -7055,7 +7055,7 @@ impl DfsMetadataBackend for LocalShardedMetadataBackend {
         &self,
         file_system_id: &DfsFileSystemId,
         root_path: &str,
-        target_path: &str,
+        target_path: Option<&str>,
         kinds: &[DfsNamespaceJobKind],
         created_at: time::OffsetDateTime,
         origin: &DfsNamespaceJobOrigin,

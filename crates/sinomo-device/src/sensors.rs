@@ -30,7 +30,23 @@ pub fn read_local_sensors() -> Result<Vec<SensorReading>, String> {
         .ok_or("Sensor capture is unavailable on this platform")?()
 }
 pub const SENSORS_READ: &str = "/media/sensors/read";
-pub struct SensorService;
+pub const SENSOR_PROVIDER_INTERFACE: &str = "sinomo.device.motion";
+pub const SENSOR_PROVIDER_READ: &str = "motion.read";
+
+#[derive(Default)]
+pub struct SensorService {
+    provider: Option<ScopedSensorReader>,
+}
+
+pub type ScopedSensorReader = fn(&std::path::Path) -> Result<Vec<SensorReading>, String>;
+
+impl SensorService {
+    pub fn with_provider(provider: ScopedSensorReader) -> Self {
+        Self {
+            provider: Some(provider),
+        }
+    }
+}
 impl Service for SensorService {
     fn name(&self) -> &'static str {
         "media-sensors"
@@ -55,10 +71,16 @@ impl Service for SensorService {
             }
             let store = LocalNodePermissionStore::new(ctx.data_dir.root());
             require_exposure(&store)?;
-            let readings = tokio::task::spawn_blocking(read_local_sensors)
-                .await
-                .map_err(|e| ServiceError::Service(e.to_string()))?
-                .map_err(ServiceError::Service)?;
+            let root = ctx.data_dir.root().to_owned();
+            let provider = self.provider;
+            let readings = tokio::task::spawn_blocking(move || match (READER.get(), provider) {
+                (Some(reader), _) => reader(),
+                (None, Some(reader)) => reader(&root),
+                _ => read_local_sensors(),
+            })
+            .await
+            .map_err(|e| ServiceError::Service(e.to_string()))?
+            .map_err(ServiceError::Service)?;
             require_exposure(&store)?;
             ctx.respond_value(SENSORS_READ, readings)?;
             Ok(ServiceDisposition::Continue)
@@ -127,12 +149,20 @@ mod tests {
             )
         };
         let request = || ObjectRpcRequest::encode_body(SENSORS_READ, "media", &()).unwrap();
-        assert!(SensorService.handle(context(), request()).await.is_err());
+        assert!(
+            SensorService::default()
+                .handle(context(), request())
+                .await
+                .is_err()
+        );
         assert_eq!(READS.load(Ordering::SeqCst), 0);
         store
             .mutate(|p| p.expose_resource_operation("motion.default", "capture"))
             .unwrap();
-        SensorService.handle(context(), request()).await.unwrap();
+        SensorService::default()
+            .handle(context(), request())
+            .await
+            .unwrap();
         assert_eq!(READS.load(Ordering::SeqCst), 1);
         let reply = response.lock().unwrap().take().unwrap();
         let samples: Vec<SensorReading> = reply
@@ -145,7 +175,12 @@ mod tests {
         store
             .mutate(|p| p.hide_resource_operation("motion.default", "capture"))
             .unwrap();
-        assert!(SensorService.handle(context(), request()).await.is_err());
+        assert!(
+            SensorService::default()
+                .handle(context(), request())
+                .await
+                .is_err()
+        );
         assert_eq!(READS.load(Ordering::SeqCst), 1);
     }
 

@@ -461,6 +461,7 @@ struct VoiceCallReport {
 
 #[derive(Debug, Default)]
 struct VoiceCallState {
+    peer_closed: bool,
     provider_session_id: Option<String>,
     output_sequence: u64,
 }
@@ -553,16 +554,19 @@ async fn run_voice_call_async(
         )
         .await?;
     }
-    if input_sequence > 0 {
-        session.flush_turn().await.map_err(realtime_audio_error)?;
-    } else if input_video_frames > 0 {
-        session
-            .request_response()
-            .await
-            .map_err(realtime_audio_error)?;
+    // A native call can receive its closing frame while the microphone is still open.
+    if !state.peer_closed {
+        if input_sequence > 0 {
+            session.flush_turn().await.map_err(realtime_audio_error)?;
+        } else if input_video_frames > 0 {
+            session
+                .request_response()
+                .await
+                .map_err(realtime_audio_error)?;
+        }
     }
 
-    loop {
+    while !state.peer_closed {
         let event = session
             .receive_event()
             .await
@@ -1250,7 +1254,10 @@ fn handle_voice_event(
                 return Ok(true);
             }
         }
-        sinomo_lm::RealtimeAudioEvent::Closed { .. } => return Ok(true),
+        sinomo_lm::RealtimeAudioEvent::Closed { .. } => {
+            state.peer_closed = true;
+            return Ok(true);
+        }
         sinomo_lm::RealtimeAudioEvent::Error { code, message } => {
             return Err(CliError::Parse {
                 detail: format!("realtime voice error {code}: {message}"),

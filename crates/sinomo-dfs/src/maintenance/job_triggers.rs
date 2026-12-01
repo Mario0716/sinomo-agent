@@ -24,9 +24,19 @@
 //! - A pass cut short by foreground work leaves the request, and the turn
 //!   runs again once that work's admission is released.
 //! - A pass that stops at a job's remote phase requests the turn again once
-//!   that phase completes; a phase that fails ends the job's continuation by
-//!   its own rule, and the turn's remaining shards wait for their next
-//!   request.
+//!   that phase completes and the job's continuation hands off no further
+//!   phase; a phase that fails ends the job's continuation by its own rule,
+//!   and the turn's remaining shards wait for their next request, as do
+//!   those of a continuation that fails.
+//!
+//! A job step that a shard's pending membership handoff refuses (the
+//! retiring shard is frozen for it) changed nothing, and the handoff's end
+//! is the event that lets it run. Whatever driver ran the step, the job's shards wait here for that
+//! handoff, not for a request made at once: the first publication that no
+//! longer shows the handoff pending, because it activated or was abandoned,
+//! requests the jobs turn for them (see `watch_dfs_primary_assignments`).
+//! The record reads the node's latest publication after it is made, so a
+//! handoff that ended before it is seen at once.
 //!
 //! The records live in memory. After a restart the startup maintenance pass
 //! reads the configuration again.
@@ -37,7 +47,7 @@ use std::sync::{Arc, Mutex};
 
 use sinomo_core::node::NodeId;
 
-use crate::DfsMetadataShardId;
+use crate::{DfsConfigurationSnapshot, DfsFileSystemId, DfsMetadataShardId};
 
 static UNREADABLE: Mutex<BTreeSet<NodeId>> = Mutex::new(BTreeSet::new());
 
@@ -51,6 +61,63 @@ struct Turns {
     continuing: BTreeMap<PathBuf, BTreeSet<DfsMetadataShardId>>,
     /// The maintenance loop's edge for each data root's jobs turn.
     wakes: BTreeMap<PathBuf, Wake>,
+    /// The shards whose job steps a pending membership handoff refused, by
+    /// data root and handoff.
+    after_handoff: BTreeMap<PathBuf, BTreeMap<RefusingHandoff, BTreeSet<DfsMetadataShardId>>>,
+    /// Each node's latest configuration publication, by data root.
+    published: BTreeMap<PathBuf, Publication>,
+}
+
+/// A node's identity and its latest configuration publication.
+type Publication = (NodeId, Arc<DfsConfigurationSnapshot>);
+
+/// A shard's pending membership handoff that refused a job step.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) struct RefusingHandoff {
+    file_system_id: DfsFileSystemId,
+    shard_id: DfsMetadataShardId,
+    handoff_id: String,
+}
+
+impl RefusingHandoff {
+    /// The pending handoff of `file_system_id`'s shard that `message`, a job
+    /// step's refusal, names: a retiring shard frozen for a handoff names
+    /// the shard and the handoff. A refusal another node sent arrives as
+    /// text. (A handoff parked for its members' catch-up is the handoff
+    /// owner's own state; no request or step is refused with it.)
+    pub(crate) fn in_refusal(file_system_id: &DfsFileSystemId, message: &str) -> Option<Self> {
+        const FROZEN: &str = " is frozen for pending membership handoff ";
+        let (before, after) = message.split_once(FROZEN)?;
+        let shard_id = before
+            .rsplit_once("metadata shard DfsMetadataShardId(\"")?
+            .1
+            .strip_suffix("\")")?;
+        let handoff_id = after
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+            .collect::<String>();
+        (!shard_id.is_empty() && !shard_id.contains(char::is_whitespace) && !handoff_id.is_empty())
+            .then(|| Self {
+                file_system_id: file_system_id.clone(),
+                shard_id: DfsMetadataShardId::new(shard_id),
+                handoff_id,
+            })
+    }
+
+    /// Whether `snapshot` still shows this handoff pending; `None` when it
+    /// holds no readable authority for the shard.
+    fn pending_in(&self, local: &NodeId, snapshot: &DfsConfigurationSnapshot) -> Option<bool> {
+        let entries = snapshot.entries(crate::DFS_METADATA_AUTHORITY_PREFIX)?;
+        let context = crate::metadata_replica_context_from_authority_entries(
+            entries,
+            local,
+            &self.file_system_id,
+            &self.shard_id,
+        )
+        .ok()?;
+        let pending = context.and_then(|context| context.pending_membership_handoff);
+        Some(pending.is_some_and(|pending| pending.handoff_id == self.handoff_id))
+    }
 }
 
 static TURNS: Mutex<Option<Turns>> = Mutex::new(None);
@@ -94,6 +161,26 @@ pub(crate) fn request_jobs_turn(root: &Path, shards: impl IntoIterator<Item = Df
     });
     if let Some(wake) = wake {
         wake();
+    }
+}
+
+/// Request a jobs turn over `shards` on the node at `root` while that node
+/// runs: its maintenance loop is registered and its host is not stopping. A
+/// release that the node's stop brings asks for nothing; after a restart the
+/// startup maintenance pass resumes every Running job.
+pub(crate) fn request_jobs_turn_while_running(
+    root: &Path,
+    shards: impl IntoIterator<Item = DfsMetadataShardId>,
+) {
+    let registered = with_turns(|turns| turns.wakes.contains_key(root));
+    let stopping = crate::runtime_host::registered_dfs_runtime_host(
+        &sinomo_core::local::SinomoDataDir::new(root),
+    )
+    .ok()
+    .flatten()
+    .is_some_and(|host| host.is_shutting_down());
+    if registered && !stopping {
+        request_jobs_turn(root, shards);
     }
 }
 
@@ -192,6 +279,168 @@ pub(crate) fn remote_phase_ended(root: &Path, completed: bool) {
     }
 }
 
+/// The remote phase a jobs pass on the node at `root` stopped at completed,
+/// and `handoff` refused the job's continuation: the pass's shards are
+/// requested once that handoff ends.
+pub(crate) fn remote_phase_refused_by_handoff(root: &Path, handoff: RefusingHandoff) {
+    let shards = with_turns(|turns| turns.continuing.remove(root));
+    if let Some(shards) = shards {
+        request_jobs_turn_after_handoff(root, handoff, shards);
+    }
+}
+
+/// `handoff` refused a job step on the node at `root`: request a jobs turn
+/// over `shards` once that handoff ends.
+pub(crate) fn request_jobs_turn_after_handoff(
+    root: &Path,
+    handoff: RefusingHandoff,
+    shards: impl IntoIterator<Item = DfsMetadataShardId>,
+) {
+    let shards = shards.into_iter().collect::<BTreeSet<_>>();
+    if shards.is_empty() {
+        return;
+    }
+    #[cfg(test)]
+    {
+        *HANDOFF_WAIT_RECORDS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .entry(root.to_path_buf())
+            .or_default() += 1;
+    }
+    let latest = with_turns(|turns| {
+        turns
+            .after_handoff
+            .entry(root.to_path_buf())
+            .or_default()
+            .entry(handoff)
+            .or_default()
+            .extend(shards);
+        turns.published.get(root).cloned()
+    });
+    // A publication taken before the record found nothing to request.
+    if let Some((_, snapshot)) = latest {
+        request_turns_after_ended_handoffs(root, &snapshot);
+    }
+}
+
+/// `snapshot` was published on the node `local` at `root`: the turns that
+/// wait for a handoff it no longer shows pending are requested.
+pub(crate) fn membership_handoffs_published(
+    root: &Path,
+    local: &NodeId,
+    snapshot: &Arc<DfsConfigurationSnapshot>,
+) {
+    with_turns(|turns| {
+        turns
+            .published
+            .insert(root.to_path_buf(), (local.clone(), Arc::clone(snapshot)))
+    });
+    request_turns_after_ended_handoffs(root, snapshot);
+}
+
+/// Request the turns at `root` that wait for a handoff `snapshot`, the
+/// node's latest publication, no longer shows pending.
+fn request_turns_after_ended_handoffs(root: &Path, snapshot: &DfsConfigurationSnapshot) {
+    let (local, waiting) = with_turns(|turns| {
+        let local = turns.published.get(root).map(|(local, _)| local.clone());
+        let waiting = turns
+            .after_handoff
+            .get(root)
+            .map(|waits| waits.keys().cloned().collect::<Vec<_>>())
+            .unwrap_or_default();
+        (local, waiting)
+    });
+    let Some(local) = local else {
+        return;
+    };
+    let ended = waiting
+        .into_iter()
+        .filter(|handoff| handoff.pending_in(&local, snapshot) == Some(false))
+        .collect::<Vec<_>>();
+    if ended.is_empty() {
+        return;
+    }
+    let shards = with_turns(|turns| {
+        let Some(waits) = turns.after_handoff.get_mut(root) else {
+            return BTreeSet::new();
+        };
+        let shards = ended
+            .iter()
+            .filter_map(|handoff| waits.remove(handoff))
+            .flatten()
+            .collect::<BTreeSet<_>>();
+        if waits.is_empty() {
+            turns.after_handoff.remove(root);
+        }
+        shards
+    });
+    #[cfg(test)]
+    if !shards.is_empty() {
+        *HANDOFF_TURN_REQUESTS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .entry(root.to_path_buf())
+            .or_default() += 1;
+    }
+    request_jobs_turn(root, shards);
+}
+
+/// The node's watch of its configuration publications. Its end forgets the
+/// node's latest publication and the turns that wait for a handoff there:
+/// the node's next start runs every Running job again.
+pub(crate) struct DfsPublicationWatch(PathBuf);
+
+impl DfsPublicationWatch {
+    pub(crate) fn new(root: &Path) -> Self {
+        Self(root.to_path_buf())
+    }
+}
+
+impl Drop for DfsPublicationWatch {
+    fn drop(&mut self) {
+        with_turns(|turns| {
+            turns.published.remove(&self.0);
+            turns.after_handoff.remove(&self.0);
+        });
+    }
+}
+
+/// The handoffs the node at `root` has turns waiting for.
+#[cfg(test)]
+pub(crate) fn handoff_waits(root: &Path) -> usize {
+    with_turns(|turns| turns.after_handoff.get(root).map_or(0, BTreeMap::len))
+}
+
+#[cfg(test)]
+static HANDOFF_WAIT_RECORDS: Mutex<BTreeMap<PathBuf, usize>> = Mutex::new(BTreeMap::new());
+
+#[cfg(test)]
+static HANDOFF_TURN_REQUESTS: Mutex<BTreeMap<PathBuf, usize>> = Mutex::new(BTreeMap::new());
+
+/// How many jobs turns the end of a refusing handoff requested on the node
+/// at `root`.
+#[cfg(test)]
+pub(crate) fn handoff_turn_requests(root: &Path) -> usize {
+    HANDOFF_TURN_REQUESTS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(root)
+        .copied()
+        .unwrap_or(0)
+}
+
+/// How many refusals by a pending handoff the node at `root` has recorded.
+#[cfg(test)]
+pub(crate) fn handoff_wait_records(root: &Path) -> usize {
+    HANDOFF_WAIT_RECORDS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(root)
+        .copied()
+        .unwrap_or(0)
+}
+
 /// The maintenance loop's edge for the jobs turn of the node at `root`.
 /// Registration wakes it for a turn requested before it.
 pub(crate) fn register_jobs_turn_wake(
@@ -253,6 +502,28 @@ mod tests {
 
     fn shard(id: &str) -> DfsMetadataShardId {
         DfsMetadataShardId::new(id)
+    }
+
+    #[test]
+    fn a_handoff_refusal_names_its_shard_and_handoff() {
+        let fs = crate::sifs_file_system_id();
+        let frozen = crate::MetadataBackendError::MembershipHandoffFrozen {
+            shard_id: shard("root"),
+            handoff_id: "01handoff".into(),
+        };
+        let refused = format!("DFS error: distributed DFS error: DFS error: {frozen}");
+        assert_eq!(
+            RefusingHandoff::in_refusal(&fs, &refused),
+            Some(RefusingHandoff {
+                file_system_id: fs.clone(),
+                shard_id: shard("root"),
+                handoff_id: "01handoff".into(),
+            })
+        );
+        let busy = crate::DfsError::Busy {
+            path: "/users/a".into(),
+        };
+        assert_eq!(RefusingHandoff::in_refusal(&fs, &busy.to_string()), None);
     }
 
     #[test]

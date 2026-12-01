@@ -12,36 +12,7 @@ use sinomo_runtime::{
     module_api::{panels::*, sessions::*, *},
 };
 use std::{path::Path, sync::Arc};
-fn install(root: &Path, library: &Path) -> NativeModuleDescriptor {
-    let bytes = std::fs::read(library).unwrap();
-    let hash = native_module_content_hash(&bytes);
-    let module = unsafe { NativeModule::load_verified(library) }.unwrap();
-    let descriptor = module.descriptor().clone();
-    assert!(module.unload().shutdown_ok);
-    let name = library.file_name().unwrap().to_str().unwrap().to_owned();
-    let key = format!("test/{}", descriptor.module_id);
-    let path = native_module_cache_path(root, &key, &hash, &name);
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(path, bytes).unwrap();
-    write_native_dylib_module_loader_state(
-        root,
-        &NativeDylibModuleLoaderState {
-            module_id: ModuleId::from_legacy_named(&descriptor.module_id).unwrap(),
-            artifact_id: None,
-            content_hash: hash,
-            replaces_content_hash: None,
-            cache_key: key,
-            library_name: name,
-            platform_triple: descriptor.platform_triple.clone(),
-            native_abi_version: descriptor.native_abi_version,
-            interface_version: descriptor.interface_version.clone(),
-            activated_at: module_loader_applied_at_now(),
-            source: "test".into(),
-        },
-    )
-    .unwrap();
-    descriptor
-}
+use native_module::install;
 fn render_request(conversation_id: String) -> SessionPanelRequest {
     let color = |r, g, b| UiColor {
         red: r,
@@ -393,6 +364,72 @@ fn native_timeline_reads_channel_sessions_and_optional_related_sessions() {
         ui.entries[0].contribution.contribution_id,
         "module.agent-timeline.conversation"
     );
+    // The module also contributes a workspace panel and a command. Both are invoked
+    // through the compiled catalog, with no session access.
+    {
+        use sinomo_runtime::module::{render_workspace_panel, run_app_command};
+        use sinomo_runtime::module_api::app::*;
+        let all = ui_extension_catalog_response(
+            &snapshots.active_snapshot().unwrap(),
+            &UiExtensionCatalogRequest {
+                extension_point_id: None,
+            },
+            root.path(),
+        )
+        .unwrap();
+        let points: Vec<&str> = all
+            .entries
+            .iter()
+            .map(|entry| entry.contribution.extension_point_id.as_str())
+            .collect();
+        assert!(points.contains(&WORKSPACE_PANELS), "{points:?}");
+        assert!(points.contains(&APP_COMMANDS), "{points:?}");
+
+        let legend = WorkspacePanelRequest {
+            module_id: "module.agent-timeline".into(),
+            contribution_id: "module.agent-timeline.legend".into(),
+            expected_generation: Some(ui.registry_generation),
+            render: request.render.clone(),
+        };
+        let rendered = render_workspace_panel(root.path(), legend.clone()).unwrap();
+        assert!(
+            rendered
+                .frame
+                .semantics
+                .iter()
+                .any(|node| node.name.as_deref() == Some("A message between agents"))
+        );
+        let mut stale = legend.clone();
+        stale.expected_generation = Some(ui.registry_generation + 1);
+        assert!(render_workspace_panel(root.path(), stale).is_err());
+        // A conversation panel is not reachable through the workspace route.
+        let mut wrong_slot = legend;
+        wrong_slot.contribution_id = "module.agent-timeline.conversation".into();
+        assert!(render_workspace_panel(root.path(), wrong_slot).is_err());
+
+        let command = AppCommandRequest {
+            module_id: "module.agent-timeline".into(),
+            contribution_id: "module.agent-timeline.show".into(),
+            expected_generation: Some(ui.registry_generation),
+            context: AppCommandContext::default(),
+        };
+        assert_eq!(
+            run_app_command(root.path(), command.clone())
+                .unwrap()
+                .effects,
+            [
+                AppEffect::ShowPanel {
+                    contribution_id: "module.agent-timeline.legend".into()
+                },
+                AppEffect::ShowPanel {
+                    contribution_id: "module.agent-timeline.conversation".into()
+                },
+            ]
+        );
+        let mut unknown = command;
+        unknown.contribution_id = "module.agent-timeline.missing".into();
+        assert!(run_app_command(root.path(), unknown).is_err());
+    }
     // Resident lifecycle state fences direct native bindings even before
     // the persisted loader record is removed by hot unload.
     let snapshot = snapshots.active_snapshot().unwrap();

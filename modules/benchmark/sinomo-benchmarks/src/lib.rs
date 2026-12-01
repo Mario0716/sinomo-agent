@@ -229,6 +229,7 @@ pub fn benchmarks_module_descriptor() -> NativeModuleDescriptor {
         ],
         surfaces: NativeModuleSurfaces {
             object_rpc_routes: vec![NativeModuleObjectRpcRoute {
+                request_schema: None,
                 route: SINOMO_BENCHMARKS_CANCEL_PROBE_ROUTE.to_string(),
                 category: SINOMO_BENCHMARKS_RPC_CATEGORY.to_string(),
                 operation: SINOMO_BENCHMARKS_CANCEL_PROBE_OPERATION.to_string(),

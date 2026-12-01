@@ -187,7 +187,7 @@ pub(super) fn node_settings_page<W: Widget + 'static>(
                 }
             })
     };
-    let unavailable = SettingsCard::new("Node settings")
+    let unavailable = SectionCard::new("Node settings")
         .description_from(message)
         .header_action(refresh)
         .build(shared, reader);
@@ -234,7 +234,7 @@ pub(super) fn remote_host_access_panel(
                 },
             );
         });
-    let card = SettingsCard::new("Host access on the selected node")
+    let card = SectionCard::new("Host access on the selected node")
         .description("Host-access consent can only be changed on that node itself. Ordinary Sinomo settings do not need it.")
         .row(
             SettingRow::new("Allow host access there")

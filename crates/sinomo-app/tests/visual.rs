@@ -682,6 +682,8 @@ fn shell_tab_focus_ring_is_not_clipped_by_horizontal_scrolling() {
     use sui::{Rect, SemanticsRole};
 
     let (shared, _cleanup) = boot_with_visual_data_dir(Tab::Cluster, "tab-focus-ring");
+    // This test is about the tabbed workspace's title-bar strip.
+    shared.set_workspace_mode(sinomo_app::backend::app_config::WorkspaceMode::Tabs);
     // Browser tabs represent open workspaces; pinned navigation is separate.
     shared
         .new_workspace_tab(sinomo_app::state::WorkspaceTabKind::Chat)
@@ -737,6 +739,8 @@ fn shell_tabs_remain_painted_while_files_context_menu_is_open() {
     use sui::SemanticsRole;
 
     let (shared, _cleanup) = boot_with_visual_data_dir(Tab::Files, "files-menu-tabs");
+    // This test is about the tabbed workspace's title-bar strip.
+    shared.set_workspace_mode(sinomo_app::backend::app_config::WorkspaceMode::Tabs);
     let fixture_root = shared
         .borrow()
         .data_dir

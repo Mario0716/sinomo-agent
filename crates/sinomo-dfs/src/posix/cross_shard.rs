@@ -93,6 +93,39 @@ fn source_eviction_operation_id(
     ))
 }
 
+/// The objects of a job's transaction at the job's own source and target
+/// paths: what the job answers its caller with there.
+fn job_path_objects(
+    job: &DfsNamespaceJobRecord,
+    objects: &[DfsObjectMetadata],
+) -> Vec<DfsObjectMetadata> {
+    let paths = std::iter::once(job.root_path.as_str())
+        .chain(job.target_path.as_deref())
+        .filter_map(|path| normalize_posix_path(path).ok())
+        .collect::<Vec<_>>();
+    objects
+        .iter()
+        .filter(|object| normalize_posix_path(&object.path).is_ok_and(|path| paths.contains(&path)))
+        .cloned()
+        .collect()
+}
+
+/// The tombstone a source retirement leaves at `old_path`.
+fn source_retirement_tombstone(
+    effects: &[crate::DfsPreparedMetadataEffect],
+    old_path: &str,
+) -> Option<DfsObjectMetadata> {
+    let old_path = crate::namespace::metadata_path(old_path);
+    effects.iter().find_map(|effect| match effect {
+        crate::DfsPreparedMetadataEffect::FinalizeCrossShardSourceEviction {
+            tombstone, ..
+        } if crate::namespace::metadata_path(&tombstone.path) == old_path => {
+            Some(tombstone.clone())
+        }
+        _ => None,
+    })
+}
+
 fn hardlink_target_fence(
     source_job_id: &str,
     source_path: &str,
@@ -125,6 +158,7 @@ fn hardlink_target_fence(
         updated_at: now,
         completed_at: None,
         failure_reason: None,
+        answer_entries: Vec::new(),
     }
 }
 
@@ -488,6 +522,18 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         let job = match self.namespace_job(&job_id)? {
             Some(job) => job,
             None => {
+                // The move leaves a moved link's inode as it is, wherever it
+                // lies: read it now, before the change, so the move's answer
+                // at the link's new path reports it in any run.
+                let mut answer_entries = Vec::new();
+                if source.kind == DfsObjectKind::Hardlink {
+                    let inode = self.resolve_hardlink_target_distributed(&source, None)?;
+                    answer_entries.push(crate::DfsNamespaceAnswerEntry {
+                        path: normalize_posix_path(&inode.path)?,
+                        entry: inode,
+                        resolved: None,
+                    });
+                }
                 let now = time::OffsetDateTime::now_utc();
                 DfsNamespaceJobRecord {
                     job_id,
@@ -517,6 +563,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                     updated_at: now,
                     completed_at: None,
                     failure_reason: None,
+                    answer_entries,
                 }
             }
         };
@@ -732,6 +779,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                     updated_at: now,
                     completed_at: None,
                     failure_reason: None,
+                    answer_entries: Vec::new(),
                 }
             }
         };
@@ -1565,10 +1613,32 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         )
     }
 
+    /// Adopt `moved` at its destination's primary. The destination then
+    /// holds the moved entry: a caller answered at its path is answered from
+    /// it.
+    fn adopt_moved_object_on_destination_primary(
+        &mut self,
+        moved: &DfsObjectMetadata,
+        source_path: &str,
+        expected_source: Option<&DfsObjectMetadata>,
+        finalized_proof_object: Option<&DfsObjectMetadata>,
+        job: Option<&DfsNamespaceJobRecord>,
+    ) -> Result<()> {
+        self.adopt_moved_object_on_destination_primary_once(
+            moved,
+            source_path,
+            expected_source,
+            finalized_proof_object,
+            job,
+        )?;
+        self.record_moved_entry_answer(moved, None);
+        Ok(())
+    }
+
     /// Routes the adoption of a moved record to the destination path's
     /// current primary (re-resolved from the control plane on every attempt),
     /// or adopts locally when a shard transfer made this node the authority.
-    fn adopt_moved_object_on_destination_primary(
+    fn adopt_moved_object_on_destination_primary_once(
         &mut self,
         moved: &DfsObjectMetadata,
         source_path: &str,
@@ -1663,6 +1733,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                     plan,
                     // The requester's budget, if it set one, and nothing else.
                     deadline: self.transport.operation_deadline(),
+                    job_claim: None,
                 },
             ));
             return Err(DfsPosixError::Dfs(DfsError::Distributed {
@@ -2332,6 +2403,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                     updated_at: now,
                     completed_at: None,
                     failure_reason: None,
+                    answer_entries: Vec::new(),
                 }
             }
         };
@@ -2374,6 +2446,23 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
     ) -> Result<()> {
         self.route_cross_shard_job_phase_with_result(job, phase, primary, operation)
             .map(drop)
+    }
+
+    /// Answer a caller at `moved`'s path from the entry a destination
+    /// adopted, with what a stat of it reports when that is another row.
+    fn record_moved_entry_answer(
+        &self,
+        moved: &DfsObjectMetadata,
+        resolved: Option<DfsObjectMetadata>,
+    ) {
+        if let Ok(path) = crate::posix_path::normalize_posix_path(&moved.path) {
+            self.namespace_execution
+                .record_answers([crate::DfsNamespaceAnswerEntry {
+                    path,
+                    entry: moved.clone(),
+                    resolved,
+                }]);
+        }
     }
 
     fn route_cross_shard_job_phase_with_result(
@@ -2491,6 +2580,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                         command,
                         pending,
                         deadline: self.transport.operation_deadline(),
+                        job_claim: None,
                     },
                 ),
             ));
@@ -2681,6 +2771,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             updated_at: now,
             completed_at: None,
             failure_reason: None,
+            answer_entries: Vec::new(),
         };
         self.persist_namespace_job(&job)?;
         self.drive_cross_shard_namespace_job(job)
@@ -2796,6 +2887,9 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 committed_target,
             ),
         }
+        // The target's primary holds the committed inode: an answer at one
+        // of its links reports it.
+        .inspect(|()| self.record_moved_entry_answer(committed_target, None))
     }
 
     pub(crate) fn install_hardlink_target_fence_local(
@@ -3105,6 +3199,8 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         if let Some(current) = self.namespace_job(&job.job_id)? {
             job = current;
         }
+        // What earlier runs left answers this run's caller too.
+        self.record_job_answers(&job.answer_entries);
         if job.status != DfsNamespaceJobStatus::Running {
             return Ok(job);
         }
@@ -3122,11 +3218,26 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         // longer the source-side authority. Replicas retain the running job
         // as a failover reservation, but must never append a local failure
         // or otherwise advance its journal.
-        self.namespace_job_primary_shard(&job)?;
-        let _claim = self.claim_namespace_job_step(&job.job_id)?;
+        let shard = self.namespace_job_primary_shard(&job)?;
+        // A caller that asks for no step does not make the job due.
+        let claim =
+            self.claim_namespace_job_step(&job.job_id, shard.as_ref().filter(|_| max_steps > 0))?;
+        let outcome = self.run_claimed_cross_shard_namespace_job(job, max_steps);
+        self.settle_job_step_claim(claim, &outcome);
+        outcome
+    }
+
+    /// The steps of [`Self::run_cross_shard_namespace_job`] under the job's
+    /// step claim.
+    fn run_claimed_cross_shard_namespace_job(
+        &mut self,
+        mut job: DfsNamespaceJobRecord,
+        max_steps: usize,
+    ) -> Result<DfsNamespaceJobRecord> {
         // Another driver may have stepped the job before this one claimed it.
         if let Some(current) = self.namespace_job(&job.job_id)? {
             job = current;
+            self.record_job_answers(&job.answer_entries);
         }
         if job.status != DfsNamespaceJobStatus::Running {
             return Ok(job);
@@ -3303,6 +3414,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 } => {
                     let _ = destination_primary_node_id;
                     self.run_cross_shard_adopt_for_job(&moved_object, &old_path, Some(&job))
+                        .inspect(|()| self.record_moved_entry_answer(&moved_object, None))
                 }
                 DfsNamespaceJobFrame::CrossShardComplete {
                     moved_object,
@@ -3359,8 +3471,9 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                     target_object_id,
                     destination_primary_node_id,
                 } => {
-                    let _ = (target_object_id, destination_primary_node_id);
+                    let _ = destination_primary_node_id;
                     let source_path = job.root_path.clone();
+                    let adopted = alias.clone();
                     match self.routed_namespace_primary_for_path(&alias.path)? {
                         Some(primary) => self.route_cross_shard_job_phase(
                             Some(&job),
@@ -3370,6 +3483,10 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                         ),
                         None => self.adopt_hardlink_alias_local(&alias),
                     }
+                    .inspect(|_| {
+                        let target = self.object_by_id(&target_object_id).ok().flatten();
+                        self.record_moved_entry_answer(&adopted, target);
+                    })
                 }
                 DfsNamespaceJobFrame::CrossShardHardlinkComplete { target_object_id } => {
                     self.complete_cross_shard_hardlink_locally(&target_object_id)
@@ -3383,13 +3500,21 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                     shard_id,
                     expected_object_versions,
                     expected_path_occupants,
-                } => self.commit_hardlink_alias_transaction(
-                    &job,
-                    transaction,
-                    shard_id,
-                    expected_object_versions,
-                    expected_path_occupants,
-                ),
+                } => {
+                    let answered = job_path_objects(&job, &transaction.objects);
+                    self.commit_hardlink_alias_transaction(
+                        &job,
+                        transaction,
+                        shard_id,
+                        expected_object_versions,
+                        expected_path_occupants,
+                    )
+                    .inspect(|()| {
+                        for object in &answered {
+                            self.record_moved_entry_answer(object, None);
+                        }
+                    })
+                }
                 DfsNamespaceJobFrame::CrossShardHardlinkTargetFenceCommit {
                     fence_job_id,
                     source_path,
@@ -3456,6 +3581,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             }
             match outcome {
                 Ok(()) => {
+                    self.keep_job_answers(&mut job);
                     #[cfg(test)]
                     if job.kind == DfsNamespaceJobKind::HardlinkAcrossShardPrimaries
                         && matches!(
@@ -3594,9 +3720,13 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                     .committed_prepared_operation(&original.digest)?
                     .is_some()
                 {
+                    let retired = source_retirement_tombstone(&payload.metadata_effects, &old_path);
                     // Retirement was admitted only after the original target
                     // proof. A later destination generation cannot invalidate it.
                     self.apply_metadata_object_to_service_state(moved_object.clone())?;
+                    if let Some(retired) = retired {
+                        self.record_moved_entry_answer(&retired, None);
+                    }
                     self.clear_metadata_lookup_cache();
                     if touch_parent {
                         self.touch_parent_directory_if_local_primary(&old_path)?;
@@ -3665,6 +3795,10 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 });
             }
             self.verify_cross_shard_adoption_finalized(moved_object, &old_path, Some(&recorded))?;
+            if let Some(retired) = current.filter(|object| object.kind == DfsObjectKind::Tombstone)
+            {
+                self.record_moved_entry_answer(&retired, None);
+            }
             self.apply_metadata_object_to_service_state(moved_object.clone())?;
             self.clear_metadata_lookup_cache();
             if touch_parent {
@@ -3715,11 +3849,12 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                     &old_path,
                 ),
                 file_system_id: moved_object.file_system_id.clone(),
-                objects: vec![old_path_tombstone],
+                objects: vec![old_path_tombstone.clone()],
                 versions: Vec::new(),
                 advisory_lock_states: Vec::new(),
                 created_at: time::OffsetDateTime::now_utc(),
             })?;
+            self.record_moved_entry_answer(&old_path_tombstone, None);
         }
         if let Some(backend) = self.metadata_backend.as_mut() {
             let family =
@@ -3779,7 +3914,11 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             .prepared_operation_record(&source_scope.operation_id)?
         {
             original.validate()?;
+            let retired = source_retirement_tombstone(&original.payload.metadata_effects, old_path);
             self.publish_metadata_effect_payload(original.payload.as_ref().clone())?;
+            if let Some(retired) = retired {
+                self.record_moved_entry_answer(&retired, None);
+            }
             return Ok(());
         }
         let target_shard = match self.select_metadata_shard_for_object(moved)? {
@@ -3842,7 +3981,11 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             }
         }
         payload.expected_journal_sequence = Some(plan.expected_journal_sequence);
+        let retired = source_retirement_tombstone(&payload.metadata_effects, old_path);
         self.publish_metadata_effect_payload(payload)?;
+        if let Some(retired) = retired {
+            self.record_moved_entry_answer(&retired, None);
+        }
         Ok(())
     }
 
@@ -4431,7 +4574,30 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             kinds,
         )?
         else {
-            return Ok(false);
+            // A request that waited for another driver's step on its job is
+            // answered by that job's final state.
+            let Some(awaited) = self.awaited_namespace_job.take() else {
+                return Ok(false);
+            };
+            let same_path = |actual: &str, expected: &str| {
+                normalize_posix_path(actual).ok() == normalize_posix_path(expected).ok()
+            };
+            return match self.namespace_job(&awaited)? {
+                Some(job)
+                    if job.status != DfsNamespaceJobStatus::Running
+                        && job.file_system_id == *file_system_id
+                        && kinds.contains(&job.kind)
+                        && same_path(&job.root_path, root_path)
+                        && job
+                            .target_path
+                            .as_deref()
+                            .is_some_and(|target| same_path(target, target_path)) =>
+                {
+                    self.drive_cross_shard_namespace_job(job)?;
+                    Ok(true)
+                }
+                _ => Ok(false),
+            };
         };
         self.drive_cross_shard_namespace_job(job)?;
         Ok(true)
@@ -4479,7 +4645,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             return self.completed_cross_shard_namespace_job_for_paths_since(
                 file_system_id,
                 root_path,
-                target_path,
+                Some(target_path),
                 kinds,
                 request.created_at,
                 &origin,
@@ -4488,7 +4654,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         // Pending outer requests retain their complete terminal job through
         // ordinary GC. Canonical unlink's destination belongs to that exact
         // job because its promoted alias was discovered during planning.
-        self.cross_shard_namespace_job_for_paths(
+        let job = self.cross_shard_namespace_job_for_paths(
             file_system_id,
             root_path,
             None,
@@ -4496,8 +4662,61 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             DfsNamespaceJobStatus::Completed,
             Some(request.created_at),
             Some(&origin),
+        )?;
+        if let Some(job) = job.as_ref() {
+            self.record_job_answers(&job.answer_entries);
+        }
+        Ok(job.is_some())
+    }
+
+    /// A request whose result is durable answers a replay of its operation
+    /// id with what its own cross-shard job answered its first run with.
+    pub(crate) fn record_replayed_request_job_answers(
+        &self,
+        file_system_id: &DfsFileSystemId,
+        operation: &crate::DfsNamespaceOperation,
+        origin: &DfsNamespaceJobOrigin,
+        created_at: time::OffsetDateTime,
+    ) -> Result<()> {
+        use crate::DfsNamespaceOperation as Op;
+        let (root_path, target_path, kinds): (&str, Option<&str>, &[DfsNamespaceJobKind]) =
+            match operation {
+                Op::Unlink { path } | Op::ConditionalUnlink { path, .. } => (
+                    path,
+                    None,
+                    &[
+                        DfsNamespaceJobKind::HardlinkAliasMutationAcrossShardPrimaries,
+                        DfsNamespaceJobKind::RenameObjectAcrossShardPrimaries,
+                    ],
+                ),
+                Op::Rename { from, to } | Op::ConditionalRename { from, to, .. } => (
+                    from,
+                    Some(to),
+                    &[
+                        DfsNamespaceJobKind::HardlinkAliasMutationAcrossShardPrimaries,
+                        DfsNamespaceJobKind::RenameObjectAcrossShardPrimaries,
+                        DfsNamespaceJobKind::RenameDirectoryAcrossShardPrimaries,
+                    ],
+                ),
+                Op::Hardlink {
+                    existing_path,
+                    link_path,
+                } => (
+                    existing_path,
+                    Some(link_path),
+                    &[DfsNamespaceJobKind::HardlinkAcrossShardPrimaries],
+                ),
+                _ => return Ok(()),
+            };
+        self.completed_cross_shard_namespace_job_for_paths_since(
+            file_system_id,
+            root_path,
+            target_path,
+            kinds,
+            created_at,
+            origin,
         )
-        .map(|job| job.is_some())
+        .map(drop)
     }
 
     fn running_cross_shard_namespace_job_for_paths(
@@ -4518,11 +4737,13 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         )
     }
 
+    /// Whether `origin`'s job for these paths completed; its answers then
+    /// answer the caller. No `target_path` matches a job of any target.
     pub(crate) fn completed_cross_shard_namespace_job_for_paths_since(
         &self,
         file_system_id: &DfsFileSystemId,
         root_path: &str,
-        target_path: &str,
+        target_path: Option<&str>,
         kinds: &[DfsNamespaceJobKind],
         created_at: time::OffsetDateTime,
         origin: &DfsNamespaceJobOrigin,
@@ -4534,33 +4755,68 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             Ok(path) => path,
             Err(_) => return Ok(false),
         };
-        let target_path = match normalize_posix_path(target_path) {
+        let target_path = match target_path.map(normalize_posix_path).transpose() {
             Ok(path) => path,
             Err(_) => return Ok(false),
         };
-        if backend
-            .completed_namespace_job_receipt_for_paths_since(
-                file_system_id,
-                &root_path,
-                &target_path,
-                kinds,
-                created_at,
-                origin,
-            )?
-            .is_some()
-        {
-            return Ok(true);
-        }
-        self.cross_shard_namespace_job_for_paths(
+        if let Some(receipt) = backend.completed_namespace_job_receipt_for_paths_since(
             file_system_id,
             &root_path,
-            Some(&target_path),
+            target_path.as_deref(),
+            kinds,
+            created_at,
+            origin,
+        )? {
+            self.record_job_answers(&receipt.answer_entries);
+            return Ok(true);
+        }
+        let job = self.cross_shard_namespace_job_for_paths(
+            file_system_id,
+            &root_path,
+            target_path.as_deref(),
             kinds,
             DfsNamespaceJobStatus::Completed,
             Some(created_at),
             Some(origin),
-        )
-        .map(|job| job.is_some())
+        )?;
+        if let Some(job) = job.as_ref() {
+            self.record_job_answers(&job.answer_entries);
+        }
+        Ok(job.is_some())
+    }
+
+    /// Answer the job's caller from what the job kept for it.
+    fn record_job_answers(&self, entries: &[crate::DfsNamespaceAnswerEntry]) {
+        self.namespace_execution
+            .record_answers(entries.iter().cloned());
+    }
+
+    /// Keep on `job` what its frames, in this operation, left at the
+    /// job's source and target paths, and the inode of a link entry there:
+    /// what its caller is answered with. A moved link's inode stays as the
+    /// move's planning read it until a frame of the job changes it.
+    fn keep_job_answers(&self, job: &mut DfsNamespaceJobRecord) {
+        let mut answers = std::iter::once(job.root_path.as_str())
+            .chain(job.target_path.as_deref())
+            .filter_map(|path| normalize_posix_path(path).ok())
+            .filter_map(|path| self.namespace_execution.answer(&path))
+            .collect::<Vec<_>>();
+        let inodes = answers
+            .iter()
+            .filter_map(|answer| answer.entry.link_target_object_id.as_ref())
+            .filter_map(|target| self.namespace_execution.answer_for_object(target))
+            .collect::<Vec<_>>();
+        answers.extend(inodes);
+        for answer in answers {
+            match job
+                .answer_entries
+                .iter_mut()
+                .find(|kept| kept.path == answer.path)
+            {
+                Some(kept) => *kept = answer,
+                None => job.answer_entries.push(answer),
+            }
+        }
     }
 
     fn cross_shard_namespace_job_for_paths(

@@ -908,11 +908,28 @@ async fn run_daemon_dfs_maintenance_tick_kind_inner(
                         Ok(completed) => Ok(completed),
                         Err(error) => {
                             // A failed phase ends its owner's continuation, not
-                            // the turn. A job, and a request whose failure
-                            // passes, stays and runs again first once a later
-                            // publication's admission is released; a request
-                            // that failed definitely is answered with the
-                            // failure.
+                            // the turn. A job whose phase a shard's pending
+                            // membership handoff refused runs again once that
+                            // handoff ends. Any other job, and a request whose
+                            // failure passes, stays and runs again first once a
+                            // later publication's admission is released; a
+                            // request that failed definitely is answered with
+                            // the failure.
+                            if let Some(handoff) = continuation.refusing_handoff(&error) {
+                                let root = data_dir.root();
+                                if maintenance_kind == DaemonDfsMaintenanceKind::NamespaceJobs {
+                                    crate::maintenance::job_triggers::remote_phase_refused_by_handoff(
+                                        &root, handoff,
+                                    );
+                                } else {
+                                    crate::maintenance::job_triggers::request_jobs_turn_after_handoff(
+                                        &root,
+                                        handoff,
+                                        [continuation.request.authority_shard_id.clone()],
+                                    );
+                                }
+                                return Ok(DaemonDfsMaintenanceTickOutcome::Deferred);
+                            }
                             if maintenance_kind == DaemonDfsMaintenanceKind::NamespaceJobs {
                                 crate::maintenance::job_triggers::remote_phase_ended(
                                     &data_dir.root(),
@@ -1041,6 +1058,19 @@ impl DaemonDfsNamespaceContinuation {
                 &self.request.request_id,
             ),
         }
+    }
+
+    /// The pending membership handoff that refused the phase of a job owner
+    /// with `error`, if one did.
+    fn refusing_handoff(
+        &self,
+        error: &DaemonError,
+    ) -> Option<crate::maintenance::job_triggers::RefusingHandoff> {
+        self.job.as_ref()?;
+        crate::maintenance::job_triggers::RefusingHandoff::in_refusal(
+            &self.request.file_system_id,
+            &error.to_string(),
+        )
     }
 
     /// Whether the owner whose phase failed with `error` runs again rather
@@ -1177,6 +1207,7 @@ fn send_daemon_dfs_handed_off_reads(
             if let Ok(crate::source_adoption::CompletedRemoteNamespacePhase::ReadAnswered {
                 key,
                 answer: Ok(answer),
+                ..
             }) = completed.map(|completed| *completed)
                 && key == sending.key
             {
@@ -1741,7 +1772,8 @@ pub(super) async fn run_daemon_dfs_maintenance_tick_with_admission(
             }
         };
         if let Some((continuation, completed)) = completed_remote_phase.take() {
-            let DaemonDfsNamespaceContinuation { request, .. } = continuation;
+            let DaemonDfsNamespaceContinuation { request, job } = continuation;
+            let file_system_id = request.file_system_id.clone();
             let completed = match completed {
                 Ok(completed) => completed,
                 Err(error) => {
@@ -1764,14 +1796,54 @@ pub(super) async fn run_daemon_dfs_maintenance_tick_with_admission(
             let resumed = maintenance_service.recover_pending_namespace_requests_bounded(1);
             // A completed repair wait's deadline belongs to that re-run only.
             maintenance_service.file_sync_wait_deadline = None;
-            resumed?;
+            let resumed = resumed?;
             // A jobs turn's pass that stopped at this phase runs again over
             // its shards once the job's continuation hands off no further
-            // phase.
+            // phase. A continuation that failed leaves them for their next
+            // request, as a pass whose step failed does; one that a pending
+            // membership handoff refused leaves them for that handoff's end,
+            // and one that a move's guard or a fence refused as busy runs
+            // again on the end that clears it.
             if maintenance_kind == DaemonDfsMaintenanceKind::NamespaceJobs
                 && maintenance_service.remote_namespace_phase.is_none()
             {
-                crate::maintenance::job_triggers::remote_phase_ended(&data_dir.root(), true);
+                let root = data_dir.root();
+                let handoff = resumed.failures.iter().find_map(|failure| {
+                    crate::maintenance::job_triggers::RefusingHandoff::in_refusal(
+                        &file_system_id,
+                        failure,
+                    )
+                });
+                if let Some(handoff) = handoff {
+                    crate::maintenance::job_triggers::remote_phase_refused_by_handoff(
+                        &root, handoff,
+                    );
+                } else {
+                    let busy = resumed
+                        .failures
+                        .iter()
+                        .any(|failure| failure.contains(crate::error::BUSY_REFUSAL));
+                    if busy
+                        && let Some(job_id) = job.as_deref()
+                        && let Ok(Some(record)) = maintenance_service.namespace_job(job_id)
+                        && record.status == crate::DfsNamespaceJobStatus::Running
+                        && crate::maintenance::storage_waits::job_storage_waits(
+                            &maintenance_service.node_id,
+                            &record,
+                        )
+                        .is_empty()
+                    {
+                        crate::maintenance::job_claims::rerun_on_busy_release(
+                            &maintenance_service.node_id,
+                            root.clone(),
+                            crate::read_handoff::DfsReadOwner::Job(job_id.to_owned()),
+                        );
+                    }
+                    crate::maintenance::job_triggers::remote_phase_ended(
+                        &root,
+                        resumed.failures.is_empty(),
+                    );
+                }
             }
             return Ok(None);
         }
@@ -1855,6 +1927,12 @@ pub(super) async fn run_daemon_dfs_maintenance_tick_with_admission(
     // The host sends the reads this turn's work handed off once the turn has
     // released admission.
     *handed_off_reads = std::mem::take(&mut maintenance_service.read_handoff.reads);
+    // A claim a completed phase handed to this turn that no run of its job
+    // took ends with the turn.
+    maintenance_service
+        .namespace_execution
+        .release_idle_job_claims();
+    maintenance_service.awaited_namespace_job = None;
     let remote_namespace_phase =
         if let Some(phase) = maintenance_service.remote_namespace_phase.take() {
             let request = maintenance_service

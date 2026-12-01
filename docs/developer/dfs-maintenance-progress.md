@@ -72,7 +72,12 @@ same native source owner and yields the background turn; it does not pin a read
 snapshot, advance a replay cursor or report successful materialization. This
 allows the source owner's in-flight remote operation to receive protocol replies
 without a background waiter holding global mutation admission. Ordinary protocol
-read classification and foreground read semantics remain unchanged.
+read classification and foreground read semantics remain unchanged. A
+publication planner's refused attempt fails as before, and the release of the
+fence by its holder in this process asks for the lane again: a commit's publish
+edge can start the planner while an inspector or another writer still holds the
+fence, and that release, not the scheduler's retry timer, publishes the commit.
+Only a holder in another process leaves the lane to that retry.
 
 A successful attempt performs the same writer-fenced journal certification,
 exact table refresh and prefix validation as before. An already-pinned nested

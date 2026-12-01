@@ -1,5 +1,6 @@
 //! Language model provider contracts and integrations.
 
+mod agy;
 mod anthropic;
 mod api_key;
 mod catalog;
@@ -28,6 +29,11 @@ mod scripted;
 mod test_cases;
 mod vendor_api;
 mod video_grounding;
+
+use agy::AgyProvider;
+pub use agy::{agy_account_signed_in, authenticate_agy_account};
+pub use sinomo_runtime::api::lm::AGY_PROVIDER_ID;
+use sinomo_runtime::api::lm::{model_transport_id, transport_model_id};
 
 pub use anthropic::{ANTHROPIC_DEFAULT_MODEL, AnthropicConfig, AnthropicProvider};
 pub use claude::{
@@ -859,13 +865,11 @@ pub fn inferred_model_context_window_tokens(provider: &str, model: &str) -> Opti
     let provider = normalize_model_provider(provider)?;
     let model = effective_model_name(&provider, model);
     match provider.as_str() {
-        GitHubCopilotProvider::PROVIDER_ID | GitHubCopilotCliProvider::PROVIDER_ID => {
+        GitHubCopilotProvider::PROVIDER_ID => {
             github_copilot::inferred_context_window_tokens(&model)
         }
-        CodexCliProvider::PROVIDER_ID => codex_cli::inferred_context_window_tokens(&model),
         CODEX_PROVIDER_ID => codex::inferred_context_window_tokens(&model),
         ClaudeProvider::PROVIDER_ID => claude::inferred_context_window_tokens(&model),
-        ClaudeCodeProvider::PROVIDER_ID => claude_code::inferred_context_window_tokens(&model),
         AnthropicProvider::PROVIDER_ID => anthropic::inferred_context_window_tokens(&model),
         OpenAiProvider::PROVIDER_ID => openai::inferred_context_window_tokens(&model),
         DeepSeekProvider::PROVIDER_ID => deepseek::inferred_context_window_tokens(&model),
@@ -883,9 +887,7 @@ pub fn inferred_model_max_context_window_tokens(provider: &str, model: &str) -> 
     let provider = normalize_model_provider(provider)?;
     let model = effective_model_name(&provider, model);
     match provider.as_str() {
-        CODEX_PROVIDER_ID | CodexCliProvider::PROVIDER_ID => {
-            codex::inferred_max_context_window_tokens(&model)
-        }
+        CODEX_PROVIDER_ID => codex::inferred_max_context_window_tokens(&model),
         OpenAiProvider::PROVIDER_ID => openai::inferred_max_context_window_tokens(&model),
         _ => inferred_model_context_window_tokens(&provider, &model),
     }
@@ -949,13 +951,7 @@ pub struct CurrentDefaultModel {
     pub config_path: PathBuf,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ResolvedDefaultModel {
-    pub provider: String,
-    pub account: String,
-    pub configured_model: String,
-    pub model: String,
-}
+pub use sinomo_runtime::api::lm::{ResolvedDefaultModel, configured_chat_default};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DefaultModelConfigUpdate {
@@ -1733,6 +1729,24 @@ pub fn model_config_from_cluster_kv_entries(
         .transpose()
 }
 
+pub fn provider_health_from_cluster_kv_entries(
+    entries: &[KvEntry],
+) -> Result<LanguageModelProviderHealthConfig, LanguageModelError> {
+    let Some(entry) = entries
+        .iter()
+        .find(|e| e.key == LM_PROVIDER_HEALTH_CONFIG_KV_KEY)
+    else {
+        return Ok(Default::default());
+    };
+    let definition = provider_health_config_definition()?;
+    let value = sinomo_runtime::config::decode_cluster_config_entry(entry, &definition)
+        .map_err(map_lm_config_error)?;
+    serde_json::from_value(value).map_err(|e| LanguageModelError::ConfigStore {
+        path: entry.key.clone(),
+        detail: e.to_string(),
+    })
+}
+
 fn decode_model_config_entry(entry: &KvEntry) -> Result<ModelConfig, LanguageModelError> {
     let definition = model_config_definition()?;
     match sinomo_runtime::config::decode_cluster_config_entry(entry, &definition) {
@@ -1837,14 +1851,14 @@ pub fn current_default_model(
     data_dir: &SinomoDataDir,
 ) -> Result<CurrentDefaultModel, LanguageModelError> {
     let model_paths = ModelPaths::new(data_dir);
-    let model_config = model_config_store()
-        .and_then(|store| {
-            store
-                .get_typed(data_dir, None, LM_PROVIDER_CONFIG_KEY)
-                .map_err(map_lm_config_error)
-        })
-        .ok();
-    let resolved = resolve_default_model(model_config.as_ref(), None)?;
+    let store = model_config_store()?;
+    let model_config: ModelConfig = store
+        .get_typed(data_dir, None, LM_PROVIDER_CONFIG_KEY)
+        .map_err(map_lm_config_error)?;
+    let health: LanguageModelProviderHealthConfig = store
+        .get_typed(data_dir, None, LM_PROVIDER_HEALTH_CONFIG_KEY)
+        .unwrap_or_default();
+    let resolved = resolve_default_model_with_health(Some(&model_config), None, Some(&health))?;
     Ok(CurrentDefaultModel {
         provider: resolved.provider,
         account: resolved.account,
@@ -1868,37 +1882,50 @@ pub fn resolve_default_model(
     model_config: Option<&ModelConfig>,
     fallback_config: Option<&ModelConfig>,
 ) -> Result<ResolvedDefaultModel, LanguageModelError> {
-    let provider = model_config
-        .and_then(|config| config.default_provider.clone())
-        .or_else(|| fallback_config.and_then(|config| config.default_provider.clone()))
-        .unwrap_or_else(|| GitHubCopilotProvider::PROVIDER_ID.to_string());
-    let provider = normalize_configurable_model_provider(&provider).ok_or_else(|| {
-        LanguageModelError::ProviderInvocationFailed {
-            provider: provider.clone(),
-            model: PROVIDER_DEFAULT_MODEL.to_string(),
-            detail: format!("unknown provider `{provider}`"),
+    resolve_default_model_with_health(model_config, fallback_config, None)
+}
+
+pub fn resolve_default_model_with_health(
+    model_config: Option<&ModelConfig>,
+    fallback_config: Option<&ModelConfig>,
+    health: Option<&LanguageModelProviderHealthConfig>,
+) -> Result<ResolvedDefaultModel, LanguageModelError> {
+    if let Some(resolved) = configured_chat_default(model_config, fallback_config, health) {
+        if normalize_configurable_model_provider(&resolved.provider).is_none() {
+            return Err(LanguageModelError::ProviderInvocationFailed {
+                detail: format!("unknown provider `{}`", resolved.provider),
+                provider: resolved.provider,
+                model: resolved.configured_model,
+            });
         }
-    })?;
-    let account = normalize_provider_account_name(
-        model_config
-            .and_then(|config| config.default_account.as_deref())
-            .or_else(|| fallback_config.and_then(|config| config.default_account.as_deref())),
-    );
+        return Ok(resolved);
+    }
+    if [model_config, fallback_config]
+        .into_iter()
+        .flatten()
+        .any(|c| !c.accounts.is_empty())
+    {
+        return Err(LanguageModelError::ProviderInvocationFailed {
+            provider: "chat".into(),
+            model: PROVIDER_DEFAULT_MODEL.into(),
+            detail: "no enabled provider accounts are configured for chat".into(),
+        });
+    }
+    // Preserve the legacy environment/device-login path on an unconfigured installation.
+    let provider = GitHubCopilotProvider::PROVIDER_ID.to_string();
     let configured_model = model_config
-        .and_then(|config| config.default_model.clone())
-        .or_else(|| fallback_config.and_then(|config| config.default_model.clone()))
-        .or_else(|| {
-            model_config
-                .and_then(|config| provider_account_config(config, &provider, Some(&account)))
-                .and_then(|account| account.default_model.clone())
-        })
-        .unwrap_or_else(|| PROVIDER_DEFAULT_MODEL.to_string());
-    let model = effective_model_name(&provider, &configured_model);
+        .and_then(|c| c.default_model.clone())
+        .or_else(|| fallback_config.and_then(|c| c.default_model.clone()))
+        .unwrap_or_else(|| PROVIDER_DEFAULT_MODEL.into());
     Ok(ResolvedDefaultModel {
+        model: effective_model_name(&provider, &configured_model),
         provider,
-        account,
+        account: normalize_provider_account_name(
+            model_config
+                .and_then(|c| c.default_account.as_deref())
+                .or_else(|| fallback_config.and_then(|c| c.default_account.as_deref())),
+        ),
         configured_model,
-        model,
     })
 }
 
@@ -1963,13 +1990,16 @@ pub fn stored_provider_api_key_in_data_dir(
     data_dir: &SinomoDataDir,
     provider: &str,
 ) -> Result<Option<String>, LanguageModelError> {
-    let provider = normalize_model_provider(provider).ok_or_else(|| {
-        LanguageModelError::ProviderInvocationFailed {
+    let provider = normalize_model_provider(provider)
+        .or_else(|| {
+            RealtimeAudioProvider::from_id(provider)
+                .map(|realtime| realtime.provider_id().to_owned())
+        })
+        .ok_or_else(|| LanguageModelError::ProviderInvocationFailed {
             provider: provider.to_string(),
             model: PROVIDER_DEFAULT_MODEL.to_string(),
             detail: format!("unknown provider `{provider}`"),
-        }
-    })?;
+        })?;
     if provider_api_key_env_vars(&provider).is_none() {
         return Err(LanguageModelError::ProviderInvocationFailed {
             provider,
@@ -2003,11 +2033,15 @@ pub fn provider_account_config<'a>(
     account: Option<&str>,
 ) -> Option<&'a ProviderAccountConfig> {
     let account = normalize_provider_account_name(account);
-    config.accounts.iter().find(|candidate| {
-        candidate.provider == provider
-            && normalize_provider_account_name(Some(&candidate.account)) == account
-            && candidate.enabled
-    })
+    config
+        .accounts
+        .iter()
+        .filter(|candidate| {
+            model_transport_id(&candidate.provider) == model_transport_id(provider)
+                && normalize_provider_account_name(Some(&candidate.account)) == account
+        })
+        .min_by_key(|candidate| candidate.provider != provider)
+        .filter(|candidate| candidate.enabled)
 }
 
 pub fn provider_options_for_model(
@@ -2041,11 +2075,9 @@ pub use sinomo_runtime::api::lm::normalize_model_id_for_provider;
 pub fn default_model_provider_ids() -> &'static [&'static str] {
     &[
         GitHubCopilotProvider::PROVIDER_ID,
-        GitHubCopilotCliProvider::PROVIDER_ID,
-        CodexCliProvider::PROVIDER_ID,
+        AGY_PROVIDER_ID,
         CODEX_PROVIDER_ID,
         ClaudeProvider::PROVIDER_ID,
-        ClaudeCodeProvider::PROVIDER_ID,
         AnthropicProvider::PROVIDER_ID,
         OpenAiProvider::PROVIDER_ID,
         OLLAMA_PROVIDER_ID,
@@ -2099,8 +2131,9 @@ pub fn subscription_usage_provider_ids() -> &'static [&'static str] {
 /// Return known model names without credentials or network access. These are
 /// configuration suggestions; authenticated discovery determines account access.
 pub fn provider_known_model_ids(provider: &str) -> Vec<String> {
+    let provider = model_transport_id(provider);
     match provider {
-        CODEX_PROVIDER_ID | CodexCliProvider::PROVIDER_ID => codex_builtin_model_catalog()
+        CODEX_PROVIDER_ID => codex_builtin_model_catalog()
             .iter()
             .filter(|info| info.visibility == "list")
             .map(|info| info.slug.clone())
@@ -2122,9 +2155,7 @@ pub fn provider_known_model_ids(provider: &str) -> Vec<String> {
         ]
         .map(str::to_string)
         .to_vec(),
-        AnthropicProvider::PROVIDER_ID
-        | ClaudeProvider::PROVIDER_ID
-        | ClaudeCodeProvider::PROVIDER_ID => [
+        AnthropicProvider::PROVIDER_ID | ClaudeProvider::PROVIDER_ID => [
             "claude-fable-5-1",
             "claude-opus-5-5",
             "claude-sonnet-5-5",
@@ -2166,18 +2197,16 @@ pub fn provider_known_model_ids(provider: &str) -> Vec<String> {
 }
 
 pub fn provider_available_model_ids(provider: &str) -> Result<Vec<String>, LanguageModelError> {
+    let provider = model_transport_id(provider);
     match provider {
+        AGY_PROVIDER_ID => {
+            AgyProvider::new(&provider_data_dir(provider)?, PROVIDER_DEFAULT_MODEL, None)
+                .available_models()
+        }
         GitHubCopilotProvider::PROVIDER_ID => {
             let (provider, _) = github_copilot_provider()?;
             provider.list_models()
         }
-        GitHubCopilotCliProvider::PROVIDER_ID
-        | CodexCliProvider::PROVIDER_ID
-        | ClaudeCodeProvider::PROVIDER_ID => Err(LanguageModelError::ProviderInvocationFailed {
-            provider: provider.to_string(),
-            model: PROVIDER_DEFAULT_MODEL.to_string(),
-            detail: format!("provider `{provider}` does not use Sinomo-managed authentication"),
-        }),
         CODEX_PROVIDER_ID => codex_provider_for_model(PROVIDER_DEFAULT_MODEL).list_models(),
         ClaudeProvider::PROVIDER_ID => {
             let (provider, _) = claude_provider()?;
@@ -2229,11 +2258,18 @@ pub fn provider_available_model_ids_for_account(
     provider: &str,
     account: Option<&ProviderAccountConfig>,
 ) -> Result<Vec<String>, LanguageModelError> {
+    let provider = model_transport_id(provider);
     let configured_model = account
         .and_then(|account| account.default_model.as_deref())
         .filter(|model| !model.trim().is_empty())
         .map(str::to_string);
     let mut models = match provider {
+        AGY_PROVIDER_ID => AgyProvider::new(
+            &provider_data_dir(provider)?,
+            PROVIDER_DEFAULT_MODEL,
+            account.map(|a| a.account.as_str()),
+        )
+        .available_models()?,
         AnthropicProvider::PROVIDER_ID => {
             let mut config = AnthropicConfig::default();
             apply_account_to_api_config(
@@ -2333,6 +2369,7 @@ pub fn provider_available_model_ids_for_account_in_data_dir(
     provider: &str,
     account: Option<&ProviderAccountConfig>,
 ) -> Result<Vec<String>, LanguageModelError> {
+    let provider = model_transport_id(provider);
     let mut models = match provider {
         CODEX_PROVIDER_ID => {
             let mut config = OpenAiResponsesCodexConfig {
@@ -2381,7 +2418,7 @@ pub fn provider_available_model_ids_for_account_in_data_dir(
             }
             GitHubCopilotProvider::new(config).list_models()?
         }
-        _ => configured_model_provider(data_dir, provider, PROVIDER_DEFAULT_MODEL, account, None)?
+        _ => configured_model_provider(data_dir, provider, PROVIDER_DEFAULT_MODEL, account)?
             .available_models()?,
     };
     if let Some(model) = account
@@ -2586,9 +2623,11 @@ pub fn complete_configured_model_request_with_account(
     provider: &str,
     model: &str,
     account: Option<&ProviderAccountConfig>,
-    working_dir: Option<PathBuf>,
+    _working_dir: Option<PathBuf>,
     request: &LanguageModelRequest,
 ) -> Result<LanguageModelResponse, LanguageModelError> {
+    let provider = model_transport_id(provider);
+    let model = transport_model_id(provider, model);
     let mut observation =
         usage::RequestObservation::new(data_dir, provider, model, account, request);
     let result = (|| {
@@ -2597,7 +2636,7 @@ pub fn complete_configured_model_request_with_account(
             model: model.to_string(),
             ..request.clone()
         };
-        let provider = configured_model_provider(data_dir, provider, model, account, working_dir)?;
+        let provider = configured_model_provider(data_dir, provider, model, account)?;
         #[cfg(feature = "scripted-provider")]
         let provider = scripted::record_configured_provider(provider)?;
         if provider.info().invocation == LanguageModelInvocation::Process {
@@ -2637,11 +2676,13 @@ pub fn complete_configured_model_request_streaming_events_with_account_and_cance
     provider: &str,
     model: &str,
     account: Option<&ProviderAccountConfig>,
-    working_dir: Option<PathBuf>,
+    _working_dir: Option<PathBuf>,
     request: &LanguageModelRequest,
     cancellation: &LanguageModelCancellation,
     on_event: &mut dyn FnMut(LanguageModelStreamEvent),
 ) -> Result<LanguageModelResponse, LanguageModelError> {
+    let provider = model_transport_id(provider);
+    let model = transport_model_id(provider, model);
     let mut observation =
         usage::RequestObservation::new(data_dir, provider, model, account, request);
     let started = std::time::Instant::now();
@@ -2653,7 +2694,7 @@ pub fn complete_configured_model_request_streaming_events_with_account_and_cance
             model: model.to_string(),
             ..request.clone()
         };
-        let provider = configured_model_provider(data_dir, provider, model, account, working_dir)?;
+        let provider = configured_model_provider(data_dir, provider, model, account)?;
         #[cfg(feature = "scripted-provider")]
         let provider = scripted::record_configured_provider(provider)?;
         if provider.info().invocation == LanguageModelInvocation::Process {
@@ -2734,9 +2775,9 @@ pub fn configured_model_provider_info(
     provider: &str,
     model: &str,
     account: Option<&ProviderAccountConfig>,
-    working_dir: Option<PathBuf>,
+    _working_dir: Option<PathBuf>,
 ) -> Result<LanguageModelProviderInfo, LanguageModelError> {
-    Ok(configured_model_provider(data_dir, provider, model, account, working_dir)?.info())
+    Ok(configured_model_provider(data_dir, provider, model, account)?.info())
 }
 
 fn configured_model_provider(
@@ -2744,8 +2785,9 @@ fn configured_model_provider(
     provider: &str,
     model: &str,
     account: Option<&ProviderAccountConfig>,
-    working_dir: Option<PathBuf>,
 ) -> Result<Box<dyn LanguageModelProvider>, LanguageModelError> {
+    let provider = model_transport_id(provider);
+    let model = transport_model_id(provider, model);
     let provider_options = provider_options_for_model(account, model);
     match provider {
         #[cfg(feature = "scripted-provider")]
@@ -2769,23 +2811,11 @@ fn configured_model_provider(
             });
             Ok(Box::new(provider))
         }
-        GitHubCopilotCliProvider::PROVIDER_ID => {
-            let provider = GitHubCopilotCliProvider::new(GitHubCopilotCliConfig {
-                model: model_or_default(model, GitHubCopilotCliConfig::default().model),
-                reasoning_effort: provider_options.reasoning_effort,
-                ..GitHubCopilotCliConfig::default()
-            });
-            Ok(Box::new(provider))
-        }
-        CodexCliProvider::PROVIDER_ID => {
-            let provider = CodexCliProvider::new(CodexCliConfig {
-                model: model_or_default(model, CODEX_CLI_DEFAULT_MODEL.to_string()),
-                working_dir: working_dir.clone(),
-                reasoning_effort: provider_options.reasoning_effort,
-                ..CodexCliConfig::default()
-            });
-            Ok(Box::new(provider))
-        }
+        AGY_PROVIDER_ID => Ok(Box::new(AgyProvider::new(
+            data_dir,
+            model,
+            account.map(|a| a.account.as_str()),
+        ))),
         CODEX_PROVIDER_ID => {
             let credentials_path = data_dir.provider_credentials_file(CODEX_PROVIDER_ID);
             Ok(Box::new(
@@ -2807,15 +2837,6 @@ fn configured_model_provider(
                 credentials_path: Some(credentials_path),
                 options: provider_options.clone(),
                 claude_code_version: default_config.claude_code_version,
-            });
-            Ok(Box::new(provider))
-        }
-        ClaudeCodeProvider::PROVIDER_ID => {
-            let provider = ClaudeCodeProvider::new(ClaudeCodeConfig {
-                model: model_or_default(model, CLAUDE_CODE_DEFAULT_MODEL.to_string()),
-                working_dir,
-                reasoning_effort: provider_options.reasoning_effort,
-                ..ClaudeCodeConfig::default()
             });
             Ok(Box::new(provider))
         }
@@ -5635,7 +5656,7 @@ data: third
         ));
         assert!(model_supports_reasoning_effort(
             ClaudeCodeProvider::PROVIDER_ID,
-            "whatever"
+            CLAUDE_DEFAULT_MODEL
         ));
         // Providers whose request builders never apply a reasoning effort.
         assert!(model_supports_reasoning_effort(
@@ -5670,51 +5691,54 @@ data: third
     }
 
     #[test]
-    fn configured_unrestricted_provider_requires_local_remote_management_permission() {
-        let root = sinomo_testdir::TestDir::new("sinomo-lm-complete-unrestricted-denied");
-        let data_dir = SinomoDataDir::new(&root);
-
-        let error = complete_configured_model_request(
-            &data_dir,
-            ClaudeCodeProvider::PROVIDER_ID,
-            CLAUDE_CODE_DEFAULT_MODEL,
-            Some(root.to_path_buf()),
+    fn saved_agy_selection_requires_its_own_profile_without_host_consent() {
+        let root = sinomo_testdir::TestDir::new("agy-isolated-selection");
+        let data = SinomoDataDir::new(&root);
+        let info = configured_model_provider_info(&data, "antigravity", "saved-model", None, None)
+            .unwrap();
+        assert_eq!(info.host_access, LanguageModelHostAccess::Bounded);
+        let mut events = Vec::new();
+        let error = complete_configured_model_request_streaming_events_with_account(
+            &data,
+            "agy",
+            "saved-model",
+            None,
+            None,
             &request(),
+            &mut |e| events.push(e),
         )
-        .expect_err("Claude Code must be denied before its process is spawned");
-
-        assert!(matches!(
-            &error,
-            LanguageModelError::ProviderInvocationFailed { provider, .. }
-                if provider == ClaudeCodeProvider::PROVIDER_ID
-        ));
-        assert!(error.to_string().contains("remote-management"));
+        .unwrap_err();
+        assert!(events.is_empty());
+        assert!(!error.to_string().contains("remote-management"));
+        assert!(error.to_string().contains("agy") || error.to_string().contains("Antigravity"));
     }
 
     #[test]
-    fn configured_streaming_unrestricted_provider_requires_local_permission() {
-        let root = sinomo_testdir::TestDir::new("sinomo-lm-stream-unrestricted-denied");
-        let data_dir = SinomoDataDir::new(&root);
-        let mut events = Vec::new();
-
-        let error = complete_configured_model_request_streaming_events_with_account(
-            &data_dir,
-            GitHubCopilotCliProvider::PROVIDER_ID,
-            PROVIDER_DEFAULT_MODEL,
-            None,
-            Some(root.to_path_buf()),
-            &request(),
-            &mut |event| events.push(event),
-        )
-        .expect_err("Copilot CLI must be denied before its process is spawned");
-
-        assert!(events.is_empty());
-        assert!(matches!(
-            &error,
-            LanguageModelError::ProviderInvocationFailed { provider, .. }
-                if provider == GitHubCopilotCliProvider::PROVIDER_ID
-        ));
-        assert!(error.to_string().contains("remote-management"));
+    fn configured_cli_aliases_use_direct_inference_without_host_consent() {
+        let root = sinomo_testdir::TestDir::new("cli-model-only");
+        let data = SinomoDataDir::new(&root);
+        for (alias, legacy_model, direct) in [
+            ("codex-cli", CODEX_CLI_DEFAULT_MODEL, "codex"),
+            ("claude-code", CLAUDE_CODE_DEFAULT_MODEL, "claude"),
+            ("github-copilot-cli", "copilot-default", "github-copilot"),
+        ] {
+            let info =
+                configured_model_provider_info(&data, alias, legacy_model, None, None).unwrap();
+            assert_eq!(info.provider, direct);
+            assert_eq!(info.invocation, LanguageModelInvocation::Http);
+            assert_eq!(info.host_access, LanguageModelHostAccess::NetworkOnly);
+            assert_eq!(
+                info.default_model,
+                effective_model_name(direct, PROVIDER_DEFAULT_MODEL)
+            );
+            let error =
+                complete_configured_model_request(&data, alias, legacy_model, None, &request())
+                    .unwrap_err();
+            assert!(
+                matches!(error, LanguageModelError::AuthenticationRequired { .. }),
+                "{error}"
+            );
+        }
     }
 
     #[test]

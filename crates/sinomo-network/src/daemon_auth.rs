@@ -379,6 +379,11 @@ pub fn cached_daemon_signing_public_key(data_dir: &SinomoDataDir) -> Result<Vec<
     Ok(cached_daemon_signing_identity(data_dir)?.public_key)
 }
 
+/// Stable node identity used by local object RPC when there is no cluster membership.
+pub fn local_object_rpc_node_id(public_key: &[u8]) -> sinomo_node::NodeId {
+    sinomo_node::NodeId::derived("sinomo.network.local-object-rpc-call", public_key)
+}
+
 fn local_cluster_node_id(data_dir: &SinomoDataDir) -> Option<String> {
     // Raw peek at the bootstrap state file for the signing label only; the
     // canonical cached cluster-state reader lives in sinomo-cluster.

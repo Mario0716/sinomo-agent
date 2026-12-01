@@ -1,0 +1,829 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" /><meta
+    name="viewport"
+    content="width=device-width,initial-scale=1"
+  />
+  <title>Cloud Resources</title>
+  <style>
+    :root {
+      font:
+        14px/1.5 "Inter",
+        system-ui,
+        sans-serif;
+      color-scheme: light dark;
+      --bg: #f4f6f3;
+      --surface: #fff;
+      --ink: #162d27;
+      --muted: #50685e;
+      --line: #cad6cf;
+      --accent: #176248;
+      --danger: #96352d;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #141d1a;
+        --surface: #1c2924;
+        --ink: #e6f2e9;
+        --muted: #adc3b7;
+        --line: #384c41;
+        --accent: #8bdbb4;
+        --danger: #ffaaa0;
+      }
+    }
+    * {
+      box-sizing: border-box;
+    }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--ink);
+      padding: clamp(12px, 4vw, 40px);
+      max-width: 1240px;
+    }
+    header,
+    .toolbar,
+    .actions,
+    .site {
+      display: flex;
+      align-items: center;
+      gap: 0.7rem;
+      flex-wrap: wrap;
+    }
+    header,
+    .site {
+      justify-content: space-between;
+    }
+    h1 {
+      font-size: clamp(22px, 4vw, 36px);
+      letter-spacing: -0.04em;
+      font-weight: 600;
+      margin: 0;
+    }
+    h2 {
+      font-size: 1.15rem;
+      margin: 0;
+    }
+    p {
+      margin: 0.4rem 0;
+    }
+    .toolbar {
+      margin: 1.5rem 0;
+    }
+    .toolbar label {
+      color: var(--muted);
+    }
+    button,
+    select,
+    input,
+    .button {
+      font: inherit;
+      border: 1px solid var(--line);
+      border-radius: 6px;
+      padding: 0.38rem 0.72rem;
+      background: var(--surface);
+      color: var(--ink);
+      max-width: 100%;
+    }
+    button,
+    .button {
+      cursor: pointer;
+    }
+    button:disabled,
+    select:disabled {
+      opacity: 0.55;
+      cursor: default;
+    }
+    .primary {
+      background: var(--accent);
+      color: var(--bg);
+      border-color: var(--accent);
+    }
+    .danger {
+      color: var(--danger);
+    }
+    a {
+      color: var(--accent);
+    }
+    .heading {
+      padding: 0.8rem 0;
+      border-bottom: 2px solid var(--line);
+      display: flex;
+      align-items: baseline;
+      gap: 0.7rem;
+    }
+    .site {
+      padding: 1rem 0;
+      border-bottom: 1px solid var(--line);
+    }
+    .site strong {
+      overflow-wrap: anywhere;
+    }
+    .meta,
+    #status,
+    #count,
+    small {
+      color: var(--muted);
+    }
+    .meta {
+      margin-top: 0.2rem;
+    }
+    .tag {
+      font-weight: 600;
+    }
+    .live {
+      color: var(--accent);
+    }
+    dialog {
+      color: var(--ink);
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      padding: 1.5rem;
+      max-width: min(420px, 90vw);
+    }
+    dialog::backdrop {
+      background: #15231db3;
+    }
+    dialog label {
+      display: block;
+      margin: 1rem 0;
+    }
+    dialog input {
+      display: block;
+      width: 100%;
+      margin-top: 0.3rem;
+    }
+    #status {
+      min-height: 1.5rem;
+    }
+    #delegate input[type="checkbox"] {
+      display: inline;
+      width: auto;
+      margin: 0 0.5em 0 0;
+    }
+    #delegate fieldset {
+      border: 1px solid var(--line);
+      margin: 1em 0;
+    }
+    .actions button {
+      white-space: nowrap;
+    }
+    [hidden] {
+      display: none !important;
+    }
+  </style>
+  <header>
+    <h1>Cloud Resources</h1>
+    <button id="connect" class="primary" disabled>Connect Google</button
+    ><button id="disconnect" hidden>Disconnect</button>
+  </header>
+  <div class="toolbar">
+    <label for="project">Firebase project</label
+    ><select id="project" disabled aria-label="Firebase project"></select
+    ><button id="refresh" disabled>Refresh</button>
+  </div>
+  <p id="status" role="status" aria-live="polite">
+    Loading connection settings…
+  </p>
+  <div class="heading">
+    <h2>Hosting sites</h2>
+    <span id="count"></span>
+  </div>
+  <div id="rows"></div>
+  <section aria-label="Unattended access">
+    <div class="heading">
+      <h2>Unattended agent access</h2>
+      <button id="grantRefresh">Refresh grants</button>
+    </div>
+    <p id="grantStatus" role="status" aria-live="polite"></p>
+    <div id="grants"></div>
+  </section>
+  <dialog id="delegate">
+    <h2>Authorize unattended agents</h2>
+    <p id="grantTarget"></p>
+    <p>
+      The module node will keep a renewable Google credential for this site.
+      Authorized cluster callers with the module tool can use the permissions
+      you select after this panel closes.
+    </p>
+    <fieldset>
+      <legend>Allowed operations</legend>
+      <label
+        ><input type="checkbox" value="inspect" checked disabled /> Inspect the
+        live release</label
+      >
+      <label><input type="checkbox" value="offline" /> Take offline</label>
+      <label
+        ><input type="checkbox" value="restore" /> Restore a previous
+        release</label
+      >
+      <label
+        ><input type="checkbox" value="delete" /> Permanently delete this
+        site</label
+      >
+    </fieldset>
+    <div class="actions">
+      <button id="grantCancel">Cancel</button
+      ><button id="grantPrepare">Continue</button
+      ><button id="grantAuthorize" class="primary" hidden>
+        Authorize with Google
+      </button>
+    </div>
+  </dialog>
+  <dialog id="confirm">
+    <h2 id="title"></h2>
+    <p id="detail"></p>
+    <label id="typing" hidden
+      >Enter the site ID to delete it<input id="typed" autocomplete="off"
+    /></label>
+    <div class="actions">
+      <button id="cancel">Cancel</button><button id="apply"></button>
+    </div>
+  </dialog>
+  <script type="module">
+    /* HOSTING_MODULE */
+    const $ = (id) => document.getElementById(id);
+    let client,
+      owner,
+      api,
+      activeProject,
+      sites = [],
+      busy = false,
+      lastChecked = null,
+      pending = null,
+      challenge = null,
+      signing = false;
+    const dated = (value) => new Date(value).toLocaleString();
+    const status = (text) => ($("status").textContent = text);
+    function button(label, action, disabled = false) {
+      const btn = document.createElement("button");
+      btn.textContent = label;
+      btn.disabled = disabled;
+      btn.onclick = action;
+      return btn;
+    }
+    function draw() {
+      for (const revoke of $("grants").querySelectorAll("button"))
+        revoke.disabled = busy;
+      $("connect").hidden = !!api;
+      $("connect").textContent = signing
+        ? "Cancel sign-in"
+        : lastChecked
+          ? "Reconnect Google"
+          : "Connect Google";
+      $("connect").disabled = (!challenge && !signing) || busy;
+      $("disconnect").hidden = !api;
+      $("disconnect").disabled = busy;
+      $("refresh").disabled = !api || busy;
+      $("project").disabled = !api || busy;
+      $("count").textContent = lastChecked ? String(sites.length) : "";
+      const rows = $("rows");
+      rows.replaceChildren();
+      if (!sites.length) {
+        const empty = document.createElement("p");
+        empty.textContent = lastChecked
+          ? "No Sinomo sites in this project."
+          : "Connect Google to view sites.";
+        rows.append(empty);
+        return;
+      }
+      for (const row of sites) {
+        const container = document.createElement("article");
+        container.className = "site";
+        const info = document.createElement("div"),
+          name = document.createElement("strong");
+        name.textContent = row.id;
+        info.append(name);
+        const meta = document.createElement("p");
+        meta.className = "meta";
+        const tag = document.createElement("span");
+        tag.className = "tag" + (row.online ? " live" : "");
+        tag.textContent = row.error
+          ? "Status unavailable"
+          : row.online
+            ? "Live"
+            : "Offline";
+        meta.append(tag);
+        if (row.release?.releaseTime)
+          meta.append(" · " + dated(row.release.releaseTime));
+        info.append(meta);
+        if (row.error) {
+          const err = document.createElement("small");
+          err.textContent = row.error;
+          info.append(err);
+        }
+        const actions = document.createElement("div");
+        actions.className = "actions";
+        const disabled = busy || !api || !!row.error || !owner;
+        if (row.online) {
+          const link = document.createElement("a");
+          link.href = "https://" + row.id + ".web.app";
+          link.textContent = "Open site ↗";
+          link.target = "_blank";
+          link.rel = "noopener noreferrer";
+          actions.append(link);
+        }
+        if (row.owned)
+          actions.append(
+            button(
+              "Agent access…",
+              () => openGrant(row),
+              disabled || signing || grantSigning,
+            ),
+          );
+        if (!row.owned) {
+          actions.append(
+            button(
+              "Adopt site",
+              () => review("adopt", row),
+              disabled || !row.unclaimed,
+            ),
+          );
+        } else {
+          if (row.online)
+            actions.append(
+              button("Take offline", () => review("offline", row), disabled),
+            );
+          else if (row.release?.type === "SITE_DISABLE")
+            actions.append(
+              button("Restore", () => review("restore", row), disabled),
+            );
+          if (row.type === "USER_SITE")
+            actions.append(
+              button("Delete…", () => review("delete", row), disabled),
+            );
+        }
+        container.append(info, actions);
+        rows.append(container);
+      }
+    }
+    async function task(run) {
+      if (busy) return;
+      busy = true;
+      draw();
+      try {
+        await run();
+      } catch (e) {
+        if (e.status === 401) api = null;
+        status(
+          e.message +
+            (lastChecked ? " · Last checked " + dated(lastChecked) : ""),
+        );
+      } finally {
+        busy = false;
+        draw();
+      }
+    }
+    async function inventory() {
+      const project = $("project").value;
+      if (project !== activeProject) {
+        sites = [];
+        lastChecked = null;
+        activeProject = project;
+        draw();
+      }
+      if (!project) {
+        status("No accessible Firebase projects.");
+        return;
+      }
+      status("Checking Firebase Hosting…");
+      const list = await api.sites(project),
+        next = [];
+      for (let i = 0; i < list.length; i += 4) {
+        next.push(
+          ...(await Promise.all(
+            list.slice(i, i + 4).map(async (site) => {
+              const id = site.name.split("/").pop(),
+                identity = site.labels?.["sinomo-resource"];
+              const row = {
+                id,
+                type: site.type,
+                identity,
+                unclaimed: !site.labels?.["sinomo-owner"],
+                owned:
+                  !!owner &&
+                  site.labels?.["sinomo-owner"] === owner &&
+                  !!identity,
+              };
+              try {
+                row.release = await api.latest(project, id);
+                row.online =
+                  !!row.release && row.release.type !== "SITE_DISABLE";
+              } catch (e) {
+                if (e.status === 401) throw e;
+                row.error = e.message;
+              }
+              return row;
+            }),
+          )),
+        );
+      }
+      sites = next.sort((a, b) => a.id.localeCompare(b.id));
+      lastChecked = Date.now();
+      status(
+        "Last checked " +
+          dated(lastChecked) +
+          (owner
+            ? ""
+            : " · Cluster identity unavailable; management is disabled."),
+      );
+    }
+    async function projects() {
+      const list = await api.projects();
+      const previous = $("project").value;
+      $("project").replaceChildren(
+        ...list.map(
+          (p) =>
+            new Option(
+              p.displayName + " (" + p.projectId + ")",
+              p.projectNumber,
+            ),
+        ),
+      );
+      if (list.some((p) => String(p.projectNumber) === previous))
+        $("project").value = previous;
+      await inventory();
+    }
+    let delegation = null,
+      grantAttempt = null,
+      grantSigning = false;
+    async function loadGrants() {
+      const output = $("grantStatus");
+      try {
+        const { grants, nodeId } = await documentControl({ action: "status" });
+        $("grants").replaceChildren();
+        output.textContent = grants.length
+          ? "Module node " + nodeId
+          : "No unattended site grants on this node.";
+        for (const g of grants) {
+          const tr = document.createElement("article");
+          tr.className = "site";
+          const text = document.createElement("div"),
+            heading = document.createElement("strong"),
+            detail = document.createElement("div");
+          heading.textContent = g.site;
+          detail.textContent =
+            "Project " +
+            g.project +
+            " · " +
+            g.actions
+              .map(
+                (a) =>
+                  ({
+                    inspect: "Inspect",
+                    offline: "Take offline",
+                    restore: "Restore",
+                    delete: "Delete permanently",
+                  })[a],
+              )
+              .join(", ") +
+            (g.needsReconnect ? " · Reauthorization required" : "");
+          text.append(heading, detail);
+          if (g.lastOperation) {
+            const last = document.createElement("small");
+            last.textContent =
+              "Last agent action: " +
+              g.lastOperation.action +
+              " · " +
+              dated(g.lastOperation.completedAt);
+            text.append(last);
+          }
+          tr.append(
+            text,
+            button("Revoke access", () => reviewRevoke(g), busy),
+          );
+          $("grants").append(tr);
+        }
+      } catch (e) {
+        output.textContent = e.message;
+      }
+    }
+    function reviewRevoke(g) {
+      pending = { action: "revoke", grant: g };
+      $("title").textContent = "Revoke unattended access?";
+      $("detail").textContent =
+        "Remove this module node’s saved credential for " +
+        g.site +
+        " in project " +
+        g.project +
+        ". The live site stays as it is.";
+      $("typing").hidden = true;
+      $("apply").disabled = false;
+      $("apply").className = "danger";
+      $("apply").textContent = "Revoke access";
+      $("confirm").showModal();
+    }
+    function openGrant(row) {
+      delegation = { row, project: activeProject };
+      grantAttempt = null;
+      $("grantTarget").textContent =
+        row.id + ".web.app · " + $("project").selectedOptions[0].textContent;
+      for (const cb of $("delegate").querySelectorAll("input")) {
+        cb.checked = cb.value === "inspect";
+        cb.disabled =
+          cb.value === "inspect" ||
+          (cb.value === "delete" && row.type !== "USER_SITE");
+      }
+      $("grantCancel").disabled = false;
+      $("grantAuthorize").textContent = "Authorize with Google";
+      $("grantPrepare").disabled = false;
+      $("grantPrepare").hidden = false;
+      $("grantAuthorize").hidden = true;
+      $("delegate").showModal();
+    }
+    $("grantRefresh").onclick = loadGrants;
+    $("grantCancel").onclick = () => $("delegate").close();
+    $("delegate").oncancel = (event) => {
+      if ($("grantCancel").disabled) event.preventDefault();
+    };
+    $("delegate").onclose = () => {
+      delegation = null;
+      grantAttempt = null;
+      grantSigning = false;
+      draw();
+    };
+    $("grantPrepare").onclick = async () => {
+      const d = delegation;
+      if (!d) return;
+      $("grantPrepare").disabled = true;
+      const actions = [...$("delegate").querySelectorAll("input:checked")].map(
+        (cb) => cb.value,
+      );
+      for (const cb of $("delegate").querySelectorAll("input"))
+        cb.disabled = true;
+      try {
+        const attempt = await documentControl({
+          action: "begin",
+          project: d.project,
+          site: d.row.id,
+          identity: d.row.identity,
+          owner,
+          actions,
+          redirect: location.origin + "/",
+          clientId: client.client_id,
+        });
+        if (d !== delegation) return;
+        grantAttempt = attempt;
+        $("grantPrepare").hidden = true;
+        $("grantAuthorize").hidden = false;
+        $("grantAuthorize").disabled = false;
+      } catch (e) {
+        if (d !== delegation) return;
+        $("delegate").close();
+        $("grantStatus").textContent = e.message;
+      }
+    };
+    $("grantAuthorize").onclick = async () => {
+      const attempt = grantAttempt;
+      if (!attempt || grantSigning) return;
+      grantSigning = true;
+      $("grantAuthorize").disabled = true;
+      const params = new URLSearchParams({
+        client_id: attempt.clientId,
+        redirect_uri: location.origin + "/",
+        response_type: "code",
+        scope: "https://www.googleapis.com/auth/firebase",
+        state: attempt.state,
+        code_challenge: attempt.challenge,
+        code_challenge_method: "S256",
+        access_type: "offline",
+        prompt: "consent select_account",
+      });
+      window.open(
+        "https://accounts.google.com/o/oauth2/v2/auth?" + params,
+        "_blank",
+        "noopener",
+      );
+      try {
+        const result = await authorization(
+          attempt.state,
+          () => grantAttempt === attempt,
+        );
+        if (!result || grantAttempt !== attempt) return;
+        $("grantCancel").disabled = true;
+        $("grantAuthorize").textContent = "Saving access…";
+        await documentControl({
+          action: "complete",
+          state: attempt.state,
+          code: result.code,
+        });
+        $("delegate").close();
+        await loadGrants();
+      } catch (e) {
+        if (grantAttempt !== attempt) return;
+        $("delegate").close();
+        $("grantStatus").textContent = e.message;
+      }
+    };
+    async function authorization(state, active) {
+      const deadline = Date.now() + 300000;
+      while (active() && Date.now() < deadline) {
+        const r = await fetch("./authorization/" + state, {
+          cache: "no-store",
+        });
+        if (!active()) return null;
+        if (r.status === 204) {
+          await new Promise((ok) => setTimeout(ok, 600));
+          continue;
+        }
+        if (!r.ok) throw new Error("Sign-in expired. Connect again.");
+        const result = await r.json();
+        if (result.state !== state || !result.code)
+          throw new Error("Google sign-in was cancelled.");
+        return result;
+      }
+      if (active()) throw new Error("Sign-in expired.");
+      return null;
+    }
+    const labels = {
+      adopt: "Adopt site",
+      offline: "Take offline",
+      restore: "Restore site",
+      delete: "Delete permanently",
+    };
+    function review(action, row) {
+      task(async () => {
+        pending = { action, row, project: activeProject };
+        if (action === "restore")
+          pending.version = (
+            await api.previousVersion(activeProject, row.id, row.identity)
+          ).version.name;
+        $("title").textContent = labels[action] + "?";
+        $("detail").textContent = {
+          adopt:
+            "Claim " +
+            row.id +
+            " for this Sinomo cluster in the selected Google project.",
+          offline:
+            "The public page at " +
+            row.id +
+            ".web.app will stop serving. Its Hosting site and retained versions remain.",
+          restore:
+            "Serve version " +
+            pending.version?.split("/").pop() +
+            " at " +
+            row.id +
+            ".web.app again.",
+          delete:
+            "Permanently delete " +
+            row.id +
+            " and its Hosting releases from " +
+            $("project").selectedOptions[0].textContent +
+            ". This site ID cannot be used again.",
+        }[action];
+        $("typed").value = "";
+        $("typing").hidden = action !== "delete";
+        $("apply").disabled = action === "delete";
+        $("apply").className = action === "delete" ? "danger" : "primary";
+        $("apply").textContent = labels[action];
+        $("confirm").showModal();
+      });
+    }
+    $("typed").oninput = () =>
+      ($("apply").disabled = $("typed").value !== pending?.row.id);
+    $("cancel").onclick = () => $("confirm").close();
+    $("confirm").onclose = () => (pending = null);
+    $("apply").onclick = () => {
+      const p = pending;
+      if (!p || (p.action === "delete" && $("typed").value !== p.row.id))
+        return;
+      $("confirm").close();
+      task(async () => {
+        if (!(await fetch("./alive", { cache: "no-store" })).ok)
+          throw new Error("Reopen the dashboard to reconnect.");
+        if (p.action === "revoke") {
+          await documentControl({
+            action: "revoke",
+            project: p.grant.project,
+            site: p.grant.site,
+            grantId: p.grant.grantId,
+          });
+          await loadGrants();
+          status("Unattended access revoked.");
+          return;
+        }
+        const { action, project, row } = p,
+          expected = row.release?.name || null;
+        if (action === "adopt") await api.adopt(project, row.id, expected);
+        if (action === "delete")
+          await api.remove(
+            project,
+            row.id,
+            row.identity,
+            expected,
+            $("typed").value,
+          );
+        if (action === "offline")
+          await api.takeDown(project, row.id, expected, row.identity);
+        if (action === "restore")
+          await api.restore(project, row.id, row.identity, expected, p.version);
+        await inventory();
+      });
+    };
+    $("project").onchange = () => task(inventory);
+    $("refresh").onclick = () => task(projects);
+    $("disconnect").onclick = () => {
+      api = null;
+      sites = [];
+      lastChecked = null;
+      activeProject = null;
+      $("project").replaceChildren();
+      status("Disconnected.");
+      draw();
+    };
+    const b64 = (b) =>
+      btoa(String.fromCharCode(...b))
+        .replaceAll("+", "-")
+        .replaceAll("/", "_")
+        .replaceAll("=", "");
+    async function prepareSignIn() {
+      const verifier = b64(crypto.getRandomValues(new Uint8Array(48)));
+      challenge = {
+        verifier,
+        state: b64(crypto.getRandomValues(new Uint8Array(32))),
+        hash: b64(
+          new Uint8Array(
+            await crypto.subtle.digest(
+              "SHA-256",
+              new TextEncoder().encode(verifier),
+            ),
+          ),
+        ),
+      };
+      draw();
+    }
+    $("connect").onclick = async () => {
+      if (signing) {
+        signing = false;
+        challenge = null;
+        status("Sign-in cancelled.");
+        await prepareSignIn();
+        return;
+      }
+      const attempt = challenge;
+      signing = true;
+      draw();
+      const redirect = location.origin + "/";
+      const params = new URLSearchParams({
+        client_id: client.client_id,
+        redirect_uri: redirect,
+        response_type: "code",
+        scope: "https://www.googleapis.com/auth/firebase",
+        state: attempt.state,
+        code_challenge: attempt.hash,
+        code_challenge_method: "S256",
+        prompt: "select_account",
+      });
+      window.open(
+        "https://accounts.google.com/o/oauth2/v2/auth?" + params,
+        "_blank",
+        "noopener",
+      );
+      status("Complete Google sign-in in your system browser.");
+      try {
+        const result = await authorization(
+          attempt.state,
+          () => challenge === attempt,
+        );
+        if (!result) return;
+        const connection = await Hosting.signIn(
+          client,
+          result.code,
+          attempt.verifier,
+          redirect,
+          owner,
+        );
+        if (attempt !== challenge) return;
+        api = connection;
+        sites = [];
+        lastChecked = null;
+        activeProject = null;
+        await task(projects);
+      } catch (e) {
+        if (challenge === attempt) status(e.message);
+      } finally {
+        if (attempt === challenge) {
+          signing = false;
+          challenge = null;
+          await prepareSignIn();
+        }
+      }
+    };
+    loadGrants();
+    try {
+      const conf = await fetch("./client");
+      if (!conf.ok)
+        throw new Error(
+          "Configure the Google Cloud desktop OAuth client on this device to connect.",
+        );
+      client = await conf.json();
+      owner = (await (await fetch("./context")).json()).owner;
+      await prepareSignIn();
+      status("Connect to see the Firebase sites managed by Sinomo.");
+    } catch (e) {
+      status(e.message);
+      draw();
+    }
+  </script>
+</html>

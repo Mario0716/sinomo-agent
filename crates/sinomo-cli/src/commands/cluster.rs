@@ -2978,7 +2978,9 @@ pub(crate) fn cluster_leave_with_paths(
 
     let quarantine = if existing.is_some() || cluster::cluster_storage_has_live_artifacts(paths) {
         Some(cluster::quarantine_cluster_storage_for_leave(
-            paths, &leave_id,
+            paths,
+            &leave_id,
+            &[],
         )?)
     } else {
         None

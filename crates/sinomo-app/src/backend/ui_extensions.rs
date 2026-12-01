@@ -67,6 +67,102 @@ pub(crate) fn session_panel_at_address(
     Ok(response)
 }
 
+pub(crate) fn workspace_panel_at_address(
+    address: &str,
+    request: &sinomo_runtime::module_api::app::WorkspacePanelRequest,
+) -> Result<sinomo_runtime::module_api::panels::PanelRenderResponse, String> {
+    let response = module_surface_call(
+        address,
+        sinomo_runtime::module_api::app::WORKSPACE_PANEL_ROUTE,
+        request,
+    )?;
+    sinomo_runtime::module_api::panels::validate_response(&response)?;
+    Ok(response)
+}
+
+#[cfg(all(
+    feature = "desktop",
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
+pub(crate) fn workspace_document_at_address(
+    address: &str,
+    request: &sinomo_runtime::module_api::app::WorkspaceDocumentRequest,
+) -> Result<sinomo_runtime::module_api::app::WorkspaceDocument, String> {
+    use sinomo_runtime::module_api::app::*;
+    let document: WorkspaceDocument =
+        module_surface_call(address, WORKSPACE_DOCUMENT_ROUTE, request)?;
+    document.validate()?;
+    Ok(document)
+}
+
+#[cfg(all(
+    feature = "desktop",
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
+pub(crate) fn workspace_document_control(
+    data: &sinomo_runtime::local::SinomoDataDir,
+    address: &str,
+    document: sinomo_runtime::module_api::app::WorkspaceDocumentRequest,
+    input: serde_json::Value,
+    attachment: Option<Vec<u8>>,
+) -> Result<serde_json::Value, String> {
+    use sinomo_runtime::{
+        module_api::app::*,
+        network::{ObjectRpcBodySource, ObjectRpcCall},
+    };
+    let (route, timeout) = if attachment.is_some() {
+        (WORKSPACE_DOCUMENT_UPLOAD_ROUTE, 310)
+    } else {
+        (WORKSPACE_DOCUMENT_CONTROL_ROUTE, 45)
+    };
+    let request = ObjectRpcRequest::encode_body(
+        route,
+        "module.app-surface",
+        &WorkspaceDocumentControlRequest { document, input },
+    )
+    .map_err(|e| e.to_string())?;
+    let call = match attachment {
+        Some(bytes) => ObjectRpcCall::new(request, ObjectRpcBodySource::bytes(bytes)),
+        None => ObjectRpcCall::value(request),
+    };
+    sinomo_runtime::api::transport::send_daemon_call_value_on_runtime(
+        data.clone(),
+        address,
+        None,
+        call,
+        Duration::from_secs(timeout),
+        None,
+    )
+    .map_err(|e| e.to_string())
+}
+
+pub(crate) fn app_command_at_address(
+    address: &str,
+    request: &sinomo_runtime::module_api::app::AppCommandRequest,
+) -> Result<sinomo_runtime::module_api::app::AppCommandResponse, String> {
+    let response: sinomo_runtime::module_api::app::AppCommandResponse = module_surface_call(
+        address,
+        sinomo_runtime::module_api::app::APP_COMMAND_ROUTE,
+        request,
+    )?;
+    response.validate()?;
+    Ok(response)
+}
+
+fn module_surface_call<Request: serde::Serialize, Response: serde::de::DeserializeOwned>(
+    address: &str,
+    route: &str,
+    request: &Request,
+) -> Result<Response, String> {
+    let rpc = ObjectRpcRequest::encode_body(route, "module.app-surface", request)
+        .map_err(|e| e.to_string())?;
+    let response = DaemonApiClient::at_address(address)
+        .with_timeout(UI_EXTENSION_CATALOG_TIMEOUT)
+        .call_request(&rpc)
+        .map_err(|e| e.to_string())?;
+    response.decode_body().map_err(|e| e.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

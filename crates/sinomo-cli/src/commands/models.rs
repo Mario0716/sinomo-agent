@@ -25,8 +25,20 @@ pub(crate) fn parse_usage_schema_for_test(args: &[String]) -> Result<UsageOption
 pub(crate) fn current_default_model() -> Result<CurrentDefaultModel, CliError> {
     let data_dir = SinomoDataDir::from_env_or_home()?;
     if model_config_uses_cluster(&data_dir) {
-        let (config, config_path) = load_model_config_for_node(&data_dir)?;
-        let resolved = resolve_default_model(Some(&config), None)?;
+        let paths = ClusterPaths::new(&data_dir);
+        let entries = chat_model_config_entries(
+            &paths,
+            &[
+                LM_PROVIDER_CONFIG_KV_KEY.into(),
+                sinomo_lm::LM_PROVIDER_HEALTH_CONFIG_KV_KEY.into(),
+            ],
+            MODEL_CONFIG_CLUSTER_SNAPSHOT_TIMEOUT,
+        )?;
+        let config = sinomo_lm::model_config_from_cluster_kv_entries(&entries)?.unwrap_or_default();
+        let health =
+            sinomo_lm::provider_health_from_cluster_kv_entries(&entries).unwrap_or_default();
+        let resolved = resolve_default_model_with_health(Some(&config), None, Some(&health))?;
+        let config_path = paths.kv_paths().snapshot;
         return Ok(CurrentDefaultModel {
             provider: resolved.provider,
             account: resolved.account,
@@ -119,6 +131,33 @@ pub(crate) fn models_list(options: ModelListOptions) -> Result<(), CliError> {
             .map(|value| value.to_string())
             .collect(),
     };
+    if let Some(name) = options.account {
+        if !explicit_provider {
+            return Err(CliError::Parse {
+                detail: "--account requires --provider for model discovery".into(),
+            });
+        }
+        let provider = &providers[0];
+        let data = SinomoDataDir::from_env_or_home()?;
+        let (config, _) = load_model_config_for_node(&data)?;
+        let account = provider_account_config(&config, provider, Some(&name)).ok_or_else(|| {
+            CliError::AuthProvider {
+                detail: format!(
+                    "Provider {provider} account {name:?} is not configured or enabled"
+                ),
+            }
+        })?;
+        let models = sinomo_lm::provider_available_model_ids_for_account_in_data_dir(
+            &data,
+            provider,
+            Some(account),
+        )?;
+        println!("{provider}:");
+        for model in models {
+            println!("  {model}");
+        }
+        return Ok(());
+    }
     let catalogs = collect_provider_model_catalogs(providers, explicit_provider)
         .map_err(CliError::LanguageModel)?;
     for catalog in catalogs {
@@ -518,7 +557,7 @@ pub(crate) fn model_config_cluster_snapshot(paths: &ClusterPaths) -> Result<KvSn
     model_config_cluster_snapshot_read(paths).map(ModelConfigClusterSnapshot::into_snapshot)
 }
 
-/// Both chat settings must come from the same authoritative read. Fetching a
+/// Chat settings and provider health must come from the same authoritative read. Fetching a
 /// whole cluster snapshot also transfers unrelated history and receipts.
 pub(crate) fn chat_model_config_entries(
     _paths: &ClusterPaths,

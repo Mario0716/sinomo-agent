@@ -186,6 +186,7 @@ fn one_failing_job_does_not_stop_the_pass() {
             updated_at: now,
             completed_at: None,
             failure_reason: None,
+            answer_entries: Vec::new(),
         }
     };
     let failing = malformed("namespace_job_0_failing", "/users/failing");
@@ -270,9 +271,13 @@ fn a_job_held_by_another_drivers_step_runs_once_that_step_releases_it() {
         })
         .unwrap();
     let status = || job_in(runtime, &users, "users", &clear.job_id).map(|job| job.status);
-    // Another driver's step holds the job.
+    // Another driver's step holds the job, as a served request's does.
     let claim = crate::maintenance::job_claims::try_claim(&users, &clear.job_id)
-        .expect("nothing else steps the job");
+        .expect("nothing else steps the job")
+        .due_on_release(
+            runtime.data_dir(&users).root(),
+            crate::DfsMetadataShardId::new("users"),
+        );
     let pass = runtime
         .maintenance_tick(&users, sinomo_core::network::DEFAULT_NETWORK_TIMEOUT)
         .unwrap();
@@ -289,6 +294,94 @@ fn a_job_held_by_another_drivers_step_runs_once_that_step_releases_it() {
         std::thread::sleep(Duration::from_millis(50));
     }
     cluster.close();
+}
+
+/// A driver other than the jobs pass that stops while its job still runs
+/// releases the job's claim with the job due. A served bounded rename creates
+/// a directory move's job, steps it once and answers with it still Running;
+/// nothing waits on the claim and no maintenance pass is run: the release
+/// alone requests a jobs turn, and that turn completes the job well before
+/// any periodic pass.
+#[test]
+fn a_running_job_whose_driver_releases_its_claim_runs_on_that_release() {
+    let mut cluster = sifs_two_primary_cluster("job-resume-released-claim");
+    let users = cluster.users_primary_node.clone();
+    let replica = cluster.replica_node.clone();
+    tree(&mut cluster.replica, &replica, "/users/move-on-release/old");
+    let moving = cluster
+        .replica
+        .posix_rename_directory_bounded_routed(
+            "/users/move-on-release/old",
+            "/users/move-on-release/new",
+            1,
+        )
+        .unwrap();
+    assert_eq!(
+        moving.status,
+        DfsNamespaceJobStatus::Running,
+        "the served driver stops with its job still running: {moving:?}"
+    );
+    let runtime = &cluster._runtime;
+    let status = || job_in(runtime, &users, "users", &moving.job_id).map(|job| job.status);
+    let bound = sinomo_core::network::DEFAULT_NETWORK_TIMEOUT;
+    let released = Instant::now();
+    while status() != Some(DfsNamespaceJobStatus::Completed) {
+        assert!(
+            released.elapsed() < bound,
+            "the release alone runs the job within {bound:?}: {:?}",
+            status()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    cluster.close();
+}
+
+/// While a served move's adoption phase is with its host, the phase holds the
+/// job's step claim: a maintenance pass on the coordinator does not step the
+/// job, so no second phase of the same frame goes out. Once the phase
+/// completes, its run finishes the move.
+#[test]
+fn a_phase_with_its_host_keeps_maintenance_from_sending_a_second_phase_of_its_frame() {
+    let name = "job-resume-phase-holds-claim";
+    let node = crate::test_support::DfsTestRuntime::ordered_node_ids(name, 1).remove(0);
+    let mut native = crate::test_support::DfsTestRuntime::new(name, node.clone()).unwrap();
+    native.start_nodes().unwrap();
+    let mut requester = native.client(&node).unwrap();
+    let (from, to) = ("/services/phase-holds-claim", "/users/phase-holds-claim");
+    requester
+        .posix_write_file(
+            from,
+            b"moved while its phase is out",
+            crate::DfsWriteOptions::replicated_eventual(vec![node.clone()]),
+        )
+        .unwrap();
+    let first = native.pause_remote_namespace_phase(&node).unwrap();
+    let moved = std::thread::scope(|scope| {
+        let _released = first.release_on_drop();
+        let moving = scope.spawn(move || requester.posix_rename(from, to));
+        let captured = first
+            .wait_captured(sinomo_core::network::DEFAULT_NETWORK_TIMEOUT)
+            .unwrap();
+        assert!(matches!(&captured.routed_message.message,
+            DfsNetworkMessage::NamespaceRequest(request)
+                if matches!(request.operation, DfsNamespaceOperation::AdoptObjectAtPath { .. })));
+        // Any further phase of the job would be captured here.
+        let second = native.pause_remote_namespace_phase(&node).unwrap();
+        let pass = native
+            .maintenance_tick(&node, sinomo_core::network::DEFAULT_NETWORK_TIMEOUT)
+            .unwrap();
+        assert!(pass.outcome.is_ok(), "{:?}", pass.outcome);
+        assert!(
+            second.wait_captured(Duration::from_secs(2)).is_err(),
+            "maintenance sends no second phase of the frame whose phase is out"
+        );
+        drop(second);
+        first.release();
+        moving.join().unwrap()
+    });
+    let moved = moved.expect("the move completes once its phase does");
+    assert_eq!(moved.path, to);
+    native.close().unwrap();
 }
 
 /// A driver cut short after preparing a step's directory touch, as a jobs
@@ -394,5 +487,93 @@ fn a_touch_after_a_cut_short_touch_of_its_directory_finishes_that_touch_first() 
     assert_ne!(after.version, before.version);
     assert_ne!(after.version, touched.version);
     assert!(after.modified_at_unix_nanos > touched.modified_at_unix_nanos);
+    cluster.close();
+}
+
+/// A body of a job's row left Prepared, its commit outcome unknown, is
+/// finished before a successor of the same row is prepared. Recovery then
+/// finds nothing of the row to finish, so the successor's row stays: an
+/// earlier body of a row never commits after a later one.
+#[test]
+fn a_successor_of_a_job_row_finishes_its_prepared_predecessor_first() {
+    let mut cluster = sifs_two_primary_cluster("job-row-prepared-predecessor");
+    let users = cluster.users_primary_node.clone();
+    let replica = cluster.replica_node.clone();
+    tree(
+        &mut cluster.replica,
+        &replica,
+        "/users/row-predecessor/from",
+    );
+    let runtime = &cluster._runtime;
+    runtime
+        .with_main_maintenance_service(&users, |service| {
+            let job = service
+                .posix_rename_directory_bounded(
+                    "/users/row-predecessor/from",
+                    "/users/row-predecessor/to",
+                    0,
+                )
+                .unwrap();
+            assert_eq!(job.status, DfsNamespaceJobStatus::Running);
+            let now = time::OffsetDateTime::now_utc();
+            let mut route = crate::posix_object::new_posix_metadata_object(
+                &users,
+                &job.root_path,
+                DfsObjectKind::Directory,
+            );
+            route.file_system_id = job.file_system_id.clone();
+            // An earlier write of the row, prepared and never finished.
+            let mut earlier = job.clone();
+            earlier.processed_object_count += 1;
+            earlier.updated_at = now;
+            let scope = service
+                .metadata_effect_scope_for_object(
+                    &route,
+                    format!("namespace-job:{}:earlier", job.job_id),
+                )
+                .unwrap();
+            let payload = crate::DfsPreparedOperationPayload::for_metadata_effects(
+                scope,
+                Vec::new(),
+                Vec::new(),
+                vec![crate::DfsPreparedMetadataEffect::PutNamespaceJob {
+                    job: earlier.clone(),
+                }],
+                now,
+            )
+            .unwrap();
+            let earlier_digest = service
+                .metadata_backend_mut()
+                .unwrap()
+                .prepare_operation(payload, None)
+                .unwrap();
+            // A later driver writes the same row.
+            let mut ended = job.clone();
+            ended.status = DfsNamespaceJobStatus::Completed;
+            ended.pending_frames.clear();
+            ended.completed_at = Some(now);
+            ended.updated_at = now;
+            service.persist_namespace_job(&ended).unwrap();
+            let earlier_record = |service: &NetworkedDfsService<DfsNodeTransport>| {
+                service
+                    .metadata_backend()
+                    .unwrap()
+                    .prepared_operation_record(&earlier_digest.operation_id)
+                    .unwrap()
+                    .unwrap()
+            };
+            service.recover_durable_namespace_prepares().unwrap();
+            assert_eq!(
+                service.namespace_job(&job.job_id).unwrap().unwrap(),
+                ended,
+                "the successor's row stays after recovery"
+            );
+            assert_eq!(
+                earlier_record(service).status,
+                DfsPreparedOperationStatus::Committed,
+                "the successor finished the earlier body before it was prepared"
+            );
+        })
+        .unwrap();
     cluster.close();
 }

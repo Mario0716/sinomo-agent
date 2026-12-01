@@ -8,6 +8,7 @@ mod catalog;
 mod cli;
 mod cli_service;
 pub use cli_service::*;
+mod app_surface_service;
 mod component;
 mod event_bus;
 mod extension_executor;
@@ -25,6 +26,7 @@ mod service_client;
 mod ui_service;
 
 pub use active_component::*;
+pub use app_surface_service::*;
 pub use catalog::*;
 pub use cli::{
     ModuleCliCommandConfig, ModuleCliCommandHandler, ModuleNativeRustToggleTarget,
@@ -3808,6 +3810,10 @@ fn native_descriptor_route_to_module_route(
     .with_request_body_mode(route.request_body_mode)
     .with_response_body_mode(route.response_body_mode)
     .require_local_permissions(route.required_local_permissions.clone());
+    let route_descriptor = match &route.request_schema {
+        Some(schema) => route_descriptor.with_request_schema(schema.clone()),
+        None => route_descriptor,
+    };
     let route_descriptor = match route.concurrency_limit {
         Some(limit) => route_descriptor.with_concurrency_limit(limit as usize),
         None => route_descriptor,
@@ -6527,6 +6533,7 @@ mod tests {
             capabilities: vec!["dynamic.native.inspect".to_string()],
             surfaces: sinomo_module_api::NativeModuleSurfaces {
                 object_rpc_routes: vec![NativeModuleObjectRpcRoute {
+                    request_schema: None,
                     route: "/dynamic-native/inspect".to_string(),
                     category: "dynamic.native".to_string(),
                     operation: "dynamic.native.inspect".to_string(),

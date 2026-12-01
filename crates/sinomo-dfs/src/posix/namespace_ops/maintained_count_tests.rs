@@ -462,9 +462,25 @@ fn native_canonical_unlink_discovers_alias_outside_its_metadata_replica_set() {
         remote_alias.link_target_object_id.as_ref(),
         Some(&original.object_id)
     );
-    client.posix_unlink(canonical).unwrap_or_else(|error| {
-        panic!("stored count requires authoritative foreign alias discovery: canonical={} alias={} error={error:?}", original.object_id, remote_alias.object_id)
-    });
+    // The precondition names the canonical entry as an lstat reports it.
+    let observed = client.posix_namespace_lstat_distributed(canonical).unwrap();
+    let operation = sinomo_core::Id::generate().to_string();
+    let expected = DfsNamespaceObjectPrecondition {
+        object_id: observed.object_id,
+        version: observed.version,
+    };
+    let unlinked = client
+        .posix_unlink_if_generation(canonical, operation.clone(), expected.clone())
+        .unwrap_or_else(|error| {
+            panic!("stored count requires authoritative foreign alias discovery: canonical={} alias={} error={error:?}", original.object_id, remote_alias.object_id)
+        });
+    // A replay of the operation id answers what its first run answered.
+    assert_eq!(
+        client
+            .posix_unlink_if_generation(canonical, operation, expected)
+            .unwrap(),
+        unlinked
+    );
     assert_eq!(count(&mut client, alias), 1);
     assert_eq!(
         client.posix_stat_distributed(alias).unwrap().object_id,

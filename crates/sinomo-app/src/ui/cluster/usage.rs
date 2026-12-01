@@ -25,7 +25,7 @@ pub(super) struct UsageState {
 }
 pub(super) fn visible(shared: &Shared) -> bool {
     shared.is_ready()
-        && shared.active_tab() == Tab::Cluster
+        && shared.tab_visible(Tab::Cluster)
         && shared.cluster().subview == ClusterSubview::Usage
 }
 pub(super) fn request(shared: &Shared, explicit: bool) -> bool {
@@ -467,8 +467,12 @@ pub(super) fn view(shared: &Shared, reader: &ThemeReader) -> impl Widget + use<>
                         .theme_when(clone_reader(&row_reader))
                         .on_press_with_ctx(move |ctx| {
                             if let Some(chat) = &chat {
-                                if action.chat_mut().open_usage_chat(chat) {
-                                    action.set_active_tab(Tab::Sinomo);
+                                // A conversation that is already open is gone to; otherwise
+                                // the current chat opens it.
+                                if let Some(open) = action.chat_tab_showing(chat) {
+                                    action.select_workspace_tab(open);
+                                } else if action.chat_mut().open_usage_chat(chat) {
+                                    action.show_current_chat();
                                 } else {
                                     action.cluster_mut().usage.key.error =
                                         Some("Reconnect to open this conversation".into());
@@ -868,7 +872,7 @@ mod tests {
     fn mobile_filters_collapse_without_losing_the_query() -> sui::Result<()> {
         let shared = Shared::new(AppState::ready(Backend::local_fallback()));
         shared.cluster_mut().usage.key.query.filter.provider = Some("openai".into());
-        let reader = cluster_theme_reader(&shared);
+        let reader = shared_reader(&shared);
         let app = sui_testing::TestApp::from_runtime(
             sui::Application::new()
                 .window(sui::WindowBuilder::new().root(view(&shared, &reader)))
@@ -922,7 +926,7 @@ mod tests {
     #[test]
     fn mobile_cluster_navigation_exposes_every_section() -> sui::Result<()> {
         let shared = Shared::new(AppState::ready(Backend::local_fallback()));
-        let reader = cluster_theme_reader(&shared);
+        let reader = shared_reader(&shared);
         let selected = shared
             .signals()
             .cluster_structure
@@ -1011,7 +1015,7 @@ mod tests {
                     }
                     cluster.usage.key.response = Some(response);
                 }
-                let reader = cluster_theme_reader(&shared);
+                let reader = shared_reader(&shared);
                 let app = sui_testing::TestApp::from_runtime(
                     sui::Application::new()
                         .window(sui::WindowBuilder::new().root(view(&shared, &reader)))
@@ -1276,7 +1280,7 @@ mod presentation_tests {
                     c.usage.key.section = section;
                     c.usage.key.response = Some(sample());
                 }
-                let reader = cluster_theme_reader(&shared);
+                let reader = shared_reader(&shared);
                 let app = sui_testing::TestApp::from_runtime(
                     sui::Application::new()
                         .window(sui::WindowBuilder::new().root(view(&shared, &reader)))

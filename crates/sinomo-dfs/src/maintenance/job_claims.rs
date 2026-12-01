@@ -2,13 +2,33 @@
 //!
 //! A node's job has several drivers: the served request that started it
 //! steps it inline, a request maintenance recovers runs it again, and the
-//! jobs pass resumes it. Each takes the job's step claim on the node around a
-//! step and releases it when the step ends: on success, on an error, on
-//! cancellation, and when the step hands a phase to its host. A driver that
-//! finds the job claimed does not step it and is not refused as busy. It waits
-//! for the claim's release, an event, holding no lanes or admission, and then
+//! jobs pass resumes it. Each takes the job's step claim on the node around
+//! its steps and releases it when it stops driving the job: on success, on
+//! an error and on cancellation. A step that hands a phase to its host hands
+//! the claim with it: the phase holds the claim while it is out, its
+//! completion gives the claim to the run that takes the phase's result, and
+//! a phase that fails, is dropped, or ends with its node releases the claim.
+//! So no other driver steps the job, and no second phase of the same frame
+//! goes out, while a phase of the job is with a host. A read maintenance
+//! hands off is not such a phase: it changes nothing, its owner runs again
+//! with the answer, and meanwhile any driver may step the job. A driver that finds
+//! the job claimed does not step it and is not refused as busy. It waits for
+//! the claim's release, an event, holding no lanes or admission, and then
 //! reads the job again: a job that ended answers it, and one that still runs
 //! is stepped if it still needs to be.
+//!
+//! A driver other than the jobs pass that releases its claim while the job
+//! still runs makes the job due: the release requests a jobs turn for the
+//! job's shard, so the job runs on that release alone. A job whose step
+//! parked on an event, such as a shard's storage activation, is not due: the
+//! event wakes it. A job whose step a shard's pending membership handoff
+//! refused is due once that handoff ends (see `job_triggers.rs`). The jobs
+//! pass's own release requests nothing: that pass decides what its Running
+//! jobs wait for. The exception is a phase that maintenance handed to its
+//! host and whose result no run of the job took, because its turn yielded or
+//! ended first: the pass's decision went with it, so that phase's release
+//! makes the job due. A failed phase, and a read maintenance hands off, keep
+//! their own rules.
 //!
 //! - A served request hands the wait to its host and runs again once the
 //!   claim is released.
@@ -33,6 +53,7 @@ use std::time::Instant;
 use sinomo_core::local::SinomoDataDir;
 use sinomo_core::node::NodeId;
 
+use crate::DfsMetadataShardId;
 use crate::read_handoff::DfsReadOwner;
 
 /// A maintenance owner to run again, with its node's data root.
@@ -51,6 +72,74 @@ static BUSY: Mutex<BTreeMap<NodeId, BTreeSet<Waiter>>> = Mutex::new(BTreeMap::ne
 pub(crate) struct DfsJobStepClaim {
     node: NodeId,
     job_id: String,
+    /// The node's data root and the job's shard, whose jobs turn the
+    /// release requests while the job still runs.
+    due: Option<(PathBuf, DfsMetadataShardId)>,
+    /// The same, for a maintenance driver's claim: the release requests that
+    /// turn only while a phase it handed off holds the claim unconsumed.
+    unconsumed_phase: Option<(PathBuf, DfsMetadataShardId)>,
+    /// Whether `due` came from `unconsumed_phase`.
+    phase_due: bool,
+}
+
+impl DfsJobStepClaim {
+    pub(crate) fn job_id(&self) -> &str {
+        &self.job_id
+    }
+
+    /// Release this claim with a jobs turn over `shard` on the node at
+    /// `root` requested, unless the job ends first.
+    pub(crate) fn due_on_release(mut self, root: PathBuf, shard: DfsMetadataShardId) -> Self {
+        self.due = Some((root, shard));
+        self
+    }
+
+    /// Release this maintenance driver's claim with a jobs turn over `shard`
+    /// on the node at `root` requested only while a phase it handed off
+    /// holds it unconsumed: a phase whose result no run of the job took.
+    pub(crate) fn due_if_phase_unconsumed(
+        mut self,
+        root: PathBuf,
+        shard: DfsMetadataShardId,
+    ) -> Self {
+        self.unconsumed_phase = Some((root, shard));
+        self
+    }
+
+    /// A phase the job's step handed off holds this claim from now on.
+    pub(crate) fn enter_phase(&mut self) {
+        if self.due.is_none()
+            && let Some(due) = self.unconsumed_phase.take()
+        {
+            self.due = Some(due);
+            self.phase_due = true;
+        }
+    }
+
+    /// A run of the job took the phase's result, or the phase's own rule
+    /// decides what its job waits for.
+    pub(crate) fn leave_phase(&mut self) {
+        if std::mem::take(&mut self.phase_due) {
+            self.unconsumed_phase = self.due.take();
+        }
+    }
+
+    /// The claimed job ended: the release requests no jobs turn.
+    pub(crate) fn job_ended(&mut self) {
+        self.due = None;
+    }
+
+    /// The claimed job's step parked on an event that wakes the job: the
+    /// release requests no jobs turn.
+    pub(crate) fn job_waits_for_event(&mut self) {
+        self.due = None;
+    }
+
+    /// The jobs turn the release would request, taken by a caller that
+    /// requests it on a later event instead.
+    pub(crate) fn take_due(&mut self) -> Option<(PathBuf, DfsMetadataShardId)> {
+        self.due.take()
+    }
 }
 
 impl Drop for DfsJobStepClaim {
@@ -62,6 +151,9 @@ impl Drop for DfsJobStepClaim {
             .unwrap_or_default();
         RELEASED.notify_all();
         wake(waiters);
+        if let Some((root, shard)) = self.due.take() {
+            crate::maintenance::job_triggers::request_jobs_turn_while_running(&root, [shard]);
+        }
     }
 }
 
@@ -77,6 +169,9 @@ pub(crate) fn try_claim(node: &NodeId, job_id: &str) -> Option<DfsJobStepClaim> 
     Some(DfsJobStepClaim {
         node: node.clone(),
         job_id: job_id.to_owned(),
+        due: None,
+        unconsumed_phase: None,
+        phase_due: false,
     })
 }
 
@@ -193,6 +288,84 @@ mod tests {
         assert!(
             try_claim(&node, "job").is_some(),
             "a released claim is free"
+        );
+    }
+
+    #[test]
+    fn a_maintenance_claim_is_due_only_from_a_phase_no_run_took() {
+        let node = NodeId::from_legacy_named("job-claims-phase-due").unwrap();
+        let root = PathBuf::from("/nonexistent/job-claims-phase-due");
+        let shard = DfsMetadataShardId::new("users");
+        let _running = crate::maintenance::job_triggers::register_jobs_turn_wake(&root, || {});
+        let claim = || {
+            try_claim(&node, "phase")
+                .unwrap()
+                .due_if_phase_unconsumed(root.clone(), shard.clone())
+        };
+        drop(claim());
+        assert!(
+            !crate::maintenance::job_triggers::jobs_turn_requested(&root),
+            "the pass's own release asks for nothing"
+        );
+        let mut taken = claim();
+        taken.enter_phase();
+        taken.leave_phase();
+        drop(taken);
+        assert!(
+            !crate::maintenance::job_triggers::jobs_turn_requested(&root),
+            "a phase whose result a run took asks for nothing"
+        );
+        let mut dropped = claim();
+        dropped.enter_phase();
+        drop(dropped);
+        let turn = crate::maintenance::job_triggers::take_requested_jobs_turn(&root);
+        assert_eq!(
+            turn.shards(),
+            &BTreeSet::from([shard]),
+            "a phase no run took makes its job due"
+        );
+        turn.complete();
+    }
+
+    #[test]
+    fn a_release_while_the_job_runs_requests_its_jobs_turn() {
+        let node = NodeId::from_legacy_named("job-claims-due").unwrap();
+        let root = PathBuf::from("/nonexistent/job-claims-due");
+        let shard = DfsMetadataShardId::new("users");
+        // A node that is not running asks for no turn.
+        drop(
+            try_claim(&node, "due")
+                .unwrap()
+                .due_on_release(root.clone(), shard.clone()),
+        );
+        assert!(
+            !crate::maintenance::job_triggers::jobs_turn_requested(&root),
+            "a release on a node whose maintenance does not run asks for nothing"
+        );
+        let _running = crate::maintenance::job_triggers::register_jobs_turn_wake(&root, || {});
+        let claim = try_claim(&node, "due")
+            .unwrap()
+            .due_on_release(root.clone(), shard.clone());
+        assert!(!crate::maintenance::job_triggers::jobs_turn_requested(
+            &root
+        ));
+        drop(claim);
+        let turn = crate::maintenance::job_triggers::take_requested_jobs_turn(&root);
+        assert_eq!(turn.shards(), &BTreeSet::from([shard.clone()]));
+        turn.complete();
+        let mut ended = try_claim(&node, "due")
+            .unwrap()
+            .due_on_release(root.clone(), shard);
+        ended.job_ended();
+        drop(ended);
+        assert!(
+            !crate::maintenance::job_triggers::jobs_turn_requested(&root),
+            "a job that ended asks for no turn"
+        );
+        drop(try_claim(&node, "due").unwrap());
+        assert!(
+            !crate::maintenance::job_triggers::jobs_turn_requested(&root),
+            "the jobs pass's own release asks for no turn"
         );
     }
 

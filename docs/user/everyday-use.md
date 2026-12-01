@@ -30,12 +30,164 @@ the chosen application directory. An existing active release in the selected
 data directory is preserved. A source-checkout or CLI-only install is headless.
 See [desktop app rollout](rollout-operations.md#desktop-app-rollout).
 
+### Layouts and panels in the graphical app
+
+The graphical app shows its surfaces as panels, and a layout is an arrangement
+of panels. One layout is on screen at a time.
+
+- **Destinations.** The Chat, Cluster, Evolution, Files and Settings buttons in
+  the title bar each open that destination's own layout. Chat has its
+  **Conversations** panel (agents and the conversation list) at the left of a
+  chat; Files has **Locations** at the left and **Selection info** at the
+  right; the others are a single panel.
+- **Chats.** Every chat is a tab, named after its conversation, and the Chat
+  layout always holds at least one. Picking a conversation in **Conversations**
+  shows it in the chat you are in, or takes you to the tab that already has it
+  open. To keep two conversations side by side, Ctrl-click or middle-click one
+  (Command-click on macOS): it opens in a new chat tab beside the current one,
+  which you can drag to split the area.
+- **Layout tabs.** The **+** button in the title bar opens the add menu. Under
+  **New layout**, **Chat tab** and **Files tab** open a chat or a file browser
+  in a layout of its own, with a tab in the title bar, and so does opening a
+  document. Select the tab to return to that layout. Closing the tab closes
+  the layout and everything opened in it, after the usual prompt for a document
+  with unsaved changes. **Empty layout** opens a layout with no panels, to fill
+  from the add menu or by dragging panels into it.
+- **Panels.** Under **Add panel**, the add menu lists the other destinations'
+  surfaces, the side panels, and the panels that active modules add. Click one
+  to add it to the layout on screen, or drag it out of the menu and drop it
+  where you want it: for example **Cluster logs**, which then stays in view
+  along the bottom beside a conversation and keeps collecting while it is on
+  screen. **Workspace: Open the add menu** opens it from the keyboard: the
+  arrow keys choose a row, Enter or Space takes it, and Escape closes the menu.
+- **The app menu.** The Sinomo icon opens it. **About Sinomo** shows the
+  version, platform and connection on the System page of Settings.
+
+Inside a layout:
+
+- Drag a panel's tab to the edge of an area to split it, onto another group to
+  join it, or away from every group to float the panel inside the window.
+- Drag a tab along its header to reorder it, and drag the divider between two
+  areas to resize them.
+- Close a panel's tab to take it out of the layout; the add menu brings it
+  back. A destination's layout keeps its last surface. A layout tab closes
+  when its last surface does, or its last panel if it never held a surface.
+- A layout that holds one panel shows no panel tabs: its title-bar tab or
+  destination button already names it. The panel tabs appear when a second
+  panel joins it.
+
+To move a panel into another layout, drag its tab up to that layout's title-bar
+tab or destination button and hold it there until the layout opens, then drop
+the panel where you want it. The tab or button is highlighted while it waits.
+A layout tab that holds one panel has no panel tab to drag, so drag the layout
+tab itself. Escape cancels a drag. Dropping it on the tab or button itself adds it to
+that layout in its usual place. The panel leaves the layout it came from, and a
+layout tab left without a surface closes.
+
+A layout tab is named after its panel. To give it a name of your own,
+right-click the layout tabs and choose **Rename layout…**, or run **Workspace:
+Rename this layout**; a blank name returns to the panel's. The same menu resets
+or closes the layout on screen.
+
+Each layout is found as you left it, including after a restart. To return a
+destination's layout to its starting arrangement, right-click its title-bar
+button (touch and hold on a touch screen) and choose **Reset layout**, or run
+**Workspace: Reset this layout** for the layout on screen.
+
+Conversations, Locations and Selection info describe the chat or file browser
+you selected last, so the same panels serve every layout. Live views, such as
+Cluster metrics and logs, keep updating while their panel is on screen.
+
+A module can add panels of its own. Some describe the chat you selected last,
+like Conversations; others belong to the whole workspace. A panel whose module
+is turned off keeps its place in your layouts and says that it is unavailable;
+close its tab to remove it.
+
+A window narrower than 620 pixels shows one surface at a time, because panels
+need room side by side; widening it brings the panels back. To always work that
+way, set **Settings → Appearance → Workspace** to **Tabs**, or run **Workspace:
+Tabs** from the command search. Chat and Files then keep their side panes
+inside the surface.
+
+### Appearance of the graphical app
+
+**Settings → Appearance** sets how the app looks:
+
+- **Theme**: Light, Dark, Void (true black for OLED screens), or System, which
+  follows your operating system.
+- **Accent**: the color of selection, primary buttons, keyboard focus and links.
+  Default is the theme's own; the others are tuned for each theme.
+- **Text size**: scales reading text in messages, files and settings without
+  resizing controls.
+- **Density**: Compact makes buttons, fields and rows smaller to fit more on
+  screen.
+
+Each choice applies at once, is remembered on this device, and is also a
+command, such as **Accent: Violet** or **Density: Compact**.
+
+### Commands and shortcuts in the graphical app
+
+Press Ctrl+K (Cmd+K on macOS), or choose **Search commands** in the title bar,
+to search every command the app offers: opening a
+destination, a Settings page or a Cluster section, opening and closing tabs, and
+changing the theme, text size or file view. Type a few words, choose with the
+arrow keys, and press Enter. A command that cannot run in the current state,
+such as **Close tab** with no tab open, is not listed. Each result shows its
+shortcut when it has one.
+
+| Action | Shortcut |
+|---|---|
+| Show all commands | Ctrl+K or Ctrl+Shift+P |
+| Go to Chat, Cluster, Evolution, Files, Settings | Ctrl+1 to Ctrl+5 |
+| Open Settings | Ctrl+, |
+| New conversation tab | Ctrl+T |
+| Close tab | Ctrl+W |
+| Next or previous tab | Ctrl+Tab, Ctrl+Shift+Tab |
+
+On macOS, Cmd replaces Ctrl in every shortcut except the two tab-switching ones.
+
+Commands that modules add are listed under **Modules**. A module may suggest a
+shortcut for its command; it applies only while no app command and no shortcut
+of yours uses the same keys.
+
+To change a shortcut, open **Settings → Shortcuts**, which lists every command
+with its shortcut. Select a shortcut and press the keys for the new one.
+Backspace leaves the command without a shortcut, Escape keeps the old one, and
+**Reset** returns a changed shortcut to its default. A shortcut another command
+already uses is refused, with that command's name, so change that one first.
+Changes take effect at once.
+
+The page saves to `$SINOMO_DATA_DIR/configs/app/keymap.json`, which you can
+also edit by hand; restart the app after doing so. The file maps a command ID
+to a shortcut, or to `null` to leave the command without one:
+
+```json
+{
+  "bindings": {
+    "tabs.close": "Ctrl+F4",
+    "theme.dark": "Mod+Alt+D",
+    "view.files": null
+  }
+}
+```
+
+`Mod` means Cmd on macOS and Ctrl elsewhere. A shortcut needs Ctrl, Alt or Cmd
+unless it is a function key, so it never takes a character you are typing.
+Command IDs follow the palette's wording in lowercase with hyphens:
+`view.<destination>`, `settings.<page>`, `cluster.<section>`, `tabs.new-chat`,
+`tabs.new-files`, `tabs.close`, `tabs.next`, `tabs.previous`, `theme.<name>`,
+`text-size.<size>`, `files.view.<view>`, `workspace.<mode>`, `panels.<panel>`,
+`app.check-connection` and `palette.toggle`. The app ignores an entry it cannot use and keeps that
+command's default shortcut.
+
 ## Settings
 
 Graphical Settings groups its pages by task:
 
 - **General**: **Appearance** and **System** (connection status, app version,
-  and diagnostics).
+  and diagnostics). In **Appearance**, the **System** theme follows your operating
+  system's light or dark setting on Windows, macOS, and Linux desktops, and changes
+  with it while the app is open; it is dark where the system reports no setting.
 - **AI**: **Providers**, **Agents**, and **Skills**.
 - **This device**: **Storage** (SIFS host mounts, natively or over NFS) and
   **Host access**.
@@ -284,6 +436,8 @@ columns, like Pinterest; folders and other files use compact icon cards. JPEG, P
 and WebP previews load as you scroll. Selection, marked files, sorting, and file
 actions work across views. Single-click to select and double-click to open; use the
 arrow keys to move between cards, Space to mark an item, and Enter to open it.
+The app remembers the view and sort order on this device and uses them for every
+file browser you open afterwards.
 
 On desktop, choose **Open externally** from a writable SIFS file’s selection
 menu, or from its document view after saving your edits. Sinomo opens the
@@ -445,3 +599,16 @@ Automation should:
 
 For system health and incident workflows, continue with
 [operations](operations.md).
+
+## Publish a static site
+
+With the Google Cloud module active, open **Cloud Resources** from the command
+palette to inspect, take offline, restore or delete managed Hosting sites
+inside the desktop app. Choose **Agent access…** on a site to let agents manage
+it while the desktop is closed. Select the permitted actions, then authorize
+Google access. The module node must stay online. Remove access at any time in
+the dashboard under **Unattended agent access**. Open **Google Cloud Publications** from
+the desktop command palette, review a site and publish it to a Firebase project
+you control. To review an agent-generated site directly from SIFS, select its
+`.sinomo-site.json` file in Files and run **Review selected site draft**.
+[Google Cloud Publications setup and sharing](../../modules/cloud/google-cloud/README.md)

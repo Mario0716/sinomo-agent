@@ -15,6 +15,66 @@ use std::sync::{Condvar, Mutex, OnceLock, TryLockError};
 static METADATA_WRITE_PATH_LOCKS: OnceLock<(Mutex<BTreeSet<PathBuf>>, Condvar)> = OnceLock::new();
 static METADATA_WRITE_ACTIVITY: OnceLock<Mutex<BTreeMap<PathBuf, MetadataWriteActivity>>> =
     OnceLock::new();
+/// The release generation of each root a waiter follows: a guard's drop
+/// advances its root's generation while it still holds the registry, so a
+/// waiter that reads the registry and the generation together misses no
+/// release.
+static METADATA_WRITE_RELEASES: OnceLock<
+    Mutex<BTreeMap<PathBuf, tokio::sync::watch::Sender<u64>>>,
+> = OnceLock::new();
+
+fn metadata_write_release_sender(
+    releases: &mut BTreeMap<PathBuf, tokio::sync::watch::Sender<u64>>,
+    root: &Path,
+) -> tokio::sync::watch::Sender<u64> {
+    releases
+        .entry(root.to_path_buf())
+        .or_insert_with(|| tokio::sync::watch::channel(0).0)
+        .clone()
+}
+
+/// The release generation of `root`'s writer fence, read before an attempt
+/// that may find the fence held.
+pub(crate) fn metadata_write_release_generation(root: &Path) -> u64 {
+    let releases = METADATA_WRITE_RELEASES.get_or_init(|| Mutex::new(BTreeMap::new()));
+    let mut releases = releases
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *metadata_write_release_sender(&mut releases, root).borrow()
+}
+
+/// The release of `root`'s writer fence after generation `since`, read
+/// before the attempt that found the fence held: ready at once when a
+/// release already followed `since`. `None` when no writer in this process
+/// holds the fence, so no release here can end the refusal (another
+/// process's writer holds it).
+pub(crate) fn metadata_write_release_after(
+    root: &Path,
+    since: u64,
+) -> Option<impl std::future::Future<Output = ()> + Send + 'static> {
+    let (mutex, _) =
+        METADATA_WRITE_PATH_LOCKS.get_or_init(|| (Mutex::new(BTreeSet::new()), Condvar::new()));
+    let registered = mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let held = registered.contains(root);
+    let mut releases = {
+        let releases = METADATA_WRITE_RELEASES.get_or_init(|| Mutex::new(BTreeMap::new()));
+        let mut releases = releases
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        metadata_write_release_sender(&mut releases, root).subscribe()
+    };
+    drop(registered);
+    let released = *releases.borrow_and_update() != since;
+    (released || held).then_some(async move {
+        if !released {
+            // The sender lives in the static map: `changed` ends only on a
+            // release of this root.
+            let _ = releases.changed().await;
+        }
+    })
+}
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct MetadataWriteActivity {
@@ -378,6 +438,14 @@ impl Drop for MetadataPathWriteGuard {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         locked.remove(&self.path);
+        if let Some(releases) = METADATA_WRITE_RELEASES.get()
+            && let Some(release) = releases
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(&self.path)
+        {
+            release.send_modify(|generation| *generation = generation.wrapping_add(1));
+        }
         condvar.notify_all();
     }
 }

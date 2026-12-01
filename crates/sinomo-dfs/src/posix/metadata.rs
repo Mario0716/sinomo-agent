@@ -466,17 +466,6 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         self.resolve_posix_path_distributed_walk(path, true, true, None)
     }
 
-    pub(super) fn resolve_posix_path_distributed_from_snapshot(
-        &mut self,
-        path: &str,
-        follow_final: bool,
-        shard_snapshot: &[DfsMetadataShardConfig],
-    ) -> Result<String> {
-        Ok(self
-            .resolve_posix_path_distributed_walk(path, follow_final, false, Some(shard_snapshot))?
-            .path)
-    }
-
     fn resolve_posix_path_distributed_walk(
         &mut self,
         path: &str,
@@ -1653,6 +1642,38 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         self.resolve_hardlink_target_distributed(&object, None)
     }
 
+    /// The stat a write that committed answers for `path`, given `committed`,
+    /// the object its commit left (see [`committed_write_object`]), and
+    /// `answered`, the written object its primary's answer carried. A
+    /// committed write's answer is final, so it waits on no read after the
+    /// commit. The primary's row answers when the answer carried one: it
+    /// names the inode the primary bound the write to, with the attributes,
+    /// link count and times the primary holds. Otherwise this service's own
+    /// metadata answers where it already shows the commit, as a shard this
+    /// node serves does; failing both, the commit answers (see
+    /// [`committed_write_stat_from`]).
+    pub(super) fn committed_write_answer(
+        &self,
+        committed: &DfsObjectMetadata,
+        answered: Option<DfsObjectMetadata>,
+        path: &str,
+    ) -> Result<DfsStat> {
+        if let Some(row) = answered.filter(|row| row.file_system_id == committed.file_system_id)
+            && let Ok(count) = super::stat::maintained_link_count(&row)
+        {
+            return super::stat::stat_from_projection(self, row, path, count);
+        }
+        if let Ok(Some(local)) = self.lookup_sifs_path(path)
+            && local.kind != DfsObjectKind::Tombstone
+            && let Ok(local) = self.resolve_hardlink_target(&local)
+            && local.version == committed.version
+            && local.content_hash == committed.content_hash
+        {
+            return self.stat_object_for_path(&local, path);
+        }
+        committed_write_stat_from(committed, path)
+    }
+
     pub(super) fn ensure_parent_directory(&self, path: &str) -> Result<()> {
         let Some(parent) = path.rsplit_once('/').map(|(parent, _)| parent) else {
             return Ok(());
@@ -2012,4 +2033,67 @@ pub(super) fn committed_write_observation_error(error: DfsPosixError) -> DfsPosi
         }),
         other => other,
     }
+}
+
+/// The object a write leaves once it committed: `planned`, the object the
+/// write planned from, at the commit's version and content of `size_bytes`,
+/// held by the write's `candidates` less the replicas its commit left to
+/// repair, and modified now.
+pub(super) fn committed_write_object(
+    planned: &DfsObjectMetadata,
+    version: crate::DfsVersion,
+    content_hash: String,
+    size_bytes: Option<u64>,
+    candidates: Vec<sinomo_core::node::NodeId>,
+    repair_jobs: &[crate::DistributedRepairJob],
+) -> DfsObjectMetadata {
+    let mut committed = planned.clone();
+    committed.version = version;
+    committed.content_hash = Some(content_hash);
+    committed.current_locations = candidates
+        .into_iter()
+        .filter(|node_id| {
+            !repair_jobs
+                .iter()
+                .any(|job| job.missing_replica_node_id == *node_id)
+        })
+        .collect();
+    committed.content_size_bytes = size_bytes;
+    let now = now_unix_nanos();
+    committed.modified_at_unix_nanos = now;
+    committed.changed_at_unix_nanos = now;
+    committed.last_modified_by_event_id = Some(sinomo_core::events::EventId::generate());
+    committed
+}
+
+/// The stat a committed write answers for `path`, from `committed`, the
+/// object its commit left (see [`committed_write_object`]). A committed
+/// write's answer is final, so it reads nothing after the commit: the commit
+/// names the object, its version and its content, whose size the write
+/// sent. The mode, owner, link count, policy and creation and access times
+/// are those of the object the write planned from, which a content write
+/// does not change.
+pub(super) fn committed_write_stat_from(
+    committed: &DfsObjectMetadata,
+    path: &str,
+) -> Result<DfsStat> {
+    Ok(DfsStat {
+        file_system_id: committed.file_system_id.clone(),
+        object_id: committed.object_id.clone(),
+        path: normalize_posix_path(path)?,
+        kind: committed.kind.clone(),
+        version: committed.version.clone(),
+        content_hash: committed.content_hash.clone(),
+        size_bytes: committed.content_size_bytes,
+        link_count: updated_namespace_link_count(committed, 0)?,
+        mode: object_mode_or_default(committed),
+        uid: committed.uid,
+        gid: committed.gid,
+        accessed_at_unix_nanos: object_timestamp_or_default(committed.accessed_at_unix_nanos),
+        modified_at_unix_nanos: object_timestamp_or_default(committed.modified_at_unix_nanos),
+        created_at_unix_nanos: object_timestamp_or_default(committed.created_at_unix_nanos),
+        changed_at_unix_nanos: object_timestamp_or_default(committed.changed_at_unix_nanos),
+        policy: committed.policy.clone(),
+        current_locations: committed.current_locations.clone(),
+    })
 }

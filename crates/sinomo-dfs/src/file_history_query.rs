@@ -1649,6 +1649,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 &command.authority_shards,
             )?;
             return Ok(PendingRoutedNamespaceResult {
+                answer_entries: Vec::new(),
                 result: DfsNamespaceResult::Applied,
                 posix_coordination_result: Some(DfsPosixCoordinationResult::MetadataQuery(
                     response,
@@ -1757,6 +1758,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 DfsNamespaceResult::Rejected { .. } => {}
             }
             Ok(PendingRoutedNamespaceResult {
+                answer_entries: Vec::new(),
                 result: response.result,
                 posix_coordination_result: response.posix_coordination_result,
                 synced_path_object: None,

@@ -2406,11 +2406,17 @@ mod actual_unbound_capture_tests {
             .unwrap();
         let pause = native.pause_remote_namespace_phase(&node).unwrap();
         let mut source_client = native.client(&node).unwrap();
+        // The rename runs under the caller's own operation id, which its
+        // retry below reuses.
+        let operation = sinomo_core::Id::generate().to_string();
         let original_origin = std::thread::scope(|scope| {
             // A step that fails while the rename is paused releases it, so
             // the rename's thread ends and the failure is reported.
             let _released = pause.release_on_drop();
-            let original = scope.spawn(move || requester.posix_rename(from, to));
+            let original_operation = operation.clone();
+            let original = scope.spawn(move || {
+                requester.posix_rename_with_operation_id(from, to, &original_operation)
+            });
             let captured = pause.wait_captured(Duration::from_secs(5)).unwrap();
             let crate::DfsNetworkMessage::NamespaceRequest(command) =
                 &captured.routed_message.message
@@ -2754,6 +2760,33 @@ mod actual_unbound_capture_tests {
                 Err(crate::DfsPosixError::Dfs(crate::DfsError::Busy { path }))
                     if path == from
             ));
+            // The paused phase still holds the original job's claim, so no
+            // driver captures fresh custody under the original request yet.
+            // Once the phase fails, that job runs again.
+            {
+                let preparations = actor.source_preparations.lock().unwrap();
+                let recorded = preparations
+                    .get(&original_plan.request_id)
+                    .expect("the original phase remains independently recorded");
+                assert!(Arc::ptr_eq(recorded, &original_pending));
+                assert_eq!(recorded.plan, original_plan);
+                assert_eq!(recorded.token, original_token);
+                match &*recorded.state.lock().unwrap() {
+                    SourcePreparationState::Revoked {
+                        cancelled: Some(actual),
+                    } => {
+                        assert_eq!(actual.plan, cancelled_data.plan);
+                        assert_eq!(actual.token, cancelled_data.token);
+                        assert_eq!(
+                            serde_json::to_value(&actual.prepared).unwrap(),
+                            serde_json::to_value(&cancelled_data.prepared).unwrap()
+                        );
+                    }
+                    _ => panic!(
+                        "the independent control must not replace original cancellation DATA"
+                    ),
+                }
+            }
             pause.release();
             assert!(original.join().unwrap().is_err());
             let preparations = actor.source_preparations.lock().unwrap();
@@ -2764,25 +2797,6 @@ mod actual_unbound_capture_tests {
                 *revoked.state.lock().unwrap(),
                 SourcePreparationState::Revoked { .. }
             ));
-            let original = preparations
-                .get(&original_plan.request_id)
-                .expect("the original phase remains independently recorded");
-            assert!(Arc::ptr_eq(original, &original_pending));
-            assert_eq!(original.plan, original_plan);
-            assert_eq!(original.token, original_token);
-            match &*original.state.lock().unwrap() {
-                SourcePreparationState::Revoked {
-                    cancelled: Some(actual),
-                } => {
-                    assert_eq!(actual.plan, cancelled_data.plan);
-                    assert_eq!(actual.token, cancelled_data.token);
-                    assert_eq!(
-                        serde_json::to_value(&actual.prepared).unwrap(),
-                        serde_json::to_value(&cancelled_data.prepared).unwrap()
-                    );
-                }
-                _ => panic!("the independent control must not replace original cancellation DATA"),
-            }
             original_plan
                 .job
                 .origin
@@ -2792,11 +2806,14 @@ mod actual_unbound_capture_tests {
         drop(pause);
         drop(source_client);
         // The cancelled offer proves no target effect. Normal Main recovery
-        // captures fresh custody and completes the original still-running job.
+        // captures fresh custody and completes the original still-running
+        // job; the caller's retry under the same operation id is answered
+        // from that job, whichever driver completes it.
         let mut finish = native.client(&node).unwrap();
         assert_eq!(original_origin.requester_node_id, node);
+        assert_eq!(original_origin.request_id, operation);
         let moved = finish
-            .posix_rename_with_operation_id(from, to, &original_origin.operation_id)
+            .posix_rename_with_operation_id(from, to, &operation)
             .unwrap();
         assert_eq!(
             finish.posix_read_file_distributed(to).unwrap(),

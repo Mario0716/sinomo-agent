@@ -832,16 +832,21 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 replay,
             )
             .map_err(DfsPosixError::Dfs)?;
-        let routed = match followed {
+        let mut routed = match followed {
             DfsFollowedNamespaceRoute::Settled(routed) => routed,
             DfsFollowedNamespaceRoute::LocalAuthority => {
                 // Authority moved to this node; execute locally.
-                return self
-                    .execute_routed_namespace_operation_locally(Some(&operation_id), &operation);
+                let result = self
+                    .execute_routed_namespace_operation_locally(Some(&operation_id), &operation)?;
+                let answers = self.namespace_answer_entries(&operation);
+                self.namespace_execution.record_answers(answers);
+                return Ok(result);
             }
         };
         match routed.result {
             DfsNamespaceResult::Applied => {
+                self.namespace_execution
+                    .record_answers(std::mem::take(&mut routed.answer_entries));
                 validate_cross_shard_adoption_receipt(
                     &operation,
                     routed.posix_coordination_result.as_ref(),
@@ -1372,41 +1377,171 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         Ok(())
     }
 
-    /// Stats the outcome of a routed namespace mutation as its metadata
-    /// authority now reports it, so the caller reads its own change without
-    /// waiting for a local copy to catch up.
+    /// The stat a namespace mutation answers its caller with at `path`: what
+    /// the mutation left there as its primary answered it (see
+    /// [`crate::DfsNamespaceAnswerEntry`]). The change's answer is final, so
+    /// nothing is read after it. An answer that follows a final symlink the
+    /// primary does not hold the target of reports the link.
     pub(super) fn stat_routed_namespace_result(
         &mut self,
         path: &str,
         follow: bool,
     ) -> Result<DfsStat> {
-        if follow {
-            self.posix_stat_distributed(path)
-        } else {
-            self.posix_lstat_distributed(path)
-        }
-        .map_err(super::metadata::committed_write_observation_error)
+        let answer = self.namespace_answer_at(path, follow)?;
+        let target = match answer.entry.kind {
+            DfsObjectKind::Tombstone => {
+                return Err(DfsPosixError::NotFound {
+                    path: path.to_string(),
+                });
+            }
+            DfsObjectKind::Hardlink => match answer.resolved {
+                Some(target) => target,
+                None => self.resolve_hardlink_target(&answer.entry)?,
+            },
+            DfsObjectKind::Symlink if follow => answer.resolved.unwrap_or(answer.entry),
+            _ => answer.entry,
+        };
+        let count = super::stat::maintained_link_count(&target)?;
+        super::stat::stat_from_projection(self, target, path, count)
     }
 
-    /// Tombstone stat for routed unlink/rmdir results, read from the authority
-    /// of the tombstoned entry.
+    /// The tombstone stat a routed unlink or rmdir answers its caller with:
+    /// the entry the change left at `path` as its primary answered it.
     pub(super) fn stat_replayed_tombstone_synced(&mut self, path: &str) -> Result<DfsStat> {
-        let Some(shards) = self.refresh_sifs_metadata_shards()? else {
-            if self.transport.delegates_local_namespace_authority() {
-                return Err(DfsPosixError::Dfs(DfsError::Metadata {
-                    message: "Main caller lookup has no current metadata shard authority".into(),
-                }));
+        let answer = self.namespace_answer_at(path, false)?;
+        self.stat_object(&answer.entry)
+    }
+
+    /// What this operation's mutations left at `path`: the answer a primary
+    /// gave, else this node's own record where it is the primary of `path`.
+    fn namespace_answer_at(
+        &mut self,
+        path: &str,
+        follow: bool,
+    ) -> Result<crate::DfsNamespaceAnswerEntry> {
+        let path = normalize_posix_path(path)?;
+        if let Some(answer) = self.namespace_execution.answer(&path) {
+            return Ok(self.with_held_link_target(answer));
+        }
+        let file_system_id = sifs_file_system_id();
+        self.local_namespace_answer(&file_system_id, &path, follow)
+            .ok_or_else(|| {
+                DfsPosixError::Dfs(DfsError::Metadata {
+                    message: format!(
+                        "the namespace change at {path} was answered without its entry"
+                    ),
+                })
+            })
+    }
+
+    /// What an applied mutation left at each path its requester answers at
+    /// (see [`crate::DfsNamespaceAnswerEntry`]): what this operation's own
+    /// steps answered, else this node's own record where it is the primary
+    /// of the path's shard. A path neither covers is left out.
+    pub(crate) fn namespace_answer_entries(
+        &mut self,
+        operation: &DfsNamespaceOperation,
+    ) -> Vec<crate::DfsNamespaceAnswerEntry> {
+        let file_system_id = sifs_file_system_id();
+        let mut entries = Vec::new();
+        for (path, follow) in namespace_operation_answer_paths(operation) {
+            let Some(path) = normalized_posix_path_key(path) else {
+                continue;
+            };
+            if let Some(answer) = self.namespace_execution.answer(&path) {
+                entries.push(self.with_held_link_target(answer));
+            } else if let Some(answer) = self.local_namespace_answer(&file_system_id, &path, follow)
+            {
+                entries.push(answer);
             }
-            return self.stat_replayed_tombstone(path);
+        }
+        entries
+    }
+
+    /// `answer` with the canonical inode of its hardlink entry: as this node
+    /// holds it now, where it does, else as this operation's own change to
+    /// that inode left it. A change answered from an entry adopted elsewhere
+    /// reports the inode's current link count.
+    fn with_held_link_target(
+        &self,
+        mut answer: crate::DfsNamespaceAnswerEntry,
+    ) -> crate::DfsNamespaceAnswerEntry {
+        if answer.entry.kind != DfsObjectKind::Hardlink {
+            return answer;
+        }
+        if let Ok(target) = self.resolve_hardlink_target(&answer.entry) {
+            answer.resolved = Some(target);
+        } else if let Some(target) = answer
+            .entry
+            .link_target_object_id
+            .as_ref()
+            .and_then(|target| self.namespace_execution.answer_for_object(target))
+        {
+            answer.resolved = Some(target.entry);
+        }
+        answer
+    }
+
+    /// What this node's own record holds at the normalized `path`, where
+    /// this node is the primary of its shard: the entry, with parent links
+    /// resolved as a change resolves them, and what a stat of it reports.
+    fn local_namespace_answer(
+        &mut self,
+        file_system_id: &crate::DfsFileSystemId,
+        path: &str,
+        follow: bool,
+    ) -> Option<crate::DfsNamespaceAnswerEntry> {
+        if self.transport.delegates_local_namespace_authority() {
+            return None;
+        }
+        if self.control_plane.is_some() {
+            let shards = self
+                .metadata_shard_config_snapshot(file_system_id)
+                .ok()
+                .flatten()?;
+            let shard = crate::select_metadata_shard_config_for_path_strict_default_sifs_split(
+                file_system_id,
+                &shards,
+                path,
+            )
+            .ok()
+            .flatten()?;
+            if shard.primary_node_id != self.node_id {
+                return None;
+            }
+        }
+        let canonical = |service: &Self, object: DfsObjectMetadata| match object.kind {
+            DfsObjectKind::Hardlink => service.resolve_hardlink_target(&object).ok(),
+            _ => Some(object),
         };
-        // The authority tombstones the canonical entry after following parent
-        // links. Resolve that result through one current routing cut, while
-        // preserving the final entry itself instead of following it.
-        let resolved = self.resolve_posix_path_distributed_from_snapshot(path, false, &shards)?;
-        let object = self
-            .lookup_sifs_path_direct_distributed_synced_from_snapshot(&resolved, Some(&shards))?
-            .ok_or(DfsPosixError::NotFound { path: resolved })?;
-        self.stat_object(&object)
+        let entry_path = self.resolve_posix_path(path, false).ok()?;
+        let entry = match self
+            .pinned_namespace_object_for_path(file_system_id, &entry_path)
+            .ok()
+            .flatten()
+        {
+            Some(entry) => entry,
+            None => self.lookup_sifs_path(&entry_path).ok().flatten()?,
+        };
+        let resolved = match entry.kind {
+            DfsObjectKind::Hardlink => canonical(self, entry.clone()),
+            DfsObjectKind::Symlink if follow => self
+                .resolve_posix_path(path, true)
+                .ok()
+                .and_then(|target| {
+                    self.pinned_namespace_object_for_path(file_system_id, &target)
+                        .ok()
+                        .flatten()
+                })
+                .filter(|target| target.kind != DfsObjectKind::Tombstone)
+                .and_then(|target| canonical(self, target)),
+            _ => None,
+        };
+        Some(crate::DfsNamespaceAnswerEntry {
+            path: path.to_string(),
+            entry,
+            resolved,
+        })
     }
 
     /// Touches the parent directory mtime when this node is the metadata
@@ -1765,5 +1900,44 @@ where
                 },
             }
         }
+    }
+}
+
+/// The paths a namespace mutation's requester answers at, and whether that
+/// answer follows a final symlink.
+pub(crate) fn namespace_operation_answer_paths(
+    operation: &DfsNamespaceOperation,
+) -> Vec<(&str, bool)> {
+    match operation {
+        DfsNamespaceOperation::Mkdir { path }
+        | DfsNamespaceOperation::MkdirWithAttrs { path, .. }
+        | DfsNamespaceOperation::MkdirAtNoLinks { path, .. }
+        | DfsNamespaceOperation::MkdirAtNoLinksWithAttrs(crate::DfsMkdirAtNoLinksWithAttrs {
+            path,
+            ..
+        })
+        | DfsNamespaceOperation::MkdirAll { path }
+        | DfsNamespaceOperation::Rmdir { path }
+        | DfsNamespaceOperation::ConditionalRmdir { path, .. }
+        | DfsNamespaceOperation::Unlink { path }
+        | DfsNamespaceOperation::ConditionalUnlink { path, .. }
+        | DfsNamespaceOperation::SetSymlinkOwner { path, .. } => vec![(path, false)],
+        DfsNamespaceOperation::SetMode { path, .. }
+        | DfsNamespaceOperation::SetOwner { path, .. } => {
+            vec![(path, true)]
+        }
+        DfsNamespaceOperation::SetTimes {
+            path,
+            follow_symlink,
+            ..
+        } => vec![(path, *follow_symlink)],
+        DfsNamespaceOperation::Hardlink { link_path, .. } => vec![(link_path, false)],
+        DfsNamespaceOperation::Rename { from, to }
+        | DfsNamespaceOperation::ConditionalRename { from, to, .. }
+        | DfsNamespaceOperation::RenameSingleNamespaceAtomic { from, to, .. }
+        | DfsNamespaceOperation::RenameDirectoryBounded { from, to, .. } => {
+            vec![(to, true), (from, false)]
+        }
+        _ => Vec::new(),
     }
 }

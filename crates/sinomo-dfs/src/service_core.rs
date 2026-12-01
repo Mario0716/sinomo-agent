@@ -72,6 +72,8 @@ impl<T: DfsTransportIdentity> NetworkedDfsService<T> {
             pending_namespace_request_recovery: None,
             pending_namespace_job_continuation: None,
             completed_remote_namespace_phases: BTreeMap::new(),
+            awaited_namespace_job: None,
+            namespace_job_step_parked: false,
             answered_remote_reads: BTreeMap::new(),
             read_handoff: Default::default(),
             read_yield_fresh_requests: Default::default(),

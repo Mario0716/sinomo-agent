@@ -821,6 +821,7 @@ fn module_tool_projection_exposes_native_dylib_declared_tools() {
         surfaces: sinomo_runtime::module_api::NativeModuleSurfaces {
             object_rpc_routes: vec![
                 sinomo_runtime::module_api::NativeModuleObjectRpcRoute {
+                    request_schema: None,
                     route: "/dynamic-native/inspect".to_string(),
                     category: "dynamic.native".to_string(),
                     operation: "dynamic.native.inspect".to_string(),
@@ -833,6 +834,7 @@ fn module_tool_projection_exposes_native_dylib_declared_tools() {
                     timeout_ms: None,
                 },
                 sinomo_runtime::module_api::NativeModuleObjectRpcRoute {
+                    request_schema: None,
                     route: "/dynamic-native/apply".to_string(),
                     category: "dynamic.native".to_string(),
                     operation: "dynamic.native.apply".to_string(),

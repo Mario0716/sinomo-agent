@@ -412,6 +412,9 @@ pub struct DfsDistributedWriteCommand {
     ///
     /// Native requests carry the complete assignment. Explicit null is reserved
     /// for an actual epoch-zero local execution; omitted stamps are invalid.
+    /// A receiver whose projection holds this shard at an older epoch waits
+    /// on its projection until it holds the stamped epoch, as for
+    /// `storage_revision`.
     #[serde(deserialize_with = "required_optional")]
     pub authority_shard: Option<DfsMetadataShardConfig>,
     pub touch_parent_on_create: bool,
@@ -473,6 +476,11 @@ pub struct DfsDistributedWriteResponse {
     /// write. Bounded by the primary's per-response batch cap.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub metadata_journal_batches: Vec<DfsMetadataJournalFrameBatch>,
+    /// With a committed outcome, the written object as the primary holds it
+    /// when it answers: the requester answers its caller from this row and
+    /// reads nothing after the commit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub committed_object: Option<DfsObjectMetadata>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
@@ -546,7 +554,12 @@ pub struct DfsNamespaceCommand {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub metadata_journal_after_sequences: Vec<DfsNamespaceShardCursor>,
     /// Exact current metadata-shard configurations used to route this request.
-    /// Network receivers recompute and validate the complete stamp.
+    /// Network receivers recompute and validate the complete stamp. The
+    /// sender stamps only committed records, so a receiver whose projection
+    /// holds one of these shards at an older epoch waits on its projection
+    /// until it holds the stamped epoch, within the request's budget and
+    /// before the request takes admission; a stamp older than the receiver's
+    /// record, or another record at the same epoch, is refused.
     pub authority_shards: Vec<DfsMetadataShardConfig>,
     /// The revision at which the sender's configuration projection holds the
     /// storage records of the shards this request depends on: the highest
@@ -1259,6 +1272,28 @@ pub struct DfsNamespaceResponse {
     /// durability certificates to cross the same metadata-primary RPC path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub posix_coordination_result: Option<DfsPosixCoordinationResult>,
+    /// For an applied mutation, what it left at each path its requester
+    /// answers at, as this primary holds it when it answers: the requester
+    /// answers its caller from these and reads nothing after the change.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub answer_entries: Vec<DfsNamespaceAnswerEntry>,
+}
+
+/// What a namespace mutation left at one path its requester answers at.
+#[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct DfsNamespaceAnswerEntry {
+    /// The path as the operation names it, normalized.
+    pub path: String,
+    /// The entry at that path after the change: a tombstone where the change
+    /// removed it.
+    pub entry: DfsObjectMetadata,
+    /// What a stat of the path reports when that is another row: the
+    /// canonical inode of a hardlink entry, or, for an answer that follows a
+    /// final symlink, the entry it resolves to. Absent where that is `entry`
+    /// itself or this primary does not hold it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved: Option<DfsObjectMetadata>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]

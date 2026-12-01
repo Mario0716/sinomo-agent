@@ -1,9 +1,14 @@
 //! Timeline interpretation and layout live entirely in this native provider.
 use serde::{Deserialize, Serialize};
-use sinomo_module_api::{host::InvocationHost, panels::*, sessions::*, *};
+use sinomo_module_api::{app::*, host::InvocationHost, panels::*, sessions::*, *};
 use std::collections::BTreeMap;
 const MODULE: &str = "module.agent-timeline";
 const SERVICE: &str = "agent-timeline-panel";
+const LEGEND_SERVICE: &str = "agent-timeline-legend";
+const COMMAND_SERVICE: &str = "agent-timeline-commands";
+const TIMELINE_PANEL: &str = "module.agent-timeline.conversation";
+const LEGEND_PANEL: &str = "module.agent-timeline.legend";
+const SHOW_COMMAND: &str = "module.agent-timeline.show";
 static LIFECYCLE: NativeModuleLifecycle = NativeModuleLifecycle::new();
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -575,10 +580,103 @@ fn render(
     }
     Ok(draw(&request, &sessions, &records, partial))
 }
-pub fn descriptor() -> NativeModuleDescriptor {
-    let contribution = UiExtensionContribution {
-        contribution_id: "module.agent-timeline.conversation".into(),
-        extension_point_id: CONVERSATION_PANELS.into(),
+/// What the timeline's colors and keys mean. It needs no conversation, so it is a workspace
+/// panel that can stay docked beside any chat.
+pub fn draw_legend(request: &PanelRenderRequest) -> PanelRenderResponse {
+    let theme = &request.theme;
+    let width = request.viewport.width;
+    let mut frame = UiWidgetFrame::default();
+    frame.commands.push(UiPaintCommand::Clear {
+        color: theme.background,
+    });
+    text(
+        &mut frame,
+        rect(12., 6., width - 24., 24.),
+        "Timeline legend",
+        theme.foreground,
+        16.,
+    );
+    let swatches = [
+        (
+            theme.accent,
+            "A tool call or task, from its start to its result",
+        ),
+        (
+            theme.danger,
+            "A call that failed, was blocked, or was cancelled",
+        ),
+        (theme.muted_foreground, "A message between agents"),
+    ];
+    let mut y = 40.;
+    for (color, meaning) in swatches {
+        frame.commands.push(UiPaintCommand::FillRect {
+            rect: rect(12., y + 3., 28., 14.),
+            color,
+        });
+        text(
+            &mut frame,
+            rect(50., y, width - 62., 20.),
+            meaning,
+            theme.foreground,
+            13.,
+        );
+        frame.semantics.push(UiSemanticsNode {
+            id: format!("legend-{}", frame.semantics.len()),
+            parent_id: None,
+            role: UiSemanticsRole::Text,
+            bounds: rect(12., y, width - 24., 20.),
+            name: Some(meaning.into()),
+            value: None,
+            actions: vec![],
+        });
+        y += 24.;
+    }
+    for keys in [
+        "Wheel: zoom    Left/Right: pan    Up/Down: lanes",
+        "A: show archived agents    R: reset the view",
+    ] {
+        y += 4.;
+        text(
+            &mut frame,
+            rect(12., y, width - 24., 20.),
+            keys,
+            theme.muted_foreground,
+            12.,
+        );
+        y += 18.;
+    }
+    PanelRenderResponse {
+        frame,
+        state: serde_json::Value::Null,
+    }
+}
+
+/// The command shows the timeline for the chat on screen, with its legend.
+fn run_command(invocation: AppCommandInvocation) -> Result<AppCommandResponse, String> {
+    if invocation.contribution_id != SHOW_COMMAND {
+        return Err("unknown timeline command".into());
+    }
+    Ok(AppCommandResponse {
+        effects: vec![
+            AppEffect::ShowPanel {
+                contribution_id: LEGEND_PANEL.into(),
+            },
+            AppEffect::ShowPanel {
+                contribution_id: TIMELINE_PANEL.into(),
+            },
+        ],
+    })
+}
+
+fn declarative<T: Serialize>(
+    contribution_id: &str,
+    point: &str,
+    schema: &str,
+    definition: &T,
+) -> UiExtensionContribution {
+    UiExtensionContribution {
+        contribution_id: contribution_id.into(),
+        extension_point_id: point.into(),
         extension_point_version: "1.0.0".into(),
         group: "activity".into(),
         order: 0,
@@ -586,14 +684,47 @@ pub fn descriptor() -> NativeModuleDescriptor {
         after: vec![],
         when: vec![],
         payload: UiContributionPayload::Declarative {
-            schema_id: PANEL_SCHEMA.into(),
-            payload_sobj: encode_sobj(&SessionPanelDefinition {
+            schema_id: schema.into(),
+            payload_sobj: encode_sobj(definition).unwrap(),
+        },
+    }
+}
+
+pub fn descriptor() -> NativeModuleDescriptor {
+    let operations: Vec<String> = [PANEL_RENDER, WORKSPACE_PANEL_RENDER, APP_COMMAND_RUN]
+        .map(String::from)
+        .to_vec();
+    let contributions = vec![
+        declarative(
+            TIMELINE_PANEL,
+            CONVERSATION_PANELS,
+            PANEL_SCHEMA,
+            &SessionPanelDefinition {
                 label: "Agent timeline".into(),
                 service_id: SERVICE.into(),
-            })
-            .unwrap(),
-        },
-    };
+            },
+        ),
+        declarative(
+            LEGEND_PANEL,
+            WORKSPACE_PANELS,
+            WORKSPACE_PANEL_SCHEMA,
+            &WorkspacePanelDefinition {
+                label: "Timeline legend".into(),
+                service_id: LEGEND_SERVICE.into(),
+            },
+        ),
+        declarative(
+            SHOW_COMMAND,
+            APP_COMMANDS,
+            APP_COMMAND_SCHEMA,
+            &AppCommandDefinition {
+                title: "Show agent timeline".into(),
+                keywords: "activity agents tools legend".into(),
+                suggested_shortcut: None,
+                service_id: COMMAND_SERVICE.into(),
+            },
+        ),
+    ];
     NativeModuleDescriptor {
         module_id: MODULE.into(),
         module_version: env!("CARGO_PKG_VERSION").into(),
@@ -607,11 +738,11 @@ pub fn descriptor() -> NativeModuleDescriptor {
             std::env::consts::OS,
             std::env::consts::FAMILY
         ),
-        supported_operations: vec![PANEL_RENDER.into()],
-        capabilities: vec![PANEL_RENDER.into()],
+        supported_operations: operations.clone(),
+        capabilities: operations.clone(),
         surfaces: NativeModuleSurfaces {
-            ui_contributions: vec![contribution],
-            capability_exports: vec![PANEL_RENDER.into()],
+            ui_contributions: contributions,
+            capability_exports: operations,
             ..Default::default()
         },
         component: ComponentDescriptor::new(MODULE, env!("CARGO_PKG_VERSION"))
@@ -619,6 +750,14 @@ pub fn descriptor() -> NativeModuleDescriptor {
             .with_offer(
                 ServiceOffer::new(SERVICE, PANEL_INTERFACE, "1.0.0")
                     .with_operation(ServiceOperationOffer::new(PANEL_RENDER)),
+            )
+            .with_offer(
+                ServiceOffer::new(LEGEND_SERVICE, WORKSPACE_PANEL_INTERFACE, "1.0.0")
+                    .with_operation(ServiceOperationOffer::new(WORKSPACE_PANEL_RENDER)),
+            )
+            .with_offer(
+                ServiceOffer::new(COMMAND_SERVICE, APP_COMMAND_INTERFACE, "1.0.0")
+                    .with_operation(ServiceOperationOffer::new(APP_COMMAND_RUN)),
             )
             .require(
                 ServiceRequirement::new(SESSION_INTERFACE, SESSION_VERSION)
@@ -694,16 +833,35 @@ fn invoke(
                 },
             )),
             NativeModuleRequest::Invoke(request) => {
-                if request.operation != PANEL_RENDER {
-                    return Err("unsupported timeline operation".into());
+                let payload_sobj = match request.operation.as_str() {
+                    PANEL_RENDER => {
+                        let payload =
+                            decode_sobj(&request.payload_sobj).map_err(|e| e.to_string())?;
+                        let response = render(payload, host.ok_or("session host unavailable")?)?;
+                        validate_response(&response)?;
+                        encode_sobj(&response)
+                    }
+                    WORKSPACE_PANEL_RENDER => {
+                        let payload: PanelRenderRequest =
+                            decode_sobj(&request.payload_sobj).map_err(|e| e.to_string())?;
+                        let response = draw_legend(&payload);
+                        validate_response(&response)?;
+                        encode_sobj(&response)
+                    }
+                    APP_COMMAND_RUN => {
+                        let payload =
+                            decode_sobj(&request.payload_sobj).map_err(|e| e.to_string())?;
+                        let response = run_command(payload)?;
+                        response.validate()?;
+                        encode_sobj(&response)
+                    }
+                    _ => return Err("unsupported timeline operation".into()),
                 }
-                let payload = decode_sobj(&request.payload_sobj).map_err(|e| e.to_string())?;
-                let response = render(payload, host.ok_or("session host unavailable")?)?;
-                validate_response(&response)?;
+                .map_err(|e| e.to_string())?;
                 Ok(NativeModuleResponse::Invocation(
                     NativeModuleInvocationResponse {
                         operation: request.operation,
-                        payload_sobj: encode_sobj(&response).map_err(|e| e.to_string())?,
+                        payload_sobj,
                         response_body: None,
                     },
                 ))

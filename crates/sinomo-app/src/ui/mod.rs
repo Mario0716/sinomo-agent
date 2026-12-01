@@ -5,7 +5,9 @@ mod files_thumbnail;
 #[cfg(test)]
 mod hover_tests;
 mod image_preview;
+pub(crate) mod kit;
 mod markdown_attachments;
+mod module_panels;
 mod module_widget;
 mod session_panels;
 mod tool_output;
@@ -14,6 +16,8 @@ pub(crate) mod reports;
 
 pub mod chat;
 pub mod cluster;
+mod commands;
+pub(crate) mod dock;
 pub mod evolution;
 pub mod files;
 pub mod media_setup;
@@ -25,3 +29,6 @@ pub mod widgets;
 mod workspace;
 
 pub use shell::Shell;
+
+#[cfg(all(feature = "desktop", not(target_os = "android")))]
+pub(crate) mod browser_document;

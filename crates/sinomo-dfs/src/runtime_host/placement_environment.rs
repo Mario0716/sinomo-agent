@@ -1481,7 +1481,14 @@ mod tests {
         let other = Arc::new(DfsRuntimeHost::new(owner.cluster.clone(), owner.object_rpc.clone(), None));
         assert!(live_daemon_dfs_content_advertisement(&data, &other, time::OffsetDateTime::now_utc()).is_none());
         assert_eq!(with_placement_environment(&data, &node, |environment| environment.monitor.cached_snapshot().sequence), sequence);
-        assert_eq!(live_daemon_dfs_content_advertisement(&data, &owner, time::OffsetDateTime::now_utc()).unwrap(), live);
+        // Background work may refresh the accepted record's lease on the same
+        // sample; the read returns that sample's advertisement, not a new one.
+        let read = live_daemon_dfs_content_advertisement(&data, &owner, time::OffsetDateTime::now_utc()).unwrap();
+        assert!(daemon_advertisement_semantics_equal(&read, &live));
+        assert_eq!(
+            (read.advertisement_generation, read.expires_at),
+            (live.advertisement_generation, live.expires_at)
+        );
         drop(other); drop(owner); fixture.close().unwrap();
     }
 

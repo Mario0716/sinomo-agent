@@ -14,13 +14,13 @@ use sui::{
     SemanticsCtx, SemanticsNode, SemanticsRole, Size, Stack, TextAlign, TextStyle, VerticalAlign,
     Widget,
 };
-use sui_lucide::LucideIcon;
+use sui_tabler::TablerIcon;
 
 use crate::state::{DaemonAvailability, Shared, Tab};
+use crate::ui::kit::{ThemeReader, clone_reader};
 use crate::ui::settings::SettingsSection;
 use crate::ui::widgets::{MaxWidth, Restyle};
 
-type ThemeReader = Rc<dyn Fn() -> DefaultTheme>;
 type ActionFactory = Rc<dyn Fn() -> Button>;
 
 /// Title shared by every surface, so the app names the problem the same way everywhere.
@@ -237,11 +237,6 @@ fn open_connection_settings(shared: &Shared) {
     shared.set_active_tab(Tab::Settings);
 }
 
-fn clone_reader(reader: &ThemeReader) -> impl Fn() -> DefaultTheme + 'static {
-    let reader = Rc::clone(reader);
-    move || reader()
-}
-
 /// The cloud-off glyph, painted as vector paths so the panel needs no registered image resource.
 struct OfflineIcon {
     reader: ThemeReader,
@@ -254,7 +249,7 @@ impl Widget for OfflineIcon {
 
     fn paint(&self, ctx: &mut PaintCtx) {
         let color = (self.reader)().palette.text_muted;
-        LucideIcon::CloudOff.paint(ctx, ctx.bounds(), color);
+        TablerIcon::CloudOff.paint(ctx, ctx.bounds(), color);
     }
 }
 
