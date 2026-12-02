@@ -64,6 +64,18 @@ impl ClusterAccess for Authority {
             })
         })
     }
+    fn kv_range_prefix_complete_authoritative_async<'a>(
+        &'a self,
+        prefix: String,
+    ) -> Reply<'a, KvAuthoritativeRead<Vec<KvEntry>>> {
+        Box::pin(async move {
+            let db = self.0.lock().unwrap();
+            Ok(KvAuthoritativeRead {
+                value: db.range_prefix(&prefix)?,
+                authority: proof(db.revision()),
+            })
+        })
+    }
     fn kv_range_prefix_authoritative_async<'a>(
         &'a self,
         _: String,

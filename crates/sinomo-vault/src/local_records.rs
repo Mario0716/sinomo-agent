@@ -1,8 +1,12 @@
 //! Operator-only records that have never been published to cluster authority.
 use crate::{Error, Item, ItemRef, MAX_RECORD_BYTES, ReplicaStore, Result, crypto, records};
 use ring::signature::KeyPair;
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+#[cfg(test)]
+use rusqlite::TransactionBehavior;
+use rusqlite::{Connection, OptionalExtension, params};
+#[cfg(test)]
 use sinomo_api::vault::{ItemSummary, OperatorCommand, OperatorReply};
+#[cfg(test)]
 use sinomo_core::Id;
 use zeroize::Zeroizing;
 
@@ -31,6 +35,7 @@ impl ReplicaStore {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(super) fn local_library_id(owner_key: &[u8; 32]) -> Id {
         Id::derived("sinomo.vault.local-library.v1", owner_key)
     }
@@ -109,7 +114,8 @@ impl ReplicaStore {
     }
 
     /// This entry point has no cluster data source or path to the replica table.
-    pub fn manage_local(&self, command: OperatorCommand) -> Result<OperatorReply> {
+    #[cfg(test)]
+    pub(crate) fn manage_local(&self, command: OperatorCommand) -> Result<OperatorReply> {
         self.check_host()?;
         let owner_key = self
             .signer()?
@@ -127,6 +133,7 @@ impl ReplicaStore {
                     let reference = ItemRef::parse(&row?).ok_or(Error::Crypto)?;
                     let (revision, item) = self.local_item(&tx, &reference)?;
                     reply.items.push(ItemSummary {
+                        provider_accounts: Vec::new(),
                         reveal_nodes: vec![],
                         publication_pending: Self::publication_pending(&tx, &reference)?,
                         kind: records::library_kind(&item)?,

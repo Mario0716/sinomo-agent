@@ -190,7 +190,7 @@ fn auth_oauth_account(
     let err = |detail: String| CliError::AuthProvider { detail };
     let data = SinomoDataDir::from_env_or_home()?;
     if !sinomo_client::vault::private_entry_available(&data) {
-        return Err(err("Use an enrolled private node for sign-in.".into()));
+        return Err(err("Use a trusted cluster member for sign-in.".into()));
     }
     let (config, _) = load_model_config_for_node(&data)?;
     if config.accounts.iter().any(|a| a.api_key.is_some()) {
@@ -198,7 +198,7 @@ fn auth_oauth_account(
             "Complete the provider configuration cutover before sign-in.".into(),
         ));
     }
-    let passphrase = vault::prompt("Vault passphrase: ").map_err(|e| err(e.to_string()))?;
+    let passphrase = vault::operator_passphrase(&data).map_err(|e| err(e.to_string()))?;
     sinomo_client::vault::manage(
         &data,
         SecretValue::new(passphrase.expose_secret().into()),
@@ -259,7 +259,7 @@ fn test_oauth_account(
         let reference = ItemRef::parse(reference).ok_or_else(|| CliError::AuthProvider {
             detail: "Invalid vault reference.".into(),
         })?;
-        let pass = vault::prompt("Vault passphrase: ").map_err(|e| CliError::AuthProvider {
+        let pass = vault::operator_passphrase(&data).map_err(|e| CliError::AuthProvider {
             detail: e.to_string(),
         })?;
         let action = sinomo_lm::vault::oauth_action(
@@ -460,7 +460,7 @@ fn auth_api_key_provider(
                 .into(),
         ));
     }
-    let passphrase = vault::prompt("Vault passphrase: ").map_err(|e| error(e.to_string()))?;
+    let passphrase = vault::operator_passphrase(&data).map_err(|e| error(e.to_string()))?;
     let value =
         vault::prompt(&format!("{provider_name} API key: ")).map_err(|e| error(e.to_string()))?;
     if value.expose_secret().is_empty() {
@@ -526,7 +526,7 @@ fn test_api_key_provider(
             ItemRef::parse(encoded).ok_or_else(|| error("Invalid vault reference.".into()))?;
         let provider = ApiKeyProvider::from_id(provider_id)
             .ok_or_else(|| error("Unsupported vault verification.".into()))?;
-        let passphrase = vault::prompt("Vault passphrase: ").map_err(|e| error(e.to_string()))?;
+        let passphrase = vault::operator_passphrase(&data_dir).map_err(|e| error(e.to_string()))?;
         let base = account_config
             .api_base_url
             .clone()

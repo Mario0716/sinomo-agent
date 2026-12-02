@@ -20,7 +20,6 @@ pub(super) struct Account {
     pub scopes: Vec<Scope>,
 }
 pub(in crate::ui::settings) struct Library {
-    pub local_only: bool,
     pub items: Vec<ItemSummary>,
     pub nodes: Vec<GrantNode>,
     pub local: Id,
@@ -32,17 +31,12 @@ pub(in crate::ui::settings) struct Library {
 impl Library {
     pub fn load(data: &SinomoDataDir, pass: SecretValue) -> Result<Self, String> {
         let reply = sinomo_client::vault::manage(data, pass, OperatorCommand::Library)?;
-        Self::from_reply(data, reply, false)
+        Self::from_reply(data, reply)
     }
-    pub fn load_local(data: &SinomoDataDir, pass: SecretValue) -> Result<Self, String> {
-        let reply = sinomo_client::vault::local_items(data, pass, OperatorCommand::Library)?;
-        Self::from_reply(data, reply, true)
+    pub(super) fn directory(data: &SinomoDataDir) -> Result<Self, String> {
+        Self::from_reply(data, sinomo_client::vault::catalog(data)?)
     }
-    fn from_reply(
-        data: &SinomoDataDir,
-        reply: OperatorReply,
-        local_only: bool,
-    ) -> Result<Self, String> {
+    fn from_reply(data: &SinomoDataDir, reply: OperatorReply) -> Result<Self, String> {
         let local = reply
             .node
             .ok_or("Vault did not identify the local holder.")?;
@@ -50,7 +44,6 @@ impl Library {
             .execution_unlocked
             .ok_or("Vault did not report local lock state.")?;
         let mut library = Self {
-            local_only,
             items: reply.items,
             nodes: reply.grant_nodes,
             local,
@@ -61,8 +54,7 @@ impl Library {
         library
             .items
             .sort_by_cached_key(|i| (i.label.to_lowercase(), i.reference.encode()));
-        if !local_only
-            && library.items.iter().any(|i| {
+        if library.items.iter().any(|i| {
                 matches!(
                     i.kind,
                     LibraryKind::Secret | LibraryKind::Subscription { .. }
@@ -131,6 +123,7 @@ impl Library {
     }
     pub fn kind(&self, i: &ItemSummary) -> &'static str {
         match &i.kind {
+            LibraryKind::Protected => "Cluster credential",
             LibraryKind::Secret => "Secret",
             LibraryKind::Subscription { .. } => "OAuth credential",
             LibraryKind::Login { .. } => "Login",
@@ -155,7 +148,8 @@ impl Library {
         }
     }
     pub fn matches(&self, item: &ItemSummary, query: &str) -> bool {
-        item.label.to_lowercase().contains(query)
+        item.provider_accounts.iter().any(|name| name.to_lowercase().contains(query))
+            || item.label.to_lowercase().contains(query)
             || self.kind(item).to_lowercase().contains(query)
             || self
                 .accounts
@@ -168,7 +162,7 @@ impl Library {
     }
     pub(super) fn scopes(&self, item: &ItemSummary) -> Vec<Scope> {
         match &item.kind {
-            LibraryKind::Note | LibraryKind::Module => vec![],
+            LibraryKind::Protected | LibraryKind::Note | LibraryKind::Module => vec![],
             LibraryKind::Login { endpoint } => vec![Scope {
                 op: "record.invoice.lookup".into(),
                 dest: endpoint.clone(),

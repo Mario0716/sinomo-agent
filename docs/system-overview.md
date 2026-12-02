@@ -107,7 +107,7 @@ Sinomo separates data by authority and scale:
 | Membership and compact distributed settings | Raft-backed cluster KV | Small, ordered control state needs quorum semantics. |
 | Shared paths and file versions | DFS metadata authorities | Namespace and version history scale independently from control state. |
 | Immutable file bytes | Node content stores | Content can be placed, replicated, repaired, or cached by policy. |
-| Credentials | [Credential vault](storage-architecture.md#credential-vault) | Items stay local until explicitly published. Only approved holders receive encrypted replicas. |
+| Credentials | [Credential vault](storage-architecture.md#credential-vault) | Every member sees the cluster catalog. Only approved holders receive encrypted replicas. |
 | Host permissions | The local node | The operator grants consent on the device that exposes the resource. |
 | Agent and tool evidence | Durable session, event, and evidence stores | Evidence survives bounded model context and remains attributable. |
 | Long-term memory | Versioned source and overlay files plus rebuildable indexes | Source files remain authoritative; indexes, summaries, and retrieval traces are derived. |

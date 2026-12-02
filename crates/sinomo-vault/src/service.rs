@@ -146,12 +146,17 @@ pub fn component_factory(
         if let Some(runtime) = ctx.runtime() {
             let start = service.clone();
             scope.own_task(
-                "explicit unattended vault unlock",
+                "vault startup unlock",
                 runtime.spawn(async move {
                     let data = start.data.clone();
                     let result =
                         tokio::task::spawn_blocking(move || -> Result<Option<ReplicaStore>> {
                             let mut store = ReplicaStore::new(&data);
+                            if store.initialized()? && !store.requires_passphrase()? {
+                                let proof = ReplicaStore::node_credential(&data)?;
+                                store.unlock(proof.expose_secret().as_bytes())?;
+                                return Ok(Some(store));
+                            }
                             let policy = match store.unlock_policy() {
                                 Ok(Some(p)) if p.unattended => p,
                                 Ok(_) | Err(Error::NotInitialized) => return Ok(None),
@@ -234,7 +239,7 @@ pub fn component_factory(
                         _ = stop.changed() => break,
                         _ = unlocked.notified(), if !active => {},
                         _ = tokio::time::sleep(Duration::from_secs(30)), if active => {
-                            if let Ok(mut replica) = live.lock() && (replica.last_use.elapsed() >= IDLE_LOCK || replica.store.check_host().is_err()) {
+                            if let Ok(mut replica) = live.lock() && ((!replica.store.managed && replica.last_use.elapsed() >= IDLE_LOCK) || replica.store.check_host().is_err()) {
                                 replica.store.lock();
                                 if let Ok(mut tickets)=idle_tickets.lock(){tickets.clear();}
                                 expiry_effects.invalidate(None,None);
@@ -388,10 +393,20 @@ impl VaultService {
             OperatorCommand::UnlockExternal { id } => Some(id.clone()),
             _ => None,
         };
+        let cluster_operation = !matches!(
+            &request.command,
+            OperatorCommand::UnlockExternal { .. }
+                | OperatorCommand::EnableUnlock { .. }
+                | OperatorCommand::DisableUnlock { .. }
+        );
+        let may_initialize = cluster_operation && ctx.cluster.is_some() && self.local_ids().is_ok();
+        let epoch = self.unlock_epoch.load(std::sync::atomic::Ordering::Acquire);
         let store = tokio::task::spawn_blocking(move || {
             let mut store = ReplicaStore::new(&data);
             if let Some(id) = external {
                 store.unlock_external(&id, &passphrase)?;
+            } else if may_initialize && !store.initialized()? {
+                store.open_managed(&data, &passphrase)?;
             } else {
                 store.unlock(passphrase.expose_secret().as_bytes())?;
             }
@@ -440,10 +455,19 @@ impl VaultService {
                 let cluster = ctx.cluster.as_deref().ok_or(Error::Stale)?;
                 let (cluster_id, node) = self.local_ids()?;
                 let local = self.signed_recipient(&store, &cluster_id, &node)?;
-                if matches!(command, OperatorCommand::Enroll) {
-                    store.enroll(&cluster_id, &node, &local.member_key)?;
+                match store.check_enrollment(&cluster_id, &node, &local.member_key) {
+                    Ok(()) => (),
+                    Err(Error::Denied) => {
+                        authority::validate_recipients(cluster, &cluster_id, &[(node.clone(), local.clone())].into()).await?;
+                        store.enroll(&cluster_id, &node, &local.member_key)?;
+                    }
+                    Err(e) => return Err(e),
                 }
-                store.check_enrollment(&cluster_id, &node, &local.member_key)?;
+                let connect_provider = matches!(command, OperatorCommand::ConnectProvider { .. });
+                let foreground = connect_provider
+                    .then(|| self.open_foreground())
+                    .transpose()?;
+                let activate = connect_provider || (store.managed && epoch == 0);
                 let audit = crate::audit::change(&command);
                 match command {
                     OperatorCommand::Enroll | OperatorCommand::Identity => (),
@@ -490,6 +514,32 @@ impl VaultService {
                             self.export_archive(cluster, &store, references, &recipient)
                                 .await?,
                         )
+                    }
+                    OperatorCommand::ImportLegacyArchive {
+                        archive,
+                        recovery,
+                        review,
+                    } => {
+                        use base64::{Engine as _, engine::general_purpose::STANDARD};
+                        let archive = STANDARD.decode(archive).map_err(|_| Error::Invalid)?;
+                        reply = store.import_legacy_archive(
+                            &archive,
+                            &recovery,
+                            review,
+                            &cluster_id,
+                            &node,
+                        )?;
+                        if review.is_some() {
+                            for (_, reference) in &reply.restored {
+                                if !store.local_db()?.query_row("SELECT EXISTS(SELECT 1 FROM local_records WHERE reference=?1)", [reference.encode()], |row| row.get::<_, bool>(0))? {
+                                    continue;
+                                }
+                                let handoff = self
+                                    .publication_review(cluster, &store, reference, &[], &local)
+                                    .await?;
+                                self.publish_local(cluster, &store, handoff, &local).await?;
+                            }
+                        }
                     }
                     OperatorCommand::PreviewRestore {
                         archive,
@@ -865,88 +915,14 @@ impl VaultService {
                         reply.replicas = results.into_iter().collect();
                     }
                     OperatorCommand::List | OperatorCommand::Library => {
-                        let library = matches!(command, OperatorCommand::Library);
-                        if library {
-                            reply.execution_unlocked = Some(
-                                self.live
-                                    .lock()
-                                    .map_err(|_| Error::Storage)?
-                                    .store
-                                    .is_unlocked(),
-                            );
-                            reply.grant_nodes = authority::grant_nodes(
+                        self.migrate_local_records(cluster, &store, &local).await?;
+                        reply = self
+                            .catalog(
                                 cluster,
-                                &cluster_id,
-                                &node,
-                                &local.member_key,
+                                Some((&store, &local)),
+                                matches!(command, OperatorCommand::Library),
                             )
                             .await?;
-                        }
-                        let owner = store.signer()?;
-                        for (reference, head) in authority::heads(cluster, &cluster_id).await? {
-                            if head
-                                .as_ref()
-                                .is_none_or(|r| r.placement.recipients.get(&node) != Some(&local))
-                            {
-                                continue;
-                            }
-                            // Each item is reauthorized at the effect boundary before returning private labels.
-                            let (head, current) = match authority::resolve(
-                                cluster,
-                                &cluster_id,
-                                &reference,
-                                &node,
-                                None,
-                            )
-                            .await
-                            {
-                                Ok(current) => current,
-                                Err(Error::RekeyPending | Error::Denied) => continue,
-                                Err(e) => return Err(e),
-                            };
-                            let Ok(item) = store.item(&node, &current) else {
-                                continue;
-                            };
-                            let mut unavailable_once = std::collections::BTreeSet::new();
-                            if library {
-                                for grant in &item.grants {
-                                    if let vault::records::GrantLifetime::Once(id) = &grant.lifetime
-                                        && crate::claims::available(
-                                            cluster, &reference, &head, &current, id,
-                                        )
-                                        .await
-                                        .is_err()
-                                    {
-                                        unavailable_once.insert(id.clone());
-                                    }
-                                }
-                            }
-                            reply.items.push(vault::ItemSummary {
-                                reveal_nodes: current
-                                    .placement
-                                    .recipients
-                                    .keys()
-                                    .filter(|n| crate::reveal::permitted(&item, &current, n))
-                                    .cloned()
-                                    .collect(),
-                                publication_pending: false,
-                                owned_here: owner.public_key().as_ref() == reference.owner_key,
-                                kind: crate::records::library_kind(&item)?,
-                                unavailable_once,
-                                module_workload: item.module_owner.as_ref().map(|o| {
-                                    format!("component/module-vault/{}/{}", o.module, o.namespace)
-                                }),
-                                reference,
-                                label: item.label,
-                                revision: crate::withdrawal::effect_epoch(&head, &current),
-                                holders: current.placement.recipients.into_keys().collect(),
-                                grants: item
-                                    .grants
-                                    .into_iter()
-                                    .filter(|g| g.operation != vault::HUMAN_REVEAL)
-                                    .collect(),
-                            });
-                        }
                     }
                     OperatorCommand::ReviewGrant {
                         reference,
@@ -1053,6 +1029,21 @@ impl VaultService {
                             invocation: Id::generate(),
                         })
                         .map_err(|_| Error::UnknownOutcome)?;
+                }
+                if activate {
+                    let mut live = self.live.lock().map_err(|_| Error::Storage)?;
+                    if self.unlock_epoch.load(std::sync::atomic::Ordering::Acquire) == epoch
+                        && (connect_provider || !live.store.is_unlocked())
+                    {
+                        live.store = store;
+                        live.last_use = Instant::now();
+                        self.wake.notify_one();
+                        self.unlocked.notify_one();
+                        reply.foreground = foreground;
+                        if reply.execution_unlocked.is_some() {
+                            reply.execution_unlocked = Some(true);
+                        }
+                    }
                 }
                 reply.node.get_or_insert(node);
                 reply.recipient.get_or_insert(local);
@@ -1282,6 +1273,7 @@ impl Service for VaultService {
     fn routes(&self) -> &'static [&'static str] {
         &[
             vault::withdrawal::INSTALL,
+            vault::CATALOG,
             vault::provider::BINDING_STATUS,
             vault::unlock::INFO,
             vault::FOREGROUND,
@@ -1311,7 +1303,8 @@ impl Service for VaultService {
             .map(|&route| {
                 let auth = match route {
                     vault::USE | vault::ACTIONS => "component",
-                    vault::provider::BINDING_STATUS
+                    vault::CATALOG
+                    | vault::provider::BINDING_STATUS
                     | vault::unlock::INFO
                     | vault::FOREGROUND
                     | vault::CHALLENGE
@@ -1346,6 +1339,12 @@ impl Service for VaultService {
                     ctx.respond_value(&request.route, epoch)?;
                 }
 
+                vault::CATALOG if ctx.signer.is_local() => {
+                    let _: () = ctx.decode_request_body_bounded(&request, 64).await?;
+                    let cluster = ctx.require_cluster(&request.route)?;
+                    let reply = self.catalog(cluster.as_ref(), None, false).await?;
+                    ctx.respond_value(&request.route, reply)?;
+                }
                 vault::provider::BINDING_STATUS if ctx.signer.is_local() => {
                     let refs: Vec<ItemRef> =
                         ctx.decode_request_body_bounded(&request, 64 * 1024).await?;

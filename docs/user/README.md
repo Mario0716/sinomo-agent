@@ -10,7 +10,7 @@ system. It assumes no knowledge of the Rust crates.
 | Install a one-node system and run the first model-backed interaction | [Getting started](getting-started.md) |
 | Use the TUI, app, agents, models, memory, skills, files, and voice surfaces | [Everyday use](everyday-use.md) |
 | Capture, retain, restore, or recover file content | [File history](file-history.md) |
-| Save credentials, approve an agent's use, or recover local items | [Set up the vault](cluster-operations.md#local-credentials-and-cluster-publication) · [Review access](cluster-operations.md#delegated-logins-and-private-fields) · [Local recovery](cluster-operations.md#recover-local-items-on-another-device) |
+| Save credentials, approve an agent's use, or recover local items | [Set up the vault](cluster-operations.md#cluster-credential-vault) · [Review access](cluster-operations.md#delegated-logins-and-private-fields) · [Import a legacy archive](cluster-operations.md#import-a-legacy-local-archive) |
 | Stream a desktop/app to a realtime model and send input | [App Use: background and raw control](computer-and-app-use.md) |
 | Inspect agent usage, quotas, estimated costs and budgets | [Usage and cost estimates](usage.md) |
 | Keep an installation healthy and collect operational evidence | [Operations](operations.md) |

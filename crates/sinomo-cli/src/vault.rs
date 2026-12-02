@@ -104,7 +104,7 @@ fn spec() -> CliCommandSpec {
             CliCommandSpec::new("recovery-key","create a separately held recovery identity and print its public recipient").with_positionals([positional("private-key-path")]),
             CliCommandSpec::new("backup","export selected owned items, or all owned items, to a new encrypted archive").with_positionals([
                 positional("archive-path"),positional("public-recovery-recipient"),CliPositionalSpec::optional(CliValueSpec::new("item","VAULT_REFERENCE")).repeatable()]),
-            CliCommandSpec::new("restore","review and restore a cluster archive on its approved node or copy a local archive with --local").with_positionals([
+            CliCommandSpec::new("restore","review and restore a cluster archive on its approved node or import a legacy archive with --local").with_positionals([
                 positional("archive-path"),positional("private-recovery-key-path"),CliPositionalSpec::optional(CliValueSpec::new("approved-destination-node","NODE_ID"))]).with_options([CliOptionSpec::flag("--preview","show the references and destination without restoring")]),
             CliCommandSpec::new("set-field","add or replace a private named field").with_positionals([positional("reference"),positional("field")]),
             CliCommandSpec::new("set-login","replace the username and password").with_positionals([positional("reference")]),
@@ -139,7 +139,7 @@ fn spec() -> CliCommandSpec {
                 positional("account"),
                 positional("source"),
             ]),
-            CliCommandSpec::new("init", "protect this node's vault with a local passphrase"),
+            CliCommandSpec::new("init", "initialize this node for the cluster vault"),
             CliCommandSpec::new(
                 "enroll",
                 "approve this node to hold credentials for its current cluster",
@@ -219,23 +219,11 @@ fn spec() -> CliCommandSpec {
     for command in &mut root.children {
         if matches!(
             command.name.as_str(),
-            "backup"
-                | "restore"
-                | "add-note"
-                | "add-login"
-                | "add-fields"
-                | "put"
-                | "list"
-                | "set-login"
-                | "set-field"
-                | "rename"
-                | "rotate"
-                | "delete"
-                | "reveal"
+            "backup" | "restore"
         ) {
             command.options.push(CliOptionSpec::flag(
                 "--local",
-                "use only items saved privately on this device",
+                "read a legacy local archive or back up items awaiting migration",
             ));
         }
     }
@@ -465,9 +453,26 @@ pub(super) fn prompt(message: &str) -> Result<SecretValue, CliCommandError> {
         .map_err(|_| CliCommandError::new("a protected terminal is required"))
 }
 
+pub(super) fn operator_passphrase(data: &SinomoDataDir) -> Result<SecretValue, CliCommandError> {
+    if sinomo_client::vault::requires_passphrase(data).map_err(CliCommandError::new)? {
+        prompt("Vault passphrase: ")
+    } else {
+        Ok(SecretValue::new(String::new()))
+    }
+}
+
 fn run(command: Command) -> Result<(), CliCommandError> {
     let data =
         SinomoDataDir::from_env_or_home().map_err(|e| CliCommandError::new(e.to_string()))?;
+    if matches!(command, Command::List) && !sinomo_client::vault::private_entry_available(&data) {
+        let reply = sinomo_client::vault::catalog(&data).map_err(CliCommandError::new)?;
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&reply.items)
+                .map_err(|_| CliCommandError::new("Invalid vault catalog."))?
+        );
+        return Ok(());
+    }
     let _private = sinomo_client::vault::private_entry(&data).map_err(CliCommandError::new)?;
     if let Command::RecoveryKey(path) = &command {
         let public = sinomo_client::vault::recovery::create_recovery_identity(&data, path)
@@ -480,18 +485,7 @@ fn run(command: Command) -> Result<(), CliCommandError> {
         println!("Vault unlocked.");
         return Ok(());
     }
-    let passphrase = prompt("Vault passphrase: ")?;
-    if matches!(command, Command::Init) {
-        let confirmation = prompt("Confirm vault passphrase: ")?;
-        if passphrase.expose_secret() != confirmation.expose_secret() {
-            return Err(CliCommandError::new("passphrases differ"));
-        }
-        sinomo_runtime::vault::ReplicaStore::new(&data)
-            .initialize(passphrase.expose_secret().as_bytes())
-            .map_err(|e| CliCommandError::new(e.to_string()))?;
-        println!("Vault initialized.");
-        return Ok(());
-    }
+    let passphrase = operator_passphrase(&data)?;
     let (command, local) = match command {
         Command::Local(inner) => (*inner, true),
         other => (other, false),
@@ -753,7 +747,7 @@ fn run(command: Command) -> Result<(), CliCommandError> {
             OperatorCommand::CutoverLocalProviders { legacy, bindings }
         }
         Command::Cutover(bindings) => OperatorCommand::CutoverProviders { bindings },
-        Command::Init => unreachable!(),
+        Command::Init => OperatorCommand::Identity,
         Command::Enroll => OperatorCommand::Enroll,
         Command::Unlock => OperatorCommand::Unlock,
         Command::Lock => OperatorCommand::Lock,
@@ -823,12 +817,8 @@ fn run(command: Command) -> Result<(), CliCommandError> {
     };
     let list = matches!(action, OperatorCommand::List);
     let recent = matches!(action, OperatorCommand::Recent { .. });
-    let reply = if local {
-        sinomo_client::vault::local_items(&data, passphrase, action)
-    } else {
-        sinomo_client::vault::manage(&data, passphrase, action)
-    }
-    .map_err(CliCommandError::new)?;
+    let reply =
+        sinomo_client::vault::manage(&data, passphrase, action).map_err(CliCommandError::new)?;
     if let Some(receipt) = reply.record_receipt {
         println!(
             "{}",
@@ -1084,8 +1074,7 @@ fn write_restore_preview(
     local: bool,
 ) -> Result<(), CliCommandError> {
     let mut write = || -> std::io::Result<()> {
-        let destination = if local { "local vault" } else { "node" };
-        writeln!(out, "Restore preview for {destination} {}", preview.node)?;
+        writeln!(out, "Restore preview for node {}", preview.node)?;
         for item in &preview.items {
             writeln!(
                 out,
@@ -1104,7 +1093,10 @@ fn write_restore_preview(
         }
         if preview.items.iter().any(|item| !item.already_restored) {
             if local {
-                writeln!(out, "New copies stay in this local library with no grants.")?;
+                writeln!(
+                    out,
+                    "New cluster items will be held on this node with no use grants."
+                )?;
             } else {
                 writeln!(
                     out,

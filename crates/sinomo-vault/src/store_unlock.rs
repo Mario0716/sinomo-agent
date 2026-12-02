@@ -90,6 +90,7 @@ impl ReplicaStore {
             return Err(Error::Denied);
         }
         let password = unlock_password(&policy, key)?;
+        self.managed = !self.requires_passphrase()?;
         self.keys = Some(crypto::Keys::unlock(password.as_slice(), &wrapped)?);
         Ok(())
     }

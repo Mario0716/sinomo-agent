@@ -9762,10 +9762,8 @@ async fn run_chat_media_call_async(
         let mut config = config;
         let reference = sinomo_lm::vault::voice::binding(&credential_node, &mut config)
             .map_err(|e| e.to_string())?;
-        if reference.is_some() && !sinomo_client::vault::foreground_available(&credential_node) {
-            return Err(
-                "Unlock Credentials on this device to start a protected voice session.".to_string(),
-            );
+        if reference.is_some() {
+            sinomo_client::vault::ensure_foreground(&credential_node)?;
         }
         if reference.is_none() {
             authorize_chat_media_realtime_config(&credential_node, &mut config)?;

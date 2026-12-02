@@ -102,6 +102,34 @@ impl ReplicaStore {
 }
 
 impl VaultService {
+    pub(super) async fn migrate_local_records(
+        &self,
+        cluster: &dyn ClusterAccess,
+        store: &ReplicaStore,
+        local: &Recipient,
+    ) -> Result<()> {
+        // Existing handoffs retain their reviewed recipients and retry identity.
+        // Unpublished records keep their original holder, reference and grants.
+        let refs = {
+            let db = store.connect(false)?;
+            if !db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='local_records')", [], |row| row.get::<_, bool>(0))? {
+                return Ok(());
+            }
+            let mut query = db.prepare("SELECT reference FROM local_records ORDER BY reference")?;
+            query
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        for encoded in refs {
+            let reference = ItemRef::parse(&encoded).ok_or(Error::Crypto)?;
+            let review = self
+                .publication_review(cluster, store, &reference, &[], local)
+                .await?;
+            self.publish_local(cluster, store, review, local).await?;
+        }
+        Ok(())
+    }
+
     pub(super) async fn publication_review(
         &self,
         db: &dyn ClusterAccess,

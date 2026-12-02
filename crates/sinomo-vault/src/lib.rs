@@ -2,6 +2,8 @@
 #[cfg(feature = "service")]
 mod authority;
 #[cfg(feature = "service")]
+mod catalog;
+#[cfg(feature = "service")]
 mod withdrawal;
 #[cfg(all(test, feature = "service"))]
 mod test_nodes;

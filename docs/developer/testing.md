@@ -144,7 +144,7 @@ cargo test -p sinomo-kv --test vault_writer_floor
   negotiate protected transport. After removal or deletion, reconnect a
   partitioned holder and reopen an older snapshot. Verify that stale
   credentials cannot serve a request.
-- **Recovery and upgrades.** Restore a local archive on a fresh offline vault
+- **Recovery and upgrades.** Import a legacy local archive on a fresh cluster member
   and a cluster archive on an approved replacement. Exercise a stale preview,
   interruption and repeat confirmation. Check the reviewed references and
   permissions. For provider cutover, migrate two accounts with different

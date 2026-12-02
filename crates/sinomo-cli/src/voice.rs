@@ -193,10 +193,8 @@ fn run_voice_call(options: VoiceCallOptions) -> Result<(), CliError> {
         sinomo_lm::vault::voice::binding(&data_dir, &mut config).map_err(realtime_audio_error)?;
     if protected.is_some() {
         if !sinomo_client::vault::foreground_available(&data_dir) {
-            let passphrase =
-                crate::vault::prompt("Vault passphrase: ").map_err(|e| CliError::AuthProvider {
-                    detail: e.to_string(),
-                })?;
+            let passphrase = crate::vault::operator_passphrase(&data_dir)
+                .map_err(|e| CliError::AuthProvider { detail: e.to_string() })?;
             sinomo_client::vault::manage(
                 &data_dir,
                 passphrase,

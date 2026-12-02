@@ -107,7 +107,7 @@ Dependency ownership and data ownership reinforce each other:
 | Identity, membership, compact cluster configuration | R0 cluster and KV |
 | Local path contracts and storage registry | R0 local/storage foundation |
 | DFS namespace, versions, content placement, repair | R1 DFS/VFS services |
-| Local credentials and published replicas | R1 [credential vault](../storage-architecture.md#credential-vault) |
+| Cluster credentials and approved replicas | R1 [credential vault](../storage-architecture.md#credential-vault) |
 | Host consent and device exposure | Node-local permission store and the runtime enforcing the effect |
 | Build artifacts, rollout desired state, activation | R1 build/module/rollout boundaries |
 | Agent sessions, context, memory projections | R2 agent and memory services |

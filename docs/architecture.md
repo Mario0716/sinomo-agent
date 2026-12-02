@@ -167,7 +167,7 @@ Ordinary node and cluster configuration uses authenticated configuration
 authority without requiring remote-management consent. Reading
 configuration or changing a module's enablement never grants host access.
 
-The credential vault also requires local consent to hold secrets. The item
+Cluster members share one credential catalog. The vault requires local consent to hold secrets. The item
 owner approves each replica and grants a workload a specific operation and
 destination. An approved executor can perform that operation for a caller on
 another node and return the result while keeping the credential private.
@@ -470,8 +470,7 @@ invokes CLI handlers on a normal desktop build.
 
 Desktop `sinomo-app` uses the runtime `client` profile plus the narrowly named
 device, module, and observation client profiles. Through `sinomo-client`, the
-vault client profile also supports a private local library before cluster
-setup. Published credentials use the daemon's vault service. The desktop
+vault client uses the daemon’s cluster credential service. The desktop
 app's normal dependency closure must not contain daemon, DFS, module-host,
 observation-recorder, agent, CLI, product-composition, build, rollout, sandbox,
 or VFS-host implementations. The workspace ring-boundary test checks the

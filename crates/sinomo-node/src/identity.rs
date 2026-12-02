@@ -49,6 +49,11 @@ impl NodeIdentity {
     }
 }
 
+/// Read the installed identity without provisioning a replacement.
+pub fn load_main_node_identity(data_dir: &Path) -> Result<NodeIdentity, NodeIdentityError> {
+    read_object(&NodeIdentityPaths::new(data_dir).main)
+}
+
 pub fn load_or_create_main_node_identity(
     data_dir: &Path,
 ) -> Result<NodeIdentity, NodeIdentityError> {

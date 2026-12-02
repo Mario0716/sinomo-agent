@@ -24,6 +24,7 @@ use std::{fs, path::PathBuf, time::Duration};
 pub struct ReplicaStore {
     path: PathBuf,
     keys: Option<crypto::Keys>,
+    pub(crate) managed: bool,
 }
 
 impl ReplicaStore {
@@ -31,6 +32,7 @@ impl ReplicaStore {
         Self {
             path: data.vault_dir().join("replica.sqlite"),
             keys: None,
+            managed: false,
         }
     }
 
@@ -78,6 +80,64 @@ impl ReplicaStore {
     }
 
     pub fn initialize(&mut self, passphrase: &[u8]) -> Result<String> {
+        self.initialize_with_format(passphrase, 1)
+    }
+
+    /// A private node identity authenticates automatic replicas. A legacy
+    /// passphrase-wrapped key never changes format during automatic setup.
+    pub fn requires_passphrase(&self) -> Result<bool> {
+        if !self.initialized()? {
+            return Ok(false);
+        }
+        match self.connect(false)?.query_row(
+            "SELECT format FROM node_keys WHERE id=1",
+            [],
+            |r| r.get::<_, u32>(0),
+        )? {
+            1 => Ok(true),
+            2 => Ok(false),
+            _ => Err(Error::Crypto),
+        }
+    }
+
+    pub fn node_credential(data: &SinomoDataDir) -> Result<crate::SecretValue> {
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+        Self::new(data).check_host()?;
+        let identity =
+            sinomo_core::node::load_main_node_identity(&data.root()).map_err(|_| Error::Crypto)?;
+        let signer = identity.key_pair().map_err(|_| Error::Crypto)?;
+        let proof = signer.sign(b"sinomo.vault.node-custody.v1");
+        Ok(crate::SecretValue::new(
+            URL_SAFE_NO_PAD.encode(proof.as_ref()),
+        ))
+    }
+
+    #[cfg(feature = "service")]
+    pub(crate) fn open_managed(
+        &mut self,
+        data: &SinomoDataDir,
+        credential: &crate::SecretValue,
+    ) -> Result<()> {
+        use subtle::ConstantTimeEq;
+        let expected = Self::node_credential(data)?;
+        if !bool::from(
+            expected
+                .expose_secret()
+                .as_bytes()
+                .ct_eq(credential.expose_secret().as_bytes()),
+        ) {
+            return Err(Error::Denied);
+        }
+        match self.initialize_with_format(credential.expose_secret().as_bytes(), 2) {
+            Ok(_) => Ok(()),
+            Err(Error::AlreadyInitialized) => self
+                .unlock(credential.expose_secret().as_bytes())
+                .map(|_| ()),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn initialize_with_format(&mut self, passphrase: &[u8], format: u32) -> Result<String> {
         self.check_host()?;
         let keys = crypto::Keys::generate()?;
         let protected = keys.protect(passphrase)?;
@@ -93,14 +153,15 @@ impl ReplicaStore {
             ) WITHOUT ROWID;"
         )?;
         if tx.execute(
-            "INSERT INTO node_keys VALUES(1,1,?1) ON CONFLICT(id) DO NOTHING",
-            [&protected],
+            "INSERT INTO node_keys VALUES(1,?1,?2) ON CONFLICT(id) DO NOTHING",
+            rusqlite::params![format, protected],
         )? != 1
         {
             return Err(Error::AlreadyInitialized);
         }
         tx.commit()?;
         let key = keys.identity.to_public().to_string();
+        self.managed = format == 2;
         self.keys = Some(keys);
         Ok(key)
     }
@@ -108,11 +169,12 @@ impl ReplicaStore {
     pub fn unlock(&mut self, passphrase: &[u8]) -> Result<String> {
         self.check_host()?;
         let db = self.connect(false)?;
-        let protected: Vec<u8> = db.query_row(
-            "SELECT protected FROM node_keys WHERE id=1 AND format=1 AND length(protected)<=1024",
-            [], |row| row.get(0),
+        let (format, protected): (u32, Vec<u8>) = db.query_row(
+            "SELECT format,protected FROM node_keys WHERE id=1 AND format IN (1,2) AND length(protected)<=1024",
+            [], |row| Ok((row.get(0)?, row.get(1)?)),
         ).optional()?.ok_or(Error::Crypto)?;
         let keys = crypto::Keys::unlock(passphrase, &protected)?;
+        self.managed = format == 2;
         let key = keys.identity.to_public().to_string();
         self.keys = Some(keys);
         Ok(key)

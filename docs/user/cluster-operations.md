@@ -219,78 +219,45 @@ An older binary cannot write the migrated Raft state. Historical logs and
 backups may still contain old credentials. Rotate or revoke those credentials
 at the upstream provider.
 
-## Local credentials and cluster publication
+## Cluster credential vault
 
-On a fresh device, open **Settings → Credentials → Create local vault** and
-confirm a local passphrase. You can save, edit and reveal local items before
-running a daemon or joining a cluster. Reopen them with **Open local items**.
-Keep an encrypted local archive and its recovery identity on separate storage.
+Open **Settings → Credentials → Open library** or run `sinomo vault list`
+on a cluster member. Every member sees the same item references, approved
+holders and linked provider accounts. An approved holder can also show
+private names, fields and grants. A node with remote management enabled can
+browse the cluster directory. Use a trusted holder to enter a secret.
 
-```sh
-sinomo vault init
-sinomo vault add-fields personal customer_id --local
-sinomo vault list --local
-sinomo vault reveal "$ITEM" --local --field customer_id
-```
+To save a provider account, enter its API key or complete sign-in in
+**Settings → Providers**. The vault initializes the holder when needed and
+binds the credential to the account. Ordinary provider configuration stores
+the reference. For other credentials, choose **New credential** in the
+cluster vault. A new item starts on its owner.
 
-Joining a cluster and enrolling the device leave local items private. To share
-an item, first enroll the owner and each intended holder through **Vault
-settings → Enroll this device** or `sinomo vault enroll` on that device.
-Open the local item on the owner, enter any additional holder node IDs, and choose
-**Review cluster publication**. Check the cluster, item, and every holder, then
-reauthenticate and choose **Approve publication**. The owner remains a holder.
-The cluster item keeps its reference and starts with no agent grants.
+Opening the library on the original holder imports unpublished records with
+their existing references. An interrupted publication resumes with its
+previously reviewed holders. A passphrase-protected replica still requires its
+original passphrase. If that device is offline, its unpublished records will
+appear after it reconnects and opens the library.
 
-```sh
-sinomo vault publish "$ITEM" "$HOLDER" --preview
-sinomo vault publish "$ITEM" "$HOLDER"
-```
+### Import a legacy local archive
 
-After an interruption, reopen the local item and resume publication. The vault
-keeps the encrypted source while it checks the cluster decision. To cancel,
-choose **Cancel pending publication** or run
-`sinomo vault cancel-publication "$ITEM"`. A confirmed publication stays in
-the cluster library. A confirmed cancellation makes the local item editable again.
-
-### Recover local items on another device
-
-Open **Credentials → Open local items → Vault settings**. Under **Local recovery**,
-choose the items, enter a new archive path and the public recovery recipient,
-then reauthenticate and choose **Back up selected local items**. You can also
-start from **Back up this item** in the item’s detail view. To create a recovery
-identity, enter a new absolute path outside the Sinomo data directory and choose
-**Create recovery key**. Keep the private identity file separately from the archive.
-
-```sh
-sinomo vault recovery-key /secure/recovery/local.agekey
-sinomo vault backup --local /backups/personal.age "$RECOVERY_RECIPIENT" "$ITEM"
-```
-
-Omit the item references to export the entire local library. Each selected item
-must still be local. Resolve any pending cluster publication for a selected item
-before exporting it.
-
-On the destination, initialize a local vault and open its **Local recovery**
-settings. Enter the archive and private recovery identity paths, choose
-**Preview restore**, review the names and new local references, then
-reauthenticate and choose **Approve restore**. Both devices can be offline.
+On the destination cluster member, preview the item names and new references,
+then approve the import using the same archive and recovery identity.
 
 ```sh
 sinomo vault restore --local /backups/personal.age /secure/recovery/local.agekey --preview
 sinomo vault restore --local /backups/personal.age /secure/recovery/local.agekey
 ```
 
-The destination stores new local copies under its own passphrase. The source
-items stay available on the original device. Restore creates no grants,
-replicas, or provider links. Retrying the same archive on the same vault keeps
-the recorded mappings, including after a copy is edited, published, or deleted.
-A separately exported archive is a new snapshot. Use cluster recovery for
-archives made from published items.
+The new items belong to the cluster and start with the importing node as their
+only holder, with no use grants or provider bindings. Repeating the import
+preserves the recorded references. Use regular `sinomo vault backup` for
+cluster items.
 
 ## Delegated logins and private fields
 
-In **Settings → Credentials**, enter the local vault passphrase and choose
-**Open library**. Search by name or type and select an item held on this
+In **Settings → Credentials**, choose **Open library**. Enter the existing
+passphrase if prompted. Search by name or type and select an item held on this
 device. On the owner node, **Access → Grant use** lets you choose a requesting
 node, workload, permitted action and duration. Choose a conversation to grant
 access to an enabled agent participant. Review the exact destination and any
@@ -339,8 +306,8 @@ its result. Private notes have no delegated action.
 Use `sinomo vault recent "$ITEM"` to review operations on reachable approved
 holders. To allow private human reveal on another device, the owner selects
 the item, opens **Replicas**, chooses **Allow reveal** for a current holder,
-and confirms with the local passphrase. The holder opens the item under
-**Manage**, reauthenticates, and chooses the value to display. Logins offer
+and confirms the grant. The holder opens the item under **Manage** and chooses
+the value to display. Passphrase-protected replicas prompt for the passphrase. Logins offer
 username and password separately. Named fields are selected individually.
 Use **Revoke reveal** on the owner to withdraw this permission.
 
@@ -433,7 +400,9 @@ credential copies are lost.
 
 ## Vault unlock and recovery
 
-The vault starts locked by default. In **Settings → Credentials**, choose
+New replicas authenticate with the private Sinomo node identity and unlock
+when the daemon starts. Existing passphrase-protected replicas start locked
+unless configured for unattended unlock. For these replicas, choose
 **Enable device unlock**, or run `sinomo vault configure-unlock` at a private
 terminal. The Linux client uses Secret Service, macOS uses the login Keychain,
 Windows uses the current user's DPAPI key, and Android uses a device-unlocked
@@ -467,12 +436,11 @@ archived credentials independently of device unlock and the local passphrase.
 An isolated module's private values also require its own recipient key.
 Keep backups current after changes to items, placement and OAuth tokens.
 
-On the replacement device, initialize and enroll the vault. In **Credentials →
+On the replacement cluster member, open the vault. In **Credentials →
 Vault settings**, enter the archive path, recovery identity path, and destination
 node ID. Choose **Preview restore** to see each credential's name, the exact
 reference to retire, and its replacement on that node. Entries already restored
-on this device are marked separately. To proceed, enter the local vault
-passphrase and choose **Approve restore**.
+on this device are marked separately. To proceed, enter the passphrase if prompted and choose **Approve restore**.
 
 At the terminal, add `--preview` to inspect the same mappings. Running the
 command below displays the review and prompts for `RESTORE` before applying it.

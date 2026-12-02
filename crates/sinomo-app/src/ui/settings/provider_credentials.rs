@@ -1,5 +1,4 @@
-//! Account setup stays in Providers. Private values and library labels live only
-//! for this visit to the protected connection form.
+//! Provider setup accepts private credentials on the protected account form.
 use super::*;
 use sinomo_runtime::api::vault::{
     self, ItemRef, OperatorCommand, SecretValue,
@@ -10,13 +9,7 @@ use zeroize::Zeroizing;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Mode {
     NewKey,
-    Saved,
     SignIn,
-}
-struct Choice {
-    reference: ItemRef,
-    revision: u64,
-    label: String,
 }
 pub(super) struct Editor {
     _private: std::fs::File,
@@ -25,12 +18,10 @@ pub(super) struct Editor {
     key: Zeroizing<String>,
     login: Option<sinomo_lm::ClaudePkceLogin>,
     passphrase: Zeroizing<String>,
-    choices: Option<Vec<Choice>>,
-    selection: Option<usize>,
+    requires_passphrase: bool,
     scopes: Vec<(String, String)>,
     error: Option<String>,
 }
-pub(super) struct Choices(Vec<Choice>);
 fn claude() -> sinomo_lm::ClaudeProvider {
     sinomo_lm::ClaudeProvider::new(sinomo_lm::ClaudeConfig {
         credentials_path: None,
@@ -44,132 +35,84 @@ pub(super) enum Input {
         code: SecretValue,
     },
 }
-pub(super) enum Request {
-    List {
-        target: ProviderAccountTarget,
-        passphrase: SecretValue,
-    },
-    Connect {
-        target: ProviderAccountTarget,
-        input: Input,
-        passphrase: SecretValue,
-    },
+pub(super) struct Request {
+    target: ProviderAccountTarget,
+    input: Input,
+    passphrase: SecretValue,
 }
 impl Request {
     pub(super) fn execute(self, backend: &Backend) -> SettingsOperationPayload {
-        match self {
-            Self::List { target, passphrase } => {
-                SettingsOperationPayload::ProviderChoices((|| {
-                    let scopes = sinomo_lm::vault::provider_connection_scopes(&target)?;
-                    let reply = sinomo_client::vault::manage(
+        let Self {
+            target,
+            input,
+            passphrase,
+        } = self;
+        SettingsOperationPayload::Providers((|| {
+            let scopes = sinomo_lm::vault::provider_connection_scopes(&target)?;
+            let new = matches!(target.expected, AccountExpectation::New);
+            let (provider, account) = (target.provider.clone(), target.account.clone());
+            let credential = match input {
+                Input::Credential(credential) => credential,
+                Input::Authorization { login, code } => {
+                    let _private = sinomo_client::vault::private_entry(&backend.data_dir)?;
+                    sinomo_client::vault::manage(
                         &backend.data_dir,
-                        passphrase,
-                        OperatorCommand::Library,
+                        SecretValue::new(passphrase.expose_secret().into()),
+                        OperatorCommand::Identity,
                     )?;
-                    let node = reply.node.ok_or("Local holder unavailable.")?;
-                    let recipient = reply.recipient.ok_or("Local enrollment unavailable.")?;
-                    let grants = vault::provider_use_grants(&node, &recipient.member_key, scopes);
-                    let config = sinomo_lm::vault::provider_configuration(&backend.data_dir)
-                        .map_err(|_| "Could not verify current provider bindings.")?
-                        .0;
-                    let prefix = format!("provider.{}.", target.provider);
-                    let mut choices = Vec::new();
-                    for i in reply.items {
-                        if !vault::provider::compatible(&target.provider, &i.kind)
-                            || i.grants.iter().any(|g| {
-                                g.operation.starts_with("provider.")
-                                    && !g.operation.starts_with(&prefix)
-                            })
-                        {
-                            continue;
-                        }
-                        let encoded = i.reference.encode();
-                        if config.accounts.iter().any(|a| {
-                            a.credential_ref.as_ref() == Some(&encoded)
-                                && sinomo_runtime::api::lm::normalize_model_provider(&a.provider)
-                                    .as_deref()
-                                    != Some(&target.provider)
-                        }) {
-                            continue;
-                        }
-                        if !i.owned_here && !grants.iter().all(|g| i.grants.contains(g)) {
-                            continue;
-                        }
-                        choices.push(Choice {
-                            reference: i.reference,
-                            revision: i.revision,
-                            label: i.label,
-                        });
-                    }
-                    choices.sort_by_cached_key(|c| (c.label.to_lowercase(), c.reference.encode()));
-                    Ok(Choices(choices))
-                })())
-            }
-            Self::Connect {
-                target,
-                input,
+                    let tokens = claude()
+                        .exchange_pkce_login(&login, code.expose_secret())
+                        .map_err(|_| "Provider authorization failed. Start sign-in again.")?;
+                    ProviderCredential::New(SecretValue::new(
+                        serde_json::to_string(&tokens)
+                            .map_err(|_| "Invalid provider authorization.")?,
+                    ))
+                }
+            };
+            sinomo_client::vault::manage(
+                &backend.data_dir,
                 passphrase,
-            } => SettingsOperationPayload::Providers((|| {
-                let scopes = sinomo_lm::vault::provider_connection_scopes(&target)?;
-                let new = matches!(target.expected, AccountExpectation::New);
-                let (provider, account) = (target.provider.clone(), target.account.clone());
-                let credential = match input {
-                    Input::Credential(credential) => credential,
-                    Input::Authorization { login, code } => {
-                        let _private = sinomo_client::vault::private_entry(&backend.data_dir)?;
-                        sinomo_client::vault::manage(
-                            &backend.data_dir,
-                            SecretValue::new(passphrase.expose_secret().into()),
-                            OperatorCommand::Identity,
-                        )?;
-                        let tokens = claude()
-                            .exchange_pkce_login(&login, code.expose_secret())
-                            .map_err(|_| "Provider authorization failed. Start sign-in again.")?;
-                        ProviderCredential::New(SecretValue::new(
-                            serde_json::to_string(&tokens)
-                                .map_err(|_| "Invalid provider authorization.")?,
-                        ))
-                    }
-                };
-                sinomo_client::vault::manage(
-                    &backend.data_dir,
-                    passphrase,
-                    OperatorCommand::ConnectProvider {
-                        target,
-                        scopes,
-                        credential,
-                    },
-                )?;
-                let refresh_error = |e: String| {
-                    format!("Credential connected. Refresh Providers to reload the account. {e}")
-                };
-                mark_provider_health_stale(backend.config.as_ref(), &provider, &account)
-                    .map_err(&refresh_error)?;
-                let effect = if new {
-                    ProviderOperationEffect::Added {
-                        provider,
-                        account,
-                        uses_device_login: false,
-                    }
-                } else {
-                    ProviderOperationEffect::Updated {
-                        provider,
-                        account,
-                        message: "Provider credential connected".into(),
-                        saved_draft: None,
-                        invalidates_health: true,
-                    }
-                };
-                provider_operation_success(backend, effect).map_err(refresh_error)
-            })()),
-        }
+                OperatorCommand::ConnectProvider {
+                    target,
+                    scopes,
+                    credential,
+                },
+            )?;
+            let refresh_error = |e: String| {
+                format!("Credential connected. Refresh Providers to reload the account. {e}")
+            };
+            mark_provider_health_stale(backend.config.as_ref(), &provider, &account)
+                .map_err(&refresh_error)?;
+            let effect = if new {
+                ProviderOperationEffect::Added {
+                    provider,
+                    account,
+                    uses_device_login: false,
+                }
+            } else {
+                ProviderOperationEffect::Updated {
+                    provider,
+                    account,
+                    message: "Provider credential connected".into(),
+                    saved_draft: None,
+                    invalidates_health: true,
+                }
+            };
+            provider_operation_success(backend, effect).map_err(refresh_error)
+        })())
     }
 }
 impl SettingsState {
+    pub(super) fn provider_credential_error(&mut self, error: String) {
+        if let Some(editor) = &mut self.provider_editor {
+            editor.error = Some(error);
+            self.provider_editor_epoch = self.provider_editor_epoch.wrapping_add(1);
+        }
+    }
     fn start_provider_editor(&mut self, target: ProviderAccountTarget, mode: Mode) {
         let result: Result<Editor, String> = (|| {
             if !self.selected_settings_node_is_local() {
-                return Err("Connect credentials from the enrolled local device.".into());
+                return Err("Connect credentials on a trusted cluster member.".into());
             }
             if matches!(target.expected, AccountExpectation::New)
                 && self
@@ -197,8 +140,7 @@ impl SettingsState {
                 login,
                 key: Default::default(),
                 passphrase: Default::default(),
-                choices: None,
-                selection: None,
+                requires_passphrase: sinomo_client::vault::requires_passphrase(&self.data_dir)?,
                 scopes,
                 error: None,
             })
@@ -252,19 +194,6 @@ impl SettingsState {
         };
         self.start_provider_editor(target, mode);
     }
-    pub(super) fn install_choices(&mut self, reply: Result<Choices, String>) {
-        if let Some(e) = &mut self.provider_editor {
-            match reply {
-                Ok(Choices(rows)) => {
-                    e.error = None;
-                    e.selection = None;
-                    e.choices = Some(rows);
-                }
-                Err(error) => e.error = Some(error),
-            }
-            self.provider_editor_epoch = self.provider_editor_epoch.wrapping_add(1);
-        }
-    }
     pub(super) fn open_used_account(&mut self, provider: &str, account: &str) {
         self.open(SettingsSection::Providers);
         self.close_provider_add();
@@ -288,7 +217,7 @@ fn trimmed(value: &str) -> Option<String> {
     let s = value.trim();
     (!s.is_empty()).then(|| s.to_owned())
 }
-fn run(s: &Shared, load: bool) {
+fn run(s: &Shared) {
     let request = {
         let mut st = s.settings_mut();
         if st.domain_pending(SettingsOperationDomain::Providers) {
@@ -298,27 +227,11 @@ fn run(s: &Shared, load: bool) {
             return;
         };
         let task = (|| {
-            if e.passphrase.is_empty() {
+            if e.requires_passphrase && e.passphrase.is_empty() {
                 return Err("Enter the local vault passphrase.".into());
             }
             let target = e.target.clone();
-            if load {
-                return Ok(Request::List {
-                    target,
-                    passphrase: SecretValue::new(e.passphrase.to_string()),
-                });
-            }
             let input = match e.mode {
-                Mode::Saved => {
-                    let c = e
-                        .selection
-                        .and_then(|i| e.choices.as_ref()?.get(i))
-                        .ok_or("Choose a saved credential.")?;
-                    Input::Credential(ProviderCredential::Saved {
-                        reference: c.reference.clone(),
-                        revision: c.revision,
-                    })
-                }
                 Mode::NewKey => {
                     if e.key.trim().is_empty() {
                         return Err("Enter an API key.".into());
@@ -337,7 +250,7 @@ fn run(s: &Shared, load: bool) {
                     }
                 }
             };
-            Ok(Request::Connect {
+            Ok(Request {
                 target,
                 input,
                 passphrase: SecretValue::new(std::mem::take(&mut *e.passphrase)),
@@ -384,7 +297,6 @@ pub(super) fn view(s: &Shared, r: &ThemeReader) -> impl Widget + use<> {
                 &s,
                 match e.mode {
                     Mode::NewKey => "Connect a new API key",
-                    Mode::Saved => "Choose a saved credential",
                     Mode::SignIn => "Connect your subscription",
                 },
             ));
@@ -394,36 +306,7 @@ pub(super) fn view(s: &Shared, r: &ThemeReader) -> impl Widget + use<> {
         if *pending {
             return WidgetPod::new(body.with_child(muted_label(&s, "Working…")));
         }
-        if e.mode == Mode::Saved {
-            if let Some(rows) = &e.choices {
-                if rows.is_empty() {
-                    body = body.with_child(muted_label(
-                        &s,
-                        "No compatible credentials are available on this device.",
-                    ));
-                } else {
-                    let s = s.clone();
-                    let options = rows
-                        .iter()
-                        .map(|c| credentials::display_id(&c.label, &c.reference.item))
-                        .collect::<Vec<_>>();
-                    body = body.with_child(
-                        Select::new("Saved provider credential")
-                            .placeholder("Choose a credential…")
-                            .options(options)
-                            .selected(e.selection)
-                            .theme_when(clone_reader(&r))
-                            .on_change(move |i, _| {
-                                let mut st = s.settings_mut();
-                                if let Some(e) = &mut st.provider_editor {
-                                    e.selection = Some(i);
-                                    e.error = None;
-                                }
-                            }),
-                    );
-                }
-            }
-        } else if e.mode == Mode::NewKey || e.login.is_some() {
+        if e.mode == Mode::NewKey || e.login.is_some() {
             if let Some(login) = &e.login {
                 let state = s.clone();
                 body = body.with_child(
@@ -431,9 +314,11 @@ pub(super) fn view(s: &Shared, r: &ThemeReader) -> impl Widget + use<> {
                         .theme_when(clone_reader(&r))
                         .on_open(move |url| {
                             if open_external_url(url).is_err() {
-                                state.settings_mut().install_choices(Err(
-                                    "Could not open the sign-in page.".into(),
-                                ));
+                                let mut st = state.settings_mut();
+                                if let Some(e) = &mut st.provider_editor {
+                                    e.error = Some("Could not open the sign-in page.".into());
+                                }
+                                st.provider_editor_epoch = st.provider_editor_epoch.wrapping_add(1);
                             }
                         }),
                 );
@@ -455,37 +340,34 @@ pub(super) fn view(s: &Shared, r: &ThemeReader) -> impl Widget + use<> {
                     }),
             );
         }
-        let load = e.mode == Mode::Saved && e.choices.is_none();
-        if !load {
-            body = body.with_child(primary_label(
+        body = body.with_child(primary_label(
                 &s,
                 "Allow the model service and foreground provider client to use this credential from this device",
             ));
-            for (op, url) in &e.scopes {
-                body = body.with_child(muted_label(
-                    &s,
-                    format!("{} · {url}", credentials::operation_name(op)),
-                ));
-            }
+        for (op, url) in &e.scopes {
+            body = body.with_child(muted_label(
+                &s,
+                format!("{} · {url}", credentials::operation_name(op)),
+            ));
         }
-        let state = s.clone();
-        body = body.with_child(
-            PasswordInput::new("provider-credential-passphrase")
-                .value(e.passphrase.to_string())
-                .placeholder("Local vault passphrase")
-                .theme_when(clone_reader(&r))
-                .on_change(move |v| {
-                    if let Some(e) = &mut state.settings_mut().provider_editor {
-                        e.passphrase = Zeroizing::new(v)
-                    }
-                }),
-        );
+        if e.requires_passphrase {
+            let state = s.clone();
+            body = body.with_child(
+                PasswordInput::new("provider-credential-passphrase")
+                    .value(e.passphrase.to_string())
+                    .placeholder("Local vault passphrase")
+                    .theme_when(clone_reader(&r))
+                    .on_change(move |v| {
+                        if let Some(e) = &mut state.settings_mut().provider_editor {
+                            e.passphrase = Zeroizing::new(v)
+                        }
+                    }),
+            );
+        }
         let device = e.mode == Mode::SignIn && e.login.is_none();
         let target = e.target.clone();
         let state = s.clone();
-        let confirm = sui::Button::new(if load {
-            "Load saved credentials"
-        } else if device {
+        let confirm = sui::Button::new(if device {
             "Start sign-in"
         } else {
             "Connect credential"
@@ -495,14 +377,14 @@ pub(super) fn view(s: &Shared, r: &ThemeReader) -> impl Widget + use<> {
         .theme_when(clone_reader(&r))
         .on_press(move || {
             if !device {
-                return run(&state, load);
+                return run(&state);
             }
             let waker = state.borrow().waker.clone();
             let mut st = state.settings_mut();
             let Some(e) = &mut st.provider_editor else {
                 return;
             };
-            if e.passphrase.is_empty() {
+            if e.requires_passphrase && e.passphrase.is_empty() {
                 e.error = Some("Enter the local vault passphrase.".into());
                 st.provider_editor_epoch = st.provider_editor_epoch.wrapping_add(1);
                 return;
@@ -548,15 +430,10 @@ pub(super) fn buttons(s: &Shared, r: &ThemeReader, index: usize, form: &Provider
         "Enter a new API key"
     };
     let button = |text: &str| sui::Button::new(text.to_owned()).theme_when(clone_reader(r));
-    let picker = s.clone();
     let mut row = Flex::horizontal()
         .wrap(FlexWrap::Wrap)
         .gap(8.0)
-        .with_child(button(label).on_press(move || st.settings_mut().edit_credential(index, mode)))
-        .with_child(
-            button("Choose saved credential")
-                .on_press(move || picker.settings_mut().edit_credential(index, Mode::Saved)),
-        );
+        .with_child(button(label).on_press(move || st.settings_mut().edit_credential(index, mode)));
     if form.credential_ref.is_some()
         && form.binding_status != Some(vault::provider::BindingStatus::Missing)
     {
@@ -569,21 +446,17 @@ pub(super) fn buttons(s: &Shared, r: &ThemeReader, index: usize, form: &Provider
     row
 }
 
-pub(super) fn new_saved_button(s: &Shared, r: &ThemeReader) -> sui::Button {
-    let s = s.clone();
-    sui::Button::new("Choose saved credential")
-        .theme_when(clone_reader(r))
-        .on_press(move || s.settings_mut().pick_for_new_account(Mode::Saved))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::state::AppState;
 
     #[test]
-    fn picker_hides_private_choices_until_opened_and_discards_them_on_exit() -> sui::Result<()> {
-        let shared = Shared::new(AppState::ready(Backend::local_fallback()));
+    fn fresh_provider_setup_accepts_a_key_without_vault_configuration() -> sui::Result<()> {
+        let temp = tempfile::tempdir().unwrap();
+        let shared = Shared::new(AppState::ready(Backend::local_fallback_for_data_dir(
+            SinomoDataDir::new(temp.path()),
+        )));
         shared.borrow_mut().active_tab = Tab::Settings;
         shared.settings_mut().open_provider_add();
         let reader: ThemeReader = {
@@ -612,40 +485,11 @@ mod tests {
             .to_be_visible()?;
         button("Connect credential").click()?;
         window
-            .get_by_text("Enter the local vault passphrase.")
+            .get_by_text("Enter an API key.")
             .expect()
             .to_be_visible()?;
         button("Cancel").click()?;
-        button("Choose saved credential").click()?;
-        button("Load saved credentials").expect().to_be_visible()?;
-        let reference = ItemRef {
-            item: sinomo_runtime::core::Id::generate(),
-            owner_key: [3; 32],
-        };
-        shared
-            .settings_mut()
-            .install_choices(Ok(Choices(vec![Choice {
-                label: "Private finance key".into(),
-                reference: reference.clone(),
-                revision: 4,
-            }])));
-        app.run_until_idle()?;
-        let input = window
-            .get_by_role(sui::SemanticsRole::ComboBox)
-            .with_name("Saved provider credential");
-        input.click()?;
-        input.press("End")?;
-        assert_eq!(
-            shared
-                .settings()
-                .provider_editor
-                .as_ref()
-                .unwrap()
-                .selection,
-            Some(0)
-        );
-        assert!(!format!("{:?}", settings_structure_key(&shared)).contains("Private finance key"));
-        button("Cancel").click()?;
+        assert_eq!(button("Choose saved credential").count()?, 0);
         assert!(shared.settings().provider_editor.is_none());
         Ok(())
     }

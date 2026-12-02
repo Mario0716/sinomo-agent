@@ -24,7 +24,7 @@ Start with the [user and operator guide](user/README.md).
 | Diagnose common local, cluster, provider, DFS, rollout, and sandbox failures | [Troubleshooting](user/troubleshooting.md) |
 | Understand the shared filesystem and placement policies | [SIFS reference](sifs.md) |
 | Capture, retain, restore, or recover file content | [File history](user/file-history.md) |
-| Store credentials privately, share them with approved devices, or recover them | [Credential vault](user/cluster-operations.md#local-credentials-and-cluster-publication) |
+| Store credentials privately, share them with approved devices, or recover them | [Credential vault](user/cluster-operations.md#cluster-credential-vault) |
 
 The installed CLI is authoritative for command syntax:
 

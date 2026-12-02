@@ -109,7 +109,7 @@ ownership rules:
 |---|---|
 | Runtime identity and daemon state | Exact files or tightly owned daemon subtrees. |
 | Human-managed configuration | Explicit configuration documents under the shared config hierarchy. |
-| Credentials and tokens | The vault owns encrypted local items and approved cluster replicas. External sign-in tools retain their own credentials. |
+| Credentials and tokens | The vault owns the cluster credential catalog and encrypted replicas on approved holders. External sign-in tools retain their own credentials. |
 | DFS metadata and content | Owned dynamic subtrees registered by DFS. |
 | Workspaces and exposed files | Reasoned escape paths because contents are intentionally arbitrary. |
 | Evolution jobs and review artifacts | Higher-ring subtrees intended for operator and agent inspection. |
@@ -123,12 +123,13 @@ an alternate source of authority for distributed settings.
 ## Credential Vault
 
 `sinomo-vault` encrypts private record contents before writing them to
-SQLite. Each device protects its own storage and unwrapping keys. A local
-item can be created and recovered before a cluster exists. Enrolling the
-device leaves those items local. Publishing one requires the operator to
-approve the target cluster and the holders that will receive an encrypted copy.
+SQLite. The cluster has one catalog. A node can discover an item without
+holding its contents or having permission to use it. Provider configuration
+owns account settings and refers to the vault for secret material. Entering a
+credential provisions custody on the trusted node and binds the account.
+Each device protects its own storage and unwrapping keys.
 
-For a published item, the vault makes the encrypted revision durable on an
+The vault makes the encrypted revision durable on an
 approved holder before publishing its reference through quorum. Cluster KV
 holds the signed authority and ciphertext digest. The credential, private
 label, grant descriptions and unwrapping keys stay out of KV and SIFS.
@@ -142,7 +143,7 @@ keeps its ciphertext and pauses use, reveal and transfer. On rejoin it
 reconciles withdrawals, rotations and deletions before serving the item.
 Removing a holder requires re-encryption for the remaining holders and
 cleanup on the removed device.
-See the [operator guide to publication and recovery](user/cluster-operations.md#local-credentials-and-cluster-publication).
+See the [operator guide to the cluster vault](user/cluster-operations.md#cluster-credential-vault).
 
 ## Build, Artifact, and Activation Storage
 

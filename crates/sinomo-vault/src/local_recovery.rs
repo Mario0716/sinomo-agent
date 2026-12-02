@@ -99,11 +99,31 @@ impl ReplicaStore {
 
     /// With no approval, return a read-only preview. Confirmation verifies the
     /// same archive, destination and import receipts inside the write transaction.
+    #[cfg(test)]
     pub fn restore_local_archive(
         &self,
         ciphertext: &[u8],
         key: &SecretValue,
         approval: Option<[u8; 32]>,
+    ) -> Result<OperatorReply> {
+        let owner = self
+            .signer()?
+            .public_key()
+            .as_ref()
+            .try_into()
+            .map_err(|_| Error::Crypto)?;
+        let node = Self::local_library_id(&owner);
+        self.import_legacy_archive(ciphertext, key, approval, &node, &node)
+    }
+
+    #[cfg(any(feature = "service", test))]
+    pub(crate) fn import_legacy_archive(
+        &self,
+        ciphertext: &[u8],
+        key: &SecretValue,
+        approval: Option<[u8; 32]>,
+        cluster: &Id,
+        node: &Id,
     ) -> Result<OperatorReply> {
         self.check_host()?;
         let archive: Archive =
@@ -117,7 +137,6 @@ impl ReplicaStore {
             .as_ref()
             .try_into()
             .map_err(|_| Error::Crypto)?;
-        let node = Self::local_library_id(&owner_key);
         let fingerprint = *blake3::hash(ciphertext).as_bytes();
         let mut db = self.connect(false)?;
         let tx = db.transaction_with_behavior(if approval.is_some() {
@@ -158,8 +177,14 @@ impl ReplicaStore {
             } else {
                 None
             };
-            let already_restored = receipt.is_some();
-            same_confirmation &= already_restored && receipt == approval;
+            let staged: bool = local_items
+                && tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM local_records WHERE reference=?1)",
+                    [&target],
+                    |r| r.get(0),
+                )?;
+            let already_restored = receipt.is_some() && !staged;
+            same_confirmation &= receipt.is_some() && receipt == approval;
             let item = Item {
                 label: record.label,
                 record: record.kind,
@@ -168,14 +193,8 @@ impl ReplicaStore {
                 renewal: None,
                 module_owner: None,
             };
-            if !already_restored {
-                if local_items
-                    && tx.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM local_records WHERE reference=?1)",
-                        [&target],
-                        |r| r.get(0),
-                    )?
-                {
+            if receipt.is_none() {
+                if staged {
                     return Err(Error::RecoveryTarget);
                 }
                 if publications {
@@ -198,7 +217,8 @@ impl ReplicaStore {
         let review = *blake3::keyed_hash(
             self.storage_key()?,
             &serde_json::to_vec(&(
-                "sinomo.vault.local-restore-review.v1",
+                "sinomo.vault.cluster-import-review.v1",
+                cluster,
                 fingerprint,
                 &node,
                 &items,
@@ -209,7 +229,7 @@ impl ReplicaStore {
         let Some(approved) = approval else {
             return Ok(OperatorReply {
                 restore_preview: Some(RestorePreview {
-                    node,
+                    node: node.clone(),
                     review,
                     items,
                 }),

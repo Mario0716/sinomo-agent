@@ -283,13 +283,12 @@ sinomo models help
 ```
 
 Connect an account in **Settings → Providers** or run
-`sinomo providers auth "$PROVIDER" --account "$ACCOUNT"` on an enrolled
-credential holder. In Providers, you can enter a key, sign in with a supported
-subscription, or use **Choose saved credential** to link a compatible vault
-item. **Manage in Credentials** opens the linked item. Its **Used by provider
+`sinomo providers auth "$PROVIDER" --account "$ACCOUNT"` on a trusted cluster
+member. Enter the account’s API key or complete the provider’s sign-in flow.
+Sinomo stores the credential in the vault and connects it to the account. **Manage in Credentials** opens the linked item. Its **Used by provider
 accounts** section shows which accounts share it. Deleting that item keeps
 their configurations and requires each account to reconnect. See
-[credential setup and publication](cluster-operations.md#local-credentials-and-cluster-publication).
+[cluster credential vault](cluster-operations.md#cluster-credential-vault).
 
 The graphical app's **Settings > Providers** page shows each account's API and
 tool capabilities, including Responses, realtime voice, hosted search/image

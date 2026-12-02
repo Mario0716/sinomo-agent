@@ -1334,7 +1334,6 @@ struct SettingsOperationResult {
 
 enum SettingsOperationPayload {
     ProviderBindings(BTreeMap<String, sinomo_runtime::api::vault::provider::BindingStatus>),
-    ProviderChoices(Result<provider_credentials::Choices, String>),
     Vault(Result<credentials::Output, String>),
     Config(Result<ConfigOperationSuccess, String>),
     Providers(Result<ProviderOperationSuccess, String>),
@@ -2230,7 +2229,7 @@ impl SettingsState {
             match scope {
                 SettingsOperationScope::ProviderBindings => (),
                 SettingsOperationScope::ProviderCredentials => {
-                    self.install_choices(Err(retry_message.into()))
+                    self.provider_credential_error(retry_message.into())
                 }
                 SettingsOperationScope::Vault => {
                     self.credentials.complete(Err(retry_message.to_string()));
@@ -2798,7 +2797,7 @@ impl SettingsState {
 
     fn apply_operation_queue_error(&mut self, scope: &SettingsOperationScope, error: String) {
         if matches!(scope, SettingsOperationScope::ProviderCredentials) {
-            self.install_choices(Err(error));
+            self.provider_credential_error(error);
             return;
         }
         if matches!(scope, SettingsOperationScope::Vault) {
@@ -2884,7 +2883,6 @@ impl SettingsState {
                         &statuses,
                     )
                 }
-                SettingsOperationPayload::ProviderChoices(reply) => self.install_choices(reply),
                 SettingsOperationPayload::Vault(reply) => {
                     if reply
                         .as_ref()
@@ -4282,7 +4280,7 @@ impl SettingsState {
         if !self.selected_settings_node_is_local()
             || !sinomo_client::vault::private_entry_available(&self.data_dir)
         {
-            self.provider_action_error = Some("Sign in on the enrolled local node.".into());
+            self.provider_action_error = Some("Sign in on a trusted cluster member.".into());
             return;
         }
         let data = self.data_dir.clone();
@@ -11254,9 +11252,8 @@ fn provider_add_view(shared: &Shared, reader: &ThemeReader) -> impl Widget + use
                     shared,
                     reader,
                     "Authentication",
-                    "Sign in with the provider or choose a saved subscription.",
-                ))
-                .with_child(provider_credentials::new_saved_button(shared, reader)),
+                    "Sign in to connect this account.",
+                )),
         )
         .with_child(value_row(
             shared,
@@ -11272,9 +11269,8 @@ fn provider_add_view(shared: &Shared, reader: &ThemeReader) -> impl Widget + use
             Column::new(reader, |_| 8.0)
                 .with_child(muted_label(
                     shared,
-                    "Enter a new API key or choose a saved credential.",
-                ))
-                .with_child(provider_credentials::new_saved_button(shared, reader)),
+                    "Enter the API key for this account.",
+                )),
         )
         .selected_from(settings_projection(
             shared,
@@ -21870,10 +21866,10 @@ mod tests {
         );
         assert!(
             window
-                .get_by_text("Enter a new API key or choose a saved credential.")
+                .get_by_text("Enter the API key for this account.")
                 .count()?
                 >= 1,
-            "API-key provider setup should offer direct entry and saved credentials"
+            "API-key provider setup should offer direct entry"
         );
 
         Ok(())

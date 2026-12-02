@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub const HUMAN_OPERATOR: &str = "operator/local";
 pub const HUMAN_REVEAL: &str = "record.human.reveal";
 pub const CHALLENGE: &str = "/vault/v1/operator/challenge";
+pub const CATALOG: &str = "/vault/v1/catalog";
 pub const MANAGE: &str = "/vault/v1/operator/manage";
 pub const REPLICA: &str = "/vault/v1/replica";
 pub const USE: &str = "/vault/v1/use";
@@ -282,7 +283,7 @@ pub enum OperatorCommand {
         model: String,
     },
     List,
-    /// Private operator projection for the local credential library.
+    /// Private operator projection for the cluster credential library.
     Library,
     ReviewGrant {
         reference: ItemRef,
@@ -339,6 +340,11 @@ pub enum OperatorCommand {
         recovery: SecretValue,
         approve_node: Id,
         review: [u8; 32],
+    },
+    ImportLegacyArchive {
+        archive: String,
+        recovery: SecretValue,
+        review: Option<[u8; 32]>,
     },
     ReconcileRecord {
         reference: ItemRef,
@@ -630,6 +636,8 @@ pub struct GrantNode {
 pub enum LibraryKind {
     #[default]
     Secret,
+    /// Only the cluster catalog entry is visible on this node.
+    Protected,
     Note,
     Login {
         endpoint: String,
@@ -645,6 +653,9 @@ pub enum LibraryKind {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ItemSummary {
+    /// Cluster-visible provider/account names linked to this reference.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub provider_accounts: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reveal_nodes: Vec<Id>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

@@ -224,16 +224,9 @@ cluster. To join another installation, follow the
 
 ## 5. Configure a Model Provider
 
-`sinomo models help` lists the model provider IDs. For a Sinomo-managed provider,
-initialize the vault once on the node that will hold the credential. Enroll it
-in the cluster and unlock it before connecting the account. Local Ollama and
-LM Studio runtimes can run without credentials.
-
-```sh
-sinomo vault init
-sinomo vault enroll
-sinomo vault unlock
-```
+`sinomo models help` lists the model provider IDs. Enter an API key or sign in
+from a trusted cluster member. Sinomo sets up vault custody automatically.
+Local Ollama and LM Studio runtimes can run without credentials.
 
 Connect and test the selected provider:
 

@@ -157,13 +157,13 @@ fn reviewed_restore(
     review: Option<[u8; 32]>,
 ) -> Result<OperatorReply, String> {
     match destination {
-        RestoreDestination::Local => {
-            let _lease = private_entry(data)?;
-            let archive = read_regular(path, MAX)?;
-            unlock_local_store(data, &passphrase)?
-                .restore_local_archive(&archive, &key, review)
-                .map_err(|e| e.to_string())
-        }
+        RestoreDestination::Local => restore_command(data, passphrase, path, |archive| {
+            OperatorCommand::ImportLegacyArchive {
+                archive,
+                recovery: key,
+                review,
+            }
+        }),
         RestoreDestination::Cluster(approve_node) => {
             restore_command(data, passphrase, path, |archive| match review {
                 Some(review) => OperatorCommand::ConfirmRestore {

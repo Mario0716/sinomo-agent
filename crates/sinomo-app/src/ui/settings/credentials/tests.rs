@@ -14,6 +14,7 @@ fn fixture() -> (Library, ItemRef) {
         owner_key: [7; 32],
     };
     let item = ItemSummary {
+        provider_accounts: Vec::new(),
         reveal_nodes: vec![],
         publication_pending: false,
         label: "Work billing".into(),
@@ -48,7 +49,6 @@ fn fixture() -> (Library, ItemRef) {
     });
     (
         Library {
-            local_only: false,
             local,
             items: vec![item, note],
             nodes: nodes.into(),
@@ -222,6 +222,7 @@ fn library_screen(wide: bool) -> sui::Result<()> {
     {
         let mut settings = shared.settings_mut();
         settings.open(SettingsSection::Credentials);
+        settings.credentials.requires_passphrase = true;
         settings.credentials.install(lib, None);
     }
     let theme: ThemeReader = {
@@ -462,6 +463,7 @@ fn credential_library_review_fits_inside_the_settings_window_at_both_widths() ->
     {
         let mut settings = shared.settings_mut();
         settings.open(SettingsSection::Credentials);
+        settings.credentials.requires_passphrase = true;
         settings.credentials.install(library, Some(reference));
         settings.credentials.review = Some(review);
     }
@@ -627,6 +629,7 @@ fn chat_grant_review_matches_only_the_requested_scope_and_reauthenticates() -> s
     let shared = Shared::new(AppState::ready(Backend::local_fallback()));
     shared.borrow_mut().active_tab = Tab::Settings;
     shared.settings_mut().open_chat_grant_review(req.clone());
+    shared.settings_mut().credentials.requires_passphrase = true;
     assert!(shared.settings().credentials.library.is_none());
     {
         let mut s = shared.settings_mut();
@@ -752,6 +755,7 @@ fn private_withdrawal_review_selects_an_exact_permit_without_a_local_item() -> s
     {
         let mut st = shared.settings_mut();
         st.open(SettingsSection::Credentials);
+        st.credentials.requires_passphrase = true;
         st.credentials.pending = Some(Action::Withdrawals);
         st.credentials.complete(Ok(Output::Managed {
             reply: OperatorReply {
@@ -817,6 +821,7 @@ fn restore_review_shows_exact_refs_and_discards_approval_on_cancel_or_failure() 
     let open_review = || {
         let mut st = shared.settings_mut();
         st.open(SettingsSection::Credentials);
+        st.credentials.requires_passphrase = true;
         let f = &mut st.credentials;
         f.navigate(Page::Settings, None, Detail::Edit);
         f.approved_node = preview.node.to_string();
@@ -930,6 +935,7 @@ fn credential_activity_reconciles_only_the_selected_receipt_from_the_private_sur
     {
         let mut st = shared.settings_mut();
         st.open(SettingsSection::Credentials);
+        st.credentials.requires_passphrase = true;
         let f = &mut st.credentials;
         f.install(lib, Some(r.clone()));
         f.detail = Detail::Activity;
@@ -1010,64 +1016,6 @@ fn credential_activity_reconciles_only_the_selected_receipt_from_the_private_sur
 }
 
 #[test]
-fn local_setup_opens_a_private_library_without_a_daemon() {
-    let dir = tempfile::tempdir().unwrap();
-    let data = SinomoDataDir::new(dir.path());
-    let mut f = CredentialForm::default();
-    f.protect(&data);
-    assert!(f.needs_setup);
-    f.passphrase = Zeroizing::new("test passphrase".into());
-    f.confirm_passphrase = Zeroizing::new("different".into());
-    assert!(management(&mut f, Action::Initialize).is_err());
-    f.confirm_passphrase = Zeroizing::new("test passphrase".into());
-    let work = management(&mut f, Action::Initialize).unwrap();
-    let out = work
-        .execute(&data, SecretValue::new("test passphrase".into()))
-        .unwrap();
-    f.pending = Some(Action::Initialize);
-    f.complete(Ok(out));
-    assert!(f.library.as_ref().unwrap().local_only && !f.needs_setup);
-    f.new_kind = NewKind::Note;
-    f.label = "Personal".into();
-    f.value = Zeroizing::new("private-test-note".into());
-    assert!(matches!(
-        management(&mut f, Action::Note).unwrap(),
-        Management::LocalCommand(OperatorCommand::Create { .. })
-    ));
-}
-
-#[test]
-fn publication_requires_the_reviewed_item_and_discards_confirmation_on_navigation() {
-    let (mut library, r) = fixture();
-    library.local_only = true;
-    let node = library.local.clone();
-    let mut f = CredentialForm::default();
-    f.install(library, Some(r.clone()));
-    assert!(f.action(Action::Publish).is_err());
-    let review = sinomo_runtime::api::vault::PublicationReview {
-        reference: r.clone(),
-        label: "Personal".into(),
-        revision: 1,
-        cluster: Id::generate(),
-        owner_node: node,
-        holders: Default::default(),
-    };
-    f.pending = Some(Action::PreviewPublication);
-    f.complete(Ok(Output::Managed {
-        reply: OperatorReply {
-            publication: Some(review.clone()),
-            ..Default::default()
-        },
-        refreshed: None,
-    }));
-    assert!(
-        matches!(f.action(Action::Publish),Ok(OperatorCommand::PublishLocal{review:r}) if r==review)
-    );
-    f.navigate(Page::Library, Some(r), Detail::Edit);
-    assert!(f.action(Action::Publish).is_err());
-}
-
-#[test]
 fn replica_reveal_selects_one_field_and_shell_hides_it_on_blur_and_timeout() -> sui::Result<()> {
     let shared = Shared::new(AppState::ready(Backend::local_fallback()));
     shared.set_active_tab(Tab::Settings);
@@ -1077,6 +1025,7 @@ fn replica_reveal_selects_one_field_and_shell_hides_it_on_blur_and_timeout() -> 
     {
         let mut st = shared.settings_mut();
         st.open(SettingsSection::Credentials);
+        st.credentials.requires_passphrase = true;
         st.credentials.install(lib, Some(r.clone()));
         st.credentials.detail = Detail::Edit;
         st.credentials.reveal_field = Some("password".into());
@@ -1118,117 +1067,5 @@ fn replica_reveal_selects_one_field_and_shell_hides_it_on_blur_and_timeout() -> 
     w.dispatch_event_now(Event::Window(sui::WindowEvent::Occluded(true)))?;
     w.run_until_idle()?;
     assert!(shared.settings().credentials.pending.is_none());
-    Ok(())
-}
-
-#[test]
-fn local_recovery_reviews_copies_and_refreshes_the_offline_library() -> sui::Result<()> {
-    use sinomo_client::vault::{self, recovery};
-    let dir = tempfile::tempdir().unwrap();
-    let source = SinomoDataDir::new(dir.path().join("source"));
-    let dest = SinomoDataDir::new(dir.path().join("dest"));
-    let pass = || SecretValue::new("local test passphrase".into());
-    vault::initialize(&source, &pass()).unwrap();
-    vault::initialize(&dest, &pass()).unwrap();
-    let shared = Shared::new(AppState::ready(Backend::local_fallback_for_data_dir(
-        source.clone(),
-    )));
-    shared.set_active_tab(Tab::Settings);
-    let create = |label: &str| {
-        vault::local_items(
-            &source,
-            pass(),
-            OperatorCommand::Create {
-                item: Item {
-                    label: label.into(),
-                    value: SecretValue::new("fixture for private recovery".into()),
-                    record: None,
-                    module_owner: None,
-                    renewal: None,
-                    grants: Default::default(),
-                },
-                recipients: Default::default(),
-            },
-        )
-        .unwrap()
-        .reference
-        .unwrap()
-    };
-    let selected = create("Personal");
-    let _second = create("Work");
-    let identity = dir.path().join("recovery.key");
-    let archive = dir.path().join("personal.age");
-    let recipient = recovery::create_recovery_identity(&source, &identity).unwrap();
-    {
-        let mut st = shared.settings_mut();
-        st.open(SettingsSection::Credentials);
-        let f = &mut st.credentials;
-        f.install(
-            Library::load_local(&source, pass()).unwrap(),
-            Some(selected.clone()),
-        );
-        f.navigate(Page::Settings, Some(selected.clone()), Detail::Edit);
-        f.backup_path = archive.display().to_string();
-        f.recovery_recipient = recipient;
-        assert_eq!(f.local_backup_selection, vec![selected.clone()]);
-    }
-    let reader: ThemeReader = {
-        let shared = shared.clone();
-        Rc::new(move || settings_control_theme(&shared, ControlSize::Small))
-    };
-    let runtime = sui::Application::new()
-        .window(
-            sui::WindowBuilder::new()
-                .initial_size(Size::new(900., 1250.))
-                .root(view::section(&shared, &reader)),
-        )
-        .build()?;
-    let app = sui_testing::TestApp::from_runtime(runtime)?;
-    let w = app.main_window()?;
-    w.get_by_text("Local recovery").expect().to_be_visible()?;
-    w.get_by_role(sui::SemanticsRole::CheckBox)
-        .with_name("Personal")
-        .click()?;
-    assert!(management(&mut shared.settings_mut().credentials, Action::Backup).is_err());
-    w.get_by_role(sui::SemanticsRole::CheckBox)
-        .with_name("Personal")
-        .click()?;
-    management(&mut shared.settings_mut().credentials, Action::Backup)
-        .unwrap()
-        .execute(&source, pass())
-        .unwrap();
-    {
-        let mut st = shared.settings_mut();
-        let f = &mut st.credentials;
-        f.install(Library::load_local(&dest, pass()).unwrap(), None);
-        f.navigate(Page::Settings, None, Detail::Edit);
-        f.backup_path = archive.display().to_string();
-        f.identity_path = identity.display().to_string();
-        let preview = management(f, Action::PreviewRestore)
-            .unwrap()
-            .execute(&dest, pass())
-            .unwrap();
-        f.pending = Some(Action::PreviewRestore);
-        f.complete(Ok(preview));
-    }
-    w.get_by_text("Destination local vault")
-        .expect()
-        .to_be_visible()?;
-    w.get_by_text("Archived reference")
-        .expect()
-        .to_be_visible()?;
-    assert_eq!(w.get_by_text("Reference to retire").count()?, 0);
-    assert_eq!(w.get_by_text("fixture for private recovery").count()?, 0);
-    let mut st = shared.settings_mut();
-    let f = &mut st.credentials;
-    let result = management(f, Action::Restore)
-        .unwrap()
-        .execute(&dest, pass())
-        .unwrap();
-    f.pending = Some(Action::Restore);
-    f.complete(Ok(result));
-    assert!(f.local_library_open());
-    assert_eq!(f.library.as_ref().unwrap().items.len(), 1);
-    assert_eq!(f.library.as_ref().unwrap().items[0].label, "Personal");
     Ok(())
 }

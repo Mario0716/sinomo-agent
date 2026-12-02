@@ -45,7 +45,7 @@ fn kind_icon(lib: &Library, item: &ItemSummary) -> IconGlyph {
         return IconGlyph::Link;
     }
     match &item.kind {
-        LibraryKind::Login { .. } | LibraryKind::Secret => IconGlyph::Lock,
+        LibraryKind::Protected | LibraryKind::Login { .. } | LibraryKind::Secret => IconGlyph::Lock,
         LibraryKind::Subscription { .. } => IconGlyph::Link,
         LibraryKind::Note => IconGlyph::FileText,
         LibraryKind::Fields { .. } => IconGlyph::Storage,
@@ -177,14 +177,19 @@ fn password(
     )
 }
 fn pass(s: &Shared, r: &ThemeReader) -> impl Widget + use<> {
-    password(
+    if !s.settings().credentials.requires_passphrase
+        || s.settings().credentials.private_entry.is_none()
+    {
+        return Flex::vertical();
+    }
+    Flex::vertical().with_child(password(
         s,
         r,
         "vault-passphrase",
         "Local vault passphrase",
         |f| &f.passphrase,
         |f, v| f.passphrase = Zeroizing::new(v),
-    )
+    ))
 }
 fn picker(
     s: &Shared,
@@ -221,18 +226,6 @@ pub(in crate::ui::settings) fn section(shared: &Shared, r: &ThemeReader) -> impl
         if !active {
             return WidgetPod::new(Label::new(""));
         }
-        if s.settings().credentials.private_entry.is_none() {
-            return WidgetPod::new(
-                column()
-                    .with_child(primary_label(
-                        &s,
-                        "Open Credentials on a device with remote management disabled.",
-                    ))
-                    .with_child(btn(&s, &r, "Retry private entry", |s| {
-                        s.settings_mut().open(SettingsSection::Credentials)
-                    })),
-            );
-        }
         WidgetPod::new(page(&s, &r))
     })
 }
@@ -249,36 +242,6 @@ fn page(s: &Shared, r: &ThemeReader) -> impl Widget + use<> {
             change(s, CredentialForm::close)
         }));
     }
-    if f.page == Page::PublicationReview
-        && let Some(review) = &f.publication
-    {
-        let mut panel = column()
-            .gap(8.0)
-            .with_child(heading(s, "Publish local credential"))
-            .with_child(primary_label(
-                s,
-                format!("{} · revision {}", review.label, review.revision),
-            ))
-            .with_child(primary_label(s, review.reference.encode()))
-            .with_child(primary_label(s, format!("Cluster {}", review.cluster)));
-        for (node, recipient) in &review.holders {
-            panel = panel.with_child(primary_label(
-                s,
-                format!("Holder {node} · {}", recipient.wrapping_key),
-            ));
-        }
-        return body.with_child(section_panel(r,panel.with_child(muted_label(s,"After publication, cluster approval governs this item. Agent access requires a separate grant."))
-            .with_child(pass(s,r)).with_child(bar(vec![action(s,r,"Approve publication",Action::Publish),btn(s,r,"Back",|s|change(s,|f|f.navigate(Page::Library,f.selected.clone(),Detail::Edit)))]))));
-    }
-    if f.page == Page::Setup {
-        return body.with_child(section_panel(r,column().gap(12.0)
-            .with_child(heading(s,"Create local vault"))
-            .with_child(muted_label(s,"To recover local items, keep an encrypted local archive and its separate recovery key. Device unlock alone cannot restore a lost vault."))
-            .with_child(pass(s,r))
-            .with_child(password(s,r,"vault-confirm-passphrase","Confirm passphrase",|f|&f.confirm_passphrase,|f,v|f.confirm_passphrase=Zeroizing::new(v)))
-            .with_child(action(s,r,"Create vault",Action::Initialize))
-            .with_child(btn(s,r,"Cancel",|s|change(s,|f|f.navigate(Page::Library,None,Detail::Access))))));
-    }
     if f.page == Page::Withdrawals {
         return body.with_child(withdrawals::directory(s, r, f));
     }
@@ -289,35 +252,29 @@ fn page(s: &Shared, r: &ThemeReader) -> impl Widget + use<> {
             s,
             r,
             preview,
-            f.local_library_open(),
         ));
     }
     if f.page == Page::Settings {
         return body.with_child(settings(s, r, f));
     }
     let Some(lib) = &f.library else {
+        if f.private_entry.is_none() {
+            return body
+                .with_child(heading(s, "Cluster credential vault"))
+                .with_child(action(s, r, "Open library", Action::List));
+        }
         let intro = identity_row(
             icon_tile(s, r, IconGlyph::Lock),
             column()
                 .gap(3.0)
-                .with_child(heading(s, "Local credential library"))
-                .with_child(muted_label(
-                    s,
-                    "Authenticate to browse items held on this device.",
-                )),
+                .with_child(heading(s, "Cluster credential vault"))
+                .with_child(muted_label(s, "Browse credentials across the cluster.")),
         );
         return body.max_width(640.0).with_child(section_panel(
             r,
             column()
                 .gap(16.0)
                 .with_child(intro)
-                .with_child(if f.needs_setup {
-                    btn(s, r, "Create local vault", |s| {
-                        change(s, |f| f.navigate(Page::Setup, None, Detail::Edit))
-                    })
-                } else {
-                    action(s, r, "Open local items", Action::LocalLibrary)
-                })
                 .with_child(pass(s, r))
                 .with_child(bar(vec![
                     action(s, r, "Open library", Action::List),
@@ -395,9 +352,7 @@ fn execution_status(
     } else {
         ("Execution locked", IconGlyph::Lock)
     };
-    let text = if lib.local_only {
-        "Private to this device".into()
-    } else if include_node {
+    let text = if include_node {
         format!("{} · {status} at last check", lib.node_name(&lib.local))
     } else {
         format!("{status} at last check")
@@ -413,14 +368,18 @@ fn library_toolbar(s: &Shared, r: &ThemeReader, lib: &Library) -> impl Widget + 
         .gap(3.0)
         .with_child(emphasis(
             s,
-            if lib.local_only {
-                "Only on this device".to_string()
-            } else {
-                format!("Held on {}", lib.node_name(&lib.local))
-            },
+            "Cluster vault",
             TextSize::Lg,
         ))
         .with_child(execution_status(s, r, lib, false));
+    if s.settings().credentials.private_entry.is_none() {
+        return Flex::horizontal().with_child(holder).with_child(action(
+            s,
+            r,
+            "Refresh library",
+            Action::List,
+        ));
+    }
     Flex::horizontal()
         .wrap(FlexWrap::Wrap)
         .gap(12.0)
@@ -497,7 +456,7 @@ fn catalog(s: &Shared, r: &ThemeReader) -> impl Widget + use<> {
                 return WidgetPod::new(primary_label(
                     &s,
                     if lib.items.is_empty() {
-                        "No credentials held on this device."
+                        "No credentials in this cluster."
                     } else {
                         "No matching credentials."
                     },
@@ -507,7 +466,14 @@ fn catalog(s: &Shared, r: &ThemeReader) -> impl Widget + use<> {
                 .iter()
                 .map(|i| {
                     let detail = lib.accounts.get(&i.reference.encode()).map_or_else(
-                        || lib.kind(i).to_string(),
+                        || {
+                            let names = i.provider_accounts.join(", ");
+                            if names.is_empty() || i.label == names {
+                                lib.kind(i).to_string()
+                            } else {
+                                format!("{} · Used by {names}", lib.kind(i))
+                            }
+                        },
                         |a| format!("{} · Used by {}", lib.kind(i), a.title),
                     );
                     ListItem::new(i.label.clone())
@@ -525,7 +491,7 @@ fn catalog(s: &Shared, r: &ThemeReader) -> impl Widget + use<> {
                 .collect::<Vec<_>>();
             let s = s.clone();
             WidgetPod::new(
-                ListView::new("Local credentials")
+                ListView::new("Cluster credentials")
                     .items(rows)
                     .scrolls(false)
                     .row_height(56.)
@@ -577,6 +543,11 @@ fn detail(s: &Shared, r: &ThemeReader, f: &CredentialForm, lib: &Library) -> imp
                 .icon(IconGlyph::Link)
             })
             .collect()));
+    } else if !item.provider_accounts.is_empty() {
+        let names = item.provider_accounts.join(", ");
+        if item.label != names {
+            body = body.with_child(muted_label(s, format!("Used by {names}")));
+        }
     }
     if let Some(owner) = &item.module_workload {
         let module = owner
@@ -611,8 +582,18 @@ fn detail(s: &Shared, r: &ThemeReader, f: &CredentialForm, lib: &Library) -> imp
             )]));
         }
     }
-    if lib.local_only {
-        return body.with_child(edit_panel(s, r, f, item));
+    if matches!(item.kind, LibraryKind::Protected) {
+        return body.with_child(muted_label(
+            s,
+            format!(
+                "Protected details are available on an approved holder. Holders: {}",
+                item.holders
+                    .iter()
+                    .map(|n| lib.node_name(n))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        ));
     }
     if let Some(review) = &f.review {
         return body.with_child(review_panel(s, r, lib, item, review));

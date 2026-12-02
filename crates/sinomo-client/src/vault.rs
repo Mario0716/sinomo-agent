@@ -30,16 +30,24 @@ pub fn private_entry_available(data: &SinomoDataDir) -> bool {
         .is_ok_and(|permissions| !permissions.remote_management_enabled())
 }
 
+/// The signed cluster directory contains no private item fields.
+pub fn catalog(data: &SinomoDataDir) -> Result<OperatorReply, String> {
+    let daemon = api::DaemonApiClient::connect_for_paths(&api::DaemonPaths::new(data))
+        .map_err(|e| e.to_string())?;
+    let request =
+        ObjectRpcRequest::encode_body(vault::CATALOG, "vault", &()).map_err(|e| e.to_string())?;
+    api::send_daemon_rpc(daemon.address(), &request, Duration::from_secs(25))
+        .map_err(|e| e.to_string())?
+        .decode_body()
+        .map_err(|e| e.to_string())
+}
+
 pub fn manage(
     data: &SinomoDataDir,
     passphrase: SecretValue,
     command: OperatorCommand,
 ) -> Result<OperatorReply, String> {
-    if !private_entry_available(data) {
-        return Err(
-            "Use a node without administrator-equivalent agent access for vault management.".into(),
-        );
-    }
+    let _lease = private_entry(data)?;
     let client = api::DaemonApiClient::connect_for_paths(&api::DaemonPaths::new(data))
         .map_err(|e| e.to_string())?;
     let timeout = if matches!(
@@ -48,6 +56,7 @@ pub fn manage(
             | OperatorCommand::Restore { .. }
             | OperatorCommand::PreviewRestore { .. }
             | OperatorCommand::ConfirmRestore { .. }
+            | OperatorCommand::ImportLegacyArchive { .. }
     ) {
         Duration::from_secs(180)
     } else {
@@ -84,6 +93,11 @@ pub fn manage(
     let reply_key = x25519::Identity::generate();
     let reply_nonce = Id::generate();
     let locking = matches!(&command, OperatorCommand::Lock);
+    let passphrase = if passphrase.expose_secret().is_empty() {
+        sinomo_runtime::vault::ReplicaStore::node_credential(data).map_err(|e| e.to_string())?
+    } else {
+        passphrase
+    };
     let request = OperatorRequest {
         nonce: nonce.clone(),
         reply_key: reply_key.to_public().to_string(),
@@ -189,6 +203,20 @@ fn cache() -> &'static ClientCache {
 pub fn foreground_available(data: &SinomoDataDir) -> bool {
     cache().lock().is_ok_and(|c| c.contains_key(&data.root()))
 }
+pub fn ensure_foreground(data: &SinomoDataDir) -> Result<(), String> {
+    if !foreground_available(data) {
+        if requires_passphrase(data)? {
+            return Err("Unlock Credentials on this device to use the protected provider.".into());
+        }
+        manage(
+            data,
+            SecretValue::new(String::new()),
+            OperatorCommand::AuthenticateForeground,
+        )?;
+    }
+    Ok(())
+}
+
 pub fn use_foreground(
     data: &SinomoDataDir,
     reference: vault::ItemRef,
@@ -197,6 +225,7 @@ pub fn use_foreground(
     if !private_entry_available(data) {
         return Err("Foreground authorization is unavailable on this node.".into());
     }
+    ensure_foreground(data)?;
     let channel = cache()
         .lock()
         .map_err(|_| "Local client lock failed")?
@@ -215,11 +244,19 @@ pub fn use_foreground(
         vault::VaultAction::Record { invocation, .. } => Some(invocation.clone()),
         _ => None,
     };
-    let lost = |fallback: &str| match &receipt {
-        Some(id) => format!(
-            "Credential operation outcome unknown. Check receipt {id} before submitting again."
-        ),
-        None => fallback.to_owned(),
+    let lost = |fallback: &str| {
+        // Discard only the failed ticket. An independent next operation can
+        // authenticate again without replaying a possibly delivered effect.
+        if let Ok(mut clients) = cache().lock() {
+            let path = data.root();
+            if clients.get(&path).is_some_and(|current| current.id == channel.id) {
+                clients.remove(&path);
+            }
+        }
+        match &receipt {
+            Some(id) => format!("Credential operation outcome unknown. Check receipt {id} before submitting again."),
+            None => fallback.to_owned(),
+        }
     };
     let bytes = zeroize::Zeroizing::new(
         serde_json::to_vec(&vault::UseRequest {
@@ -282,18 +319,6 @@ pub fn binding_states(
     Ok(result)
 }
 
-/// Private operations available before the daemon or a cluster has been configured.
-pub fn local_items(
-    data: &SinomoDataDir,
-    pass: SecretValue,
-    command: OperatorCommand,
-) -> Result<OperatorReply, String> {
-    let _private = private_entry(data)?;
-    unlock_local_store(data, &pass)?
-        .manage_local(command)
-        .map_err(|e| e.to_string())
-}
-
 fn unlock_local_store(
     data: &SinomoDataDir,
     pass: &SecretValue,
@@ -305,15 +330,8 @@ fn unlock_local_store(
     Ok(store)
 }
 
-pub fn initialize(data: &SinomoDataDir, pass: &SecretValue) -> Result<(), String> {
-    let _private = private_entry(data)?;
+pub fn requires_passphrase(data: &SinomoDataDir) -> Result<bool, String> {
     sinomo_runtime::vault::ReplicaStore::new(data)
-        .initialize(pass.expose_secret().as_bytes())
-        .map(|_| ())
-        .map_err(|e| e.to_string())
-}
-pub fn initialized(data: &SinomoDataDir) -> Result<bool, String> {
-    sinomo_runtime::vault::ReplicaStore::new(data)
-        .initialized()
+        .requires_passphrase()
         .map_err(|e| e.to_string())
 }
