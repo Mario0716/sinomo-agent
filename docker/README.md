@@ -323,9 +323,11 @@ permit committed return, with asynchronous repair toward N replicas. The probe
 sets an explicit policy on its run-scoped directory through the normal placement
 preview/update API, verifies the applied rule, and verifies each file's effective policy
 outside the timer. It never relies on inherited caller or shard defaults.
-Setup can refresh an explicitly rejected stale preview up to five times, without
-changing the requested policy; ambiguous updates and timed writes are not retried
-by the benchmark. The attempt count is retained in probe diagnostics.
+After a definite pre-publication rejection, setup obtains a fresh preview for
+the same path and policy within the probe's `timeout-seconds` budget (30 seconds
+by default). Cleanup uses a fresh budget when clearing the rule. Diagnostics
+record the preview attempt count even on failure. An ambiguous Apply ends that
+phase, and the benchmark submits each timed write once.
 The new fixture has no existing content to reconcile; setup records the queued
 reconciliation job but does not wait on background repair scheduling.
 Each group has 12

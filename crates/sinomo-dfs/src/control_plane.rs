@@ -2822,15 +2822,18 @@ impl<'a> DfsControlPlaneStore<'a> {
     ) -> Result<Option<DfsPlacementUpdateCommit>, KvError> {
         let publication = PlacementUpdatePublication::new(expected, desired, job)?;
         for attempt in 0..PLACEMENT_RECONCILIATION_QUEUE_CAS_RETRIES {
-            // Only a definite rejection owns a new consistency read. Keep the
-            // original approved configuration, candidate plan and job identity.
             let entries = if attempt == 0 {
                 self.kv.get_consistent(&publication.keys)?
             } else {
                 self.kv.get_authoritative_consistent(&publication.keys)?
             };
-            let Some(inputs) = publication.inputs(entries)? else {
-                return Ok(None);
+            let inputs = match publication.inputs(entries) {
+                Ok(Some(inputs)) => inputs,
+                Ok(None) => return Ok(None),
+                // The initial projection can still show a released permit.
+                // Check the same plan and job against an authoritative snapshot.
+                Err(KvError::Busy { .. }) if attempt == 0 => continue,
+                Err(error) => return Err(error),
             };
             let job_entries = match publication.queued_job_keys(&inputs)? {
                 Some(keys) => {
@@ -4582,7 +4585,7 @@ impl<'a> DfsControlPlaneAsyncStore<'a> {
             .succeeded)
     }
 
-    /// sinomo:kv-consistency: Atomically publish the reviewed placement configuration and stable job, rebuilding bookkeeping only after a definite CAS rejection.
+    /// sinomo:kv-consistency: Atomically publish the reviewed placement configuration and stable job, rechecking a projected permit or a definitely rejected CAS against authority.
     pub async fn compare_and_put_placement_update(
         &mut self,
         expected: &DfsFileSystemConfig,
@@ -4600,8 +4603,13 @@ impl<'a> DfsControlPlaneAsyncStore<'a> {
                     .get_authoritative_consistent_async(publication.keys.clone())
                     .await?
             };
-            let Some(inputs) = publication.inputs(entries)? else {
-                return Ok(None);
+            let inputs = match publication.inputs(entries) {
+                Ok(Some(inputs)) => inputs,
+                Ok(None) => return Ok(None),
+                // The initial projection can still show a released permit.
+                // Check the same plan and job against an authoritative snapshot.
+                Err(KvError::Busy { .. }) if attempt == 0 => continue,
+                Err(error) => return Err(error),
             };
             let job_entries = match publication.queued_job_keys(&inputs)? {
                 Some(keys) => {

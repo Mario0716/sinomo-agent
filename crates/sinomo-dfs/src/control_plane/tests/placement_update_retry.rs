@@ -422,7 +422,7 @@ impl AsyncDfsControlPlaneKvClient for NativePlacementObservationKv {
 }
 
 #[test]
-fn placement_publication_stops_on_live_permit_after_definite_cas_rejection() {
+fn placement_publication_rechecks_permit_hints_and_stops_on_a_live_holder() {
     for asynchronous in [false, true] {
         let name = format!("native-placement-live-permit-{asynchronous}");
         let (runtime, nodes) =
@@ -473,18 +473,22 @@ fn placement_publication_stops_on_live_permit_after_definite_cas_rejection() {
             publication_attempts: 0,
             authoritative_refreshes: 0,
         };
-        runtime
-            .with_current_placement_permit(owner, &actual.file_system_id, &actual.job_id, || {
-                let result = if asynchronous {
-                    runtime.runtime_handle().block_on(async {
-                        DfsControlPlaneAsyncStore::new(&mut kv)
-                            .compare_and_put_placement_update(&config, &config, &job)
-                            .await
-                    })
-                } else {
-                    DfsControlPlaneStore::new(&mut kv)
+        let apply = |kv: &mut NativePlacementObservationKv| {
+            if asynchronous {
+                runtime.runtime_handle().block_on(async {
+                    DfsControlPlaneAsyncStore::new(kv)
                         .compare_and_put_placement_update(&config, &config, &job)
-                };
+                        .await
+                })
+            } else {
+                DfsControlPlaneStore::new(kv)
+                    .compare_and_put_placement_update(&config, &config, &job)
+            }
+        };
+        let permit_key = placement_authority_permit_key(&job.file_system_id);
+        let held = runtime
+            .with_current_placement_permit(owner, &actual.file_system_id, &actual.job_id, || {
+                let result = apply(&mut kv);
                 assert!(matches!(result, Err(KvError::Busy { .. })));
                 assert_eq!(kv.publication_attempts, 1);
                 assert_eq!(kv.authoritative_refreshes, 1);
@@ -497,8 +501,45 @@ fn placement_publication_stops_on_live_permit_after_definite_cas_rejection() {
                         .unwrap()
                         .is_none()
                 );
+                let held = kv
+                    .inner
+                    .get_authoritative_consistent(std::slice::from_ref(&permit_key))
+                    .unwrap()
+                    .pop()
+                    .flatten()
+                    .expect("live permit");
+                kv.observed = Some(BTreeMap::from([(permit_key.clone(), Some(held.clone()))]));
+                assert!(matches!(apply(&mut kv), Err(KvError::Busy { .. })));
+                assert_eq!(kv.publication_attempts, 1, "no Apply while still held");
+                held
             })
             .unwrap();
+        // The owner released this exact permit. A caller can still see the
+        // old entry in its first projection when it submits the same plan.
+        assert!(
+            kv.inner
+                .get_authoritative_consistent(std::slice::from_ref(&permit_key))
+                .unwrap()[0]
+                .is_none()
+        );
+        kv.observed = Some(BTreeMap::from([(permit_key, Some(held))]));
+        let commit = apply(&mut kv).unwrap().expect("original job published");
+        assert_eq!(commit.reconciliation.job_id, job.job_id);
+        assert_eq!(kv.publication_attempts, 2);
+        let stored = kv
+            .inner
+            .get_authoritative_consistent(&[placement_reconciliation_key(
+                &job.file_system_id,
+                &job.job_id,
+            )])
+            .unwrap()
+            .pop()
+            .flatten()
+            .expect("durable reconciliation job");
+        assert!(stored.create_revision <= commit.revision);
+        let stored = stored.decode::<DfsPlacementReconciliationJob>().unwrap();
+        assert_eq!(stored.job_id, job.job_id);
+        assert_eq!(stored.accepted_config, commit.reconciliation.accepted_config);
         drop(kv);
         runtime.close().unwrap();
     }

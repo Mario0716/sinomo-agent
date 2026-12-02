@@ -443,7 +443,8 @@ fn run_placement_rule(ctx: &mut SinomoTestContext) -> SinomoTestResult {
             });
         }
     };
-    let deadline = Instant::now() + expect_timeout(ctx)?;
+    let started = Instant::now();
+    let timeout = expect_timeout(ctx)?;
     let browser = open_local_daemon_sifs_browser(ctx)?;
     ctx.record("path", &path);
     ctx.record("action", &action);
@@ -456,9 +457,11 @@ fn run_placement_rule(ctx: &mut SinomoTestContext) -> SinomoTestResult {
         let stat = loop {
             match browser.stat(&path) {
                 Err(error)
-                    if placement_rule_stat_can_repeat(&error) && Instant::now() < deadline =>
+                    if placement_rule_stat_can_repeat(&error) && started.elapsed() < timeout =>
                 {
-                    std::thread::sleep(EXPECT_POLL_INTERVAL);
+                    std::thread::sleep(
+                        EXPECT_POLL_INTERVAL.min(timeout.saturating_sub(started.elapsed())),
+                    );
                 }
                 result => break result?,
             }
@@ -471,33 +474,20 @@ fn run_placement_rule(ctx: &mut SinomoTestContext) -> SinomoTestResult {
         .then_some(placement.policy))
     };
     if own_rule().map_err(SinomoTestError::failed)? != policy {
-        for attempt in 1..=5 {
-            let preview = browser
-                .preview_placement(&path, policy.clone(), DfsPlacementScope::Subtree)
-                .map_err(SinomoTestError::failed)?;
-            match browser.update_placement(
-                &path,
-                policy.clone(),
-                DfsPlacementScope::Subtree,
-                preview.preview_token,
-            ) {
-                Ok(update) => {
-                    ctx.record("placement_job", &update.reconciliation);
-                    ctx.record("placement_committed_revision", update.committed_revision);
-                    ctx.record("placement_preview_attempts", attempt);
-                    update
-                        .require_published()
-                        .map_err(SinomoTestError::failed)?;
-                    break;
-                }
-                // Only an explicitly rejected preview or apply is refreshed;
-                // an ambiguous update is never submitted again.
-                Err(error) if attempt < 5 && write_latency_preview_can_refresh(&error) => {
-                    std::thread::sleep(Duration::from_millis(250));
-                }
-                Err(error) => return Err(SinomoTestError::failed(error)),
-            }
-        }
+        let update = update_fixture_placement(
+            ctx,
+            &browser,
+            &path,
+            policy.clone(),
+            timeout.saturating_sub(started.elapsed()),
+            "placement_preview_attempts",
+        )
+        .map_err(SinomoTestError::failed)?;
+        ctx.record("placement_job", &update.reconciliation);
+        ctx.record("placement_committed_revision", update.committed_revision);
+        update
+            .require_published()
+            .map_err(SinomoTestError::failed)?;
         if own_rule().map_err(SinomoTestError::failed)? != policy {
             return Err(SinomoTestError::failed(format!(
                 "placement rule at {path} is not the requested one"
@@ -4305,10 +4295,59 @@ fn verify_write_latency_placement(
     Ok(())
 }
 
-fn write_latency_preview_can_refresh(error: &str) -> bool {
+fn fixture_placement_can_refresh(error: &str) -> bool {
     !error.contains("PossiblyApplied")
         && (error.contains("SIFS placement preview is stale")
             || error.contains(dfs::DFS_PLACEMENT_APPLY_REJECTED_PREFIX))
+}
+
+/// The retry budget only admits a fresh preview and Apply after a definite
+/// refusal. A submitted Apply always returns its own outcome, even if late.
+fn retry_fixture_placement<P, U>(
+    budget: Duration,
+    mut preview: impl FnMut() -> Result<P, String>,
+    mut apply: impl FnMut(P) -> Result<U, String>,
+) -> Result<U, String> {
+    let started = Instant::now();
+    let mut token = preview()?;
+    loop {
+        let rejection = match apply(token) {
+            Err(error) if fixture_placement_can_refresh(&error) => error,
+            outcome => return outcome,
+        };
+        let remaining = budget.saturating_sub(started.elapsed());
+        std::thread::sleep(Duration::from_millis(250).min(remaining));
+        if started.elapsed() >= budget {
+            return Err(rejection);
+        }
+        token = preview()?;
+        if started.elapsed() >= budget {
+            return Err(rejection);
+        }
+    }
+}
+
+fn update_fixture_placement(
+    ctx: &mut SinomoTestContext,
+    browser: &SifsBrowser,
+    path: &str,
+    policy: Option<DfsPlacementPolicy>,
+    budget: Duration,
+    attempts_key: &str,
+) -> Result<crate::app_api::SifsPlacementUpdateOutcome, String> {
+    let mut attempts = 0_u64;
+    let result = retry_fixture_placement(
+        budget,
+        || {
+            attempts += 1;
+            browser
+                .preview_placement(path, policy.clone(), DfsPlacementScope::Subtree)
+                .map(|preview| preview.preview_token)
+        },
+        |token| browser.update_placement(path, policy.clone(), DfsPlacementScope::Subtree, token),
+    );
+    ctx.record(attempts_key, attempts);
+    result
 }
 
 fn write_latency_payload_seed(operation: &str, index: usize, path: &str) -> String {
@@ -4325,6 +4364,7 @@ fn run_write_latency(ctx: &mut SinomoTestContext) -> SinomoTestResult {
     };
     let replication = ctx.parameter("replication").unwrap_or("w1-n2").to_owned();
     let policy = write_latency_placement_policy(&replication)?;
+    let placement_timeout = expect_timeout(ctx)?;
     let iterations = optional_usize_parameter(ctx, "iterations", 100)?;
     let warmup = optional_usize_parameter(ctx, "warmup-iterations", 12)?;
     let bytes = optional_usize_parameter(ctx, "payload-bytes", 4096)?;
@@ -4359,46 +4399,22 @@ fn run_write_latency(ctx: &mut SinomoTestContext) -> SinomoTestResult {
     ctx.record("prepared_fixture", prepared_base.is_some());
     ctx.record("replication_scenario", &replication);
     ctx.record("requested_placement_policy", &policy);
-    let apply_policy = |policy: Option<DfsPlacementPolicy>| -> Result<_, String> {
-        for attempt in 1..=5 {
-            let preview =
-                browser.preview_placement(&base, policy.clone(), DfsPlacementScope::Subtree)?;
-            let update = match browser.update_placement(
-                &base,
-                policy.clone(),
-                DfsPlacementScope::Subtree,
-                preview.preview_token,
-            ) {
-                Ok(update) => update,
-                Err(error) if attempt < 5 && write_latency_preview_can_refresh(&error) => {
-                    // Refresh only an explicitly rejected Apply or preview,
-                    // keeping the same run-owned path and requested policy.
-                    // Setup is not timed; never retry writes or ambiguous
-                    // policy updates.
-                    std::thread::sleep(Duration::from_millis(250));
-                    continue;
-                }
-                Err(error) => return Err(error),
-            };
-            // This run-owned directory is empty at setup, so there is no old
-            // content to reconcile. The update durably installs the rule; stat
-            // below proves its effective value before any timed write. Waiting
-            // on unrelated background repair scheduling would not strengthen
-            // that proof. Cleanup removes the rule and the entire fixture.
-            return Ok((update, attempt));
-        }
-        unreachable!("final placement attempt returns its result")
-    };
     if prepared_base.is_none() {
-        let (update, preview_attempts) =
-            apply_policy(Some(policy.clone())).map_err(SinomoTestError::failed)?;
+        let update = update_fixture_placement(
+            ctx,
+            &browser,
+            &base,
+            Some(policy.clone()),
+            placement_timeout.saturating_sub(setup_started.elapsed()),
+            "placement_setup_preview_attempts",
+        )
+        .map_err(SinomoTestError::failed)?;
         ctx.record("placement_setup_job", &update.reconciliation);
         ctx.record(
             "placement_setup_committed_revision",
             update.committed_revision,
         );
         ctx.record("placement_setup_visibility", &update.visibility);
-        ctx.record("placement_setup_preview_attempts", preview_attempts);
         update
             .require_published()
             .map_err(SinomoTestError::failed)?;
@@ -4527,7 +4543,15 @@ fn run_write_latency(ctx: &mut SinomoTestContext) -> SinomoTestResult {
     ctx.record("operation_latency_us", summaries);
     if !retain_fixture {
         let cleanup_started = Instant::now();
-        let cleanup = apply_policy(None).and_then(|(update, _)| {
+        let cleanup = update_fixture_placement(
+            ctx,
+            &browser,
+            &base,
+            None,
+            placement_timeout,
+            "placement_cleanup_preview_attempts",
+        )
+        .and_then(|update| {
             update.require_published()?;
             remove_scoped_sifs_test_tree(&browser, &base)
         });
@@ -7173,31 +7197,96 @@ mod tests {
     }
 
     #[test]
-    fn write_latency_setup_retries_only_definite_rejections() {
-        assert!(write_latency_preview_can_refresh(
+    fn fixture_placement_refreshes_past_five_permit_rejections() {
+        let mut previews = 0;
+        let mut submitted = Vec::new();
+        let committed = retry_fixture_placement(
+            Duration::from_secs(30),
+            || {
+                previews += 1;
+                Ok(previews)
+            },
+            |token| {
+                submitted.push(token);
+                if token <= 5 {
+                    Err(format!(
+                        "{} an active placement metadata mutation excludes Apply",
+                        dfs::DFS_PLACEMENT_APPLY_REJECTED_PREFIX
+                    ))
+                } else {
+                    Ok(token)
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(committed, 6);
+        assert_eq!(submitted, [1, 2, 3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn fixture_placement_preserves_exhausted_and_uncertain_outcomes() {
+        let rejected = format!(
+            "{} snapshot changed",
+            dfs::DFS_PLACEMENT_APPLY_REJECTED_PREFIX
+        );
+        for (budget, error) in [
+            (Duration::ZERO, rejected.clone()),
+            (
+                Duration::from_secs(30),
+                format!("PossiblyApplied: {rejected}"),
+            ),
+            (
+                Duration::from_secs(30),
+                "timeout awaiting Apply response".to_string(),
+            ),
+        ] {
+            let mut previews = 0;
+            let result = retry_fixture_placement(
+                budget,
+                || {
+                    previews += 1;
+                    Ok(())
+                },
+                |()| Err::<(), _>(error.clone()),
+            );
+            assert_eq!(result, Err(error));
+            assert_eq!(previews, 1);
+        }
+
+        let preview_error = retry_fixture_placement(
+            Duration::from_secs(30),
+            || Err::<(), _>(rejected.clone()),
+            |()| -> Result<(), String> { panic!("a failed preview cannot authorize Apply") },
+        );
+        assert_eq!(preview_error, Err(rejected));
+    }
+
+    #[test]
+    fn fixture_placement_refresh_is_limited_to_definite_rejections() {
+        assert!(fixture_placement_can_refresh(
             "SIFS placement preview is stale; refresh the preview"
         ));
-        assert!(!write_latency_preview_can_refresh(
+        assert!(!fixture_placement_can_refresh(
             "PossiblyApplied: SIFS placement preview is stale"
         ));
-        assert!(!write_latency_preview_can_refresh("network timeout"));
+        assert!(!fixture_placement_can_refresh("network timeout"));
         for reason in [
             "the placement control-plane snapshot changed",
             "an active placement metadata mutation excludes Apply",
         ] {
-            assert!(write_latency_preview_can_refresh(&format!(
+            assert!(fixture_placement_can_refresh(&format!(
                 "{} {reason}",
                 dfs::DFS_PLACEMENT_APPLY_REJECTED_PREFIX
             )));
-            assert!(!write_latency_preview_can_refresh(&format!(
+            assert!(!fixture_placement_can_refresh(&format!(
                 "PossiblyApplied: {} {reason}",
                 dfs::DFS_PLACEMENT_APPLY_REJECTED_PREFIX
             )));
         }
-        assert!(!write_latency_preview_can_refresh(
+        assert!(!fixture_placement_can_refresh(
             "raft node is busy at raft storage"
         ));
-        assert!(!write_latency_preview_can_refresh(
+        assert!(!fixture_placement_can_refresh(
             "placement authority permit release failed"
         ));
     }
