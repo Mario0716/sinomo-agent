@@ -7329,6 +7329,13 @@ impl DfsMetadataBackend for LocalShardedMetadataBackend {
         DfsMetadataBackend::journal_frames_for_batch(self.shard_backend(&batch.shard_id)?, batch)
     }
 
+    fn journal_frames_for_fanout(
+        &self,
+        batch: &DfsMetadataJournalBatch,
+    ) -> Result<Vec<DfsMetadataJournalFrameRecord>> {
+        DfsMetadataBackend::journal_frames_for_fanout(self.shard_backend(&batch.shard_id)?, batch)
+    }
+
     fn export_shard_snapshot_image(
         &self,
         shard_id: &DfsMetadataShardId,
@@ -7735,6 +7742,45 @@ impl DfsMetadataBackend for LocalShardedMetadataBackend {
             });
         }
         Ok(statuses)
+    }
+
+    /// Persist a carried holder write beside its exact hidden prepare. A
+    /// backend with a certified fresh append can overlap the two I/O paths.
+    fn persist_prepared_holder_frames(
+        &mut self,
+        permit: &DfsMetadataReplicaIngestPermit,
+        decoded: &crate::DfsDecodedJournalFrames<'_>,
+        probe: &crate::DfsMetadataAuthorityProbe,
+        holder: &crate::DfsCarriedHolderWrite<'_>,
+    ) -> Result<DfsMetadataReplicaApplyReport> {
+        let shard = &decoded.batch().shard_id;
+        self.require_replica_ingest_permit_for_shard(permit, shard)?;
+        // The composite view can resolve an object owned by another shard.
+        // Keep its transfer fences as well as the ingest writer's current cut.
+        if !holder.storage_allowed(self) {
+            return self.persist_decoded_journal_frames(
+                permit,
+                decoded,
+                Some((&probe.prepared_prefix, &probe.operation)),
+            );
+        }
+        self.shard_backend_mut(shard)?
+            .persist_prepared_holder_frames(permit, decoded, probe, holder)
+    }
+
+    fn persist_decoded_journal_frames(
+        &mut self,
+        permit: &DfsMetadataReplicaIngestPermit,
+        decoded: &crate::DfsDecodedJournalFrames<'_>,
+        authority: Option<(
+            &DfsMetadataPrefixProof,
+            &crate::DfsMetadataAuthorityOperation,
+        )>,
+    ) -> Result<DfsMetadataReplicaApplyReport> {
+        let shard = &decoded.batch().shard_id;
+        self.require_replica_ingest_permit_for_shard(permit, shard)?;
+        self.shard_backend_mut(shard)?
+            .persist_decoded_journal_frames(permit, decoded, authority)
     }
 
     fn persist_journal_frames_with_replica_permit_report(

@@ -2417,7 +2417,12 @@ fn native_standalone_member_refuses_without_content_and_stores_only_named_conten
         )
         .expect("the standalone owner answers")
     };
+    let before = crate::metadata_journal::WIRE_FRAME_DECODES.get();
     let refused = answer(&frames_only);
+    assert_eq!(
+        crate::metadata_journal::WIRE_FRAME_DECODES.get() - before,
+        frames_only.batch.journal_frames.len()
+    );
     assert_eq!(
         refused.result.rejection_code(),
         Some(crate::DfsMetadataRejectionCode::HolderContentMissing),
@@ -2450,6 +2455,8 @@ fn native_standalone_member_refuses_without_content_and_stores_only_named_conten
     runtime.reopen_node(b).unwrap();
     runtime.close().unwrap();
 }
+
+mod holder_overlap;
 
 /// The same control on the service's own handler of a journal batch, the
 /// path a member's service takes outside the daemon's replica operation.
@@ -2509,9 +2516,15 @@ fn native_service_member_refuses_without_content_and_acknowledges_with_it() {
     );
     let (with_content, _) =
         probe_command(&runtime, &config, &b, &stored_record, "content", true, Some(with));
+    let expected_decodes = with_content.batch.journal_frames.len();
+    let before = crate::metadata_journal::WIRE_FRAME_DECODES.get();
     let acknowledged = service
         .handle_metadata_journal_batch(p.clone(), with_content)
         .expect("the member answers");
+    assert_eq!(
+        crate::metadata_journal::WIRE_FRAME_DECODES.get() - before,
+        expected_decodes
+    );
     assert!(
         matches!(
             &acknowledged,
@@ -2705,14 +2718,14 @@ fn native_commit_leaves_out_a_member_that_acknowledged_without_the_content() {
         unknown_missing(&outcome).is_some_and(|(_, _, missing)| missing == vec![b.clone()]),
         "{outcome:?}"
     );
-    runtime.clear_faults();
     let record = change(&runtime, &p, &config, operation);
     assert!(holds_content(&runtime, &c, &record));
     assert!(!holds_content(&runtime, &b, &record));
     // A restarted primary sends the change again without the content.
     runtime.stop_node(&p).unwrap();
-    runtime.reopen_node(p.clone()).unwrap();
+    runtime.clear_faults();
     withhold_repair(&runtime, &p, &b);
+    runtime.reopen_node(p.clone()).unwrap();
     let stat = write(
         &runtime,
         &p,
@@ -2835,15 +2848,16 @@ fn native_single_copy_write_commits_without_a_member_that_lacks_the_content() {
         unknown_missing(&outcome).is_some(),
         "a change its members have not acknowledged stays prepared: {outcome:?}"
     );
-    runtime.clear_faults();
     let record = change(&runtime, &p, &config, operation);
     assert_eq!(record.status, DfsPreparedOperationStatus::Prepared);
     let second = second_holder(&record, &p);
     assert!(!holds_content(&runtime, &second, &record));
-    // A restarted primary sends the change again without the content.
+    // Release journal delivery after shutdown and fence repair before the
+    // primary restarts. Recovery can schedule repair as soon as it serves.
     runtime.stop_node(&p).unwrap();
-    runtime.reopen_node(p.clone()).unwrap();
+    runtime.clear_faults();
     withhold_repair(&runtime, &p, &second);
+    runtime.reopen_node(p.clone()).unwrap();
     let stat = write(&runtime, &p, path, bytes, single_copy(&config), operation)
         .expect("one confirmed holder is enough");
     let committed = change(&runtime, &p, &config, operation);

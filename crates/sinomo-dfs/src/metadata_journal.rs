@@ -244,6 +244,8 @@ pub fn original_metadata_journal_document(bytes: &[u8]) -> Result<&[u8]> {
 pub(crate) fn decode_metadata_journal_frame_record(
     record: &crate::DfsMetadataJournalFrameRecord,
 ) -> Result<DfsMetadataJournalEntry> {
+    #[cfg(test)]
+    WIRE_FRAME_DECODES.set(WIRE_FRAME_DECODES.get() + 1);
     let entry: DfsMetadataJournalEntry =
         crate::metadata_record_codec::decode_metadata_record(&record.exact_bytes)
             .map_err(|source| MetadataBackendError::Serde(source.to_string()))?;
@@ -297,6 +299,7 @@ thread_local! {
         const { std::cell::Cell::new(0) };
     static METADATA_JOURNAL_EXACT_INDEX_LOOKUPS: std::cell::Cell<usize> =
         const { std::cell::Cell::new(0) };
+    pub(crate) static WIRE_FRAME_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static METADATA_JOURNAL_EXACT_FRAME_DECODES: std::cell::Cell<usize> =
         const { std::cell::Cell::new(0) };
     static METADATA_JOURNAL_EXACT_SEGMENT_OPENS: std::cell::Cell<usize> =
@@ -404,7 +407,7 @@ pub(crate) fn metadata_journal_tail_recovery_calls() -> usize {
 }
 
 #[cfg(test)]
-fn fail_replayed_frame_append_after_segments_for_test(segment_count: usize) {
+pub(crate) fn fail_replayed_frame_append_after_segments_for_test(segment_count: usize) {
     METADATA_JOURNAL_REPLAY_FRAME_SEGMENTS_BEFORE_FAILURE.set(segment_count);
 }
 
@@ -480,7 +483,7 @@ fn metadata_journal_decoded_cache_usage(path: &Path) -> (usize, u64) {
         .fold((0_usize, 0_u64), |(entries, bytes), (_, cached)| {
             (
                 entries.saturating_add(1),
-                bytes.saturating_add(cached.record_bytes),
+                bytes.saturating_add(cached.retained_bytes),
             )
         })
 }
@@ -641,8 +644,10 @@ struct JournalSegmentDecodedEntryKey {
 #[derive(Clone, Debug)]
 struct CachedJournalSegmentDecodedEntry {
     sequence: u64,
-    record_bytes: u64,
+    retained_bytes: u64,
     entry: Arc<DfsMetadataJournalEntry>,
+    /// Original document of a local durable append, excluding its disk envelope.
+    exact_bytes: Option<Arc<[u8]>>,
     last_used: u64,
 }
 
@@ -678,7 +683,7 @@ fn remove_cached_journal_segment_decoded_entries(
     cache.decoded_entries.retain(|key, cached| {
         let retain = key.path != path;
         if !retain {
-            removed_bytes = removed_bytes.saturating_add(cached.record_bytes);
+            removed_bytes = removed_bytes.saturating_add(cached.retained_bytes);
         }
         retain
     });
@@ -776,6 +781,71 @@ fn cached_journal_segment_decoded_entries(
     Some(cached_entries)
 }
 
+/// Borrow the original document bytes from the bounded append-fed index.
+/// A catch-up range crossing segments, a replaced file or a cache miss uses
+/// the normal exact journal read. Equality with the selected entries is
+/// checked outside the index lock.
+pub(crate) fn appended_frames_for_batch(
+    root: &Path,
+    batch: &DfsMetadataJournalBatch,
+) -> Option<Vec<crate::DfsMetadataJournalFrameRecord>> {
+    let first = batch.entries.first()?;
+    let segment = journal_segment_id(first.sequence);
+    if batch.entries.len() > JOURNAL_SEGMENT_DECODED_CACHE_ENTRY_LIMIT
+        || batch
+            .entries
+            .iter()
+            .any(|entry| journal_segment_id(entry.sequence) != segment)
+    {
+        return None;
+    }
+    let path = root
+        .join("journal/segments")
+        .join(format!("{segment:020}.slog"));
+    let file = fs::File::open(&path).ok()?;
+    let snapshot = JournalSegmentFileSnapshot::from_file(&file).ok()?;
+    if !snapshot.identity.supports_append_extension() || snapshot.modified.is_none() {
+        return None;
+    }
+    let cached = {
+        let cache = journal_segment_index_cache()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let index = &cache.entries.get(&path)?.index;
+        if !index.sequences_monotonic || !index.matches_file_snapshot(&snapshot) {
+            return None;
+        }
+        let mut cached = Vec::with_capacity(batch.entries.len());
+        for entry in &batch.entries {
+            let pos = index
+                .entries
+                .binary_search_by_key(&entry.sequence, |offset| offset.sequence)
+                .ok()?;
+            let slot = cache.decoded_entries.get(&JournalSegmentDecodedEntryKey {
+                path: path.clone(),
+                content_generation: index.content_generation,
+                record_start: index.entries[pos].record_start,
+            })?;
+            cached.push((
+                Arc::clone(&slot.entry),
+                Arc::clone(slot.exact_bytes.as_ref()?),
+            ));
+        }
+        cached
+    };
+    batch
+        .entries
+        .iter()
+        .zip(cached)
+        .map(|(expected, (entry, bytes))| {
+            (expected == entry.as_ref()).then(|| crate::DfsMetadataJournalFrameRecord {
+                sequence: expected.sequence,
+                exact_bytes: bytes::Bytes::from_owner(bytes),
+            })
+        })
+        .collect()
+}
+
 fn cache_journal_segment_decoded_entry_locked(
     cache: &mut JournalSegmentIndexCache,
     path: &Path,
@@ -783,10 +853,15 @@ fn cache_journal_segment_decoded_entry_locked(
     expected: JournalSegmentEntryOffset,
     record_bytes: u64,
     entry: Arc<DfsMetadataJournalEntry>,
+    exact_bytes: Option<Arc<[u8]>>,
 ) {
     if record_bytes == 0 || record_bytes > JOURNAL_SEGMENT_DECODED_CACHE_BYTE_LIMIT {
         return;
     }
+    let exact_bytes = exact_bytes.filter(|bytes| {
+        bytes.len() as u64 <= JOURNAL_SEGMENT_DECODED_CACHE_BYTE_LIMIT - record_bytes
+    });
+    let retained_bytes = record_bytes + exact_bytes.as_ref().map_or(0, |bytes| bytes.len() as u64);
     if !cache.entries.get(path).is_some_and(|cached| {
         cached.index.matches_cached_snapshot(index)
             && cached.index.record_bytes(expected) == Some(record_bytes)
@@ -803,10 +878,10 @@ fn cache_journal_segment_decoded_entry_locked(
     if let Some(replaced) = cache.decoded_entries.remove(&key) {
         cache.decoded_entry_bytes = cache
             .decoded_entry_bytes
-            .saturating_sub(replaced.record_bytes);
+            .saturating_sub(replaced.retained_bytes);
     }
     while cache.decoded_entries.len() >= JOURNAL_SEGMENT_DECODED_CACHE_ENTRY_LIMIT
-        || cache.decoded_entry_bytes.saturating_add(record_bytes)
+        || cache.decoded_entry_bytes.saturating_add(retained_bytes)
             > JOURNAL_SEGMENT_DECODED_CACHE_BYTE_LIMIT
     {
         let Some(evicted) = cache
@@ -820,16 +895,17 @@ fn cache_journal_segment_decoded_entry_locked(
         if let Some(evicted) = cache.decoded_entries.remove(&evicted) {
             cache.decoded_entry_bytes = cache
                 .decoded_entry_bytes
-                .saturating_sub(evicted.record_bytes);
+                .saturating_sub(evicted.retained_bytes);
         }
     }
-    cache.decoded_entry_bytes = cache.decoded_entry_bytes.saturating_add(record_bytes);
+    cache.decoded_entry_bytes = cache.decoded_entry_bytes.saturating_add(retained_bytes);
     cache.decoded_entries.insert(
         key,
         CachedJournalSegmentDecodedEntry {
             sequence: expected.sequence,
-            record_bytes,
+            retained_bytes,
             entry,
+            exact_bytes,
             last_used: generation,
         },
     );
@@ -899,6 +975,7 @@ fn cache_journal_segment_decoded_entries(
             expected,
             record_bytes,
             entry,
+            None,
         );
     }
 }
@@ -910,6 +987,7 @@ fn cache_journal_segment_durable_append(
     after: Option<JournalSegmentFileSnapshot>,
     records: &[(&DfsMetadataJournalEntry, u64)],
     ack: Option<&ack::JournalAck>,
+    local_document: Option<Arc<[u8]>>,
 ) {
     // Metadata writers hold the shard's inter-process append lock across this
     // call. Under that invariant, exact pre/post snapshots distinguish our
@@ -1062,6 +1140,7 @@ fn cache_journal_segment_durable_append(
             expected,
             record_bytes,
             entry,
+            local_document.clone(),
         );
     }
 }
@@ -1550,14 +1629,23 @@ pub(crate) fn append_segmented_journal_frame_with_record_bytes(
             Vec::with_capacity(PRIVATE_PROJECTION_TAG.len() + frame.exact_bytes().len());
         record.extend_from_slice(PRIVATE_PROJECTION_TAG);
         record.extend_from_slice(frame.exact_bytes());
-        append_segmented_journal_exact_frame_with_record_bytes(root, frame.entry(), &record)
+        append_journal_document(root, frame.entry(), &record, Some(frame.exact_bytes_arc()))
     } else {
-        append_segmented_journal_exact_frame_with_record_bytes(
+        append_journal_document(
             root,
             frame.entry(),
             frame.exact_bytes(),
+            Some(frame.exact_bytes_arc()),
         )
     }
+}
+
+pub(crate) fn append_segmented_journal_exact_frame_with_record_bytes(
+    root: &Path,
+    entry: &DfsMetadataJournalEntry,
+    exact_bytes: &[u8],
+) -> Result<u64> {
+    append_journal_document(root, entry, exact_bytes, None)
 }
 
 #[tracing::instrument(
@@ -1567,10 +1655,11 @@ pub(crate) fn append_segmented_journal_frame_with_record_bytes(
     skip_all,
     fields(stage = "dfs.journal.append_one")
 )]
-pub(crate) fn append_segmented_journal_exact_frame_with_record_bytes(
+fn append_journal_document(
     root: &Path,
     entry: &DfsMetadataJournalEntry,
     exact_bytes: &[u8],
+    local_document: Option<Arc<[u8]>>,
 ) -> Result<u64> {
     let segment_id = journal_segment_id(entry.sequence);
     let path = root
@@ -1601,6 +1690,7 @@ pub(crate) fn append_segmented_journal_exact_frame_with_record_bytes(
         cache_after_append,
         &[(entry, record_bytes)],
         None,
+        local_document,
     );
     Ok(record_bytes)
 }
@@ -1701,6 +1791,7 @@ fn append_segmented_journal_frames_with_ack(
             cache_after_append,
             &cache_records,
             ack.map(|w| &w.ack),
+            None,
         );
     }
     let traceparent = crate::current_dfs_traceparent().unwrap_or_default();
@@ -2996,6 +3087,46 @@ mod tests {
     }
 
     #[test]
+    fn fanout_reuses_appended_document_and_falls_back_on_segment_replacement() {
+        let _cache_guard = journal_cache_test_guard();
+        let root = sinomo_testdir::TestDir::new("dfs-fanout-appended-frame");
+        let entry = test_journal_entry(1);
+        let mut frame = DfsMetadataJournalFrame::encode(&entry).unwrap();
+        frame.private_projection = true;
+        append_segmented_journal_frame_with_record_bytes(root.path(), &frame).unwrap();
+        let mut batch = DfsMetadataJournalBatch {
+            shard_id: entry.shard_id.clone(),
+            entries: vec![entry.clone()],
+            next_after_sequence: 1,
+        };
+        let records = appended_frames_for_batch(root.path(), &batch).unwrap();
+        assert_eq!(
+            records[0].exact_bytes.as_ptr(),
+            frame.exact_bytes().as_ptr()
+        );
+        assert_eq!(
+            decode_metadata_journal_frame_record(&records[0]).unwrap(),
+            entry
+        );
+        batch.entries[0].created_at += time::Duration::seconds(1);
+        assert!(appended_frames_for_batch(root.path(), &batch).is_none());
+        batch.entries[0] = entry;
+        let segment = root
+            .path()
+            .join("journal/segments")
+            .join(format!("{:020}.slog", journal_segment_id(1)));
+        let replacement = segment.with_extension("replacement");
+        fs::copy(&segment, &replacement).unwrap();
+        fs::rename(replacement, segment).unwrap();
+        assert!(appended_frames_for_batch(root.path(), &batch).is_none());
+        let reread = read_segmented_journal_frames_at_sequences(root.path(), &[1]).unwrap();
+        assert_eq!(
+            reread[0].as_ref().unwrap().exact_bytes(),
+            records[0].exact_bytes.as_ref()
+        );
+    }
+
+    #[test]
     fn immutable_journal_frame_roundtrips_exact_bytes_through_current_segment_format() {
         let _cache_guard = journal_cache_test_guard();
         let root = sinomo_testdir::TestDir::new("sinomo-dfs-exact-journal-frame");
@@ -3905,7 +4036,7 @@ mod tests {
                 .expect("remove one cached tail entry");
             cache.decoded_entry_bytes = cache
                 .decoded_entry_bytes
-                .saturating_sub(removed.record_bytes);
+                .saturating_sub(removed.retained_bytes);
         }
 
         reset_metadata_journal_decoded_records();

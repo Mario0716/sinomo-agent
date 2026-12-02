@@ -2952,6 +2952,16 @@ pub trait DfsMetadataBackend: std::fmt::Debug + Send {
         batch: &DfsMetadataJournalBatch,
     ) -> Result<Vec<DfsMetadataJournalFrameRecord>>;
 
+    /// Source bytes for the foreground publication round. A physical owner
+    /// can reuse a recent durable append; independent journal inspection and
+    /// recovery continue to read the exact on-disk frames.
+    fn journal_frames_for_fanout(
+        &self,
+        batch: &DfsMetadataJournalBatch,
+    ) -> Result<Vec<DfsMetadataJournalFrameRecord>> {
+        self.journal_frames_for_batch(batch)
+    }
+
     /// Share fresh, already verified foreground ACKs with other local sender
     /// handles. This is a non-durable scheduling hint, never publication authority.
     fn observe_metadata_replication_cursors(
@@ -3106,6 +3116,53 @@ pub trait DfsMetadataBackend: std::fmt::Debug + Send {
         let _ = (file_system_id, path);
         let statuses = self.metadata_shard_statuses()?;
         Ok((statuses.len() == 1).then(|| statuses[0].shard_id.clone()))
+    }
+
+    /// Persist a carried holder write beside its exact hidden prepare. A
+    /// backend with a certified fresh append can overlap the two I/O paths.
+    fn persist_prepared_holder_frames(
+        &mut self,
+        permit: &DfsMetadataReplicaIngestPermit,
+        decoded: &crate::DfsDecodedJournalFrames<'_>,
+        probe: &crate::DfsMetadataAuthorityProbe,
+        holder: &crate::DfsCarriedHolderWrite<'_>,
+    ) -> Result<DfsMetadataReplicaApplyReport> {
+        holder.store_if_admitted(self);
+        self.persist_decoded_journal_frames(
+            permit,
+            decoded,
+            Some((&probe.prepared_prefix, &probe.operation)),
+        )
+    }
+
+    /// Apply a carrier decoded once at ingress, preserving its original bytes
+    /// for the prefix proof and the journal. Other backends can use the raw API.
+    fn persist_decoded_journal_frames(
+        &mut self,
+        permit: &DfsMetadataReplicaIngestPermit,
+        decoded: &crate::DfsDecodedJournalFrames<'_>,
+        authority: Option<(
+            &DfsMetadataPrefixProof,
+            &crate::DfsMetadataAuthorityOperation,
+        )>,
+    ) -> Result<DfsMetadataReplicaApplyReport> {
+        let carrier = decoded.carrier();
+        let header = carrier.header();
+        match authority {
+            Some((prefix, operation)) => self
+                .persist_authority_journal_frames_with_replica_permit_report(
+                    permit,
+                    &header,
+                    &carrier.journal_frames,
+                    prefix,
+                    operation,
+                ),
+            None => self.persist_journal_frames_with_replica_permit_report(
+                permit,
+                &header,
+                &carrier.journal_frames,
+            ),
+        }
     }
 
     /// Persist the original replica frames under their validated source permit.

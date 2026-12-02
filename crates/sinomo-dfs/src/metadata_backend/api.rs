@@ -1872,6 +1872,18 @@ impl DfsMetadataBackend for LocalSobjMetadataBackend {
         )
     }
 
+    fn journal_frames_for_fanout(
+        &self,
+        batch: &DfsMetadataJournalBatch,
+    ) -> Result<Vec<DfsMetadataJournalFrameRecord>> {
+        self.require_replication_source_shard(&batch.shard_id)?;
+        if let Some(frames) = crate::metadata_journal::appended_frames_for_batch(&self.root, batch)
+        {
+            return Ok(frames);
+        }
+        self.journal_frames_for_batch(batch)
+    }
+
     fn journal_frames_for_batch(
         &self,
         batch: &DfsMetadataJournalBatch,
@@ -2310,6 +2322,45 @@ impl DfsMetadataBackend for LocalSobjMetadataBackend {
             replica_lag: Vec::new(),
             replay_cursors: self.replay_cursor_statuses()?,
         }])
+    }
+
+    /// Persist a carried holder write beside its exact hidden prepare. A
+    /// backend with a certified fresh append can overlap the two I/O paths.
+    fn persist_prepared_holder_frames(
+        &mut self,
+        permit: &DfsMetadataReplicaIngestPermit,
+        decoded: &crate::DfsDecodedJournalFrames<'_>,
+        probe: &crate::DfsMetadataAuthorityProbe,
+        holder: &crate::DfsCarriedHolderWrite<'_>,
+    ) -> Result<DfsMetadataReplicaApplyReport> {
+        self.persist_journal_frames_with_replica_permit_report_internal(
+            permit,
+            decoded.batch(),
+            &decoded.carrier().journal_frames,
+            Some(&probe.prepared_prefix),
+            Some(&probe.operation),
+            Some(holder),
+        )
+    }
+
+    fn persist_decoded_journal_frames(
+        &mut self,
+        permit: &DfsMetadataReplicaIngestPermit,
+        decoded: &crate::DfsDecodedJournalFrames<'_>,
+        authority: Option<(
+            &DfsMetadataPrefixProof,
+            &crate::DfsMetadataAuthorityOperation,
+        )>,
+    ) -> Result<DfsMetadataReplicaApplyReport> {
+        let (prefix, operation) = authority.unzip();
+        self.persist_journal_frames_with_replica_permit_report_internal(
+            permit,
+            decoded.batch(),
+            &decoded.carrier().journal_frames,
+            prefix,
+            operation,
+            None,
+        )
     }
 
     fn persist_journal_frames_with_replica_permit_report(

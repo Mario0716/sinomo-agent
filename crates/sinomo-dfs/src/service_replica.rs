@@ -1241,7 +1241,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                     .ok_or_else(|| DfsError::Metadata {
                         message: "metadata frame selection requires current durable storage".into(),
                     })?
-                    .journal_frames_for_batch(&target_batch)?;
+                    .journal_frames_for_fanout(&target_batch)?;
                 if journal_frames.len() != target_batch.entries.len() {
                     return Err(DfsError::Metadata {
                         message: "current authority frame selection omitted journal entries".into(),

@@ -29,20 +29,6 @@ impl LocalSobjMetadataBackend {
                 batch.shard_id.0
             )));
         }
-        if let Some(expected_target_prefix) = expected_target_prefix
-            && (!expected_target_prefix.is_well_formed()
-                || expected_target_prefix.journal_sequence != batch.next_after_sequence)
-        {
-            return Err(MetadataBackendError::Serde(format!(
-                "metadata shard {} authority ingest has an invalid expected prefix at sequence {}",
-                batch.shard_id.0, batch.next_after_sequence
-            )));
-        }
-        if expected_target_prefix.is_some() != expected_operation.is_some() {
-            return Err(MetadataBackendError::Serde(
-                "authority ingest requires both the current cut and original operation".into(),
-            ));
-        }
         let decode_started = Instant::now();
         let entries = frames
             .iter()
@@ -69,6 +55,7 @@ impl LocalSobjMetadataBackend {
             frames,
             expected_target_prefix,
             expected_operation,
+            None,
         )
     }
 
@@ -79,7 +66,22 @@ impl LocalSobjMetadataBackend {
         frames: &[DfsMetadataJournalFrameRecord],
         expected_target_prefix: Option<&DfsMetadataPrefixProof>,
         expected_operation: Option<&crate::DfsMetadataAuthorityOperation>,
+        holder: Option<&crate::DfsCarriedHolderWrite<'_>>,
     ) -> Result<DfsMetadataReplicaApplyReport> {
+        if let Some(expected_target_prefix) = expected_target_prefix
+            && (!expected_target_prefix.is_well_formed()
+                || expected_target_prefix.journal_sequence != batch.next_after_sequence)
+        {
+            return Err(MetadataBackendError::Serde(format!(
+                "metadata shard {} authority ingest has an invalid expected prefix at sequence {}",
+                batch.shard_id.0, batch.next_after_sequence
+            )));
+        }
+        if expected_target_prefix.is_some() != expected_operation.is_some() {
+            return Err(MetadataBackendError::Serde(
+                "authority ingest requires both the current cut and original operation".into(),
+            ));
+        }
         self.require_replication_source_shard(&batch.shard_id)?;
         if self.replica_repair_only {
             // A repair-only handle has no qualified current serving image.
@@ -92,7 +94,10 @@ impl LocalSobjMetadataBackend {
         }
         validate_replicated_journal_batch_entry_order(batch)?;
         if batch.entries.is_empty() {
-            return Ok(DfsMetadataReplicaApplyReport::default());
+            return Err(MetadataBackendError::Serde(format!(
+                "metadata shard {} exact-frame ingest requires one carrier",
+                batch.shard_id.0
+            )));
         }
         let trace_started = Instant::now();
         let validation_started = Instant::now();
@@ -414,6 +419,10 @@ impl LocalSobjMetadataBackend {
         let prefix_ms = prefix_started.elapsed().as_millis();
 
         let journal_started = Instant::now();
+        // The writer has refreshed the resident tables and authenticated the
+        // exact prefix. Check the holder's base and conflicting receipts in
+        // that same view before either durable operation starts.
+        let holder = holder.filter(|work| work.storage_allowed(self));
         let frame_pairs = batch.entries.iter().zip(frames).collect::<Vec<_>>();
         crate::metadata_journal::admission::mark_uncertain(&self.root)?;
         use crate::metadata_journal::ack::JournalAck;
@@ -438,18 +447,58 @@ impl LocalSobjMetadataBackend {
             epoch: permit.source_epoch(),
             write_set_generation: permit.write_set_generation,
         });
-        let (persisted, ack_certified) =
-            match crate::metadata_journal::persist_replayed_journal_frames_with_ack(
+        let append = || {
+            crate::metadata_journal::persist_replayed_journal_frames_with_ack(
                 &self.root,
                 &frame_pairs,
                 persisted_through_sequence,
                 witness.as_ref(),
-            ) {
-                Ok(persisted) => persisted,
-                Err(error) => {
-                    return Err(self.recover_after_replayed_journal_persistence_error(error));
+            )
+        };
+        // Source, scope, complete body and target prefix have been checked
+        // under this shard writer. Only a new single prepare has independent
+        // holder and journal I/O. A duplicate still verifies its durable bytes.
+        let persisted = match holder {
+            Some(holder)
+                if newly_persisted == 1
+                    && batch.entries.len() == 1
+                    && matches!(
+                        witness.as_ref().map(|w| &w.ack),
+                        Some(JournalAck::Authority(_))
+                    ) =>
+            {
+                // A worker helps when the journal blocks on storage. With a
+                // sub-millisecond append its dispatch and concurrent CPU work
+                // can cost more than the two writes save. Sample the append
+                // alone in both modes so a change of medium or load is seen
+                // on the next prepare. A new handle tries the overlap once.
+                let timed_append = || {
+                    let started = Instant::now();
+                    let result = append();
+                    (result, started.elapsed())
+                };
+                let (result, duration) = if self
+                    .last_holder_journal_append
+                    .is_none_or(|last| last >= std::time::Duration::from_millis(1))
+                {
+                    holder.store_with_journal(timed_append)
+                } else {
+                    holder.store();
+                    timed_append()
+                };
+                if result.is_ok() {
+                    self.last_holder_journal_append = Some(duration);
                 }
-            };
+                result
+            }
+            Some(holder) => {
+                holder.store();
+                append()
+            }
+            None => append(),
+        };
+        let (persisted, ack_certified) = persisted
+            .map_err(|error| self.recover_after_replayed_journal_persistence_error(error))?;
         if let Some(max_sequence) = persisted
             && let Err(error) = self.advance_journal_head_after_replayed_entry(max_sequence)
         {

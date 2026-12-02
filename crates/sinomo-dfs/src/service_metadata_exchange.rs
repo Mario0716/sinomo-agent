@@ -14,7 +14,8 @@ use crate::content_root_catalog::DfsContentRootCatalogFragmentBuilder;
 use crate::service_state::PendingMetadataReplicationResponseKind;
 use crate::*;
 
-struct ValidatedMetadataJournalBatchSource {
+struct ValidatedMetadataJournalBatchSource<'a> {
+    decoded: crate::DfsDecodedJournalFrames<'a>,
     permit: DfsMetadataReplicaIngestPermit,
     replica_context: DfsMetadataReplicaShardContext,
 }
@@ -1442,6 +1443,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             }
         };
 
+        let decoded = &validated_source.decoded;
         if self.metadata_backend.is_none() {
             let reason = "local DFS metadata backend is not configured".to_string();
             self.send_metadata_journal_batch_rejection(
@@ -1509,13 +1511,11 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             });
         }
 
-        if let Some(probe) = command.authority_probe.as_ref()
+        let holder = if let Some(probe) = command.authority_probe.as_ref()
             && let Some(carried) = probe.holder_content.as_ref()
         {
-            // The content precedes the frames. This service's own transfers
-            // of the object are the one fence the shard tables cannot state;
-            // content that is not stored is answered by the holder check
-            // below, which then finds it missing.
+            // Pending transfers belong to this service. Check them before
+            // admitting the carried bytes; holder confirmation reads the store.
             let DfsMetadataAuthorityOperation::PreparedOperation { operation_id, .. } =
                 &probe.operation;
             let fenced = crate::single_round::content_write_intent_id(operation_id).map_or(
@@ -1532,25 +1532,30 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 },
             );
             match fenced {
-                Ok(()) => crate::single_round::store_carried_holder_content(
+                Ok(()) => crate::single_round::checked_carried_holder_write(
                     self.metadata_backend
                         .as_mut()
                         .expect("metadata backend checked above")
                         .as_mut(),
-                    &command.batch.journal_frames,
+                    &decoded.batch().entries,
                     probe,
                     &self.node_id,
                     Some(&self.content),
                 ),
-                Err(error) => tracing::warn!(
-                    target: "sinomo.dfs.metadata",
-                    object_id = %carried.object_id,
-                    version = %carried.version,
-                    %error,
-                    "content carried with a prepared change was not stored"
-                ),
+                Err(error) => {
+                    tracing::warn!(
+                        target: "sinomo.dfs.metadata",
+                        object_id = %carried.object_id,
+                        version = %carried.version,
+                        %error,
+                        "content carried with a prepared change was not stored"
+                    );
+                    None
+                }
             }
-        }
+        } else {
+            None
+        };
         let apply_result = {
             let mut permit = validated_source.permit.clone();
             permit.acknowledge_replication = command.durable_replication.is_some();
@@ -1564,22 +1569,13 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 .metadata_backend
                 .as_mut()
                 .expect("metadata backend checked above");
-            let header = command.batch.header();
-            if let Some(probe) = command.authority_probe.as_ref() {
-                backend.persist_authority_journal_frames_with_replica_permit_report(
-                    permit,
-                    &header,
-                    &command.batch.journal_frames,
-                    &probe.prepared_prefix,
-                    &probe.operation,
-                )
-            } else {
-                backend.persist_journal_frames_with_replica_permit_report(
-                    permit,
-                    &header,
-                    &command.batch.journal_frames,
-                )
-            }
+            crate::single_round::persist_holder_batch(
+                backend.as_mut(),
+                permit,
+                decoded,
+                command.authority_probe.as_ref(),
+                holder,
+            )
         };
 
         match apply_result {
@@ -1648,7 +1644,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                             // acknowledgement from one that does not.
                             match crate::single_round::holder_answer(
                                 backend.as_mut(),
-                                &command.batch.journal_frames,
+                                &decoded.batch().entries,
                                 probe,
                                 &self.node_id,
                                 Some(&self.content),
@@ -1698,7 +1694,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 } else {
                     None
                 };
-                self.observe_replicated_metadata_journal_batch(&command.batch.decoded()?)?;
+                self.observe_replicated_metadata_journal_batch(decoded.batch())?;
                 let _ = self.send_dfs_message_if_routable(
                     &source_node_id,
                     DfsNetworkMessage::MetadataJournalBatchResponse(
@@ -1922,11 +1918,11 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         .map_err(DfsError::from)
     }
 
-    fn validate_metadata_journal_batch_source(
+    fn validate_metadata_journal_batch_source<'a>(
         &mut self,
         source_node_id: &NodeId,
-        command: &DfsMetadataJournalBatchCommand,
-    ) -> Result<Result<ValidatedMetadataJournalBatchSource, DfsMetadataRejection>, DfsError> {
+        command: &'a DfsMetadataJournalBatchCommand,
+    ) -> Result<Result<ValidatedMetadataJournalBatchSource<'a>, DfsMetadataRejection>, DfsError> {
         let batch = &command.batch;
         if command.source_node_id.as_ref() != Some(source_node_id) {
             return Ok(Err(
@@ -1945,14 +1941,11 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 .into(),
             ));
         }
-        let decoded = if batch.journal_frames.is_empty() {
-            None
-        } else {
-            Some(batch.decoded()?)
-        };
-        let file_system_id = decoded
-            .as_ref()
-            .and_then(metadata_journal_batch_file_system_id)
+        if !batch.journal_frames.is_empty() {
+            batch.check_contiguous()?;
+        }
+        let decoded = batch.decode_for_ingest()?;
+        let file_system_id = metadata_journal_batch_file_system_id(decoded.batch())
             .or_else(|| {
                 command
                     .prefix_probe
@@ -2115,6 +2108,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 pending_membership_handoff,
                 write_set,
             },
+            decoded,
         }))
     }
 }

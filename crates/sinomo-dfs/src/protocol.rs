@@ -1636,36 +1636,70 @@ pub struct DfsMetadataJournalFrameBatch {
     pub next_after_sequence: u64,
     pub journal_frames: Vec<DfsMetadataJournalFrameRecord>,
 }
+/// A decoded view of one immutable incoming carrier. Its entries and original
+/// bytes cannot be supplied independently or changed during replica ingest.
+pub struct DfsDecodedJournalFrames<'a> {
+    carrier: &'a DfsMetadataJournalFrameBatch,
+    entries: DfsMetadataJournalBatch,
+}
+
+impl DfsDecodedJournalFrames<'_> {
+    pub fn batch(&self) -> &DfsMetadataJournalBatch {
+        &self.entries
+    }
+
+    pub fn carrier(&self) -> &DfsMetadataJournalFrameBatch {
+        self.carrier
+    }
+}
+
 impl DfsMetadataJournalFrameBatch {
-    pub(crate) fn decoded(&self) -> Result<DfsMetadataJournalBatch, crate::MetadataBackendError> {
-        let mut previous: Option<u64> = None;
-        let mut entries = Vec::with_capacity(self.journal_frames.len());
+    #[tracing::instrument(target = "sinomo.perf", level = "trace", name = "dfs.journal.decode_batch",
+        skip_all, fields(stage = "dfs.journal.decode_batch", frames = self.journal_frames.len()))]
+    pub(crate) fn decode_for_ingest(
+        &self,
+    ) -> Result<DfsDecodedJournalFrames<'_>, crate::MetadataBackendError> {
+        let mut batch = self.header();
+        batch.entries.reserve(self.journal_frames.len());
         for frame in &self.journal_frames {
-            if previous.is_some_and(|sequence| Some(frame.sequence) != sequence.checked_add(1)) {
-                return Err(crate::MetadataBackendError::Serde(
-                    "journal frames are not contiguous".into(),
-                ));
-            }
             let entry = crate::metadata_journal::decode_metadata_journal_frame_record(frame)?;
             if entry.shard_id != self.shard_id {
                 return Err(crate::MetadataBackendError::Serde(
                     "journal frame belongs to another shard".into(),
                 ));
             }
-            previous = Some(frame.sequence);
-            entries.push(entry);
+            batch.entries.push(entry);
         }
-        if previous != Some(self.next_after_sequence) {
+        Ok(DfsDecodedJournalFrames {
+            carrier: self,
+            entries: batch,
+        })
+    }
+
+    pub(crate) fn check_contiguous(&self) -> Result<(), crate::MetadataBackendError> {
+        if self
+            .journal_frames
+            .windows(2)
+            .any(|pair| pair[0].sequence.checked_add(1) != Some(pair[1].sequence))
+        {
+            return Err(crate::MetadataBackendError::Serde(
+                "journal frames are not contiguous".into(),
+            ));
+        }
+        if self.journal_frames.last().map(|frame| frame.sequence) != Some(self.next_after_sequence)
+        {
             return Err(crate::MetadataBackendError::Serde(
                 "journal frames do not reach their declared head".into(),
             ));
         }
-        Ok(DfsMetadataJournalBatch {
-            shard_id: self.shard_id.clone(),
-            next_after_sequence: self.next_after_sequence,
-            entries,
-        })
+        Ok(())
     }
+
+    pub(crate) fn decoded(&self) -> Result<DfsMetadataJournalBatch, crate::MetadataBackendError> {
+        self.check_contiguous()?;
+        Ok(self.decode_for_ingest()?.entries)
+    }
+
     pub(crate) fn header(&self) -> DfsMetadataJournalBatch {
         DfsMetadataJournalBatch {
             shard_id: self.shard_id.clone(),

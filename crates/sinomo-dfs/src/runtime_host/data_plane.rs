@@ -1408,25 +1408,16 @@ impl DfsDataPlaneHost for DaemonDfsDataPlaneHost {
                 (&rejection_request_id, "metadata-journal-batch"),
                 move |shard, context| {
                     shard.with_backend(|backend| {
-                        let logical = if command.verify_prefix_only {
-                            Ok(command.batch.header())
-                        } else {
-                            command.batch.decoded()
-                        };
-                        // Resolved before the batch applies: a commit takes
-                        // its write's body out of the tables.
-                        let payloads = logical
-                            .map_err(crate::DfsError::from)
-                            .and_then(|batch| {
-                                crate::metadata_replication::committed_payloads_for_batch(
-                                    backend, &batch,
-                                )
-                            });
-                        let response = sinomo_dfs::process_dfs_metadata_journal_batch_with_content(
+                        // Resolve commits before applying the batch removes their prepared bodies.
+                        let mut payloads = Ok(Vec::new());
+                        let response = crate::metadata_replication::process_journal_batch_observing(
                             backend,
                             Some(context),
                             command,
                             holder_content.as_ref(),
+                            |backend, batch| {
+                                payloads = crate::metadata_replication::committed_payloads_for_batch(backend, batch);
+                            },
                         );
                         #[cfg(any(test, feature = "test-support"))]
                         if let Some((root, probe, started)) = &diagnostic_apply {

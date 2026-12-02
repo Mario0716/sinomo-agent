@@ -189,11 +189,13 @@ in parallel:
 - to a write-set member that is not a holder, the journal frames;
 - to a named holder outside the write set, the content.
 
-A member stores the content before it validates and persists the frames, and
-answers once: it acknowledges the prepared change and, where the change names
-it a holder, says whether it holds the content. The primary counts the
-acknowledgement for the write set and the statement as the member's content
-confirmation. A holder outside the write set answers with the durable
+A member validates the holder and the journal prefix. It may overlap the
+content write with a fresh single prepare append when journal persistence
+warrants a second worker. Both operations finish before it answers. Catch-up batches and repeated frames use the serial path.
+The acknowledgement identifies the durable prepared change and, where it names
+the member a holder, says whether the member durably holds the content. The
+primary counts the acknowledgement for the write set and the statement as the
+member's content confirmation. A holder outside the write set answers with the durable
 confirmation it returns today.
 
 ### Commit and reply

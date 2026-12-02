@@ -48,7 +48,7 @@ module dfs_single_round_write_commit {
   type Mode = Sound | CommitWithoutHolder | CountAcknowledgementAsContent | AbortAfterSend
     | RecordUnconfirmedReceipt | SelfConfirmWithoutContent | RecordLateReceiptWithoutConfirmation
   type Event = Initialized | ContentStored | ChangePrepared | ExchangeSent | ChangeResent
-    | MemberStored | MemberStoredFrames | MemberAcknowledged | MemberAcknowledgedWithoutContent
+    | MemberStored | MemberStoredContent | MemberStoredFrames | MemberAcknowledged | MemberAcknowledgedWithoutContent
     | OutsideStored | OutsideConfirmed
     | CommittedByPrimary | LateReceiptRecorded | JournalPersisted | JournalReplicated
     | AbortedLocally | PrimaryCrashed | PrimaryRestarted | MemberTookOver
@@ -215,9 +215,15 @@ module dfs_single_round_write_commit {
     not(sentToAnyParticipant(s)) or s.mode == AbortAfterSend,
     s' = s.with("aborted", true).with("collecting", false).with("last", AbortedLocally),
   }
-  /// The exchange arrives, or its content does after the frames: the member
-  /// stores the content it is named for before it persists the frames. It
-  /// takes nothing from the primary it has replaced.
+  /// Content can finish before the frames in the same exchange. A crash at
+  /// this point leaves durable content and no prepared-change acknowledgement.
+  action memberStoresContent = all {
+    s.serving == Primary, s.memberMessage, s.holders.member,
+    not(s.memberFrames), not(s.memberContent),
+    s' = s.with("memberContent", true).with("last", MemberStoredContent),
+  }
+  /// The exchange finishes, including its remaining side if one write
+  /// already became durable. The member takes nothing from a replaced primary.
   action memberStores = all {
     s.serving == Primary, s.memberMessage,
     not(s.memberFrames) or memberLacksContent(s),
@@ -356,7 +362,7 @@ module dfs_single_round_write_commit {
     }
   }
   action step = any {
-    storeContent, prepare, send, resend, abortLocally, memberStores, memberStoresFrames,
+    storeContent, prepare, send, resend, abortLocally, memberStores, memberStoresFrames, memberStoresContent,
     memberAcknowledges, outsideStores, outsideConfirms, commitAtPrimary, recordLateReceipt,
     persistJournal, replicateJournal, crashPrimary, restartPrimary, memberTakesOver,
     successorStoresContent, commitAtSuccessor, recordLateReceiptAtSuccessor,

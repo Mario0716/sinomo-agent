@@ -303,9 +303,11 @@ fn incremental_trace_cursor_reports_only_uncollected_loss() {
         fields: serde_json::Value::Null,
     };
     let ring = (10..=12)
-        .map(|sequence| ObserveTraceRecord {
-            sequence,
-            ..template.clone()
+        .map(|sequence| {
+            Arc::new(ObserveTraceRecord {
+                sequence,
+                ..template.clone()
+            })
         })
         .collect();
     let request = ObserveTracesRequest {
@@ -350,6 +352,17 @@ fn incremental_trace_cursor_reports_only_uncollected_loss() {
         )
         .truncated
     );
+    // An export owns immutable handles. A simultaneous clear followed by
+    // more writes leaves the selected wire records and cursors intact.
+    let mut replaced_ring = ring.clone();
+    let frozen = trace_ring_response(&replaced_ring, &request, 9);
+    assert!(Arc::ptr_eq(&frozen.records[0], &replaced_ring[1]));
+    replaced_ring.clear();
+    assert_eq!(frozen.records[0].sequence, 11);
+    let owned: ObserveTracesResponse =
+        serde_json::from_value(serde_json::to_value(frozen).unwrap()).unwrap();
+    assert_eq!(owned.records.len(), 2);
+    assert_eq!(owned.last_sequence, 12);
     let empty = trace_ring_response(
         &ring,
         &ObserveTracesRequest {
@@ -361,17 +374,17 @@ fn incremental_trace_cursor_reports_only_uncollected_loss() {
     assert!(empty.records.is_empty());
     assert_eq!(empty.last_sequence, 12);
     assert!(!empty.truncated);
-    assert!(
-        trace_ring_response(
-            &ring,
-            &ObserveTracesRequest {
-                limit: 1,
-                ..request
-            },
-            9
-        )
-        .truncated
+    let newest = trace_ring_response(
+        &ring,
+        &ObserveTracesRequest {
+            limit: 1,
+            ..request
+        },
+        9,
     );
+    assert!(newest.truncated);
+    assert_eq!(newest.records.len(), 1);
+    assert_eq!(newest.records[0].sequence, 12);
 }
 
 #[test]
