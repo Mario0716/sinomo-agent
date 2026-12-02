@@ -81,6 +81,9 @@ pub(super) struct CredentialForm {
     pending: Option<Action>,
     replicas: Option<BTreeMap<Id, ReplicaState>>,
     receipt_id: String,
+    reveal_field: Option<String>,
+    reveal_target: Option<(Id, bool)>,
+    pub(super) reveal_until: Option<std::time::Instant>,
     activity: Option<(Vec<AuditEvent>, Vec<Id>)>,
     confirm_delete: bool,
     pub(super) revealed: Option<SecretValue>,
@@ -99,6 +102,7 @@ pub(super) struct CredentialForm {
 
 #[derive(Copy, Clone)]
 enum Action {
+    SetReveal,
     PreviewPublication,
     Publish,
     CancelPublication,
@@ -191,8 +195,23 @@ impl CredentialForm {
             Action::CancelPublication => OperatorCommand::CancelPublication {
                 reference: reference()?,
             },
-            Action::Reveal => OperatorCommand::Reveal {
-                reference: reference()?,
+            Action::SetReveal => {
+                let (node, allow) = self.reveal_target.clone().ok_or("Choose a holder.")?;
+                OperatorCommand::SetReveal {
+                    reference: reference()?,
+                    node,
+                    allow,
+                    revision: self.item().ok_or("Reopen the library.")?.revision,
+                }
+            }
+            Action::Reveal => match &self.reveal_field {
+                Some(field) => OperatorCommand::RevealField {
+                    reference: reference()?,
+                    field: field.clone(),
+                },
+                None => OperatorCommand::Reveal {
+                    reference: reference()?,
+                },
             },
             Action::Reconcile => OperatorCommand::ReconcileRecord {
                 reference: reference()?,
@@ -445,6 +464,7 @@ impl Management {
                 OperatorCommand::Create { .. }
                     | OperatorCommand::Delete { .. }
                     | OperatorCommand::Edit { .. }
+                    | OperatorCommand::SetReveal { .. }
                     | OperatorCommand::ReviewGrant { .. }
             ) | Self::Restore {
                 review: Some(_),
@@ -628,6 +648,9 @@ impl CredentialForm {
         self.directories.clear();
         self.activity = None;
         self.receipt_id.clear();
+        self.reveal_field = None;
+        self.reveal_target = None;
+        self.reveal_until = None;
         self.candidate = None;
         self.checked = None;
         self.confirm_delete = false;
@@ -640,6 +663,19 @@ impl CredentialForm {
         self.recipient.clear();
         self.revealed = None;
         self.feedback.clear();
+        self.touch();
+    }
+    pub(super) fn displaying_or_waiting_for_reveal(&self) -> bool {
+        self.revealed.is_some() || matches!(self.pending, Some(Action::Reveal))
+    }
+    pub(super) fn dismiss_reveal(&mut self) {
+        if matches!(self.pending, Some(Action::Reveal)) {
+            self.pending = None;
+            self.feedback.clear();
+        }
+        self.revealed = None;
+        self.reveal_until = None;
+        self.reveal_field = None;
         self.touch();
     }
     fn touch(&mut self) {
@@ -915,6 +951,9 @@ impl CredentialForm {
                     }
                     Action::Reveal => {
                         self.revealed = reply.revealed.take();
+                        self.reveal_until = self.revealed.as_ref().map(|_| {
+                            std::time::Instant::now() + std::time::Duration::from_secs(30)
+                        });
                         String::new()
                     }
                     Action::Lock => {
@@ -969,6 +1008,7 @@ fn submit(shared: &Shared, action: Action) {
             return;
         }
         form.revealed = None;
+        form.reveal_until = None;
         if matches!(action, Action::Hide) {
             form.touch();
             return;

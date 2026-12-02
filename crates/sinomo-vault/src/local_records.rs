@@ -113,6 +113,7 @@ impl ReplicaStore {
                     let reference = ItemRef::parse(&row?).ok_or(Error::Crypto)?;
                     let (revision, item) = self.local_item(&tx, &reference)?;
                     reply.items.push(ItemSummary {
+                        reveal_nodes: vec![],
                         publication_pending: Self::publication_pending(&tx, &reference)?,
                         kind: records::library_kind(&item)?,
                         owned_here: true,
@@ -156,10 +157,21 @@ impl ReplicaStore {
                 tx.commit()?;
                 reply.reference = Some(reference);
             }
+            OperatorCommand::RevealField { reference, field } => {
+                let tx = db.transaction()?;
+                Self::require_unpublished(&tx, &reference)?;
+                reply.revealed = Some(records::reveal_value(
+                    self.local_item(&tx, &reference)?.1,
+                    Some(&field),
+                )?);
+            }
             OperatorCommand::Reveal { reference } => {
                 let tx = db.transaction()?;
                 Self::require_unpublished(&tx, &reference)?;
-                reply.revealed = Some(self.local_item(&tx, &reference)?.1.value)
+                reply.revealed = Some(records::reveal_value(
+                    self.local_item(&tx, &reference)?.1,
+                    None,
+                )?)
             }
             OperatorCommand::Delete { reference } if reference.owner_key == owner_key => {
                 let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;

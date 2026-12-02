@@ -1,6 +1,6 @@
 use crate::{Error, Item, Result, UseGrant};
 #[cfg(feature = "service")]
-use crate::{ItemRef, ReplicaStore, Revision, authority, claims, service::VaultService};
+use crate::{ItemRef, Revision, authority, claims, service::VaultService};
 use sinomo_api::vault::{
     self,
     records::{GrantLifetime, LoginValue, PrivateFields, RecordKind, RecordOperation},
@@ -72,6 +72,13 @@ pub(crate) fn validate_record(item: &Item) -> Result<()> {
     Ok(())
 }
 pub(crate) fn permits_operation(item: &Item, grant: &UseGrant) -> bool {
+    if grant.operation == vault::HUMAN_REVEAL {
+        return item.module_owner.is_none()
+            && item.renewal.is_none()
+            && grant.workload == vault::HUMAN_OPERATOR
+            && grant.lifetime == GrantLifetime::Ongoing
+            && Id::new(&grant.destination).is_ok();
+    }
     if matches!(grant.lifetime, GrantLifetime::Session)
         && !grant
             .workload
@@ -173,30 +180,6 @@ impl VaultService {
         }
         serde_json::to_value(out).map_err(|_| Error::Invalid)
     }
-    pub(crate) async fn operator_value(
-        &self,
-        cluster: &dyn ClusterAccess,
-        store: &ReplicaStore,
-        reference: &ItemRef,
-    ) -> Result<vault::SecretValue> {
-        let (cluster_id, local) = self.local_ids()?;
-        let (_, revision) =
-            authority::resolve(cluster, &cluster_id, reference, &local, None).await?;
-        store.check_enrollment(
-            &cluster_id,
-            &local,
-            &revision.placement.recipients[&local].member_key,
-        )?;
-        use ring::signature::KeyPair;
-        if store.signer()?.public_key().as_ref() != reference.owner_key {
-            return Err(Error::Denied);
-        }
-        let item = store.item(&local, &revision)?;
-        if item.module_owner.is_some() || item.renewal.is_some() {
-            return Err(Error::Denied);
-        }
-        Ok(item.value)
-    }
 }
 
 #[cfg(test)]
@@ -260,4 +243,28 @@ pub(crate) fn edit_value(item: &mut Item, change: vault::ItemEdit) -> Result<()>
         _ => return Err(Error::Invalid),
     }
     Ok(())
+}
+
+pub(crate) fn reveal_value(item: Item, field: Option<&str>) -> Result<vault::SecretValue> {
+    if item.module_owner.is_some() || item.renewal.is_some() {
+        return Err(Error::Denied);
+    }
+    match (&item.record, field) {
+        (Some(RecordKind::Login { .. }), Some(name)) => {
+            let login: LoginValue =
+                serde_json::from_str(item.value.expose_secret()).map_err(|_| Error::Invalid)?;
+            match name {
+                "username" => Ok(login.username),
+                "password" => Ok(login.password),
+                _ => Err(Error::ChooseField),
+            }
+        }
+        (Some(RecordKind::Fields), Some(name)) => {
+            let mut fields: PrivateFields =
+                serde_json::from_str(item.value.expose_secret()).map_err(|_| Error::Invalid)?;
+            fields.remove(name).ok_or(Error::ChooseField)
+        }
+        (None | Some(RecordKind::Note), None) => Ok(item.value),
+        _ => Err(Error::ChooseField),
+    }
 }

@@ -133,6 +133,7 @@ fn change(s: &Shared, edit: impl FnOnce(&mut CredentialForm)) {
     let f = &mut settings.credentials;
     f.feedback.clear();
     f.revealed = None;
+    f.reveal_until = None;
     f.passphrase.clear();
     f.pending = None;
     edit(f);
@@ -772,7 +773,53 @@ fn detail(s: &Shared, r: &ThemeReader, f: &CredentialForm, lib: &Library) -> imp
                     emphasis(s, lib.node_name(n), TextSize::Base),
                 )
                 .with_child(badge(r, status, tone));
-                body = body.with_child(inset(r, node));
+                let mut holder = column().with_child(node);
+                if item.owned_here
+                    && n != &lib.local
+                    && !matches!(
+                        item.kind,
+                        LibraryKind::Module | LibraryKind::Subscription { .. }
+                    )
+                {
+                    let allow = !item.reveal_nodes.contains(n);
+                    let target = n.clone();
+                    let label = if allow {
+                        "Allow reveal"
+                    } else {
+                        "Revoke reveal"
+                    };
+                    holder = holder.with_child(btn(
+                        s,
+                        r,
+                        &format!("{label} on {}", lib.node_name(n)),
+                        move |s| {
+                            change(s, |f| f.reveal_target = Some((target.clone(), allow)));
+                        },
+                    ));
+                }
+                body = body.with_child(inset(r, holder));
+            }
+            if let Some((target, allow)) = &f.reveal_target {
+                let note = if *allow {
+                    "Allow the local operator to reveal this item after reauthentication"
+                } else {
+                    "Withdraw human reveal for this item"
+                };
+                body = body
+                    .with_child(primary_label(
+                        s,
+                        format!("{note} on {} ({target}).", lib.node_name(target)),
+                    ))
+                    .with_child(action(
+                        s,
+                        r,
+                        if *allow {
+                            "Confirm allow reveal"
+                        } else {
+                            "Confirm revoke reveal"
+                        },
+                        Action::SetReveal,
+                    ));
             }
             body = body.with_child(pass(s, r)).with_child(action(
                 s,

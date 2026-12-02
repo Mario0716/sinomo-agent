@@ -3814,6 +3814,15 @@ impl SettingsState {
         self.provider_add_error = None;
     }
 
+    pub(super) fn credential_reveal_deadline(&self) -> Option<Instant> {
+        self.credentials.reveal_until
+    }
+    pub(super) fn has_private_reveal(&self) -> bool {
+        self.credentials.displaying_or_waiting_for_reveal()
+    }
+    pub(super) fn dismiss_private_reveal(&mut self) {
+        self.credentials.dismiss_reveal();
+    }
     /// Release private state and invalidate outstanding replies for this visit.
     pub(crate) fn leave_credentials(&mut self) {
         self.selected = None;

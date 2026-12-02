@@ -219,6 +219,37 @@ An older binary cannot write the migrated Raft state. Historical logs and
 backups may still contain old credentials. Rotate or revoke those credentials
 at the upstream provider.
 
+## Local credentials and cluster publication
+
+On a fresh device, open **Settings → Credentials → Create local vault** and
+confirm a local passphrase. You can save, edit and reveal local items before
+running a daemon or joining a cluster. Reopen them with **Open local items**.
+Keep the passphrase and a separate backup of the encrypted vault for recovery.
+
+```sh
+sinomo vault init
+sinomo vault add-fields personal customer_id --local
+sinomo vault list --local
+sinomo vault reveal "$ITEM" --local --field customer_id
+```
+
+Joining a cluster and enrolling the device leave local items private. To share
+one, open the local item, enter any additional holder node IDs, and choose
+**Review cluster publication**. Check the cluster, item, and every holder, then
+reauthenticate and choose **Approve publication**. The owner remains a holder.
+The cluster item keeps its reference and starts with no agent grants.
+
+```sh
+sinomo vault publish "$ITEM" "$HOLDER" --preview
+sinomo vault publish "$ITEM" "$HOLDER"
+```
+
+After an interruption, reopen the local item and resume publication. The vault
+keeps the encrypted source while it checks the cluster decision. To cancel,
+choose **Cancel pending publication** or run
+`sinomo vault cancel-publication "$ITEM"`. A confirmed publication stays in
+the cluster library. A confirmed cancellation makes the local item editable again.
+
 ## Delegated logins and private fields
 
 In **Settings → Credentials**, enter the local vault passphrase and choose
@@ -262,9 +293,24 @@ submission or granting another use. The agent sees the approved action and
 its result. Private notes have no delegated action.
 
 Use `sinomo vault recent "$ITEM"` to review operations on reachable approved
-holders, and `sinomo vault reveal "$ITEM"` to view a user-owned record after
-local reauthentication. Reveal uses the interactive terminal. Close the
-protected surface before enabling remote management.
+holders. To allow private human reveal on another device, the owner selects
+the item, opens **Replicas**, chooses **Allow reveal** for a current holder,
+and confirms with the local passphrase. The holder opens the item under
+**Manage**, reauthenticates, and chooses the value to display. Logins offer
+username and password separately. Named fields are selected individually.
+Use **Revoke reveal** on the owner to withdraw this permission.
+
+```sh
+sinomo vault allow-reveal "$ITEM" "$HOLDER"       # on the owner
+sinomo vault reveal "$ITEM" --field customer_id  # on the approved holder
+sinomo vault revoke-reveal "$ITEM" "$HOLDER"      # on the owner
+```
+
+For a private note or plain secret, omit `--field`. Each cluster reveal
+checks current membership, approval, and the local item revision. A holder
+without quorum access must reconnect before revealing. The private view
+closes after 30 seconds, or you can hide it earlier. Close the protected
+surface before enabling remote management.
 
 ### Check a submission after a lost reply
 

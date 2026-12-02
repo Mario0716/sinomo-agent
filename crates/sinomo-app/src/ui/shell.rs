@@ -309,6 +309,7 @@ pub struct Shell {
     tab_strip_rect: Rect,
     /// Repaint driver for the loading screen: keeps the per-step elapsed time live
     /// while the backend connection resolves, so a stalled launch step is visible.
+    credential_reveal_timer: Cell<Option<(TimerToken, std::time::Instant)>>,
     connect_status_timer: Cell<Option<TimerToken>>,
     /// Periodic live daemon observation; the probe itself always runs on a background thread.
     health_probe_timer: Cell<Option<TimerToken>>,
@@ -418,6 +419,7 @@ impl Shell {
             cluster_schedule,
             last_render_options: Cell::new(None),
             tab_strip_rect: Rect::ZERO,
+            credential_reveal_timer: Cell::new(None),
             connect_status_timer: Cell::new(None),
             health_probe_timer: Cell::new(None),
             cluster_observe_timer: Cell::new(None),
@@ -1156,6 +1158,38 @@ impl Widget for Shell {
 
     fn event(&mut self, ctx: &mut EventCtx, event: &Event) {
         self.sync_modules();
+        if self.shared.is_ready() && ctx.phase() == EventPhase::Target {
+            let deadline = self.shared.settings().credential_reveal_deadline();
+            let now = std::time::Instant::now();
+            let hidden = matches!(
+                event,
+                Event::Window(
+                    WindowEvent::Focused(false)
+                        | WindowEvent::Occluded(true)
+                        | WindowEvent::CloseRequested
+                )
+            );
+            let expired_timer = matches!(event, Event::Wake(sui::WakeEvent::Timer{token,..}) if self.credential_reveal_timer.get().is_some_and(|(t,d)|t==*token && Some(d)==deadline));
+            if (hidden || expired_timer || deadline.is_some_and(|d| now >= d))
+                && self.shared.settings().has_private_reveal()
+            {
+                self.shared.settings_mut().dismiss_private_reveal();
+                ctx.request_measure();
+                ctx.request_paint();
+                ctx.request_semantics();
+            }
+            let deadline = self.shared.settings().credential_reveal_deadline();
+            if self.credential_reveal_timer.get().map(|(_, d)| d) != deadline {
+                if let Some((token, _)) = self.credential_reveal_timer.take() {
+                    ctx.cancel_timer(token);
+                }
+                if let Some(d) = deadline {
+                    let token =
+                        ctx.schedule_timer_after(d.saturating_duration_since(now).as_secs_f64());
+                    self.credential_reveal_timer.set(Some((token, d)));
+                }
+            }
+        }
         #[cfg(all(target_os = "android", feature = "mobile"))]
         if ctx.phase() == EventPhase::Target
             && let Event::Window(WindowEvent::Focused(interactive)) = event

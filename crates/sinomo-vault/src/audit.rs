@@ -100,7 +100,19 @@ pub(crate) fn change(command: &OperatorCommand) -> Option<(Option<ItemRef>, &'st
             },
         ),
         OperatorCommand::Delete { reference } => (Some(reference.clone()), "vault.item.delete"),
-        OperatorCommand::Reveal { reference } => (Some(reference.clone()), "vault.item.reveal"),
+        OperatorCommand::SetReveal {
+            reference, allow, ..
+        } => (
+            Some(reference.clone()),
+            if *allow {
+                "vault.reveal.approve"
+            } else {
+                "vault.reveal.revoke"
+            },
+        ),
+        OperatorCommand::RevealField { reference, .. } | OperatorCommand::Reveal { reference } => {
+            (Some(reference.clone()), "vault.item.reveal")
+        }
         _ => return None,
     })
 }

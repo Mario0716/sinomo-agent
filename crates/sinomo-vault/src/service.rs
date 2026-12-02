@@ -545,9 +545,27 @@ impl VaultService {
                             )
                             .await?
                     }
+                    OperatorCommand::SetReveal {
+                        reference,
+                        node: target,
+                        revision,
+                        allow,
+                    } => {
+                        self.set_reveal(cluster, &store, &reference, &target, revision, allow)
+                            .await?;
+                        reply.reference = Some(reference);
+                    }
+                    OperatorCommand::RevealField { reference, field } => {
+                        reply.revealed = Some(
+                            self.operator_value(cluster, &store, &reference, Some(&field))
+                                .await?,
+                        );
+                    }
                     OperatorCommand::Reveal { reference } => {
-                        reply.revealed =
-                            Some(self.operator_value(cluster, &store, &reference).await?)
+                        reply.revealed = Some(
+                            self.operator_value(cluster, &store, &reference, None)
+                                .await?,
+                        )
                     }
                     OperatorCommand::ReconcileRecord { reference, receipt } => {
                         reply.record_receipt = Some(
@@ -904,6 +922,13 @@ impl VaultService {
                                 }
                             }
                             reply.items.push(vault::ItemSummary {
+                                reveal_nodes: current
+                                    .placement
+                                    .recipients
+                                    .keys()
+                                    .filter(|n| crate::reveal::permitted(&item, &current, n))
+                                    .cloned()
+                                    .collect(),
                                 publication_pending: false,
                                 owned_here: owner.public_key().as_ref() == reference.owner_key,
                                 kind: crate::records::library_kind(&item)?,
@@ -915,7 +940,11 @@ impl VaultService {
                                 label: item.label,
                                 revision: crate::withdrawal::effect_epoch(&head, &current),
                                 holders: current.placement.recipients.into_keys().collect(),
-                                grants: item.grants.into_iter().collect(),
+                                grants: item
+                                    .grants
+                                    .into_iter()
+                                    .filter(|g| g.operation != vault::HUMAN_REVEAL)
+                                    .collect(),
                             });
                         }
                     }
@@ -925,6 +954,9 @@ impl VaultService {
                         grant,
                         revoke,
                     } => {
+                        if grant.operation == vault::HUMAN_REVEAL {
+                            return Err(Error::Denied);
+                        }
                         let (approve, edit) = if revoke {
                             (None, Some(vault::ItemEdit::Revoke(grant)))
                         } else {
@@ -944,6 +976,9 @@ impl VaultService {
                         reply.reference = Some(reference);
                     }
                     OperatorCommand::Grant { reference, grant } => {
+                        if grant.operation == vault::HUMAN_REVEAL {
+                            return Err(Error::Denied);
+                        }
                         self.update(
                             cluster,
                             &cluster_id,
@@ -1026,7 +1061,7 @@ impl VaultService {
         Ok(reply)
     }
 
-    async fn update(
+    pub(super) async fn update(
         &self,
         cluster: &dyn ClusterAccess,
         cluster_id: &Id,

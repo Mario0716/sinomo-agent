@@ -14,6 +14,7 @@ fn fixture() -> (Library, ItemRef) {
         owner_key: [7; 32],
     };
     let item = ItemSummary {
+        reveal_nodes: vec![],
         publication_pending: false,
         label: "Work billing".into(),
         kind: LibraryKind::Login {
@@ -1064,4 +1065,58 @@ fn publication_requires_the_reviewed_item_and_discards_confirmation_on_navigatio
     );
     f.navigate(Page::Library, Some(r), Detail::Edit);
     assert!(f.action(Action::Publish).is_err());
+}
+
+#[test]
+fn replica_reveal_selects_one_field_and_shell_hides_it_on_blur_and_timeout() -> sui::Result<()> {
+    let shared = Shared::new(AppState::ready(Backend::local_fallback()));
+    shared.set_active_tab(Tab::Settings);
+    let (mut lib, r) = fixture();
+    lib.items[0].owned_here = false;
+    lib.items[0].reveal_nodes.push(lib.local.clone());
+    {
+        let mut st = shared.settings_mut();
+        st.open(SettingsSection::Credentials);
+        st.credentials.install(lib, Some(r.clone()));
+        st.credentials.detail = Detail::Edit;
+        st.credentials.reveal_field = Some("password".into());
+        assert!(
+            matches!(st.credentials.action(Action::Reveal),Ok(OperatorCommand::RevealField{reference,field}) if reference==r && field=="password")
+        );
+    }
+    let show = || {
+        let mut st = shared.settings_mut();
+        st.credentials.pending = Some(Action::Reveal);
+        st.credentials.complete(Ok(Output::Managed {
+            reply: OperatorReply {
+                revealed: Some(SecretValue::new("synthetic-display-only".into())),
+                ..Default::default()
+            },
+            refreshed: None,
+        }));
+    };
+    let app = sui_testing::TestApp::from_runtime(crate::build_runtime(shared.clone())?)?;
+    let w = app.main_window()?;
+    show();
+    w.dispatch_event_now(Event::Window(sui::WindowEvent::RedrawRequested))?;
+    let snapshot = w.snapshot()?;
+    let semantic_text = format!("{:?}", snapshot.accessibility.nodes);
+    assert!(!semantic_text.contains("synthetic-display-only"));
+    assert!(semantic_text.contains("Private value visible"), "Visible controls: {:?}",snapshot.accessibility.nodes.iter().filter_map(|n|n.name.as_deref()).collect::<Vec<_>>());
+    w.dispatch_event_now(Event::Window(sui::WindowEvent::Focused(false)))?;
+    w.run_until_idle()?;
+    assert!(shared.settings().credentials.revealed.is_none());
+    w.dispatch_event_now(Event::Window(sui::WindowEvent::Focused(true)))?;
+    w.run_until_idle()?;
+    show();
+    w.dispatch_event_now(Event::Window(sui::WindowEvent::RedrawRequested))?;
+    w.run_until_idle()?;
+    w.advance_time(31.0)?;
+    w.run_until_idle()?;
+    assert!(shared.settings().credentials.revealed.is_none());
+    shared.settings_mut().credentials.pending = Some(Action::Reveal);
+    w.dispatch_event_now(Event::Window(sui::WindowEvent::Occluded(true)))?;
+    w.run_until_idle()?;
+    assert!(shared.settings().credentials.pending.is_none());
+    Ok(())
 }

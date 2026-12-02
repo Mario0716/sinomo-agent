@@ -38,7 +38,8 @@ enum Command {
         sinomo_runtime::api::vault::records::RecordKind,
         Vec<String>,
     ),
-    Reveal(ItemRef),
+    Reveal(ItemRef, Option<String>),
+    SetReveal(ItemRef, Id, bool),
     Recent(ItemRef),
     Reconcile(ItemRef, Id),
     ModuleApproval {
@@ -110,7 +111,10 @@ fn spec() -> CliCommandSpec {
             CliCommandSpec::new("add-login","save a login for a protected billing endpoint").with_positionals([positional("label"),positional("https-endpoint")]),
             CliCommandSpec::new("add-note","save a private note").with_positionals([positional("label")]),
             CliCommandSpec::new("add-fields","save named private fields").with_positionals([positional("label"),positional("field").repeatable()]),
-            CliCommandSpec::new("reveal","show an owned record on a private terminal").with_positionals([positional("reference")]),
+            CliCommandSpec::new("allow-reveal","authorize private human reveal on one current holder").with_positionals([positional("reference"),positional("node")]),
+            CliCommandSpec::new("revoke-reveal","withdraw human reveal on one holder").with_positionals([positional("reference"),positional("node")]),
+            CliCommandSpec::new("reveal","show one value on a private terminal").with_positionals([positional("reference")])
+              .with_options([CliOptionSpec::value("--field","choose a named field, username, or password",CliValueSpec::new("name","FIELD"))]),
             CliCommandSpec::new("withdrawals","list this device's privately managed grants and replica permits"),
             CliCommandSpec::new("prepare-withdrawal-device","authorize an enrolled device to withdraw access to this item and deliver its private directory").with_positionals([positional("reference"),positional("node")]),
             CliCommandSpec::new("disable-withdrawal-device","withdraw this item's management delegation").with_positionals([positional("reference")]),
@@ -281,7 +285,12 @@ fn parse(m: &CliCommandMatches) -> Result<Command, CliParseError> {
         },
         "set-field" => Command::SetField(reference()?, args.get(1).cloned().ok_or_else(invalid)?),
         "set-login" => Command::ReplaceLogin(reference()?),
-        "reveal" => Command::Reveal(reference()?),
+        "reveal" => Command::Reveal(reference()?, m.value("--field").map(str::to_owned)),
+        "allow-reveal" | "revoke-reveal" => Command::SetReveal(
+            reference()?,
+            Id::new(&args[1]).map_err(|_| invalid())?,
+            m.command_name() == "allow-reveal",
+        ),
         "reconcile" => Command::Reconcile(reference()?, args[1].parse().map_err(|_| invalid())?),
         "recent" => Command::Recent(reference()?),
         "add-login" | "add-note" | "add-fields" => {
@@ -597,7 +606,31 @@ fn run(command: Command) -> Result<(), CliCommandError> {
                 },
             ),
         },
-        Command::Reveal(reference) => OperatorCommand::Reveal { reference },
+        Command::Reveal(reference, Some(field)) => {
+            OperatorCommand::RevealField { reference, field }
+        }
+        Command::Reveal(reference, None) => OperatorCommand::Reveal { reference },
+        Command::SetReveal(reference, node, allow) => {
+            let reply = sinomo_client::vault::manage(
+                &data,
+                SecretValue::new(passphrase.expose_secret().into()),
+                OperatorCommand::Library,
+            )
+            .map_err(CliCommandError::new)?;
+            let item = reply
+                .items
+                .iter()
+                .find(|i| i.reference == reference && i.owned_here && i.holders.contains(&node))
+                .ok_or_else(|| {
+                    CliCommandError::new("Choose a current holder on the item owner.")
+                })?;
+            OperatorCommand::SetReveal {
+                reference,
+                node,
+                revision: item.revision,
+                allow,
+            }
+        }
         Command::Reconcile(reference, receipt) => {
             OperatorCommand::ReconcileRecord { reference, receipt }
         }
@@ -1060,21 +1093,59 @@ fn write_restore_preview(
 }
 
 fn show_private(value: SecretValue) -> Result<(), CliCommandError> {
-    use std::io::Write;
-    let mut out = private_terminal()?;
+    use crossterm::{
+        event::{self, Event, KeyCode, KeyModifiers},
+        terminal,
+    };
+    use std::{
+        io::Write,
+        time::{Duration, Instant},
+    };
+    struct Screen(std::fs::File);
+    impl Drop for Screen {
+        fn drop(&mut self) {
+            let _ = self
+                .0
+                .write_all(b"\x1b[2J\x1b[?1004l\x1b[?1049l")
+                .and_then(|_| self.0.flush());
+            let _ = crossterm::terminal::disable_raw_mode();
+        }
+    }
+
+    let out = private_terminal()?;
+    terminal::enable_raw_mode()
+        .map_err(|_| CliCommandError::new("A private interactive terminal is required."))?;
+    let mut screen = Screen(out);
     let displayed = zeroize::Zeroizing::new(
         serde_json::to_string(value.expose_secret())
-            .map_err(|_| CliCommandError::new("Invalid private record."))?,
+            .map_err(|_| CliCommandError::new("Invalid private value."))?,
     );
-    out.write_all(b"\x1b[?1049h\x1b[2J")
-        .and_then(|_| out.write_all(displayed.as_bytes()))
-        .and_then(|_| out.flush())
-        .map_err(|_| CliCommandError::new("Cannot display the private record."))?;
-    let result = prompt("\nPress Enter to hide the record: ");
-    let _ = out
-        .write_all(b"\x1b[2J\x1b[?1049l")
-        .and_then(|_| out.flush());
-    result.map(drop)
+    let display = || CliCommandError::new("Cannot display the private value.");
+    write!(
+        screen.0,
+        "\x1b[?1049h\x1b[?1004h\x1b[2J{}\r\nPress Enter to hide. This value closes in 30 seconds.",
+        displayed.as_str()
+    )
+    .and_then(|_| screen.0.flush())
+    .map_err(|_| display())?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+        if !event::poll(remaining).map_err(|_| display())? {
+            break;
+        }
+        match event::read().map_err(|_| display())? {
+            Event::FocusLost => break,
+            Event::Key(k)
+                if matches!(k.code, KeyCode::Enter | KeyCode::Esc)
+                    || (k.code == KeyCode::Char('c')
+                        && k.modifiers.contains(KeyModifiers::CONTROL)) =>
+            {
+                break;
+            }
+            _ => (),
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

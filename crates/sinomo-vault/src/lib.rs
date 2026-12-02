@@ -12,6 +12,8 @@ mod local_records;
 #[cfg(feature = "service")]
 mod publication;
 #[cfg(feature = "service")]
+mod reveal;
+#[cfg(feature = "service")]
 mod record_receipts;
 #[cfg(feature = "service")]
 mod audit;
@@ -61,6 +63,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Debug, Serialize, Deserialize, thiserror::Error)]
 pub enum Error {
+    #[error("Choose one field to reveal. For a login choose username or password.")]
+    ChooseField,
     #[error("Cluster publication in progress. Resume or cancel publication on the owning device.")]
     PublicationPending,
     #[error(
@@ -212,7 +216,11 @@ impl PlacementExt for Placement {
         let revision = Revision {
             withdrawal: None,
             claims,
-            delegated: item.record.is_some() && !item.grants.is_empty(),
+            delegated: item.record.is_some()
+                && item
+                    .grants
+                    .iter()
+                    .any(|g| g.operation != sinomo_api::vault::HUMAN_REVEAL),
             renewal: item.renewal,
             placement: self.clone(),
             ciphertext_digest: *blake3::hash(&envelope).as_bytes(),

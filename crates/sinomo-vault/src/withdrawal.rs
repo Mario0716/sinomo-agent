@@ -68,6 +68,10 @@ pub(super) fn retired_module_grants(p: &Policy) -> Vec<[u8; 32]> {
         .into_iter()
         .collect()
 }
+pub(super) fn legacy_replica_permit(revision: &Revision, node: &Id) -> Id {
+    let binding = blake3::keyed_hash(&revision.ciphertext_digest, node.as_str().as_bytes());
+    Id::derived("sinomo.vault.legacy-holder.v1", binding.as_bytes())
+}
 impl ReplicaStore {
     pub(crate) fn encrypt_owned(
         &self,
@@ -107,9 +111,20 @@ impl ReplicaStore {
                         .get(node)
                         .filter(|id| !p.withdrawn.contains_key(*id))
                 });
-            policy
-                .replicas
-                .insert(node.clone(), retained.cloned().unwrap_or_else(Id::generate));
+            policy.replicas.insert(
+                node.clone(),
+                retained
+                    .cloned()
+                    .or_else(|| {
+                        prior
+                            .filter(|r| {
+                                r.withdrawal.is_none()
+                                    && r.placement.recipients.get(node) == Some(recipient)
+                            })
+                            .map(|r| legacy_replica_permit(r, node))
+                    })
+                    .unwrap_or_else(Id::generate),
+            );
         }
         if let Some(p) = old {
             policy.manager = p.manager.clone();

@@ -4,6 +4,8 @@ use sinomo_core::Id;
 pub use sinomo_module_api::vault::{FirebaseAction,FirebaseProof,FirebaseSite};
 use std::collections::{BTreeMap, BTreeSet};
 
+pub const HUMAN_OPERATOR: &str = "operator/local";
+pub const HUMAN_REVEAL: &str = "record.human.reveal";
 pub const CHALLENGE: &str = "/vault/v1/operator/challenge";
 pub const MANAGE: &str = "/vault/v1/operator/manage";
 pub const REPLICA: &str = "/vault/v1/replica";
@@ -179,6 +181,16 @@ pub struct PublicationReview {
 
 #[derive(Serialize, Deserialize)]
 pub enum OperatorCommand {
+    RevealField {
+        reference: ItemRef,
+        field: String,
+    },
+    SetReveal {
+        reference: ItemRef,
+        node: Id,
+        revision: u64,
+        allow: bool,
+    },
     PreviewPublication {
         reference: ItemRef,
         additional_holders: Vec<Id>,
@@ -633,6 +645,8 @@ pub enum LibraryKind {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ItemSummary {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reveal_nodes: Vec<Id>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub publication_pending: bool,
     #[serde(default)]

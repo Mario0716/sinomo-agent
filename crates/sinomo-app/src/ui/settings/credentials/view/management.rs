@@ -117,10 +117,19 @@ pub(super) fn edit_panel(
         item.reference.encode(),
     ));
     if !item.owned_here {
-        return body.with_child(primary_label(
+        body = body.with_child(primary_label(
             s,
             "Manage this credential on its owner node.",
         ));
+        if f.library
+            .as_ref()
+            .is_some_and(|l| item.reveal_nodes.contains(&l.local))
+        {
+            body = body
+                .with_child(pass(s, r))
+                .with_child(reveal_controls(s, r, f, item));
+        }
+        return body;
     }
     if !f.library.as_ref().is_some_and(|l| l.local_only) {
         body = body.with_child(btn(s, r, "Back up this item…", |s| {
@@ -227,18 +236,7 @@ pub(super) fn edit_panel(
                 .with_child(action(s, r, "Replace value", Action::Rotate))
         }
     }
-    if !matches!(
-        item.kind,
-        LibraryKind::Subscription { .. } | LibraryKind::Module
-    ) {
-        if let Some(secret) = &f.revealed {
-            body = body
-                .with_child(primary_label(s, secret.expose_secret().to_owned()))
-                .with_child(action(s, r, "Hide value", Action::Hide));
-        } else {
-            body = body.with_child(action(s, r, "Reveal value", Action::Reveal));
-        }
-    }
+    body = body.with_child(reveal_controls(s, r, f, item));
     body.with_child(btn(s, r, "Delete item…", |s| {
         change(s, |f| f.confirm_delete = true)
     }))
@@ -401,4 +399,73 @@ pub(super) fn restore_review(
     column()
         .max_width(680.)
         .with_child(section_panel(r, details))
+}
+
+fn reveal_controls(
+    s: &Shared,
+    r: &ThemeReader,
+    f: &CredentialForm,
+    item: &ItemSummary,
+) -> impl Widget + use<> {
+    let mut panel = column().gap(6.0);
+    if matches!(
+        item.kind,
+        LibraryKind::Module | LibraryKind::Subscription { .. }
+    ) {
+        return panel;
+    }
+    if let Some(value) = &f.revealed
+        && let Some(deadline) = f.reveal_until
+    {
+        return panel
+            .with_child(PrivateValue {
+                label: primary_label(s, value.expose_secret().to_owned()),
+                state: s.clone(),
+                deadline,
+            })
+            .with_child(action(s, r, "Hide value", Action::Hide));
+    }
+    let names: Vec<&str> = match &item.kind {
+        LibraryKind::Fields { names } => names.iter().map(String::as_str).collect(),
+        LibraryKind::Login { .. } => vec!["username", "password"],
+        _ => vec![],
+    };
+    if names.is_empty() {
+        return panel.with_child(action(s, r, "Reveal value", Action::Reveal));
+    }
+    for name in names {
+        let field = name.to_owned();
+        panel = panel.with_child(btn(s, r, &format!("Reveal {name}"), move |s| {
+            s.settings_mut().credentials.reveal_field = Some(field.clone());
+            submit(s, Action::Reveal);
+        }));
+    }
+    panel
+}
+
+// A visible value has no selection, clipboard action or plaintext accessibility node.
+struct PrivateValue {
+    label: Label,
+    state: Shared,
+    deadline: std::time::Instant,
+}
+impl Widget for PrivateValue {
+    fn measure(&mut self, ctx: &mut MeasureCtx, c: Constraints) -> Size {
+        self.label.measure(ctx, c)
+    }
+    fn arrange(&mut self, ctx: &mut ArrangeCtx, b: Rect) {
+        self.label.arrange(ctx, b)
+    }
+    fn paint(&self, ctx: &mut PaintCtx) {
+        if std::time::Instant::now() < self.deadline
+            && self.state.settings().credentials.reveal_until == Some(self.deadline)
+        {
+            self.label.paint(ctx)
+        }
+    }
+    fn semantics(&self, ctx: &mut SemanticsCtx) {
+        let mut node = sui::SemanticsNode::new(ctx.widget_id(), SemanticsRole::Text, ctx.bounds());
+        node.name = Some("Private value visible".into());
+        ctx.push(node);
+    }
 }
