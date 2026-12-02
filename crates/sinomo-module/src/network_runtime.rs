@@ -334,13 +334,8 @@ fn network_capability(name: &str) -> sinomo_core::CapabilityName {
     sinomo_core::CapabilityName::new(name).expect("valid network module capability")
 }
 
-// --- runtime network-module loading (stage C of
-// docs/plans/r0-r1-crate-boundary-refactor.md) ---
-//
-// Built-in transports (Loopback/LAN-TCP) keep their in-crate dial paths
-// inside `sinomo-network`; they are NOT wrapped as registry modules. The
-// registry carries native-dylib network modules, which routing consults
-// before the built-in paths.
+// Routing consults registered native transport modules before the built-in
+// loopback and LAN-TCP dial paths in `sinomo-network`.
 
 /// The daemon's loaded network modules: the registry routing dispatches
 /// through plus the loader-state module id behind each network-module id

@@ -44,9 +44,9 @@ before a change that crosses crates or changes state ownership.
 | `scripts/` | CI, formal, debugging, and Android helpers. |
 | `docs/` | User guides, architecture, developer material, references, plans, evaluation guidance, and research notes. |
 
-The workspace currently has 68 members. Sixty default members build with plain
-`cargo build`; the Android application, the FUSE mount, native module
-artifacts, and benchmark packages are opt-in.
+Plain `cargo build` selects the workspace's `default-members`. Use the
+[workspace and trust-ring guide](workspace-and-trust-rings.md#dependency-shape)
+to inspect which packages build by default.
 
 ## How to Read the Code
 

@@ -377,7 +377,9 @@ Baseline rules:
   term or revision.
 - Capabilities distinguish what a node can observe from what policy permits it
   to do.
-- Device, file, secret, and action authority remains local to the owning node.
+- The executing node enforces device, file, credential and action permissions.
+  A vault holder also needs current quorum authority to use a published
+  credential. See [credential custody](storage-architecture.md#credential-vault).
 
 ## DFS and Service Integration
 

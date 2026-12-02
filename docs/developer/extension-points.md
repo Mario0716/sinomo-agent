@@ -225,6 +225,13 @@ Tests should cover protocol parsing and deterministic request construction
 without live credentials. Live smoke tests must be opt-in because they contact
 external services and may consume quota.
 
+For a vault-bound account, resolve the selected account's credential reference
+and bind each use to the approved endpoint and operation. Recheck authority
+before an external request or retry. Serialize OAuth refresh per account and
+reconcile an uncertain result before another holder refreshes. Return only
+the fields the operation promises, including on upstream errors. A missing
+binding requires reauthentication. See [vault qualification](testing.md#credential-vault-qualification).
+
 ## Native Modules
 
 A native dynamic module lives under `modules/<family>/<name>`, builds as an
@@ -244,6 +251,14 @@ Host-side consumers resolve providers through
 `sinomo_module::ActiveNativeComponent` and keep their typed client in the
 owning domain crate. Do not introduce a new `<interface>-host` crate, duplicate
 loader-state scanning, or add a domain adapter to the `sinomo-runtime` facade.
+
+For module-owned credentials, use the vault host callback on the active
+invocation. The host binds the namespace to the approved module image.
+Keep the opaque reference and your module's resource policy in module state,
+and authorize the resource and action before invoking a credential operation.
+Private readback requires an isolated recipient and returns an encrypted
+envelope. See the [vault ABI](../../crates/sinomo-module-api/src/vault.rs)
+and the [Google Cloud site-grant example](../../modules/cloud/google-cloud/README.md).
 
 Representative packages include Iroh networking, remote management, Windows
 Cloud Files, and WASIX. The latter two implement the generic sandbox-executor
@@ -551,8 +566,9 @@ toolchain artifacts, not only the marker feature on `sinomo-sandbox`.
 ## Configuration and Persistent Paths
 
 Add validated configuration through `ConfigDefinition` and
-`ConfigRegistryBuilder`. Put distributed settings in cluster KV and retain
-secrets, host permissions, and device exposure as node-local state.
+`ConfigRegistryBuilder`. Put distributed settings and opaque credential
+references in cluster KV. Consent to expose a device or host resource stays
+on the node that owns it. Store secret values in the [credential vault](../storage-architecture.md#credential-vault).
 
 The Settings app groups values by App, Node, and Cluster ownership. Node pages
 share an explicit target selected from cluster membership, and configuration

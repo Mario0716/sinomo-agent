@@ -234,12 +234,10 @@ impl EndpointByNodeIndex {
     }
 }
 
-/// Stage C dialability filter: moves endpoints whose transport currently has
-/// no dial path — neither built-in support nor a registered enabled
-/// network-module dialer — to the end of the candidate list. They are never
-/// dropped (a module may be enabled between selection and dial, and callers
-/// may still want them as last-resort evidence), but keeping them early would
-/// burn per-endpoint timeout budgets on transports nothing can dial.
+/// Moves endpoints without a built-in or enabled module dialer to the end of
+/// the candidate list so dialable endpoints get the timeout budget first.
+/// A module may be enabled between selection and dial, and callers can still
+/// use those candidates as last-resort evidence.
 ///
 /// The sort is stable, so the relative order produced by the purpose-specific
 /// ranking above is preserved within each partition.
@@ -789,7 +787,6 @@ pub(crate) fn try_cluster_raft_command_targets_impl(
             }
         }
     }
-    // Stage C: undialable transports go last (see the helper for rationale).
     deprioritize_endpoints_without_dialable_transport(&mut targets);
     Ok(targets)
 }
@@ -1940,7 +1937,6 @@ pub(crate) fn try_prefer_bounded_daemon_command_targets(
             selected.push(endpoint);
         }
     }
-    // Stage C: undialable transports go last (see the helper for rationale).
     deprioritize_endpoints_without_dialable_transport(&mut selected);
     Ok(selected)
 }

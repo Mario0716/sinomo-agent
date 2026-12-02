@@ -579,9 +579,8 @@ pub(crate) fn object_frame_len_prefix(
     Ok(prefix)
 }
 
-// Unconditional since stage C: registry-aware network-module dispatch frames
-// typed requests before handing them to a module, and dylib network modules
-// reuse this codec through the sinomo-core facade.
+// The dispatcher frames typed requests before passing them to a transport
+// module. Native modules share this codec through the sinomo-core facade.
 pub fn encode_object_frame_to_vec<T>(value: &T) -> Result<Vec<u8>, NetworkError>
 where
     T: serde::Serialize + ?Sized,
@@ -627,7 +626,6 @@ pub fn encode_borrowed_object_frame_to_vec(
     Ok(frame)
 }
 
-// Unconditional since stage C: see encode_object_frame_to_vec.
 pub fn decode_single_object_frame_from_slice<T>(frame: &[u8]) -> Result<T, NetworkError>
 where
     T: serde::de::DeserializeOwned,

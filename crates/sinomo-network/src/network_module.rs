@@ -1,5 +1,4 @@
-//! Runtime network-module system (stage C of
-//! docs/plans/r0-r1-crate-boundary-refactor.md).
+//! Runtime registration and dispatch for network transport modules.
 //!
 //! A network module owns one or more non-built-in cluster transports behind
 //! the [`NetworkModule`] trait: it can establish authenticated links to a

@@ -1,15 +1,12 @@
 # Plans
 
-This directory contains proposed or unfinished work plus selected completed and
-historical records that preserve useful design reasoning. Plans are not the
-source of truth for current behavior; use the
-[architecture overview](../architecture.md), subsystem documents, code, and
-tests for that.
+This directory contains unfinished work and selected historical proposals.
+For current behavior, use the [architecture overview](../architecture.md),
+subsystem documents, code, and tests.
 
 | Plan | Status |
 |---|---|
 | [Network verification suite](network-verification-suite.md) | First local harness slice implemented; expanded fault scheduling, route evidence, replay, and performance comparisons remain planned. |
-| [R0/R1 crate boundary refactor](r0-r1-crate-boundary-refactor.md) | Completed implementation record. |
 | [Reactive cluster KV/Raft improvements](reactive-cluster-kv-raft-improvement-plan.md) | First slice completed; bounded group commit landed; P2.9 batching and P1.6 election follow-ups are partial; P2.11 resumable snapshots are planned. |
 | [DFS policy and authority hardening](dfs-policy-and-authority-hardening.md) | Partially implemented: the quorum-loss authority contract is done; reserved object modes, structured policy, and remaining placement inputs are proposed. |
 | [DFS abrupt-node-loss availability](dfs-abrupt-loss-availability.md) | Proposed: shard metadata write sets, automatic takeover of an offline primary, automatic W maintenance and content-target substitution. |
@@ -22,6 +19,6 @@ tests for that.
 | [Formal verification roadmap](formal-verification-roadmap.md) | Active backlog; network slices retired with the legacy transport; post-V7 Rust test restoration and native whole-shard conformance are open. |
 | [System architecture proposal](system-architecture-proposal.md) | Historical and superseded by the current architecture. |
 
-Keep plan status and review dates in the plan itself. When a plan completes,
-reduce durable decisions to the appropriate architecture document and retain
-only history that still helps future maintainers.
+When retiring a plan, move enduring decisions to the owning architecture
+document, operator workflows to the user guide, and repeatable qualification
+procedures to the testing guide. Remove its entry from this index.

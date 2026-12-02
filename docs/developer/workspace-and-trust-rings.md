@@ -19,18 +19,18 @@ Applications -----------------------> R2 services
                   R0 foundation
 ```
 
-| Ring | Crates | Native modules | Rule |
-|---|---:|---:|---|
-| R0 | 10 | 0 | Depends only on R0. |
-| R0 boundary | 1 | 0 | `sinomo-core` aggregates the complete R0 surface. |
-| R1 | 29 | 4 | Crosses R0 through `sinomo-core`. |
-| R1 boundary | 1 | 0 | `sinomo-runtime` aggregates R0 and R1 surfaces. |
-| R2 | 14 | 1 | Crosses R0/R1 through `sinomo-runtime`. |
-| Application | 7 | 1 | May use R2 directly; uses R0/R1 through `sinomo-runtime`. |
+| Ring | Dependency rule |
+|---|---|
+| R0 | Depends only on R0. |
+| R0 boundary | `sinomo-core` exposes the R0 foundation. |
+| R1 | Crosses R0 through `sinomo-core`. |
+| R1 boundary | `sinomo-runtime` exposes R0 and R1 through client and host profiles. |
+| R2 | Crosses R0/R1 through `sinomo-runtime`. |
+| Application | May use R2 directly. Uses `sinomo-runtime` for R0/R1. |
 
-Crates live under `crates/`; native module packages live under `modules/*/*`.
-Counts describe the current workspace and can change. The manifest metadata and
-boundary test, not this table, are authoritative.
+Crates live under `crates/` and native module packages under `modules/*/*`.
+Use `cargo metadata --no-deps --format-version 1` to inspect workspace
+membership, default members and each package's ring.
 
 Stable ABI crates have narrow reviewed exceptions for the object codec. Native
 modules are leaf plugin artifacts and remain outside default members. Optional
@@ -107,7 +107,8 @@ Dependency ownership and data ownership reinforce each other:
 | Identity, membership, compact cluster configuration | R0 cluster and KV |
 | Local path contracts and storage registry | R0 local/storage foundation |
 | DFS namespace, versions, content placement, repair | R1 DFS/VFS services |
-| Credentials, host consent, device exposure | R1 node-local authority |
+| Local credentials and published replicas | R1 [credential vault](../storage-architecture.md#credential-vault) |
+| Host consent and device exposure | Node-local permission store and the runtime enforcing the effect |
 | Build artifacts, rollout desired state, activation | R1 build/module/rollout boundaries |
 | Agent sessions, context, memory projections | R2 agent and memory services |
 | Presentation and operator intent | Applications |

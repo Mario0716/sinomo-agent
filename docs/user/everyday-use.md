@@ -282,8 +282,14 @@ sinomo models runtime
 sinomo models help
 ```
 
-Do not place provider credentials in cluster KV. Authenticate on the node that
-will use the provider with `sinomo providers auth <provider>`.
+Connect an account in **Settings → Providers** or run
+`sinomo providers auth "$PROVIDER" --account "$ACCOUNT"` on an enrolled
+credential holder. In Providers, you can enter a key, sign in with a supported
+subscription, or use **Choose saved credential** to link a compatible vault
+item. **Manage in Credentials** opens the linked item. Its **Used by provider
+accounts** section shows which accounts share it. Deleting that item keeps
+their configurations and requires each account to reconnect. See
+[credential setup and publication](cluster-operations.md#local-credentials-and-cluster-publication).
 
 The graphical app's **Settings > Providers** page shows each account's API and
 tool capabilities, including Responses, realtime voice, hosted search/image

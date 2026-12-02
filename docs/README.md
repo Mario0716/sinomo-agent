@@ -24,6 +24,7 @@ Start with the [user and operator guide](user/README.md).
 | Diagnose common local, cluster, provider, DFS, rollout, and sandbox failures | [Troubleshooting](user/troubleshooting.md) |
 | Understand the shared filesystem and placement policies | [SIFS reference](sifs.md) |
 | Capture, retain, restore, or recover file content | [File history](user/file-history.md) |
+| Store credentials privately, share them with approved devices, or recover them | [Credential vault](user/cluster-operations.md#local-credentials-and-cluster-publication) |
 
 The installed CLI is authoritative for command syntax:
 
@@ -60,8 +61,8 @@ documentation audience. Supporting evidence includes:
   model hierarchy, evidence classes, checks, and known omissions.
 - [Research notes](research_notes/README.md) map relevant literature and design
   options; they are not normative contracts.
-- [Plans](plans/README.md) separate active/future work and retained
-  implementation history from the current architecture.
+- [Plans](plans/README.md) cover unfinished work and selected historical
+  proposals.
 - Benchmark-specific protocols live with their harnesses under
   `modules/benchmark/sinomo-benchmarks/`.
 

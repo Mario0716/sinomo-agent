@@ -73,8 +73,8 @@ Human-readable formats are appropriate for:
 - workspace content owned by users or agents.
 
 The choice between binary and text follows the file's audience and contract,
-not convenience in one call site. Secrets remain node-local and private even
-when their transport or provider requires JSON.
+not convenience in one call site. Keep provider credentials in private
+storage regardless of their wire encoding.
 
 ## Storage Migrations
 
@@ -109,7 +109,7 @@ ownership rules:
 |---|---|
 | Runtime identity and daemon state | Exact files or tightly owned daemon subtrees. |
 | Human-managed configuration | Explicit configuration documents under the shared config hierarchy. |
-| Credentials and tokens | Node-local private files owned by the provider or authentication subsystem. |
+| Credentials and tokens | The vault owns encrypted local items and approved cluster replicas. External sign-in tools retain their own credentials. |
 | DFS metadata and content | Owned dynamic subtrees registered by DFS. |
 | Workspaces and exposed files | Reasoned escape paths because contents are intentionally arbitrary. |
 | Evolution jobs and review artifacts | Higher-ring subtrees intended for operator and agent inspection. |
@@ -119,6 +119,30 @@ ownership rules:
 Cluster-wide configuration belongs in cluster KV or a shared configuration
 document according to the owning subsystem. A local file must not quietly become
 an alternate source of authority for distributed settings.
+
+## Credential Vault
+
+`sinomo-vault` encrypts private record contents before writing them to
+SQLite. Each device protects its own storage and unwrapping keys. A local
+item can be created and recovered before a cluster exists. Enrolling the
+device leaves those items local. Publishing one requires the operator to
+approve the target cluster and the holders that will receive an encrypted copy.
+
+For a published item, the vault makes the encrypted revision durable on an
+approved holder before publishing its reference through quorum. Cluster KV
+holds the signed authority and ciphertext digest. The credential, private
+label, grant descriptions and unwrapping keys stay out of KV and SIFS.
+Approved holders synchronize encrypted revisions over end-to-end protected
+Sinomo routes, including through relays.
+
+An unlocked holder checks current membership, placement and permission before
+using a credential. With quorum available, a current holder can serve an
+authorized workload while the owner is offline. A holder cut off from quorum
+keeps its ciphertext and pauses use, reveal and transfer. On rejoin it
+reconciles withdrawals, rotations and deletions before serving the item.
+Removing a holder requires re-encryption for the remaining holders and
+cleanup on the removed device.
+See the [operator guide to publication and recovery](user/cluster-operations.md#local-credentials-and-cluster-publication).
 
 ## Build, Artifact, and Activation Storage
 

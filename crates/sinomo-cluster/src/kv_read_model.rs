@@ -893,8 +893,7 @@ pub(crate) fn cluster_node_status_map_from_kv(
 }
 
 /// KV-backed [`ClusterDirectory`]: serves the routing layer from the local
-/// cluster KV snapshot. Moves to `sinomo-cluster` with the rest of this file
-/// in stage B-ii; the daemon then registers it via
+/// cluster KV snapshot. The daemon registers it via
 /// [`sinomo_network::set_cluster_directory_provider`].
 pub struct KvClusterDirectory {
     paths: ClusterPaths,

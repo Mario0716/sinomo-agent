@@ -9591,9 +9591,7 @@ fn cluster_state_sync_rejects_unsafe_voter_reconfiguration() {
     removed_voter_state.members.clear();
     let removed_error =
         sync_cluster_state_to_kv(&paths, &removed_voter_state).expect_err("reject voter removal");
-    // The refactor's cluster boundary converts KV errors into detail strings
-    // (docs/plans/r0-r1-crate-boundary-refactor.md, provider-trait section);
-    // the rejection semantics are asserted through the carried detail.
+    // The cluster error carries the reason KV rejected the transition.
     let removed_detail = removed_error.to_string();
     assert!(
         removed_detail.contains("invalid raft config transition"),

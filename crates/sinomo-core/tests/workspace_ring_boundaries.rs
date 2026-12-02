@@ -2,9 +2,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Stage F of docs/plans/r0-r1-crate-boundary-refactor.md flips this to `true`,
-/// at which point R1 crates must reach R0 exclusively through the `sinomo-core`
-/// facade instead of depending on R0 crates directly.
+/// R1 crates reach R0 through `sinomo-core`, subject to the ABI exception below.
 const FACADE_MIGRATION_COMPLETE: bool = true;
 
 /// Stable dylib ABI crates may depend directly on `sinomo-object` so native

@@ -167,6 +167,14 @@ Ordinary node and cluster configuration uses authenticated configuration
 authority without requiring remote-management consent. Reading
 configuration or changing a module's enablement never grants host access.
 
+The credential vault also requires local consent to hold secrets. The item
+owner approves each replica and grants a workload a specific operation and
+destination. An approved executor can perform that operation for a caller on
+another node and return the result while keeping the credential private.
+Human reveal on another holder requires separate approval and local
+reauthentication. Use a separately trusted holder when an agent has
+administrator-equivalent access to a host. See [credential vault storage and authority](storage-architecture.md#credential-vault).
+
 ### Network Boundary
 
 Cluster communication is composed from independent contracts. Direct transports
@@ -461,11 +469,14 @@ execute in daemon services; the GUI never opens their authority stores or
 invokes CLI handlers on a normal desktop build.
 
 Desktop `sinomo-app` uses the runtime `client` profile plus the narrowly named
-device, module, and observation client profiles. Its normal dependency closure
-must not contain daemon, DFS, module-host, observation-recorder, agent, CLI,
-product-composition, build, rollout, sandbox, or VFS-host implementations. The
-workspace ring-boundary test checks the desktop graph per target for those
-packages without constraining its transitive package count, so host test
+device, module, and observation client profiles. Through `sinomo-client`, the
+vault client profile also supports a private local library before cluster
+setup. Published credentials use the daemon's vault service. The desktop
+app's normal dependency closure must not contain daemon, DFS, module-host,
+observation-recorder, agent, CLI, product-composition, build, rollout, sandbox,
+or VFS-host implementations. The workspace ring-boundary test checks the
+desktop graph per target for those packages without constraining its
+transitive package count, so host test
 fixtures and workspace feature unification cannot hide a client dependency
 leak. Feature unification while building a multi-binary installer may compile
 the host graph for the sibling daemon artifact; it must not expose host types

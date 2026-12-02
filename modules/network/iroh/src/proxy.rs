@@ -2,9 +2,8 @@
 //! load/create, and the accept/forward loop that relays inbound full-duplex
 //! byte streams to the local daemon control address over TCP.
 //!
-//! Moved out of `crates/sinomo-network/src/roaming.rs` in stage C of
-//! docs/plans/r0-r1-crate-boundary-refactor.md. The proxy deliberately does
-//! not interpret object-RPC/session frames or collect transfer bodies.
+//! The proxy forwards opaque streams. Object-RPC framing and transfer-body
+//! handling belong to the endpoints.
 
 use crate::endpoint::{IrohEndpointRecord, IrohRelayMode, iroh_endpoint_dir};
 use fs2::FileExt;

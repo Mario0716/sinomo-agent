@@ -115,6 +115,55 @@ cargo clippy --workspace --all-targets
 Plain `cargo test` is not every workspace member. Platform-specific and opt-in
 module packages may require their own feature and environment.
 
+## Credential vault qualification
+
+Use disposable vaults, unique synthetic values and a controlled HTTPS
+recipient. The focused suites cover custody and recovery, agent tools,
+private UI and the provider migration writer floor.
+
+```sh
+cargo test -p sinomo-vault --lib
+cargo test -p sinomo-agent --lib tools::credential::
+cargo test -p sinomo-app --lib ui::settings::credentials::
+cargo test -p sinomo-kv --test vault_writer_floor
+```
+
+- **Private entry and use.** Drive grant review, reveal, cancellation and
+  denial through the app and CLI. Have the recipient echo a synthetic secret
+  in an error. Confirm the approved request reached the recipient and the
+  denied request did not. Inspect agent transcripts, accessibility output,
+  captures, recordings, logs, traces, settings, KV snapshots, sandbox files
+  and vault database sidecars for the value. For module-owned secrets, also
+  exercise the actual native invocation, including denial after unload or an
+  image change.
+- **Cluster authority.** Use separate stores for the owner, a second holder,
+  a caller and a relay. Verify that the caller and relay receive no plaintext
+  or usable key material. Interrupt sync before the durable acknowledgment,
+  then retry. Race a one-use grant and an OAuth refresh across holders. Test
+  a lost recipient reply, a replacement member key and a peer that cannot
+  negotiate protected transport. After removal or deletion, reconnect a
+  partitioned holder and reopen an older snapshot. Verify that stale
+  credentials cannot serve a request.
+- **Recovery and upgrades.** Restore a local archive on a fresh offline vault
+  and a cluster archive on an approved replacement. Exercise a stale preview,
+  interruption and repeat confirmation. Check the reviewed references and
+  permissions. For provider cutover, migrate two accounts with different
+  bindings, interrupt the migration, then restart with the retained settings.
+  Check that each account uses its selected credential and approved endpoint.
+  Attempt a write with a pre-vault binary against the migrated state.
+- **Platform unlock.** Exercise setup, unlock, key removal and recovery on a
+  disposable account or device for each supported OS. Linux uses Secret
+  Service, Windows uses user-scoped DPAPI, macOS uses the login Keychain, and
+  Android uses Keystore. On a headless node, restart with and without its
+  configured external key. Native key-store tests and their prerequisites
+  are in the [platform client](../../crates/sinomo-client/src/vault/platform.rs).
+
+On macOS, run `cargo test -p sinomo-client --lib keychain_unlock_and_removal -- --ignored`
+in a disposable unlocked login Keychain. On Windows, run
+`cargo test -p sinomo-client --lib windows_account_key_is_bound_to_the_vault_slot`
+as the test user. Also exercise vault unlock and restore through the client
+on each target OS.
+
 ## Runtime Tests
 
 Runtime tests exercise registered product behavior rather than Cargo test
@@ -473,6 +522,7 @@ architecture requires.
 | Daemon lifecycle or rollout | Daemon/rollout tests and process-level activation/recovery scenario (`docker/test-rollout-recovery.sh`) |
 | Sandbox/toolchain | Actual backend build and matching verifier |
 | Provider or agent protocol | Scripted-provider tests or scenarios; opt-in live smoke only when required |
+| Credential custody, delegated use or recovery | [Vault qualification](#credential-vault-qualification) for the affected authority, privacy and platform boundaries |
 | Performance optimization | Correctness gates plus before/after benchmark on a recorded environment; DFS/cluster work uses the performance analysis skill's standard tables |
 | User command | Parser/help tests, domain tests, and updated user guide |
 | Documentation only | `python3 scripts/docs/check_links.py`, `python3 scripts/docs/check_content.py` and `git diff --check` |

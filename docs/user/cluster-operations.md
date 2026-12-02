@@ -234,7 +234,9 @@ sinomo vault reveal "$ITEM" --local --field customer_id
 ```
 
 Joining a cluster and enrolling the device leave local items private. To share
-one, open the local item, enter any additional holder node IDs, and choose
+an item, first enroll the owner and each intended holder through **Vault
+settings → Enroll this device** or `sinomo vault enroll` on that device.
+Open the local item on the owner, enter any additional holder node IDs, and choose
 **Review cluster publication**. Check the cluster, item, and every holder, then
 reauthenticate and choose **Approve publication**. The owner remains a holder.
 The cluster item keeps its reference and starts with no agent grants.
@@ -296,6 +298,13 @@ selected field, then reauthenticate to approve. A changed item requires a
 fresh review. **Replicas** shows custody separately. Check a candidate node’s
 enrollment before approving an encrypted copy. **Activity** shows receipts
 from reachable holders and identifies gaps in the history.
+
+When a chat agent needs access, it can request an action and its exact HTTPS
+destination. In the chat, choose **Review in Credentials**, authenticate, and
+select a matching item owned on this device. Check the requesting agent,
+node, field and duration, then choose **Review grant** and confirm. The agent
+receives only the approved action and its result. Keep passwords and private
+field values in the Credentials screen.
 
 Use **Settings → Credentials** on an approved node or enter a value at a private
 terminal. The login adapter supports HTTPS billing services that accept Basic

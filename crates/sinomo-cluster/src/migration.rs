@@ -1,13 +1,11 @@
 //! Single-node cluster migration: plan, storage quarantine, migration
 //! records, and node-local config import.
 //!
-//! Stage G2 of docs/plans/r0-r1-crate-boundary-refactor.md moved this
-//! machinery here from the CLI so the daemon's `/cluster/control/join` can
-//! migrate a settled node to another cluster. The flow is: plan (validate the
-//! invite against the source cluster), write the migration record into the
-//! source KV, quarantine the source cluster storage, run a fresh join against
-//! the target, then import the node-local config keys from the quarantined
-//! source snapshot — rolling the quarantine back if the join fails.
+//! The daemon's `/cluster/control/join` uses this procedure to migrate a
+//! settled node. It validates the invite against the source cluster, records
+//! the migration in source KV, and quarantines the source storage. A successful
+//! join imports node-local config from the quarantined snapshot. A failed
+//! join rolls the quarantine back.
 //!
 //! Ring note: everything here is transport-record and file-system level; the
 //! quarantine accepts caller-provided extra move pairs so r1 surfaces (the

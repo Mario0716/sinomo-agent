@@ -286,8 +286,11 @@ API keys, custom endpoints, and model options can also be configured per Sinomo
 provider account. The providers appear in desktop settings and CLI completion.
 `sinomo providers auth grok --account work` and
 `sinomo providers auth kimi --account work` use the existing credential flow.
-Authenticated model discovery uses the selected account's endpoint and key;
-built-in model suggestions do not establish account entitlement.
+Authenticated model discovery uses the selected account's endpoint and
+credential. A vault-bound account resolves its saved reference. If the item
+has been deleted, the account requires reauthentication even when an API-key
+environment variable is set. Built-in model suggestions do not establish
+account entitlement.
 
 ## Gemini
 
