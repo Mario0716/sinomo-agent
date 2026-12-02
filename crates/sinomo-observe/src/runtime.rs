@@ -215,7 +215,7 @@ pub struct ObserveTracesRequest {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-pub struct ObserveTracesResponse {
+pub struct ObserveTracesResponse<R = ObserveTraceRecord> {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capacity: Option<usize>,
     /// Advance the next request to this cursor, even when filters return no rows.
@@ -225,7 +225,7 @@ pub struct ObserveTracesResponse {
     pub first_available_sequence: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub process: Option<ObserveTraceProcess>,
-    pub records: Vec<ObserveTraceRecord>,
+    pub records: Vec<R>,
     /// Whether the requested capture is still active on this process. `None`
     /// means the request did not filter by capture ID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -383,7 +383,7 @@ struct ObserveRuntime {
     filter_handle: reload::Handle<EnvFilter, Registry>,
     metrics: Arc<ObserveMetricsRecorder>,
     logs: Arc<Mutex<crate::logs::LogBuffer>>,
-    traces: Arc<Mutex<VecDeque<ObserveTraceRecord>>>,
+    traces: Arc<Mutex<VecDeque<Arc<ObserveTraceRecord>>>>,
     dropped_traces: Arc<AtomicU64>,
     capture: Arc<Mutex<Option<ActiveObserveCapture>>>,
     control_update: Arc<Mutex<()>>,
@@ -1262,6 +1262,13 @@ fn register_observe_self_metric_descriptors() {
             ObserveMetricAggregation::Sum,
             Vec::<&str>::new(),
         );
+        for (name, help) in [
+            ("sinomo.observe.trace_snapshot.lock_wait_us", "Time a trace snapshot waited for the producer ring lock."),
+            ("sinomo.observe.trace_snapshot.lock_hold_us", "Time a trace snapshot held the ring lock while selecting records."),
+        ] {
+            register(name, ObserveMetricKind::Histogram, ObserveMetricUnit::Microseconds,
+                help, ObserveMetricAggregation::MergeHistogram, Vec::<&str>::new());
+        }
         register(
             "sinomo.observe.trace_buffer.records",
             ObserveMetricKind::Gauge,
@@ -1477,6 +1484,28 @@ fn parse_trace_capacity(value: Option<&str>) -> Result<usize, ObserveError> {
 }
 
 pub fn read_observe_traces(request: &ObserveTracesRequest) -> ObserveTracesResponse {
+    let snapshot = read_shared_observe_traces(request);
+    ObserveTracesResponse {
+        records: snapshot
+            .records
+            .into_iter()
+            .map(Arc::unwrap_or_clone)
+            .collect(),
+        capacity: snapshot.capacity,
+        first_available_sequence: snapshot.first_available_sequence,
+        last_sequence: snapshot.last_sequence,
+        process: snapshot.process,
+        capture_active: snapshot.capture_active,
+        dropped_records: snapshot.dropped_records,
+        truncated: snapshot.truncated,
+    }
+}
+
+/// Keep the selected records alive across eviction or clear. The RPC serializes
+/// these same records after releasing the producer's ring lock.
+pub(crate) fn read_shared_observe_traces(
+    request: &ObserveTracesRequest,
+) -> ObserveTracesResponse<Arc<ObserveTraceRecord>> {
     let Some(runtime) = OBSERVE_RUNTIME.get() else {
         return ObserveTracesResponse {
             capacity: None,
@@ -1495,6 +1524,7 @@ pub fn read_observe_traces(request: &ObserveTracesRequest) -> ObserveTracesRespo
         .capture_id
         .as_ref()
         .map(|capture_id| runtime.current_capture_id().as_ref() == Some(capture_id));
+    let started = Instant::now();
     let Ok(traces) = runtime.traces.lock() else {
         return ObserveTracesResponse {
             capacity: None,
@@ -1507,9 +1537,16 @@ pub fn read_observe_traces(request: &ObserveTracesRequest) -> ObserveTracesRespo
             truncated: true,
         };
     };
+    let acquired = Instant::now();
     let dropped_records = runtime.dropped_traces.load(Ordering::Relaxed);
     let mut response = trace_ring_response(&traces, request, dropped_records);
     drop(traces);
+    let released = Instant::now();
+    metrics::histogram!("sinomo.observe.trace_snapshot.lock_wait_us")
+        .record((acquired - started).as_secs_f64() * 1e6);
+    metrics::histogram!("sinomo.observe.trace_snapshot.lock_hold_us")
+        .record((released - acquired).as_secs_f64() * 1e6);
+
     response.process = Some(observe_trace_process());
     response.capacity = Some(runtime.trace_capacity);
     response.capture_active = capture_active;
@@ -1517,10 +1554,10 @@ pub fn read_observe_traces(request: &ObserveTracesRequest) -> ObserveTracesRespo
 }
 
 fn trace_ring_response(
-    traces: &VecDeque<ObserveTraceRecord>,
+    traces: &VecDeque<Arc<ObserveTraceRecord>>,
     request: &ObserveTracesRequest,
     dropped_records: u64,
-) -> ObserveTracesResponse {
+) -> ObserveTracesResponse<Arc<ObserveTraceRecord>> {
     let first_available_sequence = traces.front().map(|record| record.sequence);
     let last_sequence = traces.back().map_or_else(
         || {
@@ -1536,31 +1573,38 @@ fn trace_ring_response(
             cursor > last_sequence
                 || first_available_sequence.is_some_and(|first| cursor.saturating_add(1) < first)
         });
-    let mut records = traces
+    // The cursor is exclusive and sequences stay ordered across wraparound.
+    // Scan backward so a limited response only retains its newest matches.
+    let mut matches = traces
         .iter()
-        .filter(|record| {
+        .rev()
+        .take_while(|r| {
             request
                 .after_sequence
-                .is_none_or(|cursor| record.sequence > cursor)
-                && request
-                    .target_prefix
-                    .as_ref()
-                    .is_none_or(|prefix| record.target.starts_with(prefix))
+                .is_none_or(|after| r.sequence > after)
+        })
+        .filter(|r| {
+            request
+                .target_prefix
+                .as_ref()
+                .is_none_or(|p| r.target.starts_with(p))
                 && request
                     .traceparent
                     .as_ref()
-                    .is_none_or(|traceparent| record.traceparent.as_ref() == Some(traceparent))
+                    .is_none_or(|id| r.traceparent.as_ref() == Some(id))
                 && request
                     .capture_id
                     .as_ref()
-                    .is_none_or(|capture_id| record.capture_id.as_ref() == Some(capture_id))
-        })
-        .cloned()
-        .collect::<Vec<_>>();
-    let limit_truncated = request.limit > 0 && records.len() > request.limit;
-    if limit_truncated {
-        records = records.split_off(records.len() - request.limit);
-    }
+                    .is_none_or(|id| r.capture_id.as_ref() == Some(id))
+        });
+    let limit = if request.limit == 0 {
+        usize::MAX
+    } else {
+        request.limit
+    };
+    let mut records = matches.by_ref().take(limit).cloned().collect::<Vec<_>>();
+    let limit_truncated = matches.next().is_some();
+    records.reverse();
     ObserveTracesResponse {
         capacity: None,
         process: None,
@@ -1787,7 +1831,7 @@ fn observe_quiet_filter_directives_from_env() -> Vec<String> {
 struct ObserveTraceLayer {
     trace_capacity: usize,
     logs: Arc<Mutex<crate::logs::LogBuffer>>,
-    traces: Arc<Mutex<VecDeque<ObserveTraceRecord>>>,
+    traces: Arc<Mutex<VecDeque<Arc<ObserveTraceRecord>>>>,
     dropped_traces: Arc<AtomicU64>,
     capture: Arc<Mutex<Option<ActiveObserveCapture>>>,
 }
@@ -2099,11 +2143,15 @@ impl ObserveTraceLayer {
     fn push_trace(&self, mut record: ObserveTraceRecord) {
         if let Ok(mut traces) = self.traces.lock() {
             record.sequence = NEXT_OBSERVE_TRACE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-            if traces.len() >= self.trace_capacity {
-                traces.pop_front();
+            let evicted = if traces.len() >= self.trace_capacity {
                 self.dropped_traces.fetch_add(1, Ordering::Relaxed);
-            }
-            traces.push_back(record);
+                traces.pop_front()
+            } else {
+                None
+            };
+            traces.push_back(Arc::new(record));
+            drop(traces);
+            drop(evicted);
         } else {
             self.dropped_traces.fetch_add(1, Ordering::Relaxed);
         }
@@ -3172,7 +3220,7 @@ mod tests {
             fields: serde_json::Value::Null,
         };
         let traces = Arc::new(Mutex::new(VecDeque::from(vec![
-            template;
+            Arc::new(template);
             TRACE_BUFFER_LIMIT
         ])));
         let dropped_traces = Arc::new(AtomicU64::new(0));

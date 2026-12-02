@@ -1210,7 +1210,10 @@ impl Service for ObserveService {
                 }
                 OBSERVE_TRACES_ROUTE => {
                     let request: ObserveTracesRequest = ctx.decode_request_body(&request).await?;
-                    ctx.respond_value(OBSERVE_TRACES_ROUTE, read_observe_traces(&request))?;
+                    ctx.respond_value(
+                        OBSERVE_TRACES_ROUTE,
+                        runtime::read_shared_observe_traces(&request),
+                    )?;
                 }
                 OBSERVE_CONTROL_ROUTE => {
                     let request: ObserveControlRequest = ctx.decode_request_body(&request).await?;
