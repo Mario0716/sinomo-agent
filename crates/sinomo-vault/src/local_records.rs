@@ -21,7 +21,7 @@ impl ReplicaStore {
         db.execute_batch(
             "CREATE TABLE IF NOT EXISTS local_records (
             reference TEXT PRIMARY KEY, revision INTEGER NOT NULL, sealed BLOB NOT NULL
-        ) WITHOUT ROWID;",
+        ) WITHOUT ROWID; CREATE TABLE IF NOT EXISTS local_publications(reference TEXT PRIMARY KEY, sealed BLOB NOT NULL) WITHOUT ROWID;",
         )?;
         Ok(db)
     }
@@ -34,7 +34,12 @@ impl ReplicaStore {
         .into_bytes()
     }
 
-    fn seal_local(&self, reference: &ItemRef, version: u64, item: &Item) -> Result<Vec<u8>> {
+    pub(crate) fn seal_local(
+        &self,
+        reference: &ItemRef,
+        version: u64,
+        item: &Item,
+    ) -> Result<Vec<u8>> {
         if item.module_owner.is_some()
             || item.renewal.is_some()
             || !item.grants.is_empty()
@@ -75,6 +80,20 @@ impl ReplicaStore {
         ))
     }
 
+    fn publication_pending(db: &Connection, r: &ItemRef) -> Result<bool> {
+        Ok(db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM local_publications WHERE reference=?1)",
+            [r.encode()],
+            |row| row.get(0),
+        )?)
+    }
+    fn require_unpublished(db: &Connection, r: &ItemRef) -> Result<()> {
+        if Self::publication_pending(db, r)? {
+            return Err(Error::PublicationPending);
+        }
+        Ok(())
+    }
+
     /// This entry point has no cluster data source or path to the replica table.
     pub fn manage_local(&self, command: OperatorCommand) -> Result<OperatorReply> {
         self.check_host()?;
@@ -94,6 +113,7 @@ impl ReplicaStore {
                     let reference = ItemRef::parse(&row?).ok_or(Error::Crypto)?;
                     let (revision, item) = self.local_item(&tx, &reference)?;
                     reply.items.push(ItemSummary {
+                        publication_pending: Self::publication_pending(&tx, &reference)?,
                         kind: records::library_kind(&item)?,
                         owned_here: true,
                         reference,
@@ -121,6 +141,7 @@ impl ReplicaStore {
             }
             OperatorCommand::Edit { reference, change } => {
                 let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                Self::require_unpublished(&tx, &reference)?;
                 let (revision, mut item) = self.local_item(&tx, &reference)?;
                 records::edit_value(&mut item, change)?;
                 let version = revision.checked_add(1).ok_or(Error::Invalid)?;
@@ -136,16 +157,21 @@ impl ReplicaStore {
                 reply.reference = Some(reference);
             }
             OperatorCommand::Reveal { reference } => {
-                reply.revealed = Some(self.local_item(&db, &reference)?.1.value)
+                let tx = db.transaction()?;
+                Self::require_unpublished(&tx, &reference)?;
+                reply.revealed = Some(self.local_item(&tx, &reference)?.1.value)
             }
             OperatorCommand::Delete { reference } if reference.owner_key == owner_key => {
-                if db.execute(
+                let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                Self::require_unpublished(&tx, &reference)?;
+                if tx.execute(
                     "DELETE FROM local_records WHERE reference=?1",
                     [reference.encode()],
                 )? != 1
                 {
                     return Err(Error::Denied);
                 }
+                tx.commit()?;
             }
             _ => return Err(Error::Denied),
         }

@@ -10,6 +10,8 @@ use sinomo_runtime::{
 use std::collections::{BTreeMap, BTreeSet};
 
 enum Command {
+    Publish(ItemRef, Vec<Id>, bool),
+    CancelPublication(ItemRef),
     Local(Box<Command>),
     DeviceUnlock,
     ConfigureUnlock {
@@ -89,6 +91,10 @@ fn spec() -> CliCommandSpec {
     let mut root=CliCommandSpec::new("vault", "manage encrypted cluster credentials on this node")
         .help_on_empty()
         .with_children([
+            CliCommandSpec::new("publish","review and publish a local item to the current cluster")
+                .with_positionals([positional("reference"),CliPositionalSpec::optional(CliValueSpec::new("additional-holder","NODE_ID")).repeatable()])
+                .with_options([CliOptionSpec::flag("--preview","show the proposed publication without changing it")]),
+            CliCommandSpec::new("cancel-publication","release an uncommitted publication after checking cluster authority").with_positionals([positional("reference")]),
             CliCommandSpec::new("device-unlock","unlock using the configured device or external key"),
             CliCommandSpec::new("configure-unlock","configure the OS key store or a private external key file").with_options([
                 CliOptionSpec::value("--key-file","create a new external unlock file",CliValueSpec::new("path","ABSOLUTE_PATH")),
@@ -236,6 +242,15 @@ fn parse(m: &CliCommandMatches) -> Result<Command, CliParseError> {
     let args = m.positionals();
     let reference = || ItemRef::parse(args.first().ok_or_else(invalid)?).ok_or_else(invalid);
     let command = match m.command_name() {
+        "publish" => Command::Publish(
+            reference()?,
+            args[1..]
+                .iter()
+                .map(|s| Id::new(s).map_err(|_| invalid()))
+                .collect::<Result<_, _>>()?,
+            m.contains("--preview"),
+        ),
+        "cancel-publication" => Command::CancelPublication(reference()?),
         "withdrawals" => Command::WithdrawalDirectory,
         "prepare-withdrawal-device" => {
             Command::PrepareDevice(reference()?, args[1].parse().map_err(|_| invalid())?)
@@ -532,6 +547,40 @@ fn run(command: Command) -> Result<(), CliCommandError> {
             return Ok(());
         }
 
+        Command::CancelPublication(reference) => OperatorCommand::CancelPublication { reference },
+        Command::Publish(reference, additional_holders, preview) => {
+            use std::io::Write;
+            let review = sinomo_client::vault::manage(
+                &data,
+                SecretValue::new(passphrase.expose_secret().into()),
+                OperatorCommand::PreviewPublication {
+                    reference,
+                    additional_holders,
+                },
+            )
+            .map_err(CliCommandError::new)?
+            .publication
+            .ok_or_else(|| CliCommandError::new("Missing publication review"))?;
+            let mut out = private_terminal()?;
+            writeln!(
+                out,
+                "Item {} · {} · revision {}\nCluster {}",
+                serde_json::to_string(&review.label)
+                    .map_err(|_| CliCommandError::new("Invalid label"))?,
+                review.reference.encode(),
+                review.revision,
+                review.cluster
+            )
+            .map_err(|e| CliCommandError::new(e.to_string()))?;
+            for (node, holder) in &review.holders {
+                writeln!(out, "Holder {node} · {}", holder.wrapping_key)
+                    .map_err(|e| CliCommandError::new(e.to_string()))?;
+            }
+            if preview || prompt("Type PUBLISH to approve: ")?.expose_secret() != "PUBLISH" {
+                return Ok(());
+            }
+            OperatorCommand::PublishLocal { review }
+        }
         Command::SetField(reference, name) => OperatorCommand::Edit {
             reference,
             change: sinomo_runtime::api::vault::ItemEdit::SetField {

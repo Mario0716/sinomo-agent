@@ -14,6 +14,7 @@ use sinomo_runtime::core::Id;
 #[derive(Default, Copy, Clone, Eq, PartialEq)]
 enum Page {
     Setup,
+    PublicationReview,
     RestoreReview,
     Withdrawals,
     #[default]
@@ -54,6 +55,8 @@ pub(super) struct CredentialForm {
     passphrase: Zeroizing<String>,
     confirm_passphrase: Zeroizing<String>,
     needs_setup: bool,
+    publication: Option<sinomo_runtime::api::vault::PublicationReview>,
+    additional_holders: String,
     restore_preview: Option<sinomo_runtime::api::vault::RestorePreview>,
     backup_path: String,
     identity_path: String,
@@ -96,6 +99,9 @@ pub(super) struct CredentialForm {
 
 #[derive(Copy, Clone)]
 enum Action {
+    PreviewPublication,
+    Publish,
+    CancelPublication,
     Initialize,
     LocalLibrary,
     Withdrawals,
@@ -164,6 +170,27 @@ impl CredentialForm {
                 }),
             },
             Action::Hide => return Err("The private view is closed.".into()),
+            Action::PreviewPublication => OperatorCommand::PreviewPublication {
+                reference: reference()?,
+                additional_holders: self
+                    .additional_holders
+                    .split_whitespace()
+                    .map(|s| Id::new(s).map_err(|_| "Enter space-separated node IDs."))
+                    .collect::<Result<_, _>>()?,
+            },
+            Action::Publish => OperatorCommand::PublishLocal {
+                review: self
+                    .publication
+                    .clone()
+                    .filter(|p| {
+                        Some(&p.reference) == self.selected.as_ref()
+                            && self.page == Page::PublicationReview
+                    })
+                    .ok_or("Review this publication first.")?,
+            },
+            Action::CancelPublication => OperatorCommand::CancelPublication {
+                reference: reference()?,
+            },
             Action::Reveal => OperatorCommand::Reveal {
                 reference: reference()?,
             },
@@ -585,6 +612,8 @@ impl CredentialForm {
     }
     fn navigate(&mut self, page: Page, item: Option<ItemRef>, detail: Detail) {
         self.confirm_passphrase.clear();
+        self.publication = None;
+        self.additional_holders.clear();
         self.restore_preview = None;
         self.page = page;
         self.selected = item;
@@ -672,6 +701,9 @@ impl CredentialForm {
         let output = match result {
             Ok(out) => out,
             Err(e) => {
+                if matches!(action, Action::Publish) {
+                    self.navigate(Page::Library, self.selected.clone(), Detail::Edit);
+                }
                 if matches!(action, Action::Restore | Action::PreviewRestore) {
                     self.navigate(Page::Settings, self.selected.clone(), Detail::Edit);
                 }
@@ -857,6 +889,25 @@ impl CredentialForm {
                             }
                             None => "The vault did not return the requested receipt.".into(),
                         }
+                    }
+                    Action::PreviewPublication => {
+                        if let Some(review) = reply.publication {
+                            self.navigate(
+                                Page::PublicationReview,
+                                Some(review.reference.clone()),
+                                Detail::Edit,
+                            );
+                            self.publication = Some(review);
+                        }
+                        String::new()
+                    }
+                    Action::Publish => {
+                        self.close();
+                        "Published. Open the cluster library to manage the item.".into()
+                    }
+                    Action::CancelPublication => {
+                        self.publication = None;
+                        "Publication reconciled. Reopen the library to refresh.".into()
                     }
                     Action::Recent => {
                         self.activity = Some((reply.recent, reply.missing_audit_nodes));

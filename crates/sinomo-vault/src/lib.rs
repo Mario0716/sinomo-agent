@@ -10,6 +10,8 @@ mod claims;
 mod records;
 mod local_records;
 #[cfg(feature = "service")]
+mod publication;
+#[cfg(feature = "service")]
 mod record_receipts;
 #[cfg(feature = "service")]
 mod audit;
@@ -59,6 +61,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Debug, Serialize, Deserialize, thiserror::Error)]
 pub enum Error {
+    #[error("Cluster publication in progress. Resume or cancel publication on the owning device.")]
+    PublicationPending,
     #[error(
         "The provider account or its credential binding changed. Refresh Providers and try again."
     )]

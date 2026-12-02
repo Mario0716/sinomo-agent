@@ -129,6 +129,40 @@ pub(super) fn edit_panel(
             })
         }));
     }
+    if item.publication_pending {
+        return body
+            .with_child(muted_label(
+                s,
+                "Publication is pending. Resume it or check with the cluster to cancel it.",
+            ))
+            .with_child(pass(s, r))
+            .with_child(bar(vec![
+                action(s, r, "Resume publication", Action::PreviewPublication),
+                action(
+                    s,
+                    r,
+                    "Cancel pending publication",
+                    Action::CancelPublication,
+                ),
+            ]));
+    }
+    if f.library.as_ref().is_some_and(|l| l.local_only) {
+        body = body
+            .with_child(text(
+                s,
+                r,
+                "vault-publish-holders",
+                "Additional holder node IDs (optional)",
+                &f.additional_holders,
+                |f, v| f.additional_holders = v,
+            ))
+            .with_child(action(
+                s,
+                r,
+                "Review cluster publication",
+                Action::PreviewPublication,
+            ));
+    }
     body = body.with_child(pass(s, r));
     if f.confirm_delete {
         if let Some(account) = f

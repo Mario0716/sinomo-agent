@@ -730,6 +730,28 @@ impl VaultService {
                         .await?;
                         reply.reference = Some(reference);
                     }
+                    OperatorCommand::PreviewPublication {
+                        reference,
+                        additional_holders,
+                    } => {
+                        reply.publication = Some(
+                            self.publication_review(
+                                cluster,
+                                &store,
+                                &reference,
+                                &additional_holders,
+                                &local,
+                            )
+                            .await?,
+                        );
+                    }
+                    OperatorCommand::PublishLocal { review } => {
+                        reply.reference = Some(review.reference.clone());
+                        self.publish_local(cluster, &store, review, &local).await?;
+                    }
+                    OperatorCommand::CancelPublication { reference } => {
+                        self.cancel_publication(cluster, &store, &reference).await?;
+                    }
                     OperatorCommand::CheckEnrollment { node: target } => {
                         let candidate: Recipient = if target == node {
                             local.clone()
@@ -882,6 +904,7 @@ impl VaultService {
                                 }
                             }
                             reply.items.push(vault::ItemSummary {
+                                publication_pending: false,
                                 owned_here: owner.public_key().as_ref() == reference.owner_key,
                                 kind: crate::records::library_kind(&item)?,
                                 unavailable_once,

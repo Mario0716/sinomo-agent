@@ -248,6 +248,27 @@ fn page(s: &Shared, r: &ThemeReader) -> impl Widget + use<> {
             change(s, CredentialForm::close)
         }));
     }
+    if f.page == Page::PublicationReview
+        && let Some(review) = &f.publication
+    {
+        let mut panel = column()
+            .gap(8.0)
+            .with_child(heading(s, "Publish local credential"))
+            .with_child(primary_label(
+                s,
+                format!("{} · revision {}", review.label, review.revision),
+            ))
+            .with_child(primary_label(s, review.reference.encode()))
+            .with_child(primary_label(s, format!("Cluster {}", review.cluster)));
+        for (node, recipient) in &review.holders {
+            panel = panel.with_child(primary_label(
+                s,
+                format!("Holder {node} · {}", recipient.wrapping_key),
+            ));
+        }
+        return body.with_child(section_panel(r,panel.with_child(muted_label(s,"After publication, cluster approval governs this item. Agent access requires a separate grant."))
+            .with_child(pass(s,r)).with_child(bar(vec![action(s,r,"Approve publication",Action::Publish),btn(s,r,"Back",|s|change(s,|f|f.navigate(Page::Library,f.selected.clone(),Detail::Edit)))]))));
+    }
     if f.page == Page::Setup {
         return body.with_child(section_panel(r,column().gap(12.0)
             .with_child(heading(s,"Create local vault"))

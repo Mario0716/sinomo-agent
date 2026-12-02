@@ -14,6 +14,7 @@ fn fixture() -> (Library, ItemRef) {
         owner_key: [7; 32],
     };
     let item = ItemSummary {
+        publication_pending: false,
         label: "Work billing".into(),
         kind: LibraryKind::Login {
             endpoint: "https://billing.example.test/status".into(),
@@ -1032,4 +1033,35 @@ fn local_setup_opens_a_private_library_without_a_daemon() {
         management(&mut f, Action::Note).unwrap(),
         Management::LocalCommand(OperatorCommand::Create { .. })
     ));
+}
+
+#[test]
+fn publication_requires_the_reviewed_item_and_discards_confirmation_on_navigation() {
+    let (mut library, r) = fixture();
+    library.local_only = true;
+    let node = library.local.clone();
+    let mut f = CredentialForm::default();
+    f.install(library, Some(r.clone()));
+    assert!(f.action(Action::Publish).is_err());
+    let review = sinomo_runtime::api::vault::PublicationReview {
+        reference: r.clone(),
+        label: "Personal".into(),
+        revision: 1,
+        cluster: Id::generate(),
+        owner_node: node,
+        holders: Default::default(),
+    };
+    f.pending = Some(Action::PreviewPublication);
+    f.complete(Ok(Output::Managed {
+        reply: OperatorReply {
+            publication: Some(review.clone()),
+            ..Default::default()
+        },
+        refreshed: None,
+    }));
+    assert!(
+        matches!(f.action(Action::Publish),Ok(OperatorCommand::PublishLocal{review:r}) if r==review)
+    );
+    f.navigate(Page::Library, Some(r), Detail::Edit);
+    assert!(f.action(Action::Publish).is_err());
 }

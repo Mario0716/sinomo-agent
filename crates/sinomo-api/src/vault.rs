@@ -167,8 +167,28 @@ pub struct RestorePreviewItem {
     pub already_restored: bool,
 }
 
+#[derive(Clone, Serialize, Deserialize, Eq, PartialEq)]
+pub struct PublicationReview {
+    pub reference: ItemRef,
+    pub label: String,
+    pub revision: u64,
+    pub cluster: Id,
+    pub owner_node: Id,
+    pub holders: BTreeMap<Id, Recipient>,
+}
+
 #[derive(Serialize, Deserialize)]
 pub enum OperatorCommand {
+    PreviewPublication {
+        reference: ItemRef,
+        additional_holders: Vec<Id>,
+    },
+    PublishLocal {
+        review: PublicationReview,
+    },
+    CancelPublication {
+        reference: ItemRef,
+    },
     PrepareWithdrawalDevice {
         reference: ItemRef,
         node: Id,
@@ -316,6 +336,8 @@ pub enum OperatorCommand {
 
 #[derive(Default, Serialize, Deserialize)]
 pub struct OperatorReply {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publication: Option<PublicationReview>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub record_receipt: Option<records::RecordReceipt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -611,6 +633,8 @@ pub enum LibraryKind {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ItemSummary {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub publication_pending: bool,
     #[serde(default)]
     pub kind: LibraryKind,
     #[serde(default)]
