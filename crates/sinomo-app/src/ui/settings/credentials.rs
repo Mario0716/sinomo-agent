@@ -13,6 +13,7 @@ use sinomo_runtime::api::{
 use sinomo_runtime::core::Id;
 #[derive(Default, Copy, Clone, Eq, PartialEq)]
 enum Page {
+    Setup,
     RestoreReview,
     Withdrawals,
     #[default]
@@ -51,6 +52,8 @@ pub(super) struct CredentialForm {
     rekey_pending: bool,
     withdraw_permit: Option<Id>,
     passphrase: Zeroizing<String>,
+    confirm_passphrase: Zeroizing<String>,
+    needs_setup: bool,
     restore_preview: Option<sinomo_runtime::api::vault::RestorePreview>,
     backup_path: String,
     identity_path: String,
@@ -93,6 +96,8 @@ pub(super) struct CredentialForm {
 
 #[derive(Copy, Clone)]
 enum Action {
+    Initialize,
+    LocalLibrary,
     Withdrawals,
     Withdraw,
     PrepareManager,
@@ -307,6 +312,9 @@ impl CredentialForm {
 }
 
 pub(super) enum Management {
+    Initialize,
+    LocalLibrary,
+    LocalCommand(OperatorCommand),
     Command(OperatorCommand),
     Browse,
     BrowseRequest(ChatGrantRequest),
@@ -354,6 +362,25 @@ impl Management {
                         .ok_or("Conversation unavailable.")?,
                 )?;
                 return Ok(Output::RequestedLibrary(lib, subject));
+            }
+            Self::Initialize => {
+                sinomo_client::vault::initialize(data, &pass)?;
+                return Library::load_local(data, pass).map(Output::Library);
+            }
+            Self::LocalLibrary => return Library::load_local(data, pass).map(Output::Library),
+            Self::LocalCommand(command) => {
+                let refresh = matches!(
+                    command,
+                    OperatorCommand::Create { .. }
+                        | OperatorCommand::Edit { .. }
+                        | OperatorCommand::Delete { .. }
+                );
+                let auth = refresh.then(|| SecretValue::new(pass.expose_secret().into()));
+                let reply = sinomo_client::vault::local_items(data, pass, command)?;
+                return Ok(Output::Managed {
+                    reply,
+                    refreshed: auth.map(|p| Library::load_local(data, p)),
+                });
             }
             Self::Browse => return Library::load(data, pass).map(Output::Library),
             Self::Conversations => {
@@ -407,7 +434,10 @@ impl Management {
     fn run(self, data: &SinomoDataDir, passphrase: SecretValue) -> Result<OperatorReply, String> {
         use sinomo_client::vault::{self, platform, recovery};
         match self {
-            Self::Browse
+            Self::Initialize
+            | Self::LocalLibrary
+            | Self::LocalCommand(_)
+            | Self::Browse
             | Self::BrowseRequest(_)
             | Self::Conversations
             | Self::Participants(_)
@@ -452,6 +482,28 @@ impl Management {
 }
 fn management(form: &mut CredentialForm, action: Action) -> Result<Management, String> {
     Ok(match action {
+        Action::Initialize => {
+            if form.confirm_passphrase.as_str() != form.passphrase.as_str() {
+                return Err("Passphrases differ.".into());
+            }
+            form.confirm_passphrase.clear();
+            Management::Initialize
+        }
+        Action::LocalLibrary => Management::LocalLibrary,
+        Action::Create
+        | Action::Login
+        | Action::Note
+        | Action::Fields
+        | Action::SetField
+        | Action::ReplaceLogin
+        | Action::Delete
+        | Action::Rename
+        | Action::Rotate
+        | Action::Reveal
+            if form.library.as_ref().is_some_and(|lib| lib.local_only) =>
+        {
+            Management::LocalCommand(form.action(action)?)
+        }
         Action::List => form
             .chat_request
             .clone()
@@ -532,6 +584,7 @@ impl CredentialForm {
         self.library.as_ref()?.item(self.selected.as_ref()?)
     }
     fn navigate(&mut self, page: Page, item: Option<ItemRef>, detail: Detail) {
+        self.confirm_passphrase.clear();
         self.restore_preview = None;
         self.page = page;
         self.selected = item;
@@ -584,6 +637,8 @@ impl CredentialForm {
     pub(super) fn protect(&mut self, data: &SinomoDataDir) {
         if self.private_entry.is_none() {
             self.private_entry = sinomo_client::vault::private_entry(data).ok();
+            self.needs_setup = self.private_entry.is_some()
+                && sinomo_client::vault::initialized(data) == Ok(false);
             self.touch();
         }
     }
@@ -597,6 +652,7 @@ impl CredentialForm {
         *self = Self {
             reset,
             private_entry,
+            needs_setup: self.needs_setup,
             ..Default::default()
         };
     }
@@ -604,6 +660,7 @@ impl CredentialForm {
         let selected = select
             .or_else(|| self.selected.clone())
             .filter(|r| library.item(r).is_some());
+        self.needs_setup = false;
         self.library = Some(library);
         self.navigate(Page::Library, selected, Detail::Access);
     }

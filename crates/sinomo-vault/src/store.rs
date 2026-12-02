@@ -1,12 +1,22 @@
+#[cfg(feature = "service")]
 #[path = "module_store.rs"]
 pub(crate) mod modules;
+#[cfg(feature = "service")]
 #[path = "store_unlock.rs"]
 mod unlock;
-use crate::{Error, Item, MAX_ENVELOPE_BYTES, Result, Revision, RevisionExt, crypto};
+use crate::{Error, Result, crypto};
+#[cfg(feature = "service")]
+use crate::{Item, MAX_ENVELOPE_BYTES, Revision, RevisionExt};
+#[cfg(feature = "service")]
 use zeroize::Zeroizing;
+#[cfg(feature = "service")]
 use ring::signature::KeyPair;
-use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
-use sinomo_core::{Id, local::SinomoDataDir};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
+#[cfg(feature = "service")]
+use rusqlite::params;
+use sinomo_core::local::SinomoDataDir;
+#[cfg(feature = "service")]
+use sinomo_core::Id;
 use std::{fs, path::PathBuf, time::Duration};
 
 /// Local custody for one replica. Mutable access is held by the component while
@@ -108,6 +118,7 @@ impl ReplicaStore {
         Ok(key)
     }
 
+    #[cfg(feature = "service")]
     pub(crate) fn is_unlocked(&self) -> bool {
         self.keys.is_some()
     }
@@ -116,6 +127,7 @@ impl ReplicaStore {
         self.keys = None;
     }
 
+    #[cfg(feature = "service")]
     pub(crate) fn enroll(&self, cluster: &Id, node: &Id, member_key: &str) -> Result<()> {
         let keys = self.keys.as_ref().ok_or(Error::Locked)?;
         let binding =
@@ -126,6 +138,7 @@ impl ReplicaStore {
         self.check_enrollment(cluster, node, member_key)
     }
 
+    #[cfg(feature = "service")]
     pub(crate) fn check_enrollment(&self, cluster: &Id, node: &Id, member_key: &str) -> Result<()> {
         self.check_host()?;
         let keys = self.keys.as_ref().ok_or(Error::Locked)?;
@@ -147,12 +160,14 @@ impl ReplicaStore {
         Ok(())
     }
 
+    #[cfg(feature = "service")]
     pub(crate) fn reconcile_floor(&self, node: &Id, r: &Revision) -> Result<()> {
         if let Some(floor) = r.withdrawal.as_ref().and_then(|p| p.purge_floors.get(node)) {
             self.purge_through(&r.placement.item_ref(), *floor)?;
         }
         Ok(())
     }
+    #[cfg(feature = "service")]
     pub(crate) fn decrypt_directory(&self, sealed: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
         Ok(Zeroizing::new(
             age::decrypt(&self.keys.as_ref().ok_or(Error::Locked)?.identity, sealed)
@@ -177,6 +192,10 @@ impl ReplicaStore {
             .ok_or(Error::Locked)
     }
 
+}
+
+#[cfg(feature = "service")]
+impl ReplicaStore {
     /// The caller obtains the expected revision and local node ID from the
     /// authority. The sender cannot select them by supplying a transfer body.
     pub(crate) fn accept(&self, node: &Id, revision: &Revision, envelope: &[u8]) -> Result<()> {

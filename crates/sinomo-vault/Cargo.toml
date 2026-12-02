@@ -9,6 +9,10 @@ license.workspace = true
 [package.metadata.sinomo]
 ring = "r1"
 
+[features]
+default = ["service"]
+service = ["dep:sinomo-module"]
+
 [dependencies]
 url.workspace = true
 sinomo-module-api.workspace = true
@@ -29,7 +33,7 @@ rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sinomo-core.workspace = true
-sinomo-module.workspace = true
+sinomo-module = { workspace = true, optional = true }
 thiserror.workspace = true
 zeroize.workspace = true
 

@@ -281,3 +281,30 @@ pub fn binding_states(
     }
     Ok(result)
 }
+
+/// Private operations available before the daemon or a cluster has been configured.
+pub fn local_items(
+    data: &SinomoDataDir,
+    pass: SecretValue,
+    command: OperatorCommand,
+) -> Result<OperatorReply, String> {
+    let _private = private_entry(data)?;
+    let mut store = sinomo_runtime::vault::ReplicaStore::new(data);
+    store
+        .unlock(pass.expose_secret().as_bytes())
+        .map_err(|e| e.to_string())?;
+    store.manage_local(command).map_err(|e| e.to_string())
+}
+
+pub fn initialize(data: &SinomoDataDir, pass: &SecretValue) -> Result<(), String> {
+    let _private = private_entry(data)?;
+    sinomo_runtime::vault::ReplicaStore::new(data)
+        .initialize(pass.expose_secret().as_bytes())
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+pub fn initialized(data: &SinomoDataDir) -> Result<bool, String> {
+    sinomo_runtime::vault::ReplicaStore::new(data)
+        .initialized()
+        .map_err(|e| e.to_string())
+}

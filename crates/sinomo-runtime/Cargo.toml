@@ -22,6 +22,7 @@ client = [
 ]
 # Native device contracts and process-local capture used by graphical clients.
 # This does not enable daemon, DFS, module-host, rollout, or sandbox implementations.
+vault-client = ["client", "dep:sinomo-vault"]
 device-client = ["client", "dep:sinomo-device"]
 cli-client = ["client", "dep:sinomo-cli-registry"]
 module-client = ["client"]
@@ -29,7 +30,8 @@ observe-client = ["client"]
 # Complete trusted-runtime aggregation. This preserves the historical facade for daemon hosts,
 # R2 services, CLI applications, tests, and native module packages.
 host = [
-    "dep:sinomo-vault",
+    "vault-client",
+    "sinomo-vault/service",
     "dep:sinomo-observe",
     "dep:sinomo-module",
     "dep:sinomo-dfs",

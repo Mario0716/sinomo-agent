@@ -98,7 +98,7 @@ pub mod r1 {
     pub use sinomo_supervision as supervision;
     #[cfg(feature = "host")]
     pub use sinomo_test as test;
-    #[cfg(feature = "host")]
+    #[cfg(feature = "vault-client")]
     pub use sinomo_vault as vault;
     #[cfg(feature = "host")]
     pub mod vfs {
@@ -153,7 +153,9 @@ pub use r1::{
     rollout, rollout_host, sandbox, sandbox_simple, storage, supervision, test, vfs,
 };
 #[cfg(feature = "host")]
-pub use r1::{dfs_attachments, dfs_history, dfs_migration, dfs_nfs, vault};
+pub use r1::{dfs_attachments, dfs_history, dfs_migration, dfs_nfs};
+#[cfg(feature = "vault-client")]
+pub use r1::vault;
 pub use r1::{events, kv, local, network, node, service};
 
 #[cfg(all(test, feature = "host"))]

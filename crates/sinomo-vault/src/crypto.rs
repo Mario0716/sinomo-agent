@@ -4,6 +4,7 @@ use age::x25519;
 use argon2::{Algorithm, Argon2, Params, Version};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+#[cfg(feature = "service")]
 use std::io::Write;
 use zeroize::Zeroizing;
 
@@ -13,6 +14,7 @@ use crate::{Error, Result};
 const KEY_CONTEXT: &[u8] = b"sinomo.vault.node-keys.v1";
 const SALT_BYTES: usize = 16;
 const NONCE_BYTES: usize = 24;
+#[cfg(feature = "service")]
 pub(crate) const MAX_RECIPIENTS: usize = 64;
 
 pub(crate) struct Keys {
@@ -111,6 +113,7 @@ impl Keys {
     }
 }
 
+#[cfg(feature = "service")]
 pub(crate) fn encrypt_for_recipients<'a>(
     recipients: impl Iterator<Item = &'a String>,
     plaintext: &[u8],

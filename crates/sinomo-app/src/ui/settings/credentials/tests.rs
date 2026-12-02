@@ -46,6 +46,7 @@ fn fixture() -> (Library, ItemRef) {
     });
     (
         Library {
+            local_only: false,
             local,
             items: vec![item, note],
             nodes: nodes.into(),
@@ -1004,4 +1005,31 @@ fn credential_activity_reconciles_only_the_selected_receipt_from_the_private_sur
         assert!(f.feedback.contains("Confirmed by the recipient"));
     }
     Ok(())
+}
+
+#[test]
+fn local_setup_opens_a_private_library_without_a_daemon() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = SinomoDataDir::new(dir.path());
+    let mut f = CredentialForm::default();
+    f.protect(&data);
+    assert!(f.needs_setup);
+    f.passphrase = Zeroizing::new("test passphrase".into());
+    f.confirm_passphrase = Zeroizing::new("different".into());
+    assert!(management(&mut f, Action::Initialize).is_err());
+    f.confirm_passphrase = Zeroizing::new("test passphrase".into());
+    let work = management(&mut f, Action::Initialize).unwrap();
+    let out = work
+        .execute(&data, SecretValue::new("test passphrase".into()))
+        .unwrap();
+    f.pending = Some(Action::Initialize);
+    f.complete(Ok(out));
+    assert!(f.library.as_ref().unwrap().local_only && !f.needs_setup);
+    f.new_kind = NewKind::Note;
+    f.label = "Personal".into();
+    f.value = Zeroizing::new("private-test-note".into());
+    assert!(matches!(
+        management(&mut f, Action::Note).unwrap(),
+        Management::LocalCommand(OperatorCommand::Create { .. })
+    ));
 }

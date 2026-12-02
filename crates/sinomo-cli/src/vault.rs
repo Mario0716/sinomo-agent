@@ -10,6 +10,7 @@ use sinomo_runtime::{
 use std::collections::{BTreeMap, BTreeSet};
 
 enum Command {
+    Local(Box<Command>),
     DeviceUnlock,
     ConfigureUnlock {
         file: Option<std::path::PathBuf>,
@@ -85,7 +86,7 @@ fn positional(name: &str) -> CliPositionalSpec {
     CliPositionalSpec::required(CliValueSpec::new(name, name))
 }
 fn spec() -> CliCommandSpec {
-    CliCommandSpec::new("vault", "manage encrypted cluster credentials on this node")
+    let mut root=CliCommandSpec::new("vault", "manage encrypted cluster credentials on this node")
         .help_on_empty()
         .with_children([
             CliCommandSpec::new("device-unlock","unlock using the configured device or external key"),
@@ -204,7 +205,29 @@ fn spec() -> CliCommandSpec {
                 .with_positionals([positional("reference")]),
             CliCommandSpec::new("sync", "synchronize an approved replica")
                 .with_positionals([positional("reference"), positional("node")]),
-        ])
+        ]);
+    for command in &mut root.children {
+        if matches!(
+            command.name.as_str(),
+            "add-note"
+                | "add-login"
+                | "add-fields"
+                | "put"
+                | "list"
+                | "set-login"
+                | "set-field"
+                | "rename"
+                | "rotate"
+                | "delete"
+                | "reveal"
+        ) {
+            command.options.push(CliOptionSpec::flag(
+                "--local",
+                "use only items saved privately on this device",
+            ));
+        }
+    }
+    root
 }
 fn parse(m: &CliCommandMatches) -> Result<Command, CliParseError> {
     let invalid = || CliParseError::Parse {
@@ -212,7 +235,7 @@ fn parse(m: &CliCommandMatches) -> Result<Command, CliParseError> {
     };
     let args = m.positionals();
     let reference = || ItemRef::parse(args.first().ok_or_else(invalid)?).ok_or_else(invalid);
-    Ok(match m.command_name() {
+    let command = match m.command_name() {
         "withdrawals" => Command::WithdrawalDirectory,
         "prepare-withdrawal-device" => {
             Command::PrepareDevice(reference()?, args[1].parse().map_err(|_| invalid())?)
@@ -398,6 +421,11 @@ fn parse(m: &CliCommandMatches) -> Result<Command, CliParseError> {
                 .map_err(|_| invalid())?,
         ),
         _ => return Err(invalid()),
+    };
+    Ok(if m.contains("--local") {
+        Command::Local(Box::new(command))
+    } else {
+        command
     })
 }
 
@@ -434,7 +462,12 @@ fn run(command: Command) -> Result<(), CliCommandError> {
         println!("Vault initialized.");
         return Ok(());
     }
+    let (command, local) = match command {
+        Command::Local(inner) => (*inner, true),
+        other => (other, false),
+    };
     let action = match command {
+        Command::Local(_) => unreachable!(),
         Command::RecoveryKey(_) | Command::DeviceUnlock => unreachable!(),
         Command::ConfigureUnlock { file, auto } => {
             sinomo_client::vault::platform::configure(&data, passphrase, file.as_deref(), auto)
@@ -691,8 +724,12 @@ fn run(command: Command) -> Result<(), CliCommandError> {
     };
     let list = matches!(action, OperatorCommand::List);
     let recent = matches!(action, OperatorCommand::Recent { .. });
-    let reply =
-        sinomo_client::vault::manage(&data, passphrase, action).map_err(CliCommandError::new)?;
+    let reply = if local {
+        sinomo_client::vault::local_items(&data, passphrase, action)
+    } else {
+        sinomo_client::vault::manage(&data, passphrase, action)
+    }
+    .map_err(CliCommandError::new)?;
     if let Some(receipt) = reply.record_receipt {
         println!(
             "{}",

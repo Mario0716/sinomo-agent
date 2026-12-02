@@ -122,13 +122,14 @@ pub(super) fn edit_panel(
             "Manage this credential on its owner node.",
         ));
     }
-    body = body
-        .with_child(btn(s, r, "Back up this item…", |s| {
+    if !f.library.as_ref().is_some_and(|l| l.local_only) {
+        body = body.with_child(btn(s, r, "Back up this item…", |s| {
             change(s, |f| {
                 f.navigate(Page::Settings, f.selected.clone(), Detail::Edit)
             })
-        }))
-        .with_child(pass(s, r));
+        }));
+    }
+    body = body.with_child(pass(s, r));
     if f.confirm_delete {
         if let Some(account) = f
             .library
@@ -146,7 +147,11 @@ pub(super) fn edit_panel(
         return body
             .with_child(primary_label(
                 s,
-                "Delete this item and revoke its grants across the cluster?",
+                if f.library.as_ref().is_some_and(|l| l.local_only) {
+                    "Delete this local item?"
+                } else {
+                    "Delete this item and revoke its grants across the cluster?"
+                },
             ))
             .with_child(bar(vec![
                 btn(s, r, "Cancel", |s| change(s, |f| f.confirm_delete = false)),

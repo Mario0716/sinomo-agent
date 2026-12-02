@@ -1,32 +1,52 @@
 //! Trusted custody of encrypted credential revisions.
+#[cfg(feature = "service")]
 mod authority;
+#[cfg(feature = "service")]
 mod withdrawal;
-#[cfg(test)]
+#[cfg(all(test, feature = "service"))]
 mod test_nodes;
+#[cfg(feature = "service")]
 mod claims;
 mod records;
+mod local_records;
+#[cfg(feature = "service")]
 mod record_receipts;
+#[cfg(feature = "service")]
 mod audit;
+#[cfg(feature = "service")]
 mod backup;
 mod crypto;
+#[cfg(feature = "service")]
 mod cutover;
+#[cfg(feature = "service")]
 mod migration;
+#[cfg(feature = "service")]
 mod provider;
+#[cfg(feature = "service")]
 mod module_bridge;
+#[cfg(feature = "service")]
 mod module_ops;
+#[cfg(feature = "service")]
 pub use module_bridge::ModuleVaultHost;
+#[cfg(feature = "service")]
 mod renewal;
+#[cfg(feature = "service")]
 mod sync;
+#[cfg(feature = "service")]
 mod usage;
 pub use sinomo_api::vault::{Item, ItemRef, Placement, Recipient, Revision, SecretValue, UseGrant};
+#[cfg(feature = "service")]
 mod service;
 mod store;
+#[cfg(feature = "service")]
 pub use service::{component_factory, register_storage_paths};
 
 use serde::{Deserialize, Serialize};
 use sinomo_core::Id;
+#[cfg(feature = "service")]
 use std::collections::BTreeSet;
 pub use store::ReplicaStore;
+#[cfg(feature = "service")]
 use zeroize::Zeroizing;
 
 pub type CredentialRefresher = dyn for<'a> Fn(
@@ -114,6 +134,7 @@ impl From<rusqlite::Error> for Error {
 }
 
 #[derive(Serialize, Deserialize)]
+#[cfg(feature = "service")]
 struct ProtectedItem<T> {
     format: u8,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -123,8 +144,10 @@ struct ProtectedItem<T> {
 }
 
 const MAX_RECORD_BYTES: usize = 1024 * 1024;
+#[cfg(feature = "service")]
 const MAX_ENVELOPE_BYTES: usize = MAX_RECORD_BYTES + 64 * 1024;
 
+#[cfg(feature = "service")]
 trait PlacementExt {
     fn validate(&self) -> Result<()>;
     fn encrypt(&self, item: &Item) -> Result<(Revision, Vec<u8>)> {
@@ -132,6 +155,7 @@ trait PlacementExt {
     }
     fn seal_item(&self, item: &Item, nonce: Option<[u8; 32]>) -> Result<(Revision, Vec<u8>)>;
 }
+#[cfg(feature = "service")]
 impl PlacementExt for Placement {
     fn validate(&self) -> Result<()> {
         if self.revision == 0
@@ -193,6 +217,7 @@ impl PlacementExt for Placement {
     }
 }
 
+#[cfg(feature = "service")]
 trait RevisionExt {
     fn open_content(
         &self,
@@ -202,6 +227,7 @@ trait RevisionExt {
     ) -> Result<ProtectedItem<Item>>;
     fn decode(&self, keys: &crypto::Keys, node: &Id, envelope: &[u8]) -> Result<Item>;
 }
+#[cfg(feature = "service")]
 impl RevisionExt for Revision {
     fn decode(&self, keys: &crypto::Keys, node: &Id, envelope: &[u8]) -> Result<Item> {
         let content = self.open_content(keys, node, envelope)?;
@@ -249,7 +275,7 @@ impl RevisionExt for Revision {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "service"))]
 mod tests {
     use super::*;
     use sinomo_core::local::SinomoDataDir;

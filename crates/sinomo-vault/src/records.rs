@@ -1,15 +1,15 @@
-use crate::{
-    Error, Item, ItemRef, ReplicaStore, Result, Revision, UseGrant, authority, claims,
-    service::VaultService,
-};
+use crate::{Error, Item, Result, UseGrant};
+#[cfg(feature = "service")]
+use crate::{ItemRef, ReplicaStore, Revision, authority, claims, service::VaultService};
 use sinomo_api::vault::{
     self,
-    records::{
-        AgentActions, GrantLifetime, LoginValue, PrivateFields, RecordBinding, RecordKind,
-        RecordOperation,
-    },
+    records::{GrantLifetime, LoginValue, PrivateFields, RecordKind, RecordOperation},
 };
-use sinomo_core::{Id, kv::KvEntry, service::ClusterAccess};
+use sinomo_core::Id;
+#[cfg(feature = "service")]
+use sinomo_api::vault::records::{AgentActions, RecordBinding};
+#[cfg(feature = "service")]
+use sinomo_core::{kv::KvEntry, service::ClusterAccess};
 
 pub(crate) use sinomo_api::vault::records::approved_endpoint;
 pub(crate) fn library_kind(item: &Item) -> Result<vault::LibraryKind> {
@@ -95,6 +95,7 @@ pub(crate) fn permits_operation(item: &Item, grant: &UseGrant) -> bool {
         _ => false,
     }
 }
+#[cfg(feature = "service")]
 pub(crate) fn matches_scope(
     grant: &UseGrant,
     origin: &Id,
@@ -109,6 +110,7 @@ pub(crate) fn matches_scope(
                 && workload.starts_with("agent-session/")
                 && participant.is_some_and(|agent| grant.workload == format!("agent/{agent}"))))
 }
+#[cfg(feature = "service")]
 impl VaultService {
     pub(crate) async fn record_menu(
         &self,
@@ -231,4 +233,31 @@ mod private_summary_tests {
             vault::LibraryKind::Secret
         ));
     }
+}
+
+pub(crate) fn edit_value(item: &mut Item, change: vault::ItemEdit) -> Result<()> {
+    use vault::ItemEdit;
+    match change {
+        ItemEdit::SetField { name, value }
+            if matches!(item.record, Some(vault::records::RecordKind::Fields))
+                && vault::records::valid_field(&name) =>
+        {
+            let mut fields: vault::records::PrivateFields =
+                serde_json::from_str(item.value.expose_secret()).map_err(|_| Error::Invalid)?;
+            fields.insert(name, value);
+            item.value = crate::SecretValue::new(
+                serde_json::to_string(&fields).map_err(|_| Error::Invalid)?,
+            );
+        }
+        ItemEdit::ReplaceLogin(value)
+            if matches!(item.record, Some(vault::records::RecordKind::Login { .. })) =>
+        {
+            item.value =
+                crate::SecretValue::new(serde_json::to_string(&value).map_err(|_| Error::Invalid)?);
+        }
+        ItemEdit::Rename(label) => item.label = label,
+        ItemEdit::Rotate(value) => item.value = value,
+        _ => return Err(Error::Invalid),
+    }
+    Ok(())
 }

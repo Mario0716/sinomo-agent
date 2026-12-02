@@ -248,6 +248,15 @@ fn page(s: &Shared, r: &ThemeReader) -> impl Widget + use<> {
             change(s, CredentialForm::close)
         }));
     }
+    if f.page == Page::Setup {
+        return body.with_child(section_panel(r,column().gap(12.0)
+            .with_child(heading(s,"Create local vault"))
+            .with_child(muted_label(s,"To recover local items, keep the passphrase and a separate backup of the encrypted vault. Device unlock alone cannot restore a lost vault."))
+            .with_child(pass(s,r))
+            .with_child(password(s,r,"vault-confirm-passphrase","Confirm passphrase",|f|&f.confirm_passphrase,|f,v|f.confirm_passphrase=Zeroizing::new(v)))
+            .with_child(action(s,r,"Create vault",Action::Initialize))
+            .with_child(btn(s,r,"Cancel",|s|change(s,|f|f.navigate(Page::Library,None,Detail::Access))))));
+    }
     if f.page == Page::Withdrawals {
         return body.with_child(withdrawals::directory(s, r, f));
     }
@@ -275,6 +284,13 @@ fn page(s: &Shared, r: &ThemeReader) -> impl Widget + use<> {
             column()
                 .gap(16.0)
                 .with_child(intro)
+                .with_child(if f.needs_setup {
+                    btn(s, r, "Create local vault", |s| {
+                        change(s, |f| f.navigate(Page::Setup, None, Detail::Edit))
+                    })
+                } else {
+                    action(s, r, "Open local items", Action::LocalLibrary)
+                })
                 .with_child(pass(s, r))
                 .with_child(bar(vec![
                     action(s, r, "Open library", Action::List),
@@ -352,7 +368,9 @@ fn execution_status(
     } else {
         ("Execution locked", IconGlyph::Lock)
     };
-    let text = if include_node {
+    let text = if lib.local_only {
+        "Private to this device".into()
+    } else if include_node {
         format!("{} · {status} at last check", lib.node_name(&lib.local))
     } else {
         format!("{status} at last check")
@@ -368,7 +386,11 @@ fn library_toolbar(s: &Shared, r: &ThemeReader, lib: &Library) -> impl Widget + 
         .gap(3.0)
         .with_child(emphasis(
             s,
-            format!("Held on {}", lib.node_name(&lib.local)),
+            if lib.local_only {
+                "Only on this device".to_string()
+            } else {
+                format!("Held on {}", lib.node_name(&lib.local))
+            },
             TextSize::Lg,
         ))
         .with_child(execution_status(s, r, lib, false));
@@ -561,6 +583,9 @@ fn detail(s: &Shared, r: &ThemeReader, f: &CredentialForm, lib: &Library) -> imp
                 },
             )]));
         }
+    }
+    if lib.local_only {
+        return body.with_child(edit_panel(s, r, f, item));
     }
     if let Some(review) = &f.review {
         return body.with_child(review_panel(s, r, lib, item, review));

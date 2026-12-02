@@ -20,6 +20,7 @@ pub(super) struct Account {
     pub scopes: Vec<Scope>,
 }
 pub(in crate::ui::settings) struct Library {
+    pub local_only: bool,
     pub items: Vec<ItemSummary>,
     pub nodes: Vec<GrantNode>,
     pub local: Id,
@@ -31,6 +32,17 @@ pub(in crate::ui::settings) struct Library {
 impl Library {
     pub fn load(data: &SinomoDataDir, pass: SecretValue) -> Result<Self, String> {
         let reply = sinomo_client::vault::manage(data, pass, OperatorCommand::Library)?;
+        Self::from_reply(data, reply, false)
+    }
+    pub fn load_local(data: &SinomoDataDir, pass: SecretValue) -> Result<Self, String> {
+        let reply = sinomo_client::vault::local_items(data, pass, OperatorCommand::Library)?;
+        Self::from_reply(data, reply, true)
+    }
+    fn from_reply(
+        data: &SinomoDataDir,
+        reply: OperatorReply,
+        local_only: bool,
+    ) -> Result<Self, String> {
         let local = reply
             .node
             .ok_or("Vault did not identify the local holder.")?;
@@ -38,6 +50,7 @@ impl Library {
             .execution_unlocked
             .ok_or("Vault did not report local lock state.")?;
         let mut library = Self {
+            local_only,
             items: reply.items,
             nodes: reply.grant_nodes,
             local,
@@ -48,12 +61,14 @@ impl Library {
         library
             .items
             .sort_by_cached_key(|i| (i.label.to_lowercase(), i.reference.encode()));
-        if library.items.iter().any(|i| {
-            matches!(
-                i.kind,
-                LibraryKind::Secret | LibraryKind::Subscription { .. }
-            )
-        }) {
+        if !local_only
+            && library.items.iter().any(|i| {
+                matches!(
+                    i.kind,
+                    LibraryKind::Secret | LibraryKind::Subscription { .. }
+                )
+            })
+        {
             match sinomo_lm::vault::provider_configuration(data) {
                 Ok((config, _)) => library.bind_accounts(config),
                 Err(_) => library.provider_warning = true,

@@ -1122,26 +1122,7 @@ impl VaultService {
             (None, Some(ItemEdit::Remove { node: target })) if &target != node => {
                 placement.recipients.remove(&target);
             }
-            (None, Some(ItemEdit::SetField { name, value }))
-                if matches!(item.record, Some(vault::records::RecordKind::Fields))
-                    && vault::records::valid_field(&name) =>
-            {
-                let mut fields: vault::records::PrivateFields =
-                    serde_json::from_str(item.value.expose_secret()).map_err(|_| Error::Invalid)?;
-                fields.insert(name, value);
-                item.value = crate::SecretValue::new(
-                    serde_json::to_string(&fields).map_err(|_| Error::Invalid)?,
-                );
-            }
-            (None, Some(ItemEdit::ReplaceLogin(value)))
-                if matches!(item.record, Some(vault::records::RecordKind::Login { .. })) =>
-            {
-                item.value = crate::SecretValue::new(
-                    serde_json::to_string(&value).map_err(|_| Error::Invalid)?,
-                );
-            }
-            (None, Some(ItemEdit::Rename(label))) => item.label = label,
-            (None, Some(ItemEdit::Rotate(value))) => item.value = value,
+            (None, Some(edit)) => crate::records::edit_value(&mut item, edit)?,
             _ => return Err(Error::Invalid),
         }
         authority::validate_recipients(cluster, cluster_id, &placement.recipients).await?;
