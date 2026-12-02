@@ -16,7 +16,20 @@ fn copy_files(source: &std::path::Path, target: &std::path::Path) {
     }
 }
 
-fn checkpoint_copy(name: &str) -> (sinomo_testdir::TestDir, LocalSobjMetadataBackend) {
+fn copy_native_shard(
+    runtime: &DfsTestRuntime,
+    config: &DfsMetadataShardConfig,
+    target: &std::path::Path,
+) {
+    let shard = DfsMetadataShardId::new(&config.shard_id);
+    let source =
+        crate::local_dfs_metadata_shard_path(runtime.data_dir(&config.primary_node_id), &shard);
+    let original = LocalSobjMetadataBackend::open_for_inspection(shard, &source).unwrap();
+    let _custody = original.metadata_write_lock().unwrap();
+    copy_files(&source, target);
+}
+
+fn uncheckpointed_copy(name: &str) -> (sinomo_testdir::TestDir, LocalSobjMetadataBackend) {
     let (runtime, mut service, config) = native_case(name, 1);
     directory(&mut service, "/services/checkpoint");
     for n in 0..32 {
@@ -28,42 +41,43 @@ fn checkpoint_copy(name: &str) -> (sinomo_testdir::TestDir, LocalSobjMetadataBac
             )
             .unwrap();
     }
-    let shard = DfsMetadataShardId::new("services");
-    let source =
-        crate::local_dfs_metadata_shard_path(runtime.data_dir(&config.primary_node_id), &shard);
-    let original = LocalSobjMetadataBackend::open_for_inspection(shard.clone(), &source).unwrap();
+    let shard = DfsMetadataShardId::new(&config.shard_id);
     let copy = sinomo_testdir::TestDir::new(&format!("{name}-copy"));
-    {
-        // Copy only this disposable native fixture under its real source fence.
-        let _custody = original.metadata_write_lock().unwrap();
-        copy_files(&source, copy.path());
-    }
-    drop((original, service));
+    copy_native_shard(&runtime, &config, copy.path());
+    drop(service);
     runtime.close().unwrap();
     let mut backend = LocalSobjMetadataBackend::open_for_inspection(shard, copy.path()).unwrap();
     assert_eq!(backend.try_materialize_resident_journal().unwrap(), Some(0));
     assert!(backend.read_snapshot_cache.lock().unwrap().is_none());
-    let before = metadata_table_storage_generation(copy.path()).unwrap();
-    // A separate storage control forces a real checkpoint at this small native
-    // cut. Production thresholds and both original 700-create tests are unchanged.
+    (copy, backend)
+}
+
+fn start_checkpoint(backend: &LocalSobjMetadataBackend) {
+    // Force a real fold of this disposable native cut at the test threshold.
     crate::metadata_table_apply::schedule_metadata_table_checkpoint_if_needed(
-        copy.path(),
+        &backend.root,
         &backend.tables,
         backend.table_log_offset.saturating_sub(1),
         backend.table_log_offset,
         Some(&backend.read_snapshot_cache),
     )
     .unwrap();
+}
+
+fn checkpoint_copy(name: &str) -> (sinomo_testdir::TestDir, LocalSobjMetadataBackend) {
+    let (copy, backend) = uncheckpointed_copy(name);
+    let before = metadata_table_storage_generation(copy.path()).unwrap();
+    start_checkpoint(&backend);
     crate::metadata_table_apply::wait_for_metadata_table_checkpoint_workers_for_test(copy.path());
     {
         let cache = backend.read_snapshot_cache.lock().unwrap();
         let cache = cache.as_ref().unwrap();
         assert_eq!(&*cache.tables, &backend.tables);
         assert_eq!(cache.prefix_proof, backend.prefix_proof);
-        assert_ne!(cache.storage_generation.as_ref(), Some(&before));
+        assert_ne!(cache.storage_generation, before);
         assert_eq!(
-            cache.storage_generation.as_ref(),
-            Some(&metadata_table_storage_generation(copy.path()).unwrap())
+            cache.storage_generation,
+            metadata_table_storage_generation(copy.path()).unwrap()
         );
     }
     (copy, backend)
@@ -94,4 +108,195 @@ fn native_checkpoint_image_cannot_cover_a_later_corrupt_physical_source() {
         std::fs::write(&path, bytes).unwrap();
     }
     assert!(backend.try_materialize_resident_journal().is_err());
+}
+
+#[test]
+fn native_checkpoint_reader_arriving_at_rename_gets_the_workers_image() {
+    use std::sync::{TryLockError, mpsc};
+    use std::time::Duration;
+
+    let (root, backend) = uncheckpointed_copy("native-reader-at-checkpoint-rename");
+    let cache = Arc::clone(&backend.read_snapshot_cache);
+    let rotating_cache = Arc::clone(&cache);
+    let (send_rotating, rotating) = mpsc::channel();
+    let (installed, at_rename) = mpsc::sync_channel(0);
+    let (reader_entering, proceed) = mpsc::sync_channel(0);
+    let mut hooks = crate::metadata_table_store::CHECKPOINT_RENAME_HOOKS
+        .lock()
+        .unwrap();
+    hooks.insert(
+        crate::metadata_table_store::metadata_table_checkpoint_log_path(root.path()),
+        Box::new(move || {
+            send_rotating
+                .send(matches!(
+                    rotating_cache.try_lock(),
+                    Err(TryLockError::WouldBlock)
+                ))
+                .unwrap();
+        }),
+    );
+    hooks.insert(
+        metadata_table_snapshot_path(root.path()),
+        Box::new(move || {
+            let publishing = matches!(cache.try_lock(), Err(TryLockError::WouldBlock));
+            installed.send(publishing).unwrap();
+            proceed.recv_timeout(Duration::from_secs(10)).unwrap();
+        }),
+    );
+    drop(hooks);
+    start_checkpoint(&backend);
+    let publishing = at_rename.recv_timeout(Duration::from_secs(10)).unwrap();
+    reader_entering.send(()).unwrap();
+    let view = backend.current_tables_snapshot().unwrap();
+    crate::metadata_table_apply::wait_for_metadata_table_checkpoint_workers_for_test(root.path());
+    assert!(publishing, "snapshot rename must own the cache handoff");
+    assert!(
+        rotating.recv_timeout(Duration::from_secs(10)).unwrap(),
+        "rotating the active log must own the cache handoff"
+    );
+    let DfsMetadataTablesSnapshot::Shared {
+        tables,
+        prefix_proof,
+        ..
+    } = view
+    else {
+        panic!("the resident reader predates the replacement snapshot");
+    };
+    let slot = backend.read_snapshot_cache.lock().unwrap();
+    let published = slot.as_ref().unwrap();
+    assert!(Arc::ptr_eq(&tables, &published.tables));
+    assert_eq!(prefix_proof, backend.prefix_proof);
+    assert_eq!(*tables, backend.tables);
+}
+
+#[test]
+fn slow_cold_reader_preserves_a_checkpoint_published_during_decode() {
+    let (root, backend) = uncheckpointed_copy("native-checkpoint-during-reader-decode");
+    let cache = Arc::clone(&backend.read_snapshot_cache);
+    let expected = backend.prefix_proof.clone();
+    {
+        let _custody = backend.metadata_write_lock().unwrap();
+        assert!(
+            crate::metadata_table_store::rotate_metadata_table_log_for_checkpoint(root.path(), 0)
+                .unwrap()
+        );
+    }
+    let published = Arc::new(Mutex::new(None));
+    let captured = Arc::clone(&published);
+    let worker_cache = Arc::clone(&cache);
+    crate::metadata_table_store::install_metadata_table_generation_open_hook(
+        crate::metadata_table_store::metadata_table_checkpoint_log_path(root.path()),
+        move || {
+            start_checkpoint(&backend);
+            crate::metadata_table_apply::wait_for_metadata_table_checkpoint_workers_for_test(
+                &backend.root,
+            );
+            *captured.lock().unwrap() = worker_cache
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|entry| Arc::clone(&entry.tables));
+        },
+    );
+    let empty = DfsMetadataTables::default();
+    let view = crate::metadata_read_snapshot::pin_current_tables_snapshot(
+        root.path(),
+        &empty,
+        0,
+        0,
+        &None,
+        &None,
+        &None,
+        &cache,
+    )
+    .unwrap();
+    let image = published.lock().unwrap().take().unwrap();
+    let DfsMetadataTablesSnapshot::Shared { tables, .. } = view else {
+        panic!("the cold reader has no resident cut to borrow");
+    };
+    assert!(
+        Arc::ptr_eq(&tables, &image),
+        "a retry must reuse the worker's image"
+    );
+    let slot = cache.lock().unwrap();
+    let current = slot
+        .as_ref()
+        .expect("late reader kept the installed checkpoint");
+    assert!(Arc::ptr_eq(&current.tables, &image));
+    assert_eq!(current.prefix_proof, expected);
+}
+
+#[cfg(unix)]
+#[test]
+fn native_private_interval_reopens_before_background_snapshot_install() {
+    let (runtime, client, config) =
+        current_native_metadata_service("native-private-checkpoint-reopen", 3, "/services")
+            .unwrap();
+    drop(client);
+    let primary = &config.primary_node_id;
+    runtime
+        .apply_placement_policy(
+            primary,
+            "/services",
+            crate::DfsPlacementScope::Subtree,
+            crate::DfsPlacementPolicy::new(sinomo_core::DfsObjectPolicy::ReplicatedEventual, 2, 3)
+                .unwrap(),
+        )
+        .unwrap();
+    let browser = crate::DfsBrowserBackend::for_component_data_dir(
+        Arc::new(runtime.data_dir(primary).clone()),
+        &runtime.runtime_handle(),
+    )
+    .unwrap();
+    browser
+        .write_file(crate::DaemonDfsBrowserWriteFileRequest {
+            path: "/services/checkpoint-private.bin".into(),
+            bytes: vec![37; 4096],
+        })
+        .unwrap();
+    let shard = DfsMetadataShardId::new(&config.shard_id);
+    let root = sinomo_testdir::TestDir::new("private-checkpoint-copy");
+    copy_native_shard(&runtime, &config, root.path());
+    drop(browser);
+    runtime.close().unwrap();
+    let mut backend = LocalSobjMetadataBackend::open_for_inspection(shard, root.path()).unwrap();
+    assert!(
+        backend.buffered_projection.bytes > 0,
+        "native WAL has an authored private interval"
+    );
+    let expected = backend.tables.clone();
+    let prefix = backend.prefix_proof.clone();
+    let interrupted = sinomo_testdir::TestDir::new("rotated-private-cut");
+
+    {
+        let _custody = backend.metadata_write_lock().unwrap();
+        let before = metadata_table_snapshot_fingerprint(root.path()).unwrap();
+        backend.schedule_private_projection_checkpoint().unwrap();
+        assert_eq!(backend.buffered_projection.bytes, 0);
+        assert_eq!(backend.table_log_offset, 0);
+        assert_eq!(
+            before,
+            metadata_table_snapshot_fingerprint(root.path()).unwrap()
+        );
+        assert!(
+            crate::metadata_table_store::metadata_table_checkpoint_log_path(root.path()).is_file()
+        );
+        assert!(backend.begin_authored_projection().unwrap().is_none());
+        // This copy contains the last installed snapshot, the rotated interval,
+        // the empty active suffix and the real journal. No worker has installed.
+        copy_files(root.path(), interrupted.path());
+    }
+    crate::metadata_table_apply::wait_for_metadata_table_checkpoint_workers_for_test(root.path());
+    let recovered =
+        LocalSobjMetadataBackend::new(backend.shard_id.clone(), interrupted.path()).unwrap();
+    assert_eq!(recovered.tables, expected);
+    assert_eq!(recovered.prefix_proof, prefix);
+    crate::metadata_table_apply::wait_for_metadata_table_checkpoint_workers_for_test(
+        interrupted.path(),
+    );
+    let reopened =
+        LocalSobjMetadataBackend::open_for_inspection(backend.shard_id.clone(), root.path())
+            .unwrap();
+    assert_eq!(reopened.tables, expected);
+    assert_eq!(reopened.prefix_proof, prefix);
 }

@@ -175,8 +175,8 @@ fn resident_checkpoint_read_image(
         );
         assert_eq!(cache.prefix_proof, backend.prefix_proof);
         assert_eq!(
-            cache.storage_generation.as_ref(),
-            Some(&metadata_table_storage_generation(root.path()).unwrap())
+            cache.storage_generation,
+            metadata_table_storage_generation(root.path()).unwrap()
         );
     }
     (root, backend)
