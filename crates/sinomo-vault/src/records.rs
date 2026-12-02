@@ -118,6 +118,23 @@ pub(crate) fn matches_scope(
                 && participant.is_some_and(|agent| grant.workload == format!("agent/{agent}"))))
 }
 #[cfg(feature = "service")]
+pub(crate) fn permits_use(
+    item: &Item,
+    grant: &UseGrant,
+    origin: &Id,
+    member_key: &str,
+    workload: &str,
+    participant: Option<&Id>,
+    operation: &str,
+    destination: &str,
+) -> bool {
+    matches_scope(grant, origin, member_key, workload, participant)
+        && grant.operation == operation
+        && grant.destination == destination
+        && permits_operation(item, grant)
+}
+
+#[cfg(feature = "service")]
 impl VaultService {
     pub(crate) async fn record_menu(
         &self,

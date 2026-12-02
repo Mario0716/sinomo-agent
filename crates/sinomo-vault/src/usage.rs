@@ -390,15 +390,8 @@ impl VaultService {
             .grants
             .iter()
             .find(|g| {
-                crate::records::matches_scope(
-                    g,
-                    origin,
-                    origin_key,
-                    workload,
-                    input.participant.as_ref(),
-                ) && g.operation == input.action.operation()
-                    && g.destination == input.action.destination()
-                    && crate::records::permits_operation(&item, g)
+                crate::records::permits_use(&item, g, origin, origin_key, workload,
+                    input.participant.as_ref(), input.action.operation(), input.action.destination())
             })
             .ok_or(Error::Denied)?;
         if let vault::VaultAction::Record {

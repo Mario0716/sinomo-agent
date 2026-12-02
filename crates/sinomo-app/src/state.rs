@@ -1292,7 +1292,7 @@ impl Shared {
             self.settings_mut().leave_credentials();
         }
         if ready && active_tab != Tab::Settings && self.settings().provider_editor_active() {
-            self.settings_mut().close_provider_editor();
+            self.settings_mut().close_provider_add();
         }
         self.signals.active_tab.set(active_tab);
         self.publish_workspace_signals();

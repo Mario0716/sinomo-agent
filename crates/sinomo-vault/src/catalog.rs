@@ -211,6 +211,27 @@ mod tests {
             )
             .await
             .unwrap();
+        let scope = vault::provider::ChatScope {
+            reference: account.clone(), operation: "provider.openai.chat".into(),
+            destination: "https://api.example.test/chat".into(),
+        };
+        use vault::provider::ChatAccess;
+        assert_eq!(a.service.chat_access(db.as_ref(), scope.clone()).await.unwrap(), ChatAccess::Authorized);
+        let check_peer = |query| a.service.holder_chat_access(db.as_ref(), query, &b.node, &b.local.member_key);
+        let denied = ChatAccess::NeedsAccess { owner: Some(a.node.clone()) };
+        assert_eq!(check_peer(&scope).await.unwrap(), denied);
+        let grant = crate::UseGrant {
+            source_node: b.node.clone(), source_member_key: b.local.member_key.clone(),
+            workload: format!("component/{}", vault::MODEL_HOST), operation: scope.operation.clone(),
+            destination: scope.destination.clone(), lifetime: Default::default(),
+        };
+        a.service.update(db.as_ref(), &cluster, &a.node, &a.store, &account, None, Some(grant.clone()), None).await.unwrap();
+        assert_eq!(check_peer(&scope).await.unwrap(), ChatAccess::Authorized);
+        let redirected = vault::provider::ChatScope { destination: "https://other.example.test/chat".into(), ..scope.clone() };
+        assert_eq!(check_peer(&redirected).await.unwrap(), denied);
+        assert!(a.service.holder_chat_access(db.as_ref(), &scope, &b.node, &a.local.member_key).await.is_err());
+        a.service.update(db.as_ref(), &cluster, &a.node, &a.store, &account, None, None, Some(vault::ItemEdit::Revoke(grant))).await.unwrap();
+        assert_eq!(check_peer(&scope).await.unwrap(), denied);
         a.service
             .update(
                 db.as_ref(),

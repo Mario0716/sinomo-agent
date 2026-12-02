@@ -22,6 +22,11 @@ pub(super) struct Editor {
     scopes: Vec<(String, String)>,
     error: Option<String>,
 }
+impl Editor {
+    pub(super) fn matches_login(&self, account: Option<&(String, String)>) -> bool {
+        account.is_some_and(|(p, a)| p == &self.target.provider && a == &self.target.account)
+    }
+}
 fn claude() -> sinomo_lm::ClaudeProvider {
     sinomo_lm::ClaudeProvider::new(sinomo_lm::ClaudeConfig {
         credentials_path: None,
@@ -114,16 +119,8 @@ impl SettingsState {
             if !self.selected_settings_node_is_local() {
                 return Err("Connect credentials on a trusted cluster member.".into());
             }
-            if matches!(target.expected, AccountExpectation::New)
-                && self
-                    .provider_forms
-                    .iter()
-                    .any(|f| f.provider == target.provider && f.account == target.account)
-            {
-                return Err("An account with that name already exists.".into());
-            }
             let private = sinomo_client::vault::private_entry(&self.data_dir)?;
-            let scopes = sinomo_lm::vault::provider_connection_scopes(&target)?;
+            let scopes = sinomo_lm::vault::provider_connection_scopes(&target).unwrap_or_default();
             let login = if mode == Mode::SignIn && target.provider == "claude" {
                 Some(
                     claude()
@@ -167,8 +164,8 @@ impl SettingsState {
             .remove(&SettingsOperationScope::ProviderCredentials);
         self.provider_editor_epoch = self.provider_editor_epoch.wrapping_add(1);
     }
-    pub(super) fn pick_for_new_account(&mut self, mode: Mode) {
-        let target = ProviderAccountTarget {
+    fn new_provider_target(&self) -> ProviderAccountTarget {
+        ProviderAccountTarget {
             provider: self.provider_add_provider().into(),
             account: sinomo_runtime::api::lm::normalize_provider_account_name(Some(
                 &self.provider_add_account,
@@ -176,13 +173,52 @@ impl SettingsState {
             base: trimmed(&self.provider_add_base_url),
             model: trimmed(&self.provider_add_model),
             expected: AccountExpectation::New,
-        };
-        self.start_provider_editor(target, mode);
+        }
     }
+
+    pub(super) fn start_add_credentials(&mut self) {
+        self.close_provider_editor();
+        let provider = self.provider_add_provider();
+        let mode = if vault::ApiKeyProvider::from_id(provider).is_some() {
+            Mode::NewKey
+        } else if provider_uses_device_login(provider) || provider == "claude" {
+            Mode::SignIn
+        } else {
+            return;
+        };
+        self.start_provider_editor(self.new_provider_target(), mode);
+    }
+
+    pub(super) fn update_add_credentials(&mut self) {
+        if !self.provider_add_open {
+            return;
+        }
+        let target = self.new_provider_target();
+        if let Some(editor) = &mut self.provider_editor {
+            editor.scopes =
+                sinomo_lm::vault::provider_connection_scopes(&target).unwrap_or_default();
+            editor.target = target;
+            editor.error = None;
+            self.provider_editor_epoch = self.provider_editor_epoch.wrapping_add(1);
+        }
+    }
+
     pub(super) fn edit_credential(&mut self, index: usize, mode: Mode) {
         let Some(f) = self.provider_forms.get(index) else {
             return;
         };
+        if f.credential_ref.is_some()
+            && !matches!(
+                f.chat_access,
+                Some(
+                    vault::provider::ChatAccess::Authorized | vault::provider::ChatAccess::Missing
+                )
+            )
+        {
+            self.provider_action_error =
+                Some("Review this device’s account access in Providers.".into());
+            return;
+        }
         let target = ProviderAccountTarget {
             provider: f.provider.clone(),
             account: f.account.clone(),
@@ -223,10 +259,26 @@ fn run(s: &Shared) {
         if st.domain_pending(SettingsOperationDomain::Providers) {
             return;
         }
+        let duplicate = st.provider_editor.as_ref().is_some_and(|e| {
+            matches!(e.target.expected, AccountExpectation::New)
+                && st
+                    .provider_forms
+                    .iter()
+                    .any(|f| f.provider == e.target.provider && f.account == e.target.account)
+        });
         let Some(e) = &mut st.provider_editor else {
             return;
         };
         let task = (|| {
+            if e.scopes.is_empty() {
+                return Err("Check the provider endpoint under Advanced.".into());
+            }
+            if duplicate {
+                return Err(
+                    "An account with this name already exists. Choose another name under Advanced."
+                        .into(),
+                );
+            }
             if e.requires_passphrase && e.passphrase.is_empty() {
                 return Err("Enter the local vault passphrase.".into());
             }
@@ -269,7 +321,7 @@ fn run(s: &Shared) {
         SettingsOperation::ProviderCredentials(request),
     );
 }
-pub(super) fn view(s: &Shared, r: &ThemeReader) -> impl Widget + use<> {
+pub(super) fn view(s: &Shared, r: &ThemeReader, adding: bool) -> impl Widget + use<> {
     let enabled = settings_projection(s, "provider credential form", |snapshot| {
         (
             snapshot.provider_editor_epoch,
@@ -281,25 +333,74 @@ pub(super) fn view(s: &Shared, r: &ThemeReader) -> impl Widget + use<> {
     let r = r.clone();
     RebuildOnChange::key_from(enabled, move |(_, pending, open)| {
         let settings = s.settings();
-        let Some(e) = settings.provider_editor.as_ref().filter(|_| *open) else {
+        let Some(e) = settings
+            .provider_editor
+            .as_ref()
+            .filter(|e| *open && matches!(e.target.expected, AccountExpectation::New) == adding)
+        else {
             return WidgetPod::new(Label::new(""));
         };
         let name = provider_display_name(&e.target.provider);
         let mut body = FieldGroup::new()
             .gap(10.0)
             .fill_width(true)
-            .max_width(650.0)
-            .with_child(section_label(
-                &s,
-                format!("{} · {}", name, e.target.account),
-            ))
-            .with_child(primary_label(
-                &s,
-                match e.mode {
-                    Mode::NewKey => "Connect a new API key",
-                    Mode::SignIn => "Connect your subscription",
-                },
-            ));
+            .max_width(650.0);
+        if adding
+            && settings
+                .provider_forms
+                .iter()
+                .any(|f| f.provider == e.target.provider && f.account == e.target.account)
+        {
+            let state = s.clone();
+            let (provider, account) = (e.target.provider.clone(), e.target.account.clone());
+            return WidgetPod::new(
+                body.with_child(primary_label(
+                    &s,
+                    format!("{name} · {account} is already configured."),
+                ))
+                .with_child(muted_label(
+                    &s,
+                    "View this account, or enter a different account name under Advanced.",
+                ))
+                .with_child(
+                    sui::Button::new("View account access")
+                        .theme_when(clone_reader(&r))
+                        .on_press(move || {
+                            state.settings_mut().open_used_account(&provider, &account)
+                        }),
+                ),
+            );
+        }
+        if !adding {
+            body = body.with_child(section_label(&s, format!("{name} · {}", e.target.account)));
+        }
+        if let Some(login) = settings
+            .device_login
+            .as_ref()
+            .filter(|l| l.provider == e.target.provider && l.account == e.target.account)
+        {
+            match &login.status {
+                DeviceLoginStatus::Starting => {
+                    return WidgetPod::new(body.with_child(muted_label(&s, "Starting sign-in…")));
+                }
+                DeviceLoginStatus::Prompt {
+                    verification_uri,
+                    user_code,
+                } => {
+                    return WidgetPod::new(
+                        body.with_child(device_login_code_control(&s, &r, user_code.clone()))
+                            .with_child(
+                                sui::Link::new("Open sign-in page", verification_uri.clone())
+                                    .on_open(open_provider_login_url),
+                            ),
+                    );
+                }
+                DeviceLoginStatus::Failed(reason) => {
+                    body = body.with_child(primary_label(&s, reason.clone()))
+                }
+                DeviceLoginStatus::Done => (),
+            }
+        }
         if let Some(error) = &e.error {
             body = body.with_child(primary_label(&s, error.clone()));
         }
@@ -340,16 +441,29 @@ pub(super) fn view(s: &Shared, r: &ThemeReader) -> impl Widget + use<> {
                     }),
             );
         }
-        body = body.with_child(primary_label(
-                &s,
-                "Allow the model service and foreground provider client to use this credential from this device",
-            ));
-        for (op, url) in &e.scopes {
-            body = body.with_child(muted_label(
-                &s,
-                format!("{} · {url}", credentials::operation_name(op)),
-            ));
+        let mut capabilities = std::collections::BTreeSet::new();
+        let mut destinations = FieldGroup::new().gap(4.0);
+        for (operation, url) in &e.scopes {
+            let name = credentials::operation_name(operation);
+            let action = name
+                .split_once(" · ")
+                .map_or(name.as_str(), |(_, action)| action);
+            capabilities.insert(action.to_owned());
+            destinations = destinations.with_child(muted_label(&s, format!("{action} · {url}")));
         }
+        body = body
+            .with_child(primary_label(
+                &s,
+                format!(
+                    "Allow Sinomo’s model service and provider tools on this device to use {}",
+                    capabilities.into_iter().collect::<Vec<_>>().join(", ")
+                ),
+            ))
+            .with_child(onboarding_disclosure(
+                &r,
+                "Exact destinations",
+                destinations,
+            ));
         if e.requires_passphrase {
             let state = s.clone();
             body = body.with_child(
@@ -381,6 +495,17 @@ pub(super) fn view(s: &Shared, r: &ThemeReader) -> impl Widget + use<> {
             }
             let waker = state.borrow().waker.clone();
             let mut st = state.settings_mut();
+            if st.provider_forms.iter().any(|f| {
+                matches!(target.expected, AccountExpectation::New)
+                    && f.provider == target.provider
+                    && f.account == target.account
+            }) {
+                st.provider_credential_error(
+                    "An account with this name already exists. Choose another name under Advanced."
+                        .into(),
+                );
+                return;
+            }
             let Some(e) = &mut st.provider_editor else {
                 return;
             };
@@ -390,7 +515,7 @@ pub(super) fn view(s: &Shared, r: &ThemeReader) -> impl Widget + use<> {
                 return;
             }
             let pass = SecretValue::new(std::mem::take(&mut *e.passphrase));
-            st.close_provider_editor();
+            st.provider_editor_epoch = st.provider_editor_epoch.wrapping_add(1);
             st.begin_device_login(target.clone(), pass, waker);
         });
         let state = s.clone();
@@ -402,7 +527,13 @@ pub(super) fn view(s: &Shared, r: &ThemeReader) -> impl Widget + use<> {
                     .with_child(
                         sui::Button::new("Cancel")
                             .theme_when(clone_reader(&r))
-                            .on_press(move || state.settings_mut().close_provider_editor()),
+                            .on_press(move || {
+                                if adding {
+                                    state.settings_mut().close_provider_add()
+                                } else {
+                                    state.settings_mut().close_provider_editor()
+                                }
+                            }),
                     )
                     .with_child(confirm),
             ),
@@ -417,6 +548,90 @@ fn section_label(s: &Shared, title: String) -> Label {
         style
     })
 }
+pub(super) fn access_row(
+    shared: &Shared,
+    reader: &ThemeReader,
+    card: Signal<ProviderCardStructure>,
+) -> impl Widget + use<> {
+    let s = shared.clone();
+    let r = reader.clone();
+    RebuildOnChange::key_from(
+        card.select_named("account access on this device", |c| {
+            (
+                c.form.provider.clone(),
+                c.form.account.clone(),
+                c.form.credential_ref.clone(),
+                c.form.chat_access.clone(),
+                c.form.enabled,
+            )
+        }),
+        move |(provider, account, reference, access, enabled)| {
+            use sinomo_runtime::api::vault::provider::ChatAccess;
+            if reference.is_none() {
+                return WidgetPod::new(SizedBox::new());
+            }
+            let row = match access {
+                Some(ChatAccess::Authorized) if *enabled => {
+                    let s = s.clone();
+                    let provider = provider.clone();
+                    let account = account.clone();
+                    let reference = reference.clone();
+                    let button = sui::Button::new("Use this account")
+                        .theme_when(clone_reader(&r))
+                        .on_press(move || {
+                            let scope = s
+                                .settings()
+                                .provider_forms
+                                .iter()
+                                .find(|f| {
+                                    f.provider == provider
+                                        && f.account == account
+                                        && f.credential_ref == reference
+                                        && f.enabled
+                                        && f.chat_access == Some(ChatAccess::Authorized)
+                                })
+                                .and_then(crate::backend::config::chat_scope);
+                            if let Some(scope) = scope {
+                                queue_settings_operation(
+                                    &s,
+                                    SettingsOperationScope::Providers,
+                                    SettingsOperation::UseProviderAccount {
+                                        provider: provider.clone(),
+                                        account: account.clone(),
+                                        scope,
+                                    },
+                                );
+                            }
+                        });
+                    SettingRow::new("Device access").control(button)
+                }
+                Some(ChatAccess::Authorized) => {
+                    SettingRow::new("Device access").help("Enable this account to use it in chat.")
+                }
+                Some(ChatAccess::NeedsAccess { owner }) => {
+                    let location = owner.as_ref().map_or_else(
+                        || "the credential’s owner device".to_string(),
+                        |id| format!("the credential’s owner device ({id})"),
+                    );
+                    let settings = s.settings();
+                    let requester = settings
+                        .cluster_node_id
+                        .as_deref()
+                        .unwrap_or(&settings.node_id);
+                    SettingRow::new("This device needs access").help(format!("On {location}, open Settings → Credentials, select {provider} · {account}, then Access → Grant use. Choose device {requester}, Model service, and Chat."))
+                }
+                Some(ChatAccess::Missing) => SettingRow::new("Credential removed")
+                    .help("Reconnect this account to replace its missing credential."),
+                Some(ChatAccess::Unavailable) => SettingRow::new("Access unavailable").help(
+                    "Check cluster connectivity and unlock an approved holder to verify access.",
+                ),
+                None => SettingRow::new("Checking device access"),
+            };
+            WidgetPod::new(row.build(&s))
+        },
+    )
+}
+
 pub(super) fn buttons(s: &Shared, r: &ThemeReader, index: usize, form: &ProviderForm) -> Flex {
     let st = s.clone();
     let mode = if form.uses_device_login || form.provider == "claude" {
@@ -430,10 +645,17 @@ pub(super) fn buttons(s: &Shared, r: &ThemeReader, index: usize, form: &Provider
         "Enter a new API key"
     };
     let button = |text: &str| sui::Button::new(text.to_owned()).theme_when(clone_reader(r));
-    let mut row = Flex::horizontal()
-        .wrap(FlexWrap::Wrap)
-        .gap(8.0)
-        .with_child(button(label).on_press(move || st.settings_mut().edit_credential(index, mode)));
+    let mut row = Flex::horizontal().wrap(FlexWrap::Wrap).gap(8.0);
+    if form.credential_ref.is_none()
+        || matches!(
+            form.chat_access,
+            Some(vault::provider::ChatAccess::Authorized | vault::provider::ChatAccess::Missing)
+        )
+    {
+        row = row.with_child(
+            button(label).on_press(move || st.settings_mut().edit_credential(index, mode)),
+        );
+    }
     if form.credential_ref.is_some()
         && form.binding_status != Some(vault::provider::BindingStatus::Missing)
     {
@@ -450,6 +672,128 @@ pub(super) fn buttons(s: &Shared, r: &ThemeReader, index: usize, form: &Provider
 mod tests {
     use super::*;
     use crate::state::AppState;
+
+    #[test]
+    fn shared_account_access_controls_follow_the_exact_grant() -> sui::Result<()> {
+        use vault::provider::ChatAccess;
+        let tmp = tempfile::tempdir().unwrap();
+        let shared = Shared::new(AppState::ready(Backend::local_fallback_for_data_dir(
+            SinomoDataDir::new(tmp.path()),
+        )));
+        shared.set_active_tab(Tab::Settings);
+        let reference = ItemRef {
+            item: sinomo_runtime::core::Id::generate(),
+            owner_key: [5; 32],
+        };
+        let owner = sinomo_runtime::core::Id::generate();
+        let scope = {
+            let config = shared.settings().config.clone();
+            add_provider_account(
+                config.as_ref(),
+                "openai",
+                "shared",
+                &reference.encode(),
+                "gpt-5",
+                "",
+            )
+            .unwrap();
+            let mut st = shared.settings_mut();
+            st.provider_forms = crate::backend::config::provider_forms(config.as_ref());
+            st.open_used_account("openai", "shared");
+            crate::backend::config::provider_chat_scopes(&st.provider_forms)
+                .pop()
+                .unwrap()
+        };
+        let update = |access| {
+            crate::backend::config::apply_provider_access(
+                &mut shared.settings_mut().provider_forms,
+                &vec![(scope.clone(), access)],
+            )
+        };
+        update(ChatAccess::NeedsAccess {
+            owner: Some(owner.clone()),
+        });
+        let reader: ThemeReader = {
+            let s = shared.clone();
+            Rc::new(move || settings_control_theme(&s, ControlSize::Small))
+        };
+        let runtime = sui::Application::new()
+            .window(
+                sui::WindowBuilder::new()
+                    .initial_size(Size::new(1280., 2400.))
+                    .root(section_providers(&shared, &reader)),
+            )
+            .build()?;
+        let app = sui_testing::TestApp::from_runtime(runtime)?;
+        let window = app.main_window()?;
+        let button = |name: &str| {
+            window
+                .get_by_role(sui::SemanticsRole::Button)
+                .with_name(name)
+        };
+        assert!(window.get_by_text("This device needs access").count()? > 0);
+        assert!(window.snapshot()?.accessibility.nodes.iter().any(|n| {
+            n.name
+                .as_deref()
+                .is_some_and(|s| s.contains(owner.as_str()) && s.contains("Grant use"))
+        }));
+        assert_eq!(button("Use this account").count()?, 0);
+        assert_eq!(button("Enter a new API key").count()?, 0);
+
+        let providers =
+            crate::backend::config::cluster_provider_summaries(shared.settings().config.as_ref());
+        shared.chat_mut().refresh_providers(providers);
+        update(ChatAccess::Authorized);
+        app.run_until_idle()?;
+        let (request_tx, requests) = mpsc::channel();
+        let (replies, result_rx) = mpsc::channel();
+        {
+            let mut st = shared.settings_mut();
+            st.provider_refresh_needed = false;
+            st.slow_operation_tx = Some(request_tx.clone());
+            st.operation_lane = Some(SettingsOperationLane {
+                tx: request_tx,
+                rx: result_rx,
+            });
+        }
+        button("Use this account").click()?;
+        assert_eq!(shared.active_tab(), Tab::Settings);
+        let request = requests
+            .try_recv()
+            .expect("account selection requested a fresh check");
+        let SettingsOperation::UseProviderAccount {
+            provider,
+            account,
+            scope: requested,
+        } = request.operation
+        else {
+            panic!("unexpected operation")
+        };
+        assert_eq!(requested, scope);
+        let mut success = provider_operation_success(
+            &request.backend,
+            ProviderOperationEffect::UseInChat { provider, account },
+        )
+        .unwrap();
+        crate::backend::config::apply_provider_access(
+            &mut success.forms,
+            &vec![(scope, ChatAccess::Authorized)],
+        );
+        replies
+            .send(SettingsOperationResult {
+                node_epoch: None,
+                request_id: request.request_id,
+                scope: request.scope,
+                draft_generation: request.draft_generation,
+                payload: SettingsOperationPayload::Providers(Ok(success)),
+            })
+            .unwrap_or_else(|_| panic!("account selection receiver closed"));
+        pump_background_operations(&shared);
+        assert_eq!(shared.active_tab(), Tab::Sinomo);
+        let chat = shared.chat();
+        assert_eq!(chat.providers[chat.provider_idx].account, "shared");
+        Ok(())
+    }
 
     #[test]
     fn fresh_provider_setup_accepts_a_key_without_vault_configuration() -> sui::Result<()> {
@@ -477,7 +821,25 @@ mod tests {
                 .get_by_role(sui::SemanticsRole::Button)
                 .with_name(name)
         };
-        button("Enter API key and add").click()?;
+        window
+            .get_by_role(sui::SemanticsRole::ComboBox)
+            .with_name("provider-add-provider")
+            .expect()
+            .to_be_visible()?;
+        window
+            .get_by_role(sui::SemanticsRole::TextInput)
+            .with_name("provider-add-model")
+            .expect()
+            .to_be_hidden()?;
+        button("Advanced").click()?;
+        window
+            .get_by_role(sui::SemanticsRole::TextInput)
+            .with_name("provider-add-model")
+            .expect()
+            .to_be_visible()?;
+        button("Advanced").click()?;
+        button("Exact destinations").click()?;
+        button("Exact destinations").click()?;
         window
             .get_by_role(sui::SemanticsRole::TextInput)
             .with_name("provider-private-key")

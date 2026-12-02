@@ -83,6 +83,142 @@ fn bind_document(
 }
 
 impl VaultService {
+    /// A read-only check for the model service on the authenticated requesting
+    /// node. Execution independently checks the current grant at use time.
+    pub(super) async fn holder_chat_access(
+        &self,
+        cluster: &dyn ClusterAccess,
+        scope: &vault::provider::ChatScope,
+        origin: &sinomo_core::Id,
+        member_key: &str,
+    ) -> Result<vault::provider::ChatAccess> {
+        use ring::signature::KeyPair;
+        use vault::provider::ChatAccess;
+        let provider = scope
+            .operation
+            .strip_prefix("provider.")
+            .and_then(|s| s.strip_suffix(".chat"))
+            .ok_or(Error::Invalid)?;
+        if !vault::provider::supports_operation(provider, &scope.operation) {
+            return Err(Error::Invalid);
+        }
+        let (id, local) = self.local_ids()?;
+        let (head, revision) = authority::resolve(
+            cluster,
+            &id,
+            &scope.reference,
+            &local,
+            Some((origin, member_key)),
+        )
+        .await?;
+        let (item, owned) = {
+            let live = self.live.lock().map_err(|_| Error::Storage)?;
+            live.store.check_enrollment(
+                &id,
+                &local,
+                &revision.placement.recipients[&local].member_key,
+            )?;
+            (
+                live.store.item(&local, &revision)?,
+                live.store.signer()?.public_key().as_ref() == scope.reference.owner_key,
+            )
+        };
+        let workload = format!("component/{}", vault::MODEL_HOST);
+        if item.module_owner.is_none() {
+            for grant in &item.grants {
+                if crate::records::permits_use(
+                    &item,
+                    grant,
+                    origin,
+                    member_key,
+                    &workload,
+                    None,
+                    &scope.operation,
+                    &scope.destination,
+                ) {
+                    if let vault::records::GrantLifetime::Once(slot) = &grant.lifetime {
+                        match crate::claims::available(
+                            cluster,
+                            &scope.reference,
+                            &head,
+                            &revision,
+                            slot,
+                        )
+                        .await
+                        {
+                            Ok(_) => (),
+                            Err(Error::Denied) => continue,
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    return Ok(ChatAccess::Authorized);
+                }
+            }
+        }
+        Ok(ChatAccess::NeedsAccess {
+            owner: owned.then_some(local),
+        })
+    }
+
+    pub(super) async fn chat_access(
+        &self,
+        cluster: &dyn ClusterAccess,
+        scope: vault::provider::ChatScope,
+    ) -> Result<vault::provider::ChatAccess> {
+        use vault::provider::ChatAccess;
+        let provider = scope
+            .operation
+            .strip_prefix("provider.")
+            .and_then(|s| s.strip_suffix(".chat"))
+            .ok_or(Error::Invalid)?;
+        if !vault::provider::supports_operation(provider, &scope.operation) {
+            return Err(Error::Invalid);
+        }
+        let (id, local) = self.local_ids()?;
+        let key = sinomo_core::node::load_main_node_identity(&self.data.root())
+            .map_err(|_| Error::Crypto)?
+            .public_key;
+        let revision = match authority::current_binding(cluster, &id, &scope.reference).await {
+            Ok(Some(revision)) => revision,
+            Ok(None) => return Ok(ChatAccess::Missing),
+            Err(error) => {
+                let status = authority::binding_status(cluster, &id, std::slice::from_ref(&scope.reference)).await?;
+                return if status.as_slice() == [vault::provider::BindingStatus::Missing] {
+                    Ok(ChatAccess::Missing)
+                } else {
+                    Err(error)
+                };
+            }
+        };
+        use futures_util::{stream, StreamExt};
+        let checks = stream::iter(revision.placement.recipients.into_keys()).map(|holder| {
+            let scope = &scope;
+            let local = &local;
+            let key = &key;
+            async move {
+                let status = if &holder == local {
+                    self.holder_chat_access(cluster, scope, local, key).await
+                } else {
+                    self.protected_rpc(&holder, vault::provider::HOLDER_CHAT_ACCESS, scope.clone(), std::time::Duration::from_secs(3)).await
+                };
+                (holder, status)
+            }
+        }).buffer_unordered(8);
+        futures_util::pin_mut!(checks);
+        let mut denied = None;
+        while let Some((holder, state)) = checks.next().await {
+            match state {
+                Ok(ChatAccess::Authorized) => return Ok(ChatAccess::Authorized),
+                Ok(ChatAccess::NeedsAccess { owner }) if owner.as_ref() == Some(&holder) => {
+                    return Ok(ChatAccess::NeedsAccess { owner });
+                }
+                Ok(ChatAccess::NeedsAccess { .. }) => denied = Some(ChatAccess::NeedsAccess { owner: None }),
+                _ => (),
+            }
+        }
+        Ok(denied.unwrap_or(ChatAccess::Unavailable))
+    }
+
     pub(super) async fn connect_provider(
         &self,
         cluster: &dyn ClusterAccess,

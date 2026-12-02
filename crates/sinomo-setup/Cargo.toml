@@ -11,7 +11,7 @@ ring = "application"
 
 [dependencies]
 sinomo-runtime = { path = "../sinomo-runtime" }
-rfd.workspace = true
+rfd = { workspace = true, features = ["common-controls-v6"] }
 tar.workspace = true
 
 [build-dependencies]

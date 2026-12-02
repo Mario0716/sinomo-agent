@@ -555,7 +555,7 @@ impl CredentialForm {
     pub(super) fn request_item(&mut self, r: ItemRef) {
         self.close();
         self.requested_item = Some(r);
-        self.feedback = "Open the local library to manage the linked provider credential.".into();
+        self.feedback = "Open the cluster library to review access to this account.".into();
     }
     fn item(&self) -> Option<&ItemSummary> {
         self.library.as_ref()?.item(self.selected.as_ref()?)

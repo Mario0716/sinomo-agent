@@ -99,6 +99,7 @@ pub fn component_factory(
         .with_route(vault::FETCH)
         .with_route(vault::WRITER_APPROVE)
         .with_route(vault::WRITER_PROTOCOL)
+        .with_route(vault::provider::HOLDER_CHAT_ACCESS)
         .with_route(vault::VERIFY_PROVIDER);
     let offer = ServiceOffer::new("credential-vault", "sinomo.vault", "1.0.0")
         .with_operation(sinomo_module::ServiceOperationOffer::new("use").at_route(vault::USE))
@@ -1275,6 +1276,8 @@ impl Service for VaultService {
             vault::withdrawal::INSTALL,
             vault::CATALOG,
             vault::provider::BINDING_STATUS,
+            vault::provider::CHAT_ACCESS,
+            vault::provider::HOLDER_CHAT_ACCESS,
             vault::unlock::INFO,
             vault::FOREGROUND,
             vault::CHALLENGE,
@@ -1304,6 +1307,7 @@ impl Service for VaultService {
                 let auth = match route {
                     vault::USE | vault::ACTIONS => "component",
                     vault::CATALOG
+                    | vault::provider::CHAT_ACCESS
                     | vault::provider::BINDING_STATUS
                     | vault::unlock::INFO
                     | vault::FOREGROUND
@@ -1344,6 +1348,12 @@ impl Service for VaultService {
                     let cluster = ctx.require_cluster(&request.route)?;
                     let reply = self.catalog(cluster.as_ref(), None, false).await?;
                     ctx.respond_value(&request.route, reply)?;
+                }
+                vault::provider::CHAT_ACCESS if ctx.signer.is_local() => {
+                    let scope: vault::provider::ChatScope = ctx.decode_request_body_bounded(&request, 16 * 1024).await?;
+                    let cluster = ctx.require_cluster(&request.route)?;
+                    let status = self.chat_access(cluster.as_ref(), scope).await.unwrap_or(vault::provider::ChatAccess::Unavailable);
+                    ctx.respond_value(&request.route, status)?;
                 }
                 vault::provider::BINDING_STATUS if ctx.signer.is_local() => {
                     let refs: Vec<ItemRef> =
@@ -1420,6 +1430,7 @@ impl Service for VaultService {
                 | vault::WRITER_APPROVE
                 | vault::ENROLLMENT
                 | vault::WRITER_PROTOCOL
+                | vault::provider::HOLDER_CHAT_ACCESS
                 | vault::VERIFY_PROVIDER
                 | vault::FETCH
                 | vault::READY
@@ -1471,6 +1482,11 @@ impl Service for VaultService {
                                 &request.route,
                                 (id, node, sinomo_core::kv::RaftWriterProtocol::VaultV1),
                             )?;
+                        }
+                        vault::provider::HOLDER_CHAT_ACCESS => {
+                            let scope = ctx.decode_request_body_bounded(&request, 16384).await?;
+                            let provider = self.holder_chat_access(cluster.as_ref(), &scope, &peer, &key).await?;
+                            ctx.respond_value(&request.route, provider)?;
                         }
                         vault::VERIFY_PROVIDER => {
                             let verification =

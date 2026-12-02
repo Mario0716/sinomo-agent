@@ -571,14 +571,10 @@ fn provider_item_link_opens_the_exact_item_and_returns_to_its_account() {
         [provider_account_key("openai", "work")]
     );
     assert!(st.credentials.library.is_none());
-    crate::backend::config::apply_provider_bindings(
-        &mut st.provider_forms,
-        &[(
-            r.encode(),
-            sinomo_runtime::api::vault::provider::BindingStatus::Missing,
-        )]
-        .into(),
-    );
+    let scopes = crate::backend::config::provider_chat_scopes(&st.provider_forms).into_iter()
+        .filter(|scope| scope.reference == r)
+        .map(|scope| (scope, sinomo_runtime::api::vault::provider::ChatAccess::Missing)).collect();
+    crate::backend::config::apply_provider_access(&mut st.provider_forms, &scopes);
     let form = &st.provider_forms[index];
     assert_eq!(provider_auth_summary(form), "Reauthentication required");
     assert!(!form.signed_in && form.enabled);

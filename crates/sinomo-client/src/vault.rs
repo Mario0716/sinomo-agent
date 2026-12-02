@@ -291,6 +291,20 @@ pub fn use_foreground(
         .map_err(|_| lost("Invalid foreground result."))?
 }
 
+pub fn provider_chat_access(
+    data: &SinomoDataDir,
+    scope: &vault::provider::ChatScope,
+) -> Result<vault::provider::ChatAccess, String> {
+    let daemon = api::DaemonApiClient::connect_for_paths(&api::DaemonPaths::new(data))
+        .map_err(|e| e.to_string())?;
+    let request = ObjectRpcRequest::encode_body(vault::provider::CHAT_ACCESS, "vault", scope)
+        .map_err(|e| e.to_string())?;
+    api::send_daemon_rpc(daemon.address(), &request, Duration::from_secs(10))
+        .map_err(|e| e.to_string())?
+        .decode_body()
+        .map_err(|e| e.to_string())
+}
+
 /// Reference-only liveness from signed quorum state; no holder unlock is needed.
 pub fn binding_states(
     data: &SinomoDataDir,

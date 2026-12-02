@@ -4,6 +4,24 @@ use serde::{Deserialize, Serialize};
 
 pub const BINDING_STATUS: &str = "/vault/v1/provider/binding-status";
 
+pub const CHAT_ACCESS: &str = "/vault/v1/provider/chat-access";
+pub const HOLDER_CHAT_ACCESS: &str = "/vault/v1/provider/holder-chat-access";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatScope {
+    pub reference: ItemRef,
+    pub operation: String,
+    pub destination: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ChatAccess {
+    Authorized,
+    NeedsAccess { owner: Option<sinomo_core::Id> },
+    Missing,
+    Unavailable,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BindingStatus {
     Present,

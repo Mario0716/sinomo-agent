@@ -397,6 +397,8 @@ enum RecoveryCardAction {
     CheckSifs,
     OpenConnectionSettings,
     OpenProviderSetup,
+    StartLocal,
+    JoinByInvitation,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -412,6 +414,8 @@ impl RecoveryCardAction {
             RecoveryCardAction::CheckSifs => "Check SIFS",
             RecoveryCardAction::OpenConnectionSettings => "Connection settings",
             RecoveryCardAction::OpenProviderSetup => "Provider setup",
+            RecoveryCardAction::StartLocal => "Start on this device",
+            RecoveryCardAction::JoinByInvitation => "I have a cluster invitation",
         }
     }
 
@@ -421,6 +425,8 @@ impl RecoveryCardAction {
             RecoveryCardAction::CheckSifs => IconGlyph::Storage,
             RecoveryCardAction::OpenConnectionSettings => IconGlyph::Alert,
             RecoveryCardAction::OpenProviderSetup => IconGlyph::Add,
+            RecoveryCardAction::StartLocal => IconGlyph::Chat,
+            RecoveryCardAction::JoinByInvitation => IconGlyph::Link,
         }
     }
 
@@ -430,6 +436,8 @@ impl RecoveryCardAction {
             RecoveryCardAction::CheckSifs => "Open SIFS browser",
             RecoveryCardAction::OpenConnectionSettings => "Connection settings",
             RecoveryCardAction::OpenProviderSetup => "Provider setup",
+            RecoveryCardAction::StartLocal => "Start on this device",
+            RecoveryCardAction::JoinByInvitation => "I have a cluster invitation",
         }
     }
 }
@@ -491,7 +499,8 @@ fn activate_transcript_recovery_action(shared: &Shared, action: RecoveryCardActi
         RecoveryCardAction::OpenConnectionSettings => {
             open_settings_section(shared, SettingsSection::System)
         }
-        RecoveryCardAction::OpenProviderSetup => open_provider_setup(shared),
+        RecoveryCardAction::OpenProviderSetup | RecoveryCardAction::StartLocal => open_provider_setup(shared),
+        RecoveryCardAction::JoinByInvitation => open_onboarding_invitation(shared),
     }
 }
 
@@ -3946,6 +3955,7 @@ impl ChatState {
 
     fn recovery_empty_title(&self, target: RuntimeRecoveryTarget) -> &'static str {
         match target {
+            RuntimeRecoveryTarget::Providers if self.providers.is_empty() => "Welcome to Sinomo",
             RuntimeRecoveryTarget::Providers => target.empty_title(),
             RuntimeRecoveryTarget::Connection => {
                 let detail = self
@@ -3967,7 +3977,8 @@ impl ChatState {
 
     fn recovery_empty_hint(&self, target: RuntimeRecoveryTarget) -> &'static str {
         match target {
-            RuntimeRecoveryTarget::Providers => target.empty_hint(),
+            RuntimeRecoveryTarget::Providers if self.providers.is_empty() => "Connect a provider here or join an existing cluster.",
+            RuntimeRecoveryTarget::Providers => "Open Providers to check which accounts this device can use.",
             RuntimeRecoveryTarget::Connection => {
                 let detail = self
                     .connection_attention_detail_full()
@@ -7950,6 +7961,18 @@ impl ChatState {
 
     /// Select a provider by index: reset the model to the first, fetch its models if needed, and
     /// push the new selection to the worker.
+    pub(crate) fn select_provider_account(&mut self, provider: &str, account: &str) -> bool {
+        if let Some(index) = self
+            .providers
+            .iter()
+            .position(|p| p.id == provider && p.account == account)
+        {
+            self.set_provider(index);
+            return true;
+        }
+        false
+    }
+
     fn set_provider(&mut self, index: usize) {
         if index >= self.providers.len() {
             return;
@@ -15900,6 +15923,10 @@ impl TranscriptView {
         target: RuntimeRecoveryTarget,
     ) -> Vec<RecoveryCardAction> {
         match target {
+            RuntimeRecoveryTarget::Providers if chat.providers.is_empty() => vec![
+                RecoveryCardAction::StartLocal,
+                RecoveryCardAction::JoinByInvitation,
+            ],
             RuntimeRecoveryTarget::Providers => vec![RecoveryCardAction::OpenProviderSetup],
             RuntimeRecoveryTarget::Connection => {
                 let mut actions = Vec::new();
@@ -15922,7 +15949,8 @@ impl TranscriptView {
     ) -> bool {
         let actions = Self::recovery_card_actions(chat, target);
         match action {
-            RecoveryCardAction::RetryChatList | RecoveryCardAction::OpenProviderSetup => true,
+            RecoveryCardAction::RetryChatList | RecoveryCardAction::OpenProviderSetup | RecoveryCardAction::StartLocal => true,
+            RecoveryCardAction::JoinByInvitation => false,
             RecoveryCardAction::CheckSifs => !actions.contains(&RecoveryCardAction::RetryChatList),
             RecoveryCardAction::OpenConnectionSettings => {
                 !actions.contains(&RecoveryCardAction::RetryChatList)
@@ -15936,7 +15964,8 @@ impl TranscriptView {
             RecoveryCardAction::RetryChatList => 112.0,
             RecoveryCardAction::CheckSifs => 116.0,
             RecoveryCardAction::OpenConnectionSettings => 164.0,
-            RecoveryCardAction::OpenProviderSetup => 142.0,
+            RecoveryCardAction::OpenProviderSetup | RecoveryCardAction::StartLocal => 150.0,
+            RecoveryCardAction::JoinByInvitation => 192.0,
         }
     }
 
@@ -18262,7 +18291,7 @@ fn selectors(shared: &Shared, reader: &ThemeReader) -> WidgetPod {
                     ),
                 );
             if recovery_target == Some(RuntimeRecoveryTarget::Connection) {
-                row = row.with_child(provider_setup_button(shared, reader));
+                row = row.with_child(first_chat_actions(shared, reader));
             }
             return WidgetPod::new(row);
         }
@@ -18270,7 +18299,7 @@ fn selectors(shared: &Shared, reader: &ThemeReader) -> WidgetPod {
         let row = Stack::horizontal()
             .gap(8.0)
             .alignment(Alignment::Center)
-            .with_child(provider_setup_button(shared, reader));
+            .with_child(first_chat_actions(shared, reader));
         return WidgetPod::new(row);
     }
 
@@ -18356,17 +18385,30 @@ fn selectors(shared: &Shared, reader: &ThemeReader) -> WidgetPod {
         }
     }
 
+    if let Some(account) = shared.chat().current_provider() {
+        return WidgetPod::new(Flex::vertical().with_child(row).with_child(super::settings::chat_account_access(
+            shared, reader, account.id.clone(), account.account.clone(),
+        )));
+    }
     WidgetPod::new(row)
 }
 
-fn provider_setup_button(shared: &Shared, reader: &ThemeReader) -> SizedBox {
-    let s = shared.clone();
-    SizedBox::new().height(SELECTOR_H).child(
-        sui::Button::new("Set up provider")
-            .icon(IconGlyph::Add)
-            .theme_when(small_control_reader(reader))
-            .on_press(move || open_provider_setup(&s)),
-    )
+fn first_chat_actions(shared: &Shared, reader: &ThemeReader) -> Flex {
+    let local = shared.clone();
+    let join = shared.clone();
+    Flex::horizontal()
+        .wrap(FlexWrap::Wrap)
+        .gap(8.)
+        .with_child(
+            sui::Button::new("Start on this device")
+                .theme_when(small_control_reader(reader))
+                .on_press(move || open_provider_setup(&local)),
+        )
+        .with_child(
+            sui::Button::new("I have a cluster invitation")
+                .theme_when(small_control_reader(reader))
+                .on_press(move || open_onboarding_invitation(&join)),
+        )
 }
 
 fn runtime_recovery_button(shared: &Shared, reader: &ThemeReader) -> Option<SizedBox> {
@@ -18439,9 +18481,17 @@ fn open_files_tab(shared: &Shared) {
     shared.set_active_tab(Tab::Files);
 }
 
+fn open_onboarding_invitation(shared: &Shared) {
+    if shared.is_ready() {
+        shared.settings_mut().open_cluster_invitation();
+        shared.set_active_tab(Tab::Settings);
+    }
+}
+
 fn open_provider_setup(shared: &Shared) {
     if shared.is_ready() {
-        shared.settings_mut().open_provider_add();
+        let known_accounts = !shared.chat().providers.is_empty();
+        shared.settings_mut().open_provider_onboarding(known_accounts);
     }
     shared.set_active_tab(Tab::Settings);
 }
@@ -31479,10 +31529,14 @@ mod tests {
             "the composer setup button should not duplicate the recovery card action"
         );
 
+        window.get_by_role(SemanticsRole::Button).with_name("I have a cluster invitation").click()?;
+        assert_eq!(shared.settings().selected, Some(SettingsSection::Cluster));
+        assert!(!shared.settings().provider_editor_active());
+        shared.set_active_tab(Tab::Sinomo);
         window
             .get_by_role(SemanticsRole::Button)
-            .with_name("Provider setup")
-            .with_description("Provider setup")
+            .with_name("Start on this device")
+            .with_description("Start on this device")
             .click()?;
 
         assert_eq!(shared.borrow().active_tab, Tab::Settings);
@@ -31516,11 +31570,11 @@ mod tests {
             .nodes
             .iter()
             .find(|node| {
-                node.name.as_deref() == Some(RuntimeRecoveryTarget::Providers.empty_hint())
+                node.name.as_deref() == Some(shared.chat().recovery_empty_hint(RuntimeRecoveryTarget::Providers))
             })
             .expect("recovery hint semantics")
             .bounds;
-        let button = named_node_bounds(&snapshot, SemanticsRole::Button, "Provider setup");
+        let button = named_node_bounds(&snapshot, SemanticsRole::Button, "Start on this device");
         assert!(
             (button.x() - hint.x()).abs() <= 1.0,
             "the action {button:?} should start at the body text edge {hint:?}"

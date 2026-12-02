@@ -261,10 +261,31 @@ fn install_gui(args: &[String]) -> Result<()> {
             _ => return Ok(()),
         }
     }
-    if !existing {
-        info(
-            "Choose the setup metadata folder and a separate data folder. Program files live in the data folder. Existing installations are verified and reconfigured without replacing evolved components.",
-        );
+    let customize = if existing || repairing {
+        false
+    } else {
+        let choice = MessageDialog::new()
+            .set_title("Install Sinomo")
+            .set_description(format!(
+                "Installation folder: {}\nData folder: {}",
+                root.display(),
+                data.display()
+            ))
+            .set_buttons(MessageButtons::YesNoCancelCustom(
+                "Install with recommended settings".into(),
+                "Customize".into(),
+                "Cancel".into(),
+            ))
+            .show();
+        match choice {
+            MessageDialogResult::Custom(value) if value == "Install with recommended settings" => {
+                false
+            }
+            MessageDialogResult::Custom(value) if value == "Customize" => true,
+            _ => return Ok(()),
+        }
+    };
+    if customize {
         let Some(selected) = select_folder("Sinomo installation folder", &root) else {
             return Ok(());
         };
@@ -289,13 +310,14 @@ fn install_gui(args: &[String]) -> Result<()> {
         .desktop_shortcut
         .unwrap_or(current.desktop_shortcut);
     current.startup = options.startup.unwrap_or(current.startup);
-    if confirm(if repairing {
-        "Change PATH, startup or shortcut settings before repair? Choose No to preserve the current settings. Repair replaces packaged binaries and retains application data; downgrades are not supported."
-    } else if existing {
-        "Verify this Sinomo installation and change PATH, startup or shortcut settings? Choose No to verify and preserve the current settings."
-    } else {
-        "Configure optional PATH, startup and shortcuts? Choose No to use the shared default settings."
-    }) {
+    if customize
+        || (existing
+            && confirm(if repairing {
+                "Change PATH, startup or shortcut settings before repair? Choose No to preserve the current settings. Repair replaces packaged binaries and retains application data; downgrades are not supported."
+            } else {
+                "Verify this Sinomo installation and change PATH, startup or shortcut settings? Choose No to verify and preserve the current settings."
+            }))
+    {
         integrations.add_to_path = optional_integration(
             "Add the binary directory to user PATH?",
             current.add_to_path,
@@ -319,11 +341,32 @@ fn install_gui(args: &[String]) -> Result<()> {
         }
     }
     apply_install(&root, &data, &integrations, &options, repairing)?;
-    info(if repairing {
-        "Packaged runtime binaries repaired. Application data and managed source were preserved. Downgrades are not supported."
+    let message = if repairing {
+        "Sinomo has been repaired."
+    } else if existing {
+        "Sinomo installation verified."
     } else {
-        "Sinomo installation verified. Selected PATH, startup and shortcut settings are applied. Existing component versions and data are preserved."
-    });
+        "Sinomo is installed."
+    };
+    let launcher = data.join("bin").join(binary("sinomo-app"));
+    if launcher.is_file() {
+        let choice = MessageDialog::new()
+            .set_title("Sinomo setup")
+            .set_description(message)
+            .set_buttons(MessageButtons::OkCancelCustom(
+                "Open Sinomo".into(),
+                "Done".into(),
+            ))
+            .show();
+        if choice == MessageDialogResult::Custom("Open Sinomo".into()) {
+            std::process::Command::new(launcher)
+                .env("SINOMO_INSTALL_DIR", &root)
+                .env("SINOMO_DATA_DIR", &data)
+                .spawn()?;
+        }
+    } else {
+        info(message);
+    }
     Ok(())
 }
 

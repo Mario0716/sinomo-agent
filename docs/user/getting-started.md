@@ -8,10 +8,16 @@ Sinomo in Installed Apps. On Linux, make the AppImage executable in your file
 manager and open it; the installer uses native desktop dialogs and requires a
 working desktop portal. No terminal setup is needed after opening the installer.
 
-Select an empty setup folder and a separate persistent data folder. The setup
-folder holds removal metadata; executable components live only in `<data>/bin`. Windows
-offers a directory entry and Browse button; Linux uses folder choosers, which can
-create new folders. PATH integration and app desktop/menu shortcuts are optional.
+Choose **Install with recommended settings** to use the displayed installation
+and data folders. Choose **Customize** to select folders or change PATH,
+startup and shortcuts. The installation folder holds removal metadata. The
+persistent data folder holds the executable components in `bin` and the
+device’s data. After installation, choose **Open Sinomo**.
+
+On a new device, choose **Start on this device** to connect a provider or
+**I have a cluster invitation** to use an existing cluster. Paste the
+invitation and review the target and impact before confirming.
+
 The CLI and app use the selected data folder; an explicit `SINOMO_DATA_DIR`
 environment variable takes precedence. Linux PATH integration writes a removable
 block to `~/.profile` and applies to future login sessions that read that file.

@@ -1137,6 +1137,7 @@ pub fn provider_uses_device_login(provider: &str) -> bool {
 pub struct ProviderForm {
     /// Public binding. The private item label stays on a protected surface.
     pub credential_ref: Option<String>,
+    pub chat_access: Option<sinomo_runtime::api::vault::provider::ChatAccess>,
     pub binding_status: Option<sinomo_runtime::api::vault::provider::BindingStatus>,
     pub provider: String,
     pub account: String,
@@ -1208,6 +1209,7 @@ pub fn provider_forms(client: &dyn ConfigClient) -> Vec<ProviderForm> {
         forms.push(ProviderForm {
             credential_ref: account.credential_ref.clone(),
             binding_status: None,
+            chat_access: None,
             provider: provider.clone(),
             account: account_name.clone(),
             display_name: provider_account_display_name(
@@ -1243,8 +1245,14 @@ pub fn provider_forms(client: &dyn ConfigClient) -> Vec<ProviderForm> {
                 .unwrap_or_else(|_| "{}".to_string()),
             has_api_key,
             uses_device_login,
-            signed_in,
+            signed_in: signed_in && account.credential_ref.is_none(),
         });
+    }
+    for form in &mut forms {
+        if form.credential_ref.is_some() && chat_scope(form).is_none() {
+            form.chat_access = Some(ChatAccess::Unavailable);
+            form.binding_status = Some(sinomo_runtime::api::vault::provider::BindingStatus::Unavailable);
+        }
     }
     forms
 }
@@ -1404,64 +1412,66 @@ pub fn test_provider_connection(
     Ok(snapshot)
 }
 
-pub fn provider_binding_statuses(
-    data: &SinomoDataDir,
-    keys: Vec<String>,
-) -> std::collections::BTreeMap<String, sinomo_runtime::api::vault::provider::BindingStatus> {
-    use sinomo_runtime::api::vault::{ItemRef, provider::BindingStatus};
-    let mut result = std::collections::BTreeMap::new();
-    let mut refs = vec![];
-    for key in keys {
-        if let Some(reference) = ItemRef::parse(&key) {
-            refs.push((key, reference));
-        } else {
-            result.insert(key, BindingStatus::Missing);
-        }
-    }
-    let batch = refs.iter().map(|(_, r)| r.clone()).collect::<Vec<_>>();
-    let states = sinomo_client::vault::binding_states(data, &batch)
-        .unwrap_or_else(|_| vec![BindingStatus::Unavailable; batch.len()]);
-    result.extend(
-        refs.into_iter()
-            .zip(states)
-            .map(|((key, _), state)| (key, state)),
-    );
-    result
-}
-pub fn apply_provider_bindings(
-    forms: &mut [ProviderForm],
-    states: &std::collections::BTreeMap<
-        String,
-        sinomo_runtime::api::vault::provider::BindingStatus,
-    >,
-) {
-    use sinomo_runtime::api::vault::provider::BindingStatus;
-    for form in forms {
-        if let Some(state) = form.credential_ref.as_ref().and_then(|key| states.get(key)) {
-            form.binding_status = Some(*state);
-            form.has_api_key = *state != BindingStatus::Missing;
-            form.signed_in = *state == BindingStatus::Present;
-        }
-    }
-}
-pub fn provider_binding_keys(forms: &[ProviderForm]) -> Vec<String> {
-    forms
-        .iter()
-        .filter_map(|f| f.credential_ref.clone())
-        .collect::<std::collections::BTreeSet<_>>()
+use sinomo_runtime::api::vault::provider::{ChatAccess, ChatScope, ProviderAccountTarget, AccountExpectation};
+pub type ProviderAccessResults = Vec<(ChatScope, ChatAccess)>;
+
+pub(crate) fn chat_scope(form: &ProviderForm) -> Option<ChatScope> {
+    let reference = sinomo_runtime::api::vault::ItemRef::parse(form.credential_ref.as_deref()?)?;
+    let target = ProviderAccountTarget {
+        provider: form.provider.clone(),
+        account: form.account.clone(),
+        model: Some(form.default_model.clone()).filter(|s| !s.is_empty()),
+        base: Some(form.api_base_url.clone()).filter(|s| !s.is_empty()),
+        expected: AccountExpectation::Existing {
+            reference: form.credential_ref.clone(),
+        },
+    };
+    let (operation, destination) = sinomo_lm::vault::provider_connection_scopes(&target)
+        .ok()?
         .into_iter()
-        .collect()
-}
-pub fn provider_forms_for_node(
-    client: &dyn ConfigClient,
-    data: &SinomoDataDir,
-) -> Vec<ProviderForm> {
-    let mut forms = provider_forms(client);
-    let states = provider_binding_statuses(data, provider_binding_keys(&forms));
-    apply_provider_bindings(&mut forms, &states);
-    forms
+        .find(|(op, _)| op.ends_with(".chat"))?;
+    Some(ChatScope {
+        reference,
+        operation,
+        destination,
+    })
 }
 
+pub fn provider_chat_scopes(forms: &[ProviderForm]) -> Vec<ChatScope> {
+    forms.iter().filter_map(chat_scope).collect()
+}
+
+pub fn provider_access_statuses(
+    data: &SinomoDataDir,
+    scopes: Vec<ChatScope>,
+) -> ProviderAccessResults {
+    scopes
+        .into_iter()
+        .map(|scope| {
+            let status = sinomo_client::vault::provider_chat_access(data, &scope)
+                .unwrap_or(ChatAccess::Unavailable);
+            (scope, status)
+        })
+        .collect()
+}
+
+pub fn apply_provider_access(forms: &mut [ProviderForm], results: &ProviderAccessResults) {
+    use sinomo_runtime::api::vault::provider::BindingStatus;
+    for form in forms.iter_mut().filter(|f| f.credential_ref.is_some()) {
+        let scope = chat_scope(form);
+        let Some((_, access)) = results.iter().find(|(q, _)| Some(q) == scope.as_ref()) else {
+            continue;
+        };
+        form.binding_status = Some(match access {
+            ChatAccess::Missing => BindingStatus::Missing,
+            ChatAccess::Unavailable => BindingStatus::Unavailable,
+            _ => BindingStatus::Present,
+        });
+        form.has_api_key = *access != ChatAccess::Missing;
+        form.signed_in = *access == ChatAccess::Authorized;
+        form.chat_access = Some(access.clone());
+    }
+}
 /// Run a provider's OAuth device-login flow (codex / github-copilot). Blocks while polling — call
 /// it off the UI thread. `on_prompt(verification_uri, user_code)` is invoked once the device code
 /// is issued so the UI can show it.
