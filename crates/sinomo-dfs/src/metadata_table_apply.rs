@@ -1553,6 +1553,19 @@ fn metadata_table_checkpoint_preemption_reason(
     None
 }
 
+fn checkpoint_read_snapshot_cache(
+    root: &Path,
+) -> Option<Arc<Mutex<Option<MetadataTableReadSnapshotCache>>>> {
+    METADATA_TABLE_CHECKPOINT_WORKERS
+        .get()?
+        .workers
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(root)?
+        .read_snapshot_cache.as_ref()?
+        .upgrade()
+}
+
 fn run_metadata_table_checkpoint_worker(
     root: &Path,
     max_log_bytes: u64,
@@ -1573,7 +1586,7 @@ fn run_metadata_table_checkpoint_worker(
             ..MetadataTableCheckpointRun::default()
         });
     }
-    let (snapshot_fingerprint, checkpoint_fingerprint) = {
+    let fold_source = {
         let _write_lock =
             metadata_checkpoint_write_lock(root.to_path_buf(), journal_write_lock_path(root))?;
         if request.selected_original_data_layout.is_some() {
@@ -1590,6 +1603,10 @@ fn run_metadata_table_checkpoint_worker(
                 ..MetadataTableCheckpointRun::default()
             });
         }
+        // Rotation renames the old log, syncs it, and creates the new active
+        // file. A local reader must see one complete generation across that gap.
+        let cache = checkpoint_read_snapshot_cache(root);
+        let _handoff = cache.as_ref().and_then(|slot| slot.lock().ok());
         if !rotate_metadata_table_log_for_checkpoint_at_replay_boundary(
             root,
             max_log_bytes,
@@ -1601,10 +1618,7 @@ fn run_metadata_table_checkpoint_worker(
                 ..MetadataTableCheckpointRun::default()
             });
         }
-        (
-            metadata_table_snapshot_fingerprint(root)?,
-            crate::metadata_table_store::metadata_table_checkpoint_fingerprint(root)?,
-        )
+        crate::metadata_table_store::metadata_table_storage_generation(root)?
     };
     let rotate_ms = rotate_started.elapsed().as_millis();
     let checkpoint_log_bytes = fs::metadata(metadata_table_checkpoint_log_path(root))
@@ -1661,10 +1675,8 @@ fn run_metadata_table_checkpoint_worker(
         validate_checkpoint_layout(root, request.selected_original_data_layout.as_deref())?;
     }
     let publish_started = Instant::now();
-    if metadata_table_snapshot_fingerprint(root)? != snapshot_fingerprint
-        || crate::metadata_table_store::metadata_table_checkpoint_fingerprint(root)?
-            != checkpoint_fingerprint
-    {
+    let install_source = crate::metadata_table_store::metadata_table_storage_generation(root)?;
+    if !fold_source.same_checkpoint_source(&install_source) {
         return Ok(MetadataTableCheckpointRun {
             checkpoint_log_bytes,
             snapshot_bytes: snapshot_len,
@@ -1679,14 +1691,42 @@ fn run_metadata_table_checkpoint_worker(
             ..MetadataTableCheckpointRun::default()
         });
     }
+    let read_snapshot_cache = checkpoint_read_snapshot_cache(root);
+    // The staged snapshot ends at the rotated cut. Under writer custody,
+    // bring its already-validated tables through the active log before making
+    // the replacement visible to lock-free readers.
+    let mut tables = tables;
+    let replay =
+        if read_snapshot_cache.is_some() && install_source.active_log_len().unwrap_or(0) != 0 {
+            crate::metadata_table_store::replay_metadata_table_batches_from(
+                root,
+                &metadata_table_path(root),
+                0,
+                &mut tables,
+                Some(&prefix_proof),
+            )?
+        } else {
+            Default::default()
+        };
     let journal_admission =
         crate::metadata_journal::admission::capture_owned_checkpoint_admission(root)?;
+    let mut handoff = read_snapshot_cache
+        .as_ref()
+        .and_then(|cache| cache.lock().ok());
     staged.install(root)?;
+    #[cfg(test)]
+    crate::metadata_table_store::run_checkpoint_rename_hook(
+        &crate::metadata_table_store::metadata_table_snapshot_path(root),
+    );
     if request.selected_original_data_layout.is_some() {
         validate_checkpoint_layout(root, request.selected_original_data_layout.as_deref())?;
     }
     remove_metadata_table_checkpoint_log(root)?;
-    advance_activated_handoff_rebind_checkpoint(root, &prefix_proof, request.selected_original_data_layout.as_deref())?;
+    advance_activated_handoff_rebind_checkpoint(
+        root,
+        &prefix_proof,
+        request.selected_original_data_layout.as_deref(),
+    )?;
     // The installed snapshot and newer table-log suffix are durable before
     // source history is pruned. Retaining the checkpoint journal segment
     // leaves a discontinuity that forces lagging replicas through snapshot
@@ -1695,54 +1735,29 @@ fn run_metadata_table_checkpoint_worker(
     if let Some(admission) = journal_admission {
         admission.record_installed(&prefix_proof)?;
     }
-    // The checkpoint just decoded and validated this image. Hand that same
-    // owned image to the existing reader cache instead of making the next
-    // replica RPC decode the replacement snapshot while holding admission.
-    // Extend through the actual active suffix using the ordinary checked reader;
-    // publication, journal pruning and physical writer custody remain unchanged.
-    let read_snapshot_cache = METADATA_TABLE_CHECKPOINT_WORKERS
-        .get()
-        .and_then(|registry| {
-            registry
-                .workers
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .get(root)
-                .and_then(|worker| worker.read_snapshot_cache.as_ref())
-                .and_then(Weak::upgrade)
-        });
-    if let Some(cache) = read_snapshot_cache {
-        let mut tables = tables;
-        let mut offset = 0;
-        let mut sequence = checkpoint_sequence;
-        let mut fingerprint = metadata_table_snapshot_fingerprint(root)?;
-        let mut prefix = Some(prefix_proof.clone());
-        crate::metadata_read_snapshot::refresh_metadata_tables(
-            root,
-            &mut tables,
-            &mut offset,
-            &mut sequence,
-            &mut fingerprint,
-            &mut prefix,
-        )?;
+    let previous = if let Some(slot) = handoff.as_deref_mut() {
         let generation = crate::metadata_table_store::metadata_table_storage_generation(root)?;
-        if let Ok(mut cached) = cache.lock() {
-            *cached = Some(MetadataTableReadSnapshotCache {
-                storage_generation: Some(generation),
-                snapshot_fingerprint: fingerprint,
-                checkpoint_fingerprint: None,
-                table_log_offset: offset,
-                materialized_through_sequence: Some(sequence),
-                snapshot_format_version: Some(
-                    crate::metadata_table_store::METADATA_TABLE_SNAPSHOT_FORMAT_VERSION,
-                ),
-                prefix_proof: prefix,
-                tables: Arc::new(tables),
-            });
-        }
+        slot.replace(MetadataTableReadSnapshotCache {
+            storage_generation: generation,
+            table_log_offset: replay.offset,
+            materialized_through_sequence: Some(
+                replay
+                    .materialized_through_sequence
+                    .unwrap_or(checkpoint_sequence)
+                    .max(checkpoint_sequence),
+            ),
+            snapshot_format_version: Some(
+                crate::metadata_table_store::METADATA_TABLE_SNAPSHOT_FORMAT_VERSION,
+            ),
+            prefix_proof: replay.prefix_proof.or(Some(prefix_proof)),
+            tables: Arc::new(tables),
+        })
     } else {
-        drop(tables);
-    }
+        None
+    };
+    drop(handoff);
+    drop(_write_lock);
+    drop(previous);
     let publish_ms = publish_started.elapsed().as_millis();
     Ok(MetadataTableCheckpointRun {
         checkpointed: true,

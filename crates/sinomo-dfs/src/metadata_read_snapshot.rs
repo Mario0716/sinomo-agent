@@ -1,4 +1,4 @@
-//! Lock-free read snapshots over shard-local metadata tables.
+//! Read snapshots over shard-local metadata tables without taking the shard writer fence.
 //!
 //! Writers keep the live `DfsMetadataTables` in memory. Readers can borrow it
 //! when the durable snapshot/log fingerprints still match, or build/cache an
@@ -8,15 +8,14 @@ use std::fs;
 use std::io;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::UNIX_EPOCH;
 
 use crate::metadata_error::{MetadataBackendError, Result};
 use crate::metadata_records::DfsMetadataPrefixProof;
 use crate::metadata_table_store::{
     MetadataTableStorageGeneration, metadata_table_checkpoint_log_path, metadata_table_path,
     metadata_table_snapshot_fingerprint, metadata_table_storage_generation,
-    read_metadata_table_state, read_metadata_table_state_lenient,
-    replay_metadata_table_batches_from,
+    read_metadata_table_state, read_metadata_table_state_lenient, replay_metadata_table_batches_from,
+    try_read_metadata_table_state_lenient,
 };
 use crate::metadata_tables::{
     DfsMetadataTableState, DfsMetadataTables, DfsMetadataTablesSnapshot,
@@ -111,12 +110,11 @@ fn replay_incremental_table_suffix(
 /// rotation, and must never reload an older materialized cut as current.
 pub(crate) fn ensure_table_log_cursor_generation(
     root: &Path,
-    loaded: &Option<MetadataTableStorageGeneration>,
+    loaded: Option<&MetadataTableStorageGeneration>,
     current: &MetadataTableStorageGeneration,
     offset: u64,
 ) -> Result<()> {
     if loaded
-        .as_ref()
         .is_some_and(|loaded| loaded.is_compatible_with(current))
         && current.active_log_len().is_some_and(|len| len < offset)
     {
@@ -318,7 +316,7 @@ pub(crate) fn current_tables_snapshot<'a>(
     )
 }
 
-/// The same validated lock-free read, used once at an operation's pin boundary.
+/// Pin the validated table cut once at an operation's read boundary.
 /// Getter-level probe counters stay in current_tables_snapshot, as with the
 /// existing consistent-read scope; this pin remains visible in read_snapshot
 /// tracing and actual filesystem I/O measurements.
@@ -334,32 +332,7 @@ pub(crate) fn pin_current_tables_snapshot<'a>(
 ) -> Result<DfsMetadataTablesSnapshot<'a>> {
     const MAX_GENERATION_TRANSITION_ATTEMPTS: usize = 4;
     for _ in 0..MAX_GENERATION_TRANSITION_ATTEMPTS {
-        let generation_before = metadata_table_storage_generation(root)?;
-        ensure_table_log_cursor_generation(
-            root,
-            loaded_storage_generation,
-            &generation_before,
-            table_log_offset,
-        )?;
-        if let Ok(mut cached) = read_snapshot_cache.lock() {
-            if let Some(cache) = cached.as_ref() {
-                ensure_table_log_cursor_generation(
-                    root,
-                    &cache.storage_generation,
-                    &generation_before,
-                    cache.table_log_offset,
-                )?;
-                if cache
-                    .storage_generation
-                    .as_ref()
-                    .is_some_and(|loaded| !loaded.is_compatible_with(&generation_before))
-                {
-                    *cached = None;
-                }
-            }
-        }
-        let mut full_state_read = false;
-        let outcome = current_tables_snapshot_once(
+        if let Some(view) = try_pin_current_tables_snapshot(
             root,
             live_tables,
             table_log_offset,
@@ -368,35 +341,15 @@ pub(crate) fn pin_current_tables_snapshot<'a>(
             loaded_storage_generation,
             prefix_proof,
             read_snapshot_cache,
-            &mut full_state_read,
-        );
-        #[cfg(test)]
-        METADATA_READ_SNAPSHOT_POST_READ_HOOK.with(|hook| {
-            let action = hook.borrow_mut().take();
-            if let Some(action) = action {
-                action();
-            }
-        });
-        let generation_after = metadata_table_storage_generation(root)?;
-        if generation_before.is_compatible_with(&generation_after) {
-            if let Ok(DfsMetadataTablesSnapshot::Shared { tables, .. }) = &outcome
-                && let Ok(mut cached) = read_snapshot_cache.lock()
-                && let Some(cache) = cached.as_mut()
-                && Arc::ptr_eq(tables, &cache.tables)
-            {
-                cache.storage_generation = Some(generation_after);
-            }
-            return outcome;
-        }
-        // Suffix replay may have partially updated the owned image before a
-        // generation transition. Never reuse that image on another attempt.
-        if let Ok(mut cache) = read_snapshot_cache.lock() {
-            *cache = None;
-        }
-        if outcome.is_ok() && full_state_read {
-            // The complete reader already fenced its own durable generation;
-            // its owned exact cut remains valid if another rotation follows it.
-            return outcome;
+        )? {
+            #[cfg(test)]
+            METADATA_READ_SNAPSHOT_POST_READ_HOOK.with(|hook| {
+                let action = hook.borrow_mut().take();
+                if let Some(action) = action {
+                    action();
+                }
+            });
+            return Ok(view);
         }
         std::thread::yield_now();
     }
@@ -406,7 +359,7 @@ pub(crate) fn pin_current_tables_snapshot<'a>(
     )))
 }
 
-fn current_tables_snapshot_once<'a>(
+fn try_pin_current_tables_snapshot<'a>(
     root: &Path,
     live_tables: &'a DfsMetadataTables,
     table_log_offset: u64,
@@ -415,178 +368,202 @@ fn current_tables_snapshot_once<'a>(
     loaded_storage_generation: &Option<MetadataTableStorageGeneration>,
     prefix_proof: &Option<DfsMetadataPrefixProof>,
     read_snapshot_cache: &Arc<Mutex<Option<MetadataTableReadSnapshotCache>>>,
-    full_state_read: &mut bool,
-) -> Result<DfsMetadataTablesSnapshot<'a>> {
-    let checkpoint_fingerprint = metadata_table_checkpoint_fingerprint(root)?;
-    if checkpoint_fingerprint.is_some() {
-        if let Some(loaded_storage_generation) = loaded_storage_generation
-            && prefix_proof.as_ref().is_some_and(|proof| {
-                proof.is_well_formed() && proof.journal_sequence == materialized_through_sequence
+) -> Result<Option<DfsMetadataTablesSnapshot<'a>>> {
+    // The worker installs its file generation and reader image under
+    // this same slot. Sample identity *after* entering the handoff.
+    let mut guard = read_snapshot_cache.lock().ok();
+    let mut empty = None;
+    let slot = guard.as_deref_mut().unwrap_or(&mut empty);
+    let before = metadata_table_storage_generation(root)?;
+    ensure_table_log_cursor_generation(
+        root,
+        loaded_storage_generation.as_ref(),
+        &before,
+        table_log_offset,
+    )?;
+    if let Some(cache) = slot {
+        ensure_table_log_cursor_generation(
+            root,
+            Some(&cache.storage_generation),
+            &before,
+            cache.table_log_offset,
+        )?;
+        if !cache.storage_generation.is_compatible_with(&before) {
+            *slot = None;
+        }
+    }
+
+    let fingerprint = before.snapshot_fingerprint();
+    let len = before.active_log_len().unwrap_or(0);
+    let checkpoint = before.has_checkpoint_log();
+    let same_base = !checkpoint
+        && fingerprint == *table_snapshot_fingerprint
+        && loaded_storage_generation
+            .as_ref()
+            .is_none_or(|g| g.is_compatible_with(&before));
+    let borrow = if checkpoint {
+        loaded_storage_generation
+            .as_ref()
+            .is_some_and(|g| g.permits_live_table_borrow(&before, table_log_offset))
+            && prefix_proof.as_ref().is_some_and(|p| {
+                p.is_well_formed() && p.journal_sequence == materialized_through_sequence
+            })
+    } else {
+        same_base && (before.active_log_len().is_none() || len == table_log_offset)
+    };
+    let fast = if borrow {
+        #[cfg(test)]
+        if checkpoint {
+            run_metadata_checkpoint_borrow_validation_hook();
+        }
+        Ok(Some(DfsMetadataTablesSnapshot::Borrowed(live_tables)))
+    } else {
+        cached_or_advanced_read_snapshot(slot, root, len)
+    };
+    match fast {
+        Ok(None) => {}
+        result => {
+            let after = metadata_table_storage_generation(root)?;
+            if !before.is_compatible_with(&after) || (borrow && checkpoint && before != after) {
+                *slot = None;
+                return Ok(None);
+            }
+            if borrow {
+                ensure_table_log_cursor_generation(
+                    root,
+                    loaded_storage_generation.as_ref(),
+                    &after,
+                    table_log_offset,
+                )?;
+            }
+            if let Some(cache) = slot {
+                ensure_table_log_cursor_generation(
+                    root,
+                    Some(&cache.storage_generation),
+                    &after,
+                    cache.table_log_offset,
+                )?;
+                cache.storage_generation = after;
+            }
+            return result;
+        }
+    }
+    drop(guard);
+
+    // A genuine miss can decode outside the slot. Recheck the
+    // physical cut under the slot before publishing the result.
+    let incremental = same_base && len > table_log_offset;
+    let state = if incremental {
+        snapshot_from_live_suffix(
+            root,
+            live_tables,
+            table_log_offset,
+            materialized_through_sequence,
+            prefix_proof.as_ref(),
+            fingerprint,
+        )
+        .map(Some)
+    } else {
+        #[cfg(test)]
+        if checkpoint {
+            METADATA_CHECKPOINT_SNAPSHOT_DECODES
+                .set(METADATA_CHECKPOINT_SNAPSHOT_DECODES.get().saturating_add(1));
+        }
+        try_read_metadata_table_state_lenient(root)
+    };
+    let mut guard = read_snapshot_cache.lock().ok();
+    let after = metadata_table_storage_generation(root)?;
+    let stable = before.is_compatible_with(&after);
+    if !stable && (incremental || state.is_err()) {
+        return Ok(None);
+    }
+    let Some(state) = state? else {
+        return Ok(None);
+    };
+    let tables = Arc::new(state.tables);
+    let view = DfsMetadataTablesSnapshot::Shared {
+        tables: Arc::clone(&tables),
+        prefix_proof: state.prefix_proof.clone(),
+        materialized_through_sequence: state.materialized_through_sequence,
+    };
+    if stable {
+        ensure_table_log_cursor_generation(root, Some(&before), &after, state.table_log_offset)?;
+        if let Some(slot) = guard.as_deref_mut()
+            && !slot.as_ref().is_some_and(|c| {
+                c.storage_generation.is_compatible_with(&after)
+                    && c.table_log_offset >= state.table_log_offset
             })
         {
-            let generation_before = metadata_table_storage_generation(root)?;
-            if loaded_storage_generation
-                .permits_live_table_borrow(&generation_before, table_log_offset)
-            {
-                #[cfg(test)]
-                run_metadata_checkpoint_borrow_validation_hook();
-                let generation_after = metadata_table_storage_generation(root)?;
-                if generation_before == generation_after
-                    && loaded_storage_generation
-                        .permits_live_table_borrow(&generation_after, table_log_offset)
-                {
-                    return Ok(DfsMetadataTablesSnapshot::Borrowed(live_tables));
-                }
-                // A checkpoint rotation/replacement crossed the validation
-                // window. Do not consult a cache keyed by the generation
-                // sampled before that race; the stable table reader will
-                // restart around the durable transition and return one owned
-                // exact-cut image.
-                #[cfg(test)]
-                METADATA_CHECKPOINT_SNAPSHOT_DECODES
-                    .set(METADATA_CHECKPOINT_SNAPSHOT_DECODES.get().saturating_add(1));
-                return Ok(snapshot_from_state(
-                    read_snapshot_cache,
-                    read_stable_table_snapshot(root, full_state_read)?,
-                    metadata_table_checkpoint_fingerprint(root)?,
-                ));
-            }
-        }
-        let path = metadata_table_path(root);
-        let current_snapshot_fingerprint = metadata_table_snapshot_fingerprint(root)?;
-        let table_log_offset = metadata_table_log_len(&path)?;
-        if let Some(snapshot) = cached_or_advanced_read_snapshot(
-            read_snapshot_cache,
-            root,
-            &path,
-            &current_snapshot_fingerprint,
-            &checkpoint_fingerprint,
-            table_log_offset,
-        )? {
-            return Ok(snapshot);
-        }
-        #[cfg(test)]
-        METADATA_CHECKPOINT_SNAPSHOT_DECODES
-            .set(METADATA_CHECKPOINT_SNAPSHOT_DECODES.get().saturating_add(1));
-        return Ok(snapshot_from_state(
-            read_snapshot_cache,
-            read_stable_table_snapshot(root, full_state_read)?,
-            checkpoint_fingerprint,
-        ));
-    }
-    let path = metadata_table_path(root);
-    let current_snapshot_fingerprint = metadata_table_snapshot_fingerprint(root)?;
-    let metadata = match fs::metadata(&path) {
-        Ok(metadata) => Some(metadata),
-        Err(source) if source.kind() == io::ErrorKind::NotFound => None,
-        Err(source) => {
-            return Err(MetadataBackendError::Io { path, source });
-        }
-    };
-    if current_snapshot_fingerprint == *table_snapshot_fingerprint {
-        match metadata.as_ref().map(fs::Metadata::len) {
-            None => return Ok(DfsMetadataTablesSnapshot::Borrowed(live_tables)),
-            Some(len) if len == table_log_offset => {
-                return Ok(DfsMetadataTablesSnapshot::Borrowed(live_tables));
-            }
-            Some(len) => {
-                if let Some(snapshot) = cached_or_advanced_read_snapshot(
-                    read_snapshot_cache,
-                    root,
-                    &path,
-                    &current_snapshot_fingerprint,
-                    &None,
-                    len,
-                )? {
-                    return Ok(snapshot);
-                }
-                if len < table_log_offset {
-                    let state = read_stable_table_snapshot(root, full_state_read)?;
-                    return Ok(snapshot_from_state(read_snapshot_cache, state, None));
-                }
-                let mut tables = live_tables.clone();
-                let replay =
-                    replay_incremental_table_suffix(root, &path, table_log_offset, &mut tables, prefix_proof.as_ref())?;
-                let state = DfsMetadataTableState {
-                    tables,
-                    generation: Some(crate::storage_generation::read_generation(root)?.identity),
-                    table_log_offset: replay.offset,
-
-                    materialized_through_sequence: max_optional_sequence(
-                        Some(materialized_through_sequence),
-                        replay.materialized_through_sequence,
-                    ),
-                    snapshot_format_version: None,
-                    snapshot_fingerprint: current_snapshot_fingerprint,
-                    prefix_proof: replay.prefix_proof.or_else(|| prefix_proof.clone()),
-                };
-                return Ok(snapshot_from_state(read_snapshot_cache, state, None));
-            }
+            *slot = Some(MetadataTableReadSnapshotCache {
+                tables,
+                storage_generation: after,
+                table_log_offset: state.table_log_offset,
+                materialized_through_sequence: state.materialized_through_sequence,
+                snapshot_format_version: state.snapshot_format_version,
+                prefix_proof: state.prefix_proof,
+            });
         }
     }
-    let table_log_offset = metadata.as_ref().map(fs::Metadata::len).unwrap_or(0);
-    if let Some(snapshot) = cached_or_advanced_read_snapshot(
-        read_snapshot_cache,
-        root,
-        &path,
-        &current_snapshot_fingerprint,
-        &None,
-        table_log_offset,
-    )? {
-        return Ok(snapshot);
-    }
-    let state = read_stable_table_snapshot(root, full_state_read)?;
-    Ok(snapshot_from_state(read_snapshot_cache, state, None))
+    // A full read fences its own cut. Even if it crossed a rotation
+    // it can satisfy this caller without touching the new cache.
+    Ok(Some(view))
 }
 
-fn read_stable_table_snapshot(
+fn snapshot_from_live_suffix(
     root: &Path,
-    full_state_read: &mut bool,
+    live_tables: &DfsMetadataTables,
+    offset: u64,
+    sequence: u64,
+    prefix: Option<&DfsMetadataPrefixProof>,
+    fingerprint: Option<MetadataTableSnapshotFingerprint>,
 ) -> Result<DfsMetadataTableState> {
-    *full_state_read = true;
-    read_metadata_table_state_lenient(root)
+    let mut tables = live_tables.clone();
+    let replay = replay_incremental_table_suffix(
+        root,
+        &metadata_table_path(root),
+        offset,
+        &mut tables,
+        prefix,
+    )?;
+    Ok(DfsMetadataTableState {
+        tables,
+        generation: Some(crate::storage_generation::read_generation(root)?.identity),
+        table_log_offset: replay.offset,
+        materialized_through_sequence: max_optional_sequence(
+            Some(sequence),
+            replay.materialized_through_sequence,
+        ),
+        snapshot_format_version: None,
+        snapshot_fingerprint: fingerprint,
+        prefix_proof: replay.prefix_proof.or_else(|| prefix.cloned()),
+    })
 }
 
 fn cached_or_advanced_read_snapshot<'a>(
-    read_snapshot_cache: &Arc<Mutex<Option<MetadataTableReadSnapshotCache>>>,
+    slot: &mut Option<MetadataTableReadSnapshotCache>,
     root: &Path,
-    path: &Path,
-    snapshot_fingerprint: &Option<MetadataTableSnapshotFingerprint>,
-    checkpoint_fingerprint: &Option<MetadataTableSnapshotFingerprint>,
     table_log_offset: u64,
 ) -> Result<Option<DfsMetadataTablesSnapshot<'a>>> {
-    let Ok(mut cached) = read_snapshot_cache.lock() else {
+    let Some(cache) = slot.as_mut() else {
         return Ok(None);
     };
-    let Some(cache) = cached.as_mut() else {
-        return Ok(None);
-    };
-    if cache.snapshot_fingerprint != *snapshot_fingerprint
-        || cache.checkpoint_fingerprint != *checkpoint_fingerprint
-        || cache.table_log_offset > table_log_offset
-    {
-        return Ok(None);
-    }
     if cache.table_log_offset < table_log_offset {
-        // A long-lived reader may trail an external writer by many batches.
-        // Advance the owned snapshot instead of cloning the complete live
-        // metadata tables on every observation. Arc::make_mut preserves
-        // snapshot isolation for any concurrent reader that still holds the
-        // previous view, while the common sequential path reuses allocations.
         let tables = Arc::make_mut(&mut cache.tables);
-        let replay =
-            match replay_incremental_table_suffix(root, path, cache.table_log_offset, tables, cache.prefix_proof.as_ref()) {
-                Ok(replay) => replay,
-                Err(error) => {
-                    // Replay can mutate tables before encountering a bad later
-                    // frame. That partial image is neither a readable snapshot nor
-                    // a certified prefix which a writer may subsequently adopt.
-                    *cached = None;
-                    return Err(error);
-                }
-            };
+        let replay = match replay_incremental_table_suffix(
+            root,
+            &metadata_table_path(root),
+            cache.table_log_offset,
+            tables,
+            cache.prefix_proof.as_ref(),
+        ) {
+            Ok(replay) => replay,
+            Err(error) => {
+                // A partially applied suffix is ineligible for readers and writers.
+                *slot = None;
+                return Err(error);
+            }
+        };
         cache.table_log_offset = replay.offset;
-
         cache.materialized_through_sequence = max_optional_sequence(
             cache.materialized_through_sequence,
             replay.materialized_through_sequence,
@@ -602,75 +579,6 @@ fn cached_or_advanced_read_snapshot<'a>(
         prefix_proof: cache.prefix_proof.clone(),
         materialized_through_sequence: cache.materialized_through_sequence,
     }))
-}
-
-fn snapshot_from_state<'a>(
-    read_snapshot_cache: &Arc<Mutex<Option<MetadataTableReadSnapshotCache>>>,
-    state: DfsMetadataTableState,
-    checkpoint_fingerprint: Option<MetadataTableSnapshotFingerprint>,
-) -> DfsMetadataTablesSnapshot<'a> {
-    let tables = Arc::new(state.tables);
-    let prefix_proof = state.prefix_proof.clone();
-    let materialized_through_sequence = state.materialized_through_sequence;
-    if let Ok(mut cache) = read_snapshot_cache.lock() {
-        *cache = Some(MetadataTableReadSnapshotCache {
-            storage_generation: None,
-            snapshot_fingerprint: state.snapshot_fingerprint.clone(),
-            checkpoint_fingerprint,
-            table_log_offset: state.table_log_offset,
-
-            materialized_through_sequence: state.materialized_through_sequence,
-            snapshot_format_version: state.snapshot_format_version,
-            prefix_proof: state.prefix_proof,
-            tables: Arc::clone(&tables),
-        });
-    }
-    DfsMetadataTablesSnapshot::Shared {
-        tables,
-        prefix_proof,
-        materialized_through_sequence,
-    }
-}
-
-fn metadata_table_checkpoint_fingerprint(
-    root: &Path,
-) -> Result<Option<MetadataTableSnapshotFingerprint>> {
-    metadata_table_file_fingerprint(&metadata_table_checkpoint_log_path(root))
-}
-
-fn metadata_table_file_fingerprint(
-    path: &Path,
-) -> Result<Option<MetadataTableSnapshotFingerprint>> {
-    let metadata = match fs::metadata(path) {
-        Ok(metadata) => metadata,
-        Err(source) if source.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(source) => {
-            return Err(MetadataBackendError::Io {
-                path: path.to_owned(),
-                source,
-            });
-        }
-    };
-    let modified_unix_nanos = metadata
-        .modified()
-        .ok()
-        .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
-        .map(|duration| duration.as_nanos());
-    Ok(Some(MetadataTableSnapshotFingerprint {
-        len: metadata.len(),
-        modified_unix_nanos,
-    }))
-}
-
-fn metadata_table_log_len(path: &Path) -> Result<u64> {
-    match fs::metadata(path) {
-        Ok(metadata) => Ok(metadata.len()),
-        Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(0),
-        Err(source) => Err(MetadataBackendError::Io {
-            path: path.to_owned(),
-            source,
-        }),
-    }
 }
 
 fn reload_metadata_tables_if_snapshot_changed<ReadState>(
@@ -1687,14 +1595,14 @@ mod tests {
         append_file_system(replacement_root.path(), 1, replacement_checkpoint.clone());
         let checkpoint_path = metadata_table_checkpoint_log_path(root.path());
         let checkpoint_fingerprint_before =
-            metadata_table_checkpoint_fingerprint(root.path()).expect("checkpoint fingerprint");
+            crate::metadata_table_store::metadata_table_checkpoint_fingerprint(root.path()).expect("checkpoint fingerprint");
         fs::copy(
             metadata_table_path(replacement_root.path()),
             &checkpoint_path,
         )
         .expect("replace immutable checkpoint generation");
         let checkpoint_fingerprint_after =
-            metadata_table_checkpoint_fingerprint(root.path()).expect("replacement fingerprint");
+            crate::metadata_table_store::metadata_table_checkpoint_fingerprint(root.path()).expect("replacement fingerprint");
         assert_ne!(
             checkpoint_fingerprint_after, checkpoint_fingerprint_before,
             "replacement fixture must change the checkpoint fingerprint"
@@ -1795,15 +1703,7 @@ mod tests {
                 .file_systems
                 .contains_key(&replacement_checkpoint.file_system_id)
         );
-        assert_eq!(
-            cache
-                .lock()
-                .expect("snapshot cache")
-                .as_ref()
-                .expect("replacement non-checkpoint cache")
-                .checkpoint_fingerprint,
-            None
-        );
+        assert!(!cache.lock().unwrap().as_ref().unwrap().storage_generation.has_checkpoint_log());
         assert_eq!(
             metadata_checkpoint_snapshot_decodes(),
             2,

@@ -753,7 +753,7 @@ impl LocalSobjMetadataBackend {
         let storage_generation_before = metadata_table_storage_generation(&self.root)?;
         metadata_read_snapshot::ensure_table_log_cursor_generation(
             &self.root,
-            &self.table_storage_generation,
+            self.table_storage_generation.as_ref(),
             &storage_generation_before,
             self.table_log_offset,
         )?;
@@ -2496,7 +2496,7 @@ impl LocalSobjMetadataBackend {
         }
         metadata_read_snapshot::ensure_table_log_cursor_generation(
             &self.root,
-            &self.table_storage_generation,
+            self.table_storage_generation.as_ref(),
             &current_storage_generation,
             self.table_log_offset,
         )?;
@@ -2508,7 +2508,7 @@ impl LocalSobjMetadataBackend {
         // remain ineligible. Journal certification/recovery still runs below.
         let cached = if let Ok(mut cache) = self.read_snapshot_cache.lock() {
             let eligible = cache.as_ref().is_some_and(|cache| {
-                cache.storage_generation.as_ref() == Some(&current_storage_generation)
+                cache.storage_generation == current_storage_generation
                     && cache.snapshot_format_version.is_some()
                     && cache.materialized_through_sequence.is_some_and(|sequence| {
                         (sequence > self.materialized_through_sequence
@@ -2530,7 +2530,7 @@ impl LocalSobjMetadataBackend {
                 // Reject that cut before replacing any live writer state.
                 metadata_read_snapshot::ensure_table_log_cursor_generation(
                     &self.root,
-                    &candidate.storage_generation,
+                    Some(&candidate.storage_generation),
                     &current_storage_generation,
                     candidate.table_log_offset,
                 )?;
@@ -2548,7 +2548,7 @@ impl LocalSobjMetadataBackend {
 
             self.materialized_through_sequence = cache.materialized_through_sequence.unwrap();
             self.prefix_proof = cache.prefix_proof;
-            self.table_snapshot_fingerprint = cache.snapshot_fingerprint;
+            self.table_snapshot_fingerprint = cache.storage_generation.snapshot_fingerprint();
             self.table_storage_generation = Some(current_storage_generation.clone());
             metadata_backend_perf_trace(format_args!(
                 "metadata-read-snapshot-cache-adopted shard={} materialized_sequence={} table_log_offset={}",

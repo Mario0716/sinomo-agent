@@ -2,6 +2,9 @@
 //! view. Independent handles keep a shared subscription on the physical root;
 //! they need a published table checkpoint on the transition to shared access.
 use super::*;
+use crate::metadata_table_store::{
+    metadata_table_checkpoint_log_path, rotate_metadata_table_log_for_checkpoint_at_replay_boundary,
+};
 
 #[derive(Clone, Debug)]
 pub(super) struct TableReader(Arc<ReaderLease>);
@@ -160,7 +163,7 @@ impl LocalSobjMetadataBackend {
     }
 
     /// Called under the canonical writer, before either the journal or the
-    /// live tables change. Checkpoint a private suffix before a shared delta
+    /// live tables change. Publish a private suffix before a shared delta
     /// could otherwise skip its dependencies.
     pub(super) fn begin_authored_projection(&mut self) -> Result<Option<PrivateProjection>> {
         // Only a serving handle with a real checkpoint can anchor a private
@@ -174,8 +177,30 @@ impl LocalSobjMetadataBackend {
                 .as_ref()
                 .map(|(_, layout)| layout.as_ref()),
         )?;
-        if self.buffered_projection.bytes >= DEFAULT_METADATA_TABLE_COMPACT_AFTER_BYTES {
-            self.checkpoint_private_projection()?;
+        // During a fold all new decisions belong to its ordinary active log.
+        // The worker replays that suffix under the writer fence at install.
+        if self
+            .table_storage_generation
+            .as_ref()
+            .is_some_and(|g| g.has_checkpoint_log())
+        {
+            self.publish_buffered_projection()?;
+            return Ok(None);
+        }
+        let pending = self.buffered_projection.bytes;
+        if pending != 0
+            && pending.saturating_add(self.table_log_offset)
+                >= DEFAULT_METADATA_TABLE_COMPACT_AFTER_BYTES
+        {
+            // One large operation can overshoot the entire write-behind
+            // interval. Stream that exceptional image as before to avoid
+            // constructing an unbounded aggregate table frame.
+            if pending > 2 * DEFAULT_METADATA_TABLE_COMPACT_AFTER_BYTES {
+                self.checkpoint_private_projection()?;
+            } else {
+                self.schedule_private_projection_checkpoint()?;
+                return Ok(None);
+            }
         }
         let guard = self
             .table_reader
@@ -187,6 +212,37 @@ impl LocalSobjMetadataBackend {
             self.publish_buffered_projection()?;
         }
         Ok(guard)
+    }
+
+    /// Hand the already journaled private cut to the normal fold worker.
+    /// The caller holds the shard writer. Rotation leaves the previous
+    /// snapshot and journal intact for recovery until the worker installs.
+    pub(super) fn schedule_private_projection_checkpoint(&mut self) -> Result<()> {
+        self.publish_buffered_projection()?;
+        let root = &self.root;
+        let rotated = {
+            let _handoff = self.read_snapshot_cache.lock().ok();
+            !metadata_table_checkpoint_log_path(root).is_file()
+                && rotate_metadata_table_log_for_checkpoint_at_replay_boundary(
+                    root,
+                    DEFAULT_METADATA_TABLE_COMPACT_AFTER_BYTES,
+                    Some(self.table_log_offset),
+                )?
+        };
+        if rotated {
+            self.table_log_offset = 0;
+            self.record_owned_metadata_materialization()?;
+        }
+        metadata_table_apply::schedule_metadata_table_checkpoint_with_layout(
+            &self.root,
+            &self.tables,
+            DEFAULT_METADATA_TABLE_COMPACT_AFTER_BYTES,
+            self.table_log_offset,
+            Some(&self.read_snapshot_cache),
+            self.selected_original_data_layout
+                .as_ref()
+                .map(|(_, layout)| Arc::clone(layout)),
+        )
     }
 
     pub(super) fn checkpoint_private_projection(&mut self) -> Result<()> {

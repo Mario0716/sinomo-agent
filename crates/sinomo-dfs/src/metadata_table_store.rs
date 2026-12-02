@@ -88,6 +88,19 @@ impl MetadataTableFileGeneration {
 }
 
 impl MetadataTableStorageGeneration {
+    pub(crate) fn snapshot_fingerprint(&self) -> Option<MetadataTableSnapshotFingerprint> {
+        self.snapshot
+            .as_ref()
+            .map(|file| MetadataTableSnapshotFingerprint {
+                len: file.len,
+                modified_unix_nanos: file.modified_unix_nanos,
+            })
+    }
+
+    pub(crate) fn has_checkpoint_log(&self) -> bool {
+        self.checkpoint_log.is_some()
+    }
+
     pub(crate) fn active_log_len(&self) -> Option<u64> {
         self.active_log.as_ref().map(|log| log.len)
     }
@@ -96,9 +109,12 @@ impl MetadataTableStorageGeneration {
         self.snapshot != current.snapshot
     }
 
+    pub(crate) fn same_checkpoint_source(&self, after: &Self) -> bool {
+        self.snapshot == after.snapshot && self.checkpoint_log == after.checkpoint_log
+    }
+
     pub(crate) fn is_compatible_with(&self, after: &Self) -> bool {
-        self.snapshot == after.snapshot
-            && self.checkpoint_log == after.checkpoint_log
+        self.same_checkpoint_source(after)
             && match (&self.active_log, &after.active_log) {
                 (Some(before), Some(after)) => before.is_same_file_as(after),
                 (None, None) => true,
@@ -190,6 +206,19 @@ struct MetadataTableGenerationOpenHook {
     action: Box<dyn FnOnce()>,
 }
 
+#[cfg(test)]
+pub(crate) static CHECKPOINT_RENAME_HOOKS: std::sync::LazyLock<
+    std::sync::Mutex<BTreeMap<PathBuf, Box<dyn FnOnce() + Send>>>,
+> = std::sync::LazyLock::new(std::sync::Mutex::default);
+
+#[cfg(test)]
+pub(crate) fn run_checkpoint_rename_hook(path: &Path) {
+    let hook = CHECKPOINT_RENAME_HOOKS.lock().unwrap().remove(path);
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
 fn metadata_table_perf_trace(args: std::fmt::Arguments<'_>) {
     tracing::trace!(target: "sinomo.dfs.perf", detail = %args, "dfs metadata table store perf");
 }
@@ -273,6 +302,7 @@ pub(crate) fn metadata_table_checkpoint_log_path(root: &Path) -> PathBuf {
         .join("materialized.checkpoint.slog")
 }
 
+#[cfg(test)]
 pub(crate) fn metadata_table_checkpoint_fingerprint(
     root: &Path,
 ) -> Result<Option<MetadataTableFileGeneration>> {
@@ -293,6 +323,19 @@ pub(crate) fn read_metadata_table_state(root: &Path) -> Result<DfsMetadataTableS
 
 pub(crate) fn read_metadata_table_state_lenient(root: &Path) -> Result<DfsMetadataTableState> {
     read_metadata_table_state_with_tail_policy(root, false)
+}
+
+/// A resident reader retries through its cache after a physical transition.
+/// It can then use the image published by the worker that changed the files.
+pub(crate) fn try_read_metadata_table_state_lenient(
+    root: &Path,
+) -> Result<Option<DfsMetadataTableState>> {
+    match read_metadata_table_state_once(root, false) {
+        Ok(MetadataTableStateRead::Stable(state)) => Ok(Some(state)),
+        Ok(MetadataTableStateRead::GenerationChanged) => Ok(None),
+        Err(error) if is_metadata_table_generation_not_found(root, &error) => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 /// Read only the last self-contained table snapshot for a non-primary replica
@@ -423,7 +466,7 @@ fn is_metadata_table_generation_not_found(root: &Path, error: &MetadataBackendEr
 }
 
 #[cfg(test)]
-fn install_metadata_table_generation_open_hook(path: PathBuf, action: impl FnOnce() + 'static) {
+pub(crate) fn install_metadata_table_generation_open_hook(path: PathBuf, action: impl FnOnce() + 'static) {
     METADATA_TABLE_GENERATION_OPEN_HOOK.with(|hook| {
         *hook.borrow_mut() = Some(MetadataTableGenerationOpenHook {
             path,
@@ -920,6 +963,8 @@ pub(crate) fn rotate_metadata_table_log_for_checkpoint_at_replay_boundary(
         path: active_path.clone(),
         source,
     })?;
+    #[cfg(test)]
+    run_checkpoint_rename_hook(&checkpoint_path);
     if let Some(parent) = active_path.parent() {
         sync_dir(parent)?;
     }
