@@ -2324,6 +2324,25 @@ impl DfsMetadataBackend for LocalSobjMetadataBackend {
         }])
     }
 
+    /// Persist a carried holder write beside its exact hidden prepare. A
+    /// backend with a certified fresh append can overlap the two I/O paths.
+    fn persist_prepared_holder_frames(
+        &mut self,
+        permit: &DfsMetadataReplicaIngestPermit,
+        decoded: &crate::DfsDecodedJournalFrames<'_>,
+        probe: &crate::DfsMetadataAuthorityProbe,
+        holder: &crate::DfsCarriedHolderWrite<'_>,
+    ) -> Result<DfsMetadataReplicaApplyReport> {
+        self.persist_journal_frames_with_replica_permit_report_internal(
+            permit,
+            decoded.batch(),
+            &decoded.carrier().journal_frames,
+            Some(&probe.prepared_prefix),
+            Some(&probe.operation),
+            Some(holder),
+        )
+    }
+
     fn persist_decoded_journal_frames(
         &mut self,
         permit: &DfsMetadataReplicaIngestPermit,
@@ -2340,6 +2359,7 @@ impl DfsMetadataBackend for LocalSobjMetadataBackend {
             &decoded.carrier().journal_frames,
             prefix,
             operation,
+            None,
         )
     }
 

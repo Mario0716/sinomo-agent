@@ -1511,13 +1511,11 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             });
         }
 
-        if let Some(probe) = command.authority_probe.as_ref()
+        let holder = if let Some(probe) = command.authority_probe.as_ref()
             && let Some(carried) = probe.holder_content.as_ref()
         {
-            // The content precedes the frames. This service's own transfers
-            // of the object are the one fence the shard tables cannot state;
-            // content that is not stored is answered by the holder check
-            // below, which then finds it missing.
+            // Pending transfers belong to this service. Check them before
+            // admitting the carried bytes; holder confirmation reads the store.
             let DfsMetadataAuthorityOperation::PreparedOperation { operation_id, .. } =
                 &probe.operation;
             let fenced = crate::single_round::content_write_intent_id(operation_id).map_or(
@@ -1534,7 +1532,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 },
             );
             match fenced {
-                Ok(()) => crate::single_round::store_carried_holder_content(
+                Ok(()) => crate::single_round::checked_carried_holder_write(
                     self.metadata_backend
                         .as_mut()
                         .expect("metadata backend checked above")
@@ -1544,15 +1542,20 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                     &self.node_id,
                     Some(&self.content),
                 ),
-                Err(error) => tracing::warn!(
-                    target: "sinomo.dfs.metadata",
-                    object_id = %carried.object_id,
-                    version = %carried.version,
-                    %error,
-                    "content carried with a prepared change was not stored"
-                ),
+                Err(error) => {
+                    tracing::warn!(
+                        target: "sinomo.dfs.metadata",
+                        object_id = %carried.object_id,
+                        version = %carried.version,
+                        %error,
+                        "content carried with a prepared change was not stored"
+                    );
+                    None
+                }
             }
-        }
+        } else {
+            None
+        };
         let apply_result = {
             let mut permit = validated_source.permit.clone();
             permit.acknowledge_replication = command.durable_replication.is_some();
@@ -1566,11 +1569,13 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 .metadata_backend
                 .as_mut()
                 .expect("metadata backend checked above");
-            let authority = command
-                .authority_probe
-                .as_ref()
-                .map(|probe| (&probe.prepared_prefix, &probe.operation));
-            backend.persist_decoded_journal_frames(permit, decoded, authority)
+            crate::single_round::persist_holder_batch(
+                backend.as_mut(),
+                permit,
+                decoded,
+                command.authority_probe.as_ref(),
+                holder,
+            )
         };
 
         match apply_result {

@@ -7760,8 +7760,8 @@ pub fn process_dfs_metadata_journal_batch(
 
 /// [`process_dfs_metadata_journal_batch`] on a member that owns `content`.
 ///
-/// Content a prepared change carries for this member is stored before the
-/// frames are validated and persisted. A member acknowledges a prepared
+/// A fresh, validated single prepare may persist its journal and carried content
+/// concurrently. Both operations end before the reply. A member acknowledges a prepared
 /// write that names it a holder only while `content` durably holds that
 /// content, so without a content store it acknowledges no such change.
 pub fn process_dfs_metadata_journal_batch_with_content(
@@ -7867,17 +7867,15 @@ fn process_dfs_metadata_journal_batch_inner(
         Err(error) => return dfs_metadata_journal_rejection_response(&command, error.to_string()),
     };
     before_apply(backend, decoded.batch());
-    if let (Some(context), Some(probe)) = (context, command.authority_probe.as_ref()) {
-        // The content precedes the frames. Content that is not stored is
-        // answered by the holder check below, which then finds it missing.
-        crate::single_round::store_carried_holder_content(
+    let holder = command.authority_probe.as_ref().and_then(|probe| {
+        crate::single_round::checked_carried_holder_write(
             backend,
             &decoded.batch().entries,
             probe,
-            &context.local_node_id,
+            &context?.local_node_id,
             content,
-        );
-    }
+        )
+    });
     let shard_id = command.batch.shard_id.clone();
     let next_after_sequence = command.batch.next_after_sequence;
     if command.verify_prefix_only
@@ -7968,6 +7966,9 @@ fn process_dfs_metadata_journal_batch_inner(
             .authority_probe
             .as_ref()
             .expect("validated authority query purpose");
+        if let Some(holder) = holder {
+            holder.store_if_admitted(backend);
+        }
         if let Err(error) = backend.materialize_pending_replica_journal() {
             return dfs_metadata_journal_rejection_response(&command, error.to_string());
         }
@@ -8039,11 +8040,13 @@ fn process_dfs_metadata_journal_batch_inner(
     let native_before = native_trace.as_ref().and_then(|_| {
         backend.native_held_snapshot_for_scope(&context.shard.file_system_id, &shard_id)
     });
-    let authority = command
-        .authority_probe
-        .as_ref()
-        .map(|probe| (&probe.prepared_prefix, &probe.operation));
-    let apply_result = backend.persist_decoded_journal_frames(&permit, &decoded, authority);
+    let apply_result = crate::single_round::persist_holder_batch(
+        backend,
+        &permit,
+        &decoded,
+        command.authority_probe.as_ref(),
+        holder,
+    );
     match apply_result {
         Ok(apply_report) => {
             let applied_entries = apply_report.applied_entries();

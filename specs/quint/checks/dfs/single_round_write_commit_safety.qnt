@@ -115,6 +115,10 @@ module dfs_single_round_write_commit_safety {
     s.receipts == primaryOnly,
   }
   // Frames without content at a member that the change names.
+  def witnessMemberWithContentBeforeFrames = all {
+    sound, s.last == MemberStoredContent, s.memberContent, not(s.memberFrames),
+    not(s.memberAcknowledged), not(s.success),
+  }
   def witnessMemberWithFramesButNoContentAcknowledgesWithoutIt =
     sound and s.last == MemberAcknowledgedWithoutContent
   def witnessMemberStatesItsContentOnceItArrives =

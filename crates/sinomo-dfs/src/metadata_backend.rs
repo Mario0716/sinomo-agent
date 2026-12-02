@@ -342,6 +342,9 @@ pub struct LocalSobjMetadataBackend {
     content_root_catalog_snapshot_cache: Option<Arc<DfsContentRootCatalogSnapshotCache>>,
     content_root_catalog_previous_snapshot_cache: Option<Arc<DfsContentRootCatalogSnapshotCache>>,
     consistent_read_snapshot_depth: usize,
+    /// Scheduling hint for fresh holder prepares on this resident shard.
+    /// Reopening the backend discards it. Durability checks never read it.
+    last_holder_journal_append: Option<std::time::Duration>,
     stat_read_snapshots: Vec<stat_snapshot::StatReadSnapshot>,
     /// This non-primary handle intentionally ignored an unreadable rebuildable
     /// table-log suffix. It may serve only its last self-contained snapshot
@@ -548,6 +551,7 @@ impl LocalSobjMetadataBackend {
             content_root_catalog_snapshot_cache: None,
             content_root_catalog_previous_snapshot_cache: None,
             consistent_read_snapshot_depth: 0,
+            last_holder_journal_append: None,
             stat_read_snapshots: Vec::new(),
             replica_repair_only: false,
             resident_cursor_status_projection: Arc::new(Mutex::new(
@@ -727,6 +731,7 @@ impl LocalSobjMetadataBackend {
             content_root_catalog_snapshot_cache: None,
             content_root_catalog_previous_snapshot_cache: None,
             consistent_read_snapshot_depth: 0,
+            last_holder_journal_append: None,
             stat_read_snapshots: Vec::new(),
             replica_repair_only: false,
             resident_cursor_status_projection: Arc::new(Mutex::new(
@@ -886,6 +891,7 @@ impl LocalSobjMetadataBackend {
             content_root_catalog_snapshot_cache: None,
             content_root_catalog_previous_snapshot_cache: None,
             consistent_read_snapshot_depth: 0,
+            last_holder_journal_append: None,
             stat_read_snapshots: Vec::new(),
             replica_repair_only: true,
             resident_cursor_status_projection: Arc::new(Mutex::new(
@@ -1121,6 +1127,7 @@ impl LocalSobjMetadataBackend {
             content_root_catalog_snapshot_cache: None,
             content_root_catalog_previous_snapshot_cache: None,
             consistent_read_snapshot_depth: 0,
+            last_holder_journal_append: None,
             stat_read_snapshots: Vec::new(),
             replica_repair_only: false,
             resident_cursor_status_projection: Arc::new(Mutex::new(

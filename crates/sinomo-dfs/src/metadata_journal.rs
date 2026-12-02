@@ -407,7 +407,7 @@ pub(crate) fn metadata_journal_tail_recovery_calls() -> usize {
 }
 
 #[cfg(test)]
-fn fail_replayed_frame_append_after_segments_for_test(segment_count: usize) {
+pub(crate) fn fail_replayed_frame_append_after_segments_for_test(segment_count: usize) {
     METADATA_JOURNAL_REPLAY_FRAME_SEGMENTS_BEFORE_FAILURE.set(segment_count);
 }
 

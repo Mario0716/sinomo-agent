@@ -247,6 +247,7 @@ mod service_single_round;
 mod service_write_set_keeping;
 mod single_round;
 pub(crate) use service_write_set_keeping::{DfsWriteSetAlignment, DfsWriteSetJoin};
+pub use single_round::DfsCarriedHolderWrite;
 mod smoke;
 pub mod takeover_corroboration;
 mod transfer;

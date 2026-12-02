@@ -139,8 +139,8 @@ pub(crate) fn bind_held_content(
 /// its shard primary's at the current epoch, which is the authority check;
 /// what remains is that the content is still wanted here and collides with
 /// nothing this member holds for the same version.
-fn holder_content_fence(
-    backend: &dyn DfsMetadataBackend,
+fn holder_content_fence<B: DfsMetadataBackend + ?Sized>(
+    backend: &B,
     content: &LocalContentStore,
     local_node_id: &NodeId,
     write: &DfsPreparedWriteHolders,
@@ -183,26 +183,127 @@ fn holder_content_fence(
     Ok(None)
 }
 
-/// The member side of the exchange before the frames are validated and
-/// persisted: store the content an authority probe carries for this member.
-///
-/// Content is stored only for the write the probe names: its object, version
-/// and hash are the ones the prepared change in this batch, or else this
-/// member's durable copy of it, names this member a holder of. It passes
-/// [`holder_content_fence`] first. Content that is not stored leaves the
-/// member without it, and [`holder_acknowledgement_refusal`] then withholds
-/// the acknowledgement.
-pub(crate) fn store_carried_holder_content(
+/// Content bound to the exact holder tuple in an admitted prepare. Persistence
+/// checks the current base, receipts and manifest. Only this module constructs it.
+pub struct DfsCarriedHolderWrite<'a> {
+    content: &'a LocalContentStore,
+    carried: &'a crate::DfsPreparedHolderContent,
+    member: &'a NodeId,
+    write: DfsPreparedWriteHolders,
+}
+
+impl DfsCarriedHolderWrite<'_> {
+    pub(crate) fn storage_allowed<B: DfsMetadataBackend + ?Sized>(&self, backend: &B) -> bool {
+        match holder_content_fence(backend, self.content, self.member, &self.write) {
+            Ok(None) => return true,
+            Ok(Some(reason)) => {
+                tracing::warn!(target: "sinomo.dfs.metadata", object_id = %self.carried.object_id, version = %self.carried.version, %reason, "refused carried holder content")
+            }
+            Err(error) => {
+                tracing::warn!(target: "sinomo.dfs.metadata", object_id = %self.carried.object_id, version = %self.carried.version, %error, "could not verify carried holder content")
+            }
+        }
+        false
+    }
+
+    pub fn store_if_admitted<B: DfsMetadataBackend + ?Sized>(&self, backend: &B) {
+        if self.storage_allowed(backend) {
+            self.store();
+        }
+    }
+
+    pub(crate) fn store(&self) {
+        self.store_traced(
+            crate::service_trace::current_dfs_traceparent().as_deref(),
+            false,
+        );
+    }
+
+    fn store_traced(&self, traceparent: Option<&str>, parallel: bool) {
+        let _span = tracing::trace_span!(target: "sinomo.perf",
+            "dfs.metadata.holder_content", stage = "dfs.metadata.holder_content",
+            traceparent = traceparent.unwrap_or_default(), parallel = parallel)
+        .entered();
+        let carried = self.carried;
+        if let Err(error) = self.content.put_object_version_with_expected_hash(
+            carried.object_id.as_str(),
+            carried.version.as_str(),
+            &carried.content_hash,
+            &carried.bytes,
+        ) {
+            tracing::warn!(target: "sinomo.dfs.metadata", object_id = %carried.object_id,
+                version = %carried.version, %error, "content carried with a prepared change was not stored");
+        }
+    }
+
+    /// One helper per admitted shard writer, joined before the writer can
+    /// return or release its admission. Only content-store I/O crosses threads.
+    pub(crate) fn store_with_journal<R>(&self, journal: impl FnOnce() -> R) -> R {
+        let parent = tracing::Span::current();
+        let traceparent = crate::service_trace::current_dfs_traceparent();
+        let dispatch = tracing::dispatcher::get_default(Clone::clone);
+        #[cfg(test)]
+        let hook = HOLDER_SYNC_HOOK.get();
+        let write_content = |parallel| {
+            #[cfg(test)]
+            if let Some(hook) = hook {
+                hook(HolderSyncPoint::BeforeContent);
+            }
+            parent.in_scope(|| self.store_traced(traceparent.as_deref(), parallel));
+            #[cfg(test)]
+            if let Some(hook) = hook {
+                hook(HolderSyncPoint::AfterContent);
+            }
+        };
+        std::thread::scope(|scope| {
+            if std::thread::Builder::new()
+                .name("dfs-holder-io".into())
+                .spawn_scoped(scope, || {
+                    tracing::dispatcher::with_default(&dispatch, || write_content(true))
+                })
+                .is_err()
+            {
+                write_content(false);
+            }
+            #[cfg(test)]
+            if let Some(hook) = hook {
+                hook(HolderSyncPoint::BeforeJournal);
+            }
+            let result = journal();
+            #[cfg(test)]
+            if let Some(hook) = hook {
+                hook(HolderSyncPoint::AfterJournal);
+            }
+            // scope joins on ordinary returns, errors and unwinding.
+            result
+        })
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HolderSyncPoint {
+    BeforeContent,
+    AfterContent,
+    BeforeJournal,
+    AfterJournal,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static HOLDER_SYNC_HOOK: std::cell::Cell<Option<fn(HolderSyncPoint)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+pub(crate) fn checked_carried_holder_write<'a>(
     backend: &mut dyn DfsMetadataBackend,
     entries: &[crate::DfsMetadataJournalEntry],
-    probe: &crate::DfsMetadataAuthorityProbe,
-    local_node_id: &NodeId,
-    content: Option<&LocalContentStore>,
-) {
-    let Some(carried) = probe.holder_content.as_ref() else {
-        return;
-    };
-    let stored = (|| -> Result<(), String> {
+    probe: &'a crate::DfsMetadataAuthorityProbe,
+    local_node_id: &'a NodeId,
+    content: Option<&'a LocalContentStore>,
+) -> Option<DfsCarriedHolderWrite<'a>> {
+    let carried = probe.holder_content.as_ref()?;
+    let checked = (|| -> Result<_, String> {
         let content = content.ok_or("this member has no content store")?;
         let write = probed_write_holders(backend, entries, &probe.operation)
             .map_err(|error| error.to_string())?
@@ -217,37 +318,43 @@ pub(crate) fn store_carried_holder_content(
         if carried.bytes.len() as u64 > crate::protocol::DFS_SINGLE_ROUND_CONTENT_MAX_BYTES {
             return Err("more content than one message admits".into());
         }
-        if let Some(refusal) = holder_content_fence(backend, content, local_node_id, &write)
-            .map_err(|error| error.to_string())?
-        {
-            return Err(refusal);
-        }
-        // Storing is idempotent for the same bytes. The holder's content
-        // write is part of the request it answers and is traced under it.
-        let traceparent = crate::service_trace::current_dfs_traceparent();
-        let _stored = tracing::trace_span!(target: "sinomo.perf",
-            "dfs.metadata.holder_content", stage = "dfs.metadata.holder_content",
-            traceparent = traceparent.as_deref().unwrap_or_default())
-        .entered();
-        content
-            .put_object_version_with_expected_hash(
-                carried.object_id.as_str(),
-                carried.version.as_str(),
-                &carried.content_hash,
-                &carried.bytes,
-            )
-            .map(drop)
-            .map_err(|error| error.to_string())
+        Ok(DfsCarriedHolderWrite {
+            content,
+            carried,
+            member: local_node_id,
+            write,
+        })
     })();
-    if let Err(error) = stored {
-        tracing::warn!(
-            target: "sinomo.dfs.metadata",
-            object_id = %carried.object_id,
-            version = %carried.version,
-            %error,
-            "content carried with a prepared change was not stored"
-        );
+    match checked {
+        Ok(work) => Some(work),
+        Err(error) => {
+            tracing::warn!(target: "sinomo.dfs.metadata", object_id = %carried.object_id,
+                version = %carried.version, %error, "content carried with a prepared change was not stored");
+            None
+        }
     }
+}
+
+pub(crate) fn persist_holder_batch(
+    backend: &mut dyn DfsMetadataBackend,
+    permit: &crate::DfsMetadataReplicaIngestPermit,
+    decoded: &crate::DfsDecodedJournalFrames<'_>,
+    probe: Option<&crate::DfsMetadataAuthorityProbe>,
+    work: Option<DfsCarriedHolderWrite<'_>>,
+) -> crate::metadata_error::Result<crate::DfsMetadataReplicaApplyReport> {
+    if let Some(work) = work {
+        if let (Some(probe), [entry]) = (probe, decoded.batch().entries.as_slice())
+            && let DfsMetadataMutation::PrepareOperationV7 { record, .. } = &entry.mutation
+            && record.status == crate::DfsPreparedOperationStatus::Prepared
+            && record.digest.prepare_sequence == entry.sequence
+            && matches!(&probe.operation, DfsMetadataAuthorityOperation::PreparedOperation { prepare_sequence, .. } if *prepare_sequence == entry.sequence)
+        {
+            return backend.persist_prepared_holder_frames(permit, decoded, probe, &work);
+        }
+        work.store_if_admitted(backend);
+    }
+    let authority = probe.map(|probe| (&probe.prepared_prefix, &probe.operation));
+    backend.persist_decoded_journal_frames(permit, decoded, authority)
 }
 
 /// The intent of the content write whose prepared change `operation_id`

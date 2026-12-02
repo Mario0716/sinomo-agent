@@ -3118,6 +3118,23 @@ pub trait DfsMetadataBackend: std::fmt::Debug + Send {
         Ok((statuses.len() == 1).then(|| statuses[0].shard_id.clone()))
     }
 
+    /// Persist a carried holder write beside its exact hidden prepare. A
+    /// backend with a certified fresh append can overlap the two I/O paths.
+    fn persist_prepared_holder_frames(
+        &mut self,
+        permit: &DfsMetadataReplicaIngestPermit,
+        decoded: &crate::DfsDecodedJournalFrames<'_>,
+        probe: &crate::DfsMetadataAuthorityProbe,
+        holder: &crate::DfsCarriedHolderWrite<'_>,
+    ) -> Result<DfsMetadataReplicaApplyReport> {
+        holder.store_if_admitted(self);
+        self.persist_decoded_journal_frames(
+            permit,
+            decoded,
+            Some((&probe.prepared_prefix, &probe.operation)),
+        )
+    }
+
     /// Apply a carrier decoded once at ingress, preserving its original bytes
     /// for the prefix proof and the journal. Other backends can use the raw API.
     fn persist_decoded_journal_frames(
