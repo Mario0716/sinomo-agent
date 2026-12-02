@@ -131,7 +131,7 @@ pub(super) fn edit_panel(
         }
         return body;
     }
-    if !f.library.as_ref().is_some_and(|l| l.local_only) {
+    if !item.publication_pending {
         body = body.with_child(btn(s, r, "Back up this item…", |s| {
             change(s, |f| {
                 f.navigate(Page::Settings, f.selected.clone(), Detail::Edit)
@@ -242,11 +242,21 @@ pub(super) fn edit_panel(
     }))
 }
 pub(super) fn settings(s: &Shared, r: &ThemeReader, f: &CredentialForm) -> impl Widget + use<> {
+    let local = f.local_library_open();
     let device = column()
         .with_child(heading(s, "Device access"))
         .with_child(pass(s, r))
         .with_child(bar(vec![
-            action(s, r, "Refresh library", Action::List),
+            action(
+                s,
+                r,
+                "Refresh library",
+                if local {
+                    Action::LocalLibrary
+                } else {
+                    Action::List
+                },
+            ),
             action(s, r, "Withdrawal directory", Action::Withdrawals),
             action(s, r, "Enroll this device", Action::Enroll),
             action(s, r, "Unlock execution", Action::Unlock),
@@ -258,9 +268,12 @@ pub(super) fn settings(s: &Shared, r: &ThemeReader, f: &CredentialForm) -> impl 
             action(s, r, "Unlock with device", Action::DeviceUnlock),
             action(s, r, "Disable device unlock", Action::DisableDevice),
         ]));
-    let recovery = column()
+    let mut recovery = column()
         .gap(12.0)
-        .with_child(heading(s, "Recovery"))
+        .with_child(heading(
+            s,
+            if local { "Local recovery" } else { "Recovery" },
+        ))
         .with_child(text(
             s,
             r,
@@ -284,35 +297,69 @@ pub(super) fn settings(s: &Shared, r: &ThemeReader, f: &CredentialForm) -> impl 
             "Public recovery recipient",
             &f.recovery_recipient,
             |f, v| f.recovery_recipient = v,
-        ))
+        ));
+    if let Some(lib) = f.library.as_ref().filter(|l| l.local_only) {
+        let mut label_counts = BTreeMap::new();
+        for item in &lib.items {
+            *label_counts.entry(item.label.as_str()).or_insert(0usize) += 1;
+        }
+        for item in lib.items.iter().filter(|item| !item.publication_pending) {
+            let label = if label_counts[item.label.as_str()] > 1 {
+                display_id(&item.label, &item.reference.item)
+            } else {
+                item.label.clone()
+            };
+            let state = s.clone();
+            let reference = item.reference.clone();
+            recovery = recovery.with_child(
+                Checkbox::new(label)
+                    .checked(f.local_backup_selection.contains(&reference))
+                    .theme_when(clone_reader(r))
+                    .on_change(move |checked| {
+                        change(&state, |f| {
+                            f.local_backup_selection.retain(|r| r != &reference);
+                            if checked {
+                                f.local_backup_selection.push(reference.clone());
+                            }
+                        })
+                    }),
+            );
+        }
+    }
+    recovery = recovery
         .with_child(bar(vec![
             action(s, r, "Create recovery key", Action::GenerateRecovery),
             action(
                 s,
                 r,
-                if f.selected.is_some() {
+                if local {
+                    "Back up selected local items"
+                } else if f.selected.is_some() {
                     "Back up selected item"
                 } else {
                     "Back up all owned items"
                 },
                 Action::Backup,
-            ),
+            )
+            .enabled(!local || !f.local_backup_selection.is_empty()),
         ]))
-        .with_child(Separator::horizontal().theme_when(clone_reader(r)))
-        .with_child(text(
+        .with_child(Separator::horizontal().theme_when(clone_reader(r)));
+    if !local {
+        recovery = recovery.with_child(text(
             s,
             r,
             "vault-restore-node",
             "Approved destination node ID",
             &f.approved_node,
             |f, v| f.approved_node = v,
-        ))
-        .with_child(bar(vec![action(
-            s,
-            r,
-            "Preview restore",
-            Action::PreviewRestore,
-        )]));
+        ));
+    }
+    recovery = recovery.with_child(bar(vec![action(
+        s,
+        r,
+        "Preview restore",
+        Action::PreviewRestore,
+    )]));
     column()
         .gap(14.0)
         .max_width(680.0)
@@ -332,6 +379,7 @@ pub(super) fn restore_review(
     s: &Shared,
     r: &ThemeReader,
     preview: &sinomo_runtime::api::vault::RestorePreview,
+    local: bool,
 ) -> impl Widget + use<> {
     let pending = preview
         .items
@@ -343,18 +391,29 @@ pub(super) fn restore_review(
         .with_child(heading(s, "Restore preview"))
         .with_child(field(
             s,
-            "Destination node",
+            if local {
+                "Destination local vault"
+            } else {
+                "Destination node"
+            },
             primary_label(s, preview.node.to_string()),
         ));
     if pending > 0 {
-        let noun = if pending == 1 {
-            "source reference will be retired"
+        let impact = if local {
+            let noun = if pending == 1 { "item" } else { "items" };
+            format!(
+                "Copy {pending} {noun} into this local library with no grants. The source keeps its original records."
+            )
         } else {
-            "source references will be retired"
+            let noun = if pending == 1 {
+                "source reference will be retired"
+            } else {
+                "source references will be retired"
+            };
+            format!(
+                "{pending} {noun}. New replacements will be held on this node and require fresh use grants."
+            )
         };
-        let impact = format!(
-            "{pending} {noun}. New replacements will be held on this node and require fresh use grants."
-        );
         details = details.with_child(primary_label(s, impact));
     } else {
         details = details.with_child(primary_label(
@@ -363,7 +422,9 @@ pub(super) fn restore_review(
         ));
     }
     for row in &preview.items {
-        let source = if row.already_restored {
+        let source = if local {
+            "Archived reference"
+        } else if row.already_restored {
             "Previously retired reference"
         } else {
             "Reference to retire"
@@ -378,7 +439,11 @@ pub(super) fn restore_review(
             .with_child(field(s, source, primary_label(s, row.source.encode())))
             .with_child(field(
                 s,
-                "Replacement reference",
+                if local {
+                    "Local copy reference"
+                } else {
+                    "Replacement reference"
+                },
                 primary_label(s, row.replacement.encode()),
             ));
         details = details.with_child(inset(r, item));

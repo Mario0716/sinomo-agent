@@ -273,7 +273,7 @@ fn page(s: &Shared, r: &ThemeReader) -> impl Widget + use<> {
     if f.page == Page::Setup {
         return body.with_child(section_panel(r,column().gap(12.0)
             .with_child(heading(s,"Create local vault"))
-            .with_child(muted_label(s,"To recover local items, keep the passphrase and a separate backup of the encrypted vault. Device unlock alone cannot restore a lost vault."))
+            .with_child(muted_label(s,"To recover local items, keep an encrypted local archive and its separate recovery key. Device unlock alone cannot restore a lost vault."))
             .with_child(pass(s,r))
             .with_child(password(s,r,"vault-confirm-passphrase","Confirm passphrase",|f|&f.confirm_passphrase,|f,v|f.confirm_passphrase=Zeroizing::new(v)))
             .with_child(action(s,r,"Create vault",Action::Initialize))
@@ -285,7 +285,12 @@ fn page(s: &Shared, r: &ThemeReader) -> impl Widget + use<> {
     if f.page == Page::RestoreReview
         && let Some(preview) = &f.restore_preview
     {
-        return body.with_child(management::restore_review(s, r, preview));
+        return body.with_child(management::restore_review(
+            s,
+            r,
+            preview,
+            f.local_library_open(),
+        ));
     }
     if f.page == Page::Settings {
         return body.with_child(settings(s, r, f));

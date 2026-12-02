@@ -289,11 +289,20 @@ pub fn local_items(
     command: OperatorCommand,
 ) -> Result<OperatorReply, String> {
     let _private = private_entry(data)?;
+    unlock_local_store(data, &pass)?
+        .manage_local(command)
+        .map_err(|e| e.to_string())
+}
+
+fn unlock_local_store(
+    data: &SinomoDataDir,
+    pass: &SecretValue,
+) -> Result<sinomo_runtime::vault::ReplicaStore, String> {
     let mut store = sinomo_runtime::vault::ReplicaStore::new(data);
     store
         .unlock(pass.expose_secret().as_bytes())
         .map_err(|e| e.to_string())?;
-    store.manage_local(command).map_err(|e| e.to_string())
+    Ok(store)
 }
 
 pub fn initialize(data: &SinomoDataDir, pass: &SecretValue) -> Result<(), String> {

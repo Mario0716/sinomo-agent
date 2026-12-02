@@ -1120,3 +1120,115 @@ fn replica_reveal_selects_one_field_and_shell_hides_it_on_blur_and_timeout() -> 
     assert!(shared.settings().credentials.pending.is_none());
     Ok(())
 }
+
+#[test]
+fn local_recovery_reviews_copies_and_refreshes_the_offline_library() -> sui::Result<()> {
+    use sinomo_client::vault::{self, recovery};
+    let dir = tempfile::tempdir().unwrap();
+    let source = SinomoDataDir::new(dir.path().join("source"));
+    let dest = SinomoDataDir::new(dir.path().join("dest"));
+    let pass = || SecretValue::new("local test passphrase".into());
+    vault::initialize(&source, &pass()).unwrap();
+    vault::initialize(&dest, &pass()).unwrap();
+    let shared = Shared::new(AppState::ready(Backend::local_fallback_for_data_dir(
+        source.clone(),
+    )));
+    shared.set_active_tab(Tab::Settings);
+    let create = |label: &str| {
+        vault::local_items(
+            &source,
+            pass(),
+            OperatorCommand::Create {
+                item: Item {
+                    label: label.into(),
+                    value: SecretValue::new("fixture for private recovery".into()),
+                    record: None,
+                    module_owner: None,
+                    renewal: None,
+                    grants: Default::default(),
+                },
+                recipients: Default::default(),
+            },
+        )
+        .unwrap()
+        .reference
+        .unwrap()
+    };
+    let selected = create("Personal");
+    let _second = create("Work");
+    let identity = dir.path().join("recovery.key");
+    let archive = dir.path().join("personal.age");
+    let recipient = recovery::create_recovery_identity(&source, &identity).unwrap();
+    {
+        let mut st = shared.settings_mut();
+        st.open(SettingsSection::Credentials);
+        let f = &mut st.credentials;
+        f.install(
+            Library::load_local(&source, pass()).unwrap(),
+            Some(selected.clone()),
+        );
+        f.navigate(Page::Settings, Some(selected.clone()), Detail::Edit);
+        f.backup_path = archive.display().to_string();
+        f.recovery_recipient = recipient;
+        assert_eq!(f.local_backup_selection, vec![selected.clone()]);
+    }
+    let reader: ThemeReader = {
+        let shared = shared.clone();
+        Rc::new(move || settings_control_theme(&shared, ControlSize::Small))
+    };
+    let runtime = sui::Application::new()
+        .window(
+            sui::WindowBuilder::new()
+                .initial_size(Size::new(900., 1250.))
+                .root(view::section(&shared, &reader)),
+        )
+        .build()?;
+    let app = sui_testing::TestApp::from_runtime(runtime)?;
+    let w = app.main_window()?;
+    w.get_by_text("Local recovery").expect().to_be_visible()?;
+    w.get_by_role(sui::SemanticsRole::CheckBox)
+        .with_name("Personal")
+        .click()?;
+    assert!(management(&mut shared.settings_mut().credentials, Action::Backup).is_err());
+    w.get_by_role(sui::SemanticsRole::CheckBox)
+        .with_name("Personal")
+        .click()?;
+    management(&mut shared.settings_mut().credentials, Action::Backup)
+        .unwrap()
+        .execute(&source, pass())
+        .unwrap();
+    {
+        let mut st = shared.settings_mut();
+        let f = &mut st.credentials;
+        f.install(Library::load_local(&dest, pass()).unwrap(), None);
+        f.navigate(Page::Settings, None, Detail::Edit);
+        f.backup_path = archive.display().to_string();
+        f.identity_path = identity.display().to_string();
+        let preview = management(f, Action::PreviewRestore)
+            .unwrap()
+            .execute(&dest, pass())
+            .unwrap();
+        f.pending = Some(Action::PreviewRestore);
+        f.complete(Ok(preview));
+    }
+    w.get_by_text("Destination local vault")
+        .expect()
+        .to_be_visible()?;
+    w.get_by_text("Archived reference")
+        .expect()
+        .to_be_visible()?;
+    assert_eq!(w.get_by_text("Reference to retire").count()?, 0);
+    assert_eq!(w.get_by_text("fixture for private recovery").count()?, 0);
+    let mut st = shared.settings_mut();
+    let f = &mut st.credentials;
+    let result = management(f, Action::Restore)
+        .unwrap()
+        .execute(&dest, pass())
+        .unwrap();
+    f.pending = Some(Action::Restore);
+    f.complete(Ok(result));
+    assert!(f.local_library_open());
+    assert_eq!(f.library.as_ref().unwrap().items.len(), 1);
+    assert_eq!(f.library.as_ref().unwrap().items[0].label, "Personal");
+    Ok(())
+}

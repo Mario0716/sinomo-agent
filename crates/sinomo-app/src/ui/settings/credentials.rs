@@ -2,6 +2,7 @@ use super::*;
 mod library;
 mod chat_request;
 use sinomo_runtime::api::vault::records::ChatGrantRequest;
+use sinomo_client::vault::recovery::RestoreDestination;
 pub(super) use library::{display_id, operation_name};
 mod view;
 pub(super) use view::section;
@@ -59,6 +60,7 @@ pub(super) struct CredentialForm {
     additional_holders: String,
     restore_preview: Option<sinomo_runtime::api::vault::RestorePreview>,
     backup_path: String,
+    local_backup_selection: Vec<ItemRef>,
     identity_path: String,
     recovery_recipient: String,
     approved_node: String,
@@ -375,6 +377,7 @@ pub(super) enum Management {
     DisableDevice,
     GenerateRecovery(std::path::PathBuf),
     Backup {
+        local: bool,
         path: std::path::PathBuf,
         recipient: String,
         refs: Vec<ItemRef>,
@@ -383,7 +386,7 @@ pub(super) enum Management {
         review: Option<[u8; 32]>,
         path: std::path::PathBuf,
         identity: std::path::PathBuf,
-        node: sinomo_runtime::core::Id,
+        destination: RestoreDestination,
     },
 }
 impl Management {
@@ -472,10 +475,23 @@ impl Management {
             }
         );
         let auth = refresh.then(|| SecretValue::new(pass.expose_secret().to_owned()));
+        let local_restore = matches!(
+            &command,
+            Self::Restore {
+                destination: RestoreDestination::Local,
+                ..
+            }
+        );
         let reply = command.run(data, pass)?;
         Ok(Output::Managed {
             reply,
-            refreshed: auth.map(|p| Library::load(data, p)),
+            refreshed: auth.map(|p| {
+                if local_restore {
+                    Library::load_local(data, p)
+                } else {
+                    Library::load(data, p)
+                }
+            }),
         })
     }
     fn run(self, data: &SinomoDataDir, passphrase: SecretValue) -> Result<OperatorReply, String> {
@@ -500,25 +516,37 @@ impl Management {
                 ..Default::default()
             }),
             Self::Backup {
+                local,
                 path,
                 recipient,
                 refs,
-            } => recovery::backup(data, passphrase, &path, recipient, refs),
+            } => {
+                let export = if local {
+                    recovery::backup_local
+                } else {
+                    recovery::backup
+                };
+                export(data, passphrase, &path, recipient, refs)
+            }
             Self::Restore {
                 path,
                 identity,
-                node,
+                destination,
                 review,
             } => {
                 let _private = vault::private_entry(data)?;
                 let key = recovery::read_identity(data, &identity)?;
                 match review {
                     Some(review) => {
-                        recovery::confirm_restore(data, passphrase, &path, key, node, review)
+                        recovery::confirm_restore(data, passphrase, &path, key, destination, review)
                     }
                     None => Ok(OperatorReply {
                         restore_preview: Some(recovery::preview_restore(
-                            data, passphrase, &path, key, node,
+                            data,
+                            passphrase,
+                            &path,
+                            key,
+                            destination,
                         )?),
                         ..Default::default()
                     }),
@@ -571,9 +599,17 @@ fn management(form: &mut CredentialForm, action: Action) -> Result<Management, S
         Action::DisableDevice => Management::DisableDevice,
         Action::GenerateRecovery => Management::GenerateRecovery(form.identity_path.trim().into()),
         Action::Backup => Management::Backup {
+            local: form.local_library_open(),
             path: form.backup_path.trim().into(),
             recipient: form.recovery_recipient.trim().into(),
-            refs: form.selected.iter().cloned().collect(),
+            refs: if form.local_library_open() {
+                if form.local_backup_selection.is_empty() {
+                    return Err("Select at least one local item to back up.".into());
+                }
+                form.local_backup_selection.clone()
+            } else {
+                form.selected.iter().cloned().collect()
+            },
         },
         Action::Restore | Action::PreviewRestore => Management::Restore {
             review: if matches!(action, Action::Restore) {
@@ -591,8 +627,13 @@ fn management(form: &mut CredentialForm, action: Action) -> Result<Management, S
             },
             path: form.backup_path.trim().into(),
             identity: form.identity_path.trim().into(),
-            node: sinomo_runtime::core::Id::new(form.approved_node.trim())
-                .map_err(|_| "Enter the exact node ID to authorize this transfer.")?,
+            destination: if form.local_library_open() {
+                RestoreDestination::Local
+            } else {
+                sinomo_runtime::core::Id::new(form.approved_node.trim())
+                    .map_err(|_| "Enter the exact node ID to authorize this transfer.")?
+                    .into()
+            },
         },
         _ => Management::Command(form.action(action)?),
     })
@@ -630,12 +671,28 @@ impl CredentialForm {
     fn item(&self) -> Option<&ItemSummary> {
         self.library.as_ref()?.item(self.selected.as_ref()?)
     }
+    fn local_library_open(&self) -> bool {
+        self.library.as_ref().is_some_and(|l| l.local_only)
+    }
     fn navigate(&mut self, page: Page, item: Option<ItemRef>, detail: Detail) {
         self.confirm_passphrase.clear();
         self.publication = None;
         self.additional_holders.clear();
         self.restore_preview = None;
         self.page = page;
+        self.local_backup_selection.clear();
+        if page == Page::Settings
+            && let Some(lib) = self.library.as_ref().filter(|l| l.local_only)
+        {
+            self.local_backup_selection.extend(
+                lib.items
+                    .iter()
+                    .filter(|i| {
+                        !i.publication_pending && item.as_ref().is_none_or(|r| r == &i.reference)
+                    })
+                    .map(|i| i.reference.clone()),
+            );
+        }
         self.selected = item;
         self.detail = detail;
         self.draft = None;

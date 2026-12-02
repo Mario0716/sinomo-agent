@@ -78,6 +78,32 @@ pub fn backup(
     platform::write_new(path, &bytes)?;
     Ok(reply)
 }
+pub fn backup_local(
+    data: &SinomoDataDir,
+    passphrase: SecretValue,
+    path: &Path,
+    recipient: String,
+    refs: Vec<vault::ItemRef>,
+) -> Result<OperatorReply, String> {
+    let _lease = private_entry(data)?;
+    let archive = unlock_local_store(data, &passphrase)?
+        .export_local_archive(refs, &recipient)
+        .map_err(|e| e.to_string())?;
+    platform::write_new(path, &archive)?;
+    Ok(OperatorReply::default())
+}
+
+#[derive(Clone)]
+pub enum RestoreDestination {
+    Local,
+    Cluster(Id),
+}
+impl From<Id> for RestoreDestination {
+    fn from(node: Id) -> Self {
+        Self::Cluster(node)
+    }
+}
+
 pub fn restore(
     data: &SinomoDataDir,
     passphrase: SecretValue,
@@ -97,17 +123,11 @@ pub fn preview_restore(
     passphrase: SecretValue,
     path: &Path,
     key: SecretValue,
-    node: Id,
+    destination: impl Into<RestoreDestination>,
 ) -> Result<vault::RestorePreview, String> {
-    restore_command(data, passphrase, path, |archive| {
-        OperatorCommand::PreviewRestore {
-            archive,
-            recovery: key,
-            approve_node: node,
-        }
-    })?
-    .restore_preview
-    .ok_or("The vault did not return a restore preview.".into())
+    reviewed_restore(data, passphrase, path, key, destination.into(), None)?
+        .restore_preview
+        .ok_or("The vault did not return a restore preview.".into())
 }
 
 pub fn confirm_restore(
@@ -115,17 +135,51 @@ pub fn confirm_restore(
     passphrase: SecretValue,
     path: &Path,
     key: SecretValue,
-    node: Id,
+    destination: impl Into<RestoreDestination>,
     review: [u8; 32],
 ) -> Result<OperatorReply, String> {
-    restore_command(data, passphrase, path, |archive| {
-        OperatorCommand::ConfirmRestore {
-            archive,
-            recovery: key,
-            approve_node: node,
-            review,
+    reviewed_restore(
+        data,
+        passphrase,
+        path,
+        key,
+        destination.into(),
+        Some(review),
+    )
+}
+
+fn reviewed_restore(
+    data: &SinomoDataDir,
+    passphrase: SecretValue,
+    path: &Path,
+    key: SecretValue,
+    destination: RestoreDestination,
+    review: Option<[u8; 32]>,
+) -> Result<OperatorReply, String> {
+    match destination {
+        RestoreDestination::Local => {
+            let _lease = private_entry(data)?;
+            let archive = read_regular(path, MAX)?;
+            unlock_local_store(data, &passphrase)?
+                .restore_local_archive(&archive, &key, review)
+                .map_err(|e| e.to_string())
         }
-    })
+        RestoreDestination::Cluster(approve_node) => {
+            restore_command(data, passphrase, path, |archive| match review {
+                Some(review) => OperatorCommand::ConfirmRestore {
+                    archive,
+                    recovery: key,
+                    approve_node,
+                    review,
+                },
+                None => OperatorCommand::PreviewRestore {
+                    archive,
+                    recovery: key,
+                    approve_node,
+                },
+            })
+        }
+    }
 }
 
 fn restore_command(

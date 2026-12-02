@@ -10,7 +10,8 @@ use age::x25519;
 use crate::store::modules::{Permit, RestoreTarget};
 use sinomo_api::vault::{RestorePreview, RestorePreviewItem};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use ring::signature::{self, KeyPair};
+use ring::signature::KeyPair;
+use crate::recovery_archive::{self, LIMIT};
 use serde::{Deserialize, Serialize};
 use sinomo_core::{
     Id,
@@ -21,7 +22,7 @@ use sinomo_core::{
 use zeroize::Zeroizing;
 use std::collections::BTreeSet;
 
-const LIMIT: usize = 6 * 1024 * 1024;
+const DOMAIN: &str = "sinomo.vault.recovery.v1";
 #[derive(Serialize, Deserialize)]
 struct RestoreReceipt {
     node: Id,
@@ -45,16 +46,6 @@ struct Record {
     token: Option<u64>,
     tombstone: String,
     item: Item,
-}
-#[derive(Serialize, Deserialize)]
-struct Signed {
-    backup: Backup,
-    signature: Vec<u8>,
-}
-fn message(body: &Backup) -> Result<Zeroizing<Vec<u8>>> {
-    serde_json::to_vec(&("sinomo.vault.recovery.v1", body))
-        .map(Zeroizing::new)
-        .map_err(|_| Error::Invalid)
 }
 fn stamp(e: &KvEntry) -> KvCompare {
     KvCompare::ModifyRevisionEquals {
@@ -248,18 +239,7 @@ impl VaultService {
             owner,
             records,
         };
-        let sig = signer.sign(&message(&backup)?);
-        let bytes = Zeroizing::new(
-            serde_json::to_vec(&Signed {
-                backup,
-                signature: sig.as_ref().into(),
-            })
-            .map_err(|_| Error::Invalid)?,
-        );
-        if bytes.len() > LIMIT {
-            return Err(Error::BackupLimit);
-        }
-        Ok(STANDARD.encode(age::encrypt(&recipient, &bytes).map_err(|_| Error::Crypto)?))
+        Ok(STANDARD.encode(recovery_archive::seal(DOMAIN, backup, &signer, &recipient)?))
     }
     pub(crate) async fn restore_archive(
         &self,
@@ -307,24 +287,11 @@ impl VaultService {
         {
             return Err(Error::Denied);
         }
-        let key: x25519::Identity = recovery
-            .expose_secret()
-            .trim()
-            .parse()
-            .map_err(|_| Error::Crypto)?;
         let encrypted = STANDARD.decode(archive).map_err(|_| Error::Crypto)?;
-        let raw = Zeroizing::new(age::decrypt(&key, &encrypted).map_err(|_| Error::Crypto)?);
-        if raw.len() > LIMIT {
-            return Err(Error::BackupLimit);
-        }
-        let signed: Signed = serde_json::from_slice(&raw).map_err(|_| Error::Crypto)?;
-        let b = signed.backup;
+        let b: Backup = recovery_archive::open(DOMAIN, &encrypted, recovery, |b: &Backup| b.owner)?;
         if b.format != 1 || b.cluster != cluster || b.records.is_empty() {
             return Err(Error::Denied);
         }
-        signature::UnparsedPublicKey::new(&signature::ED25519, b.owner)
-            .verify(&message(&b)?, &signed.signature)
-            .map_err(|_| Error::Crypto)?;
         let signer = store.signer()?;
         let mut tx = KvTxn {
             compares: vec![stamp(&member)],
@@ -750,7 +717,7 @@ mod tests {
         ));
         let raw =
             Zeroizing::new(age::decrypt(&recovery, &STANDARD.decode(&archive).unwrap()).unwrap());
-        let mut legacy: Signed = serde_json::from_slice(&raw).unwrap();
+        let mut legacy: recovery_archive::Signed<Backup> = serde_json::from_slice(&raw).unwrap();
         for record in &mut legacy.backup.records {
             record.withdrawn = None;
         }
@@ -758,7 +725,7 @@ mod tests {
             .store
             .signer()
             .unwrap()
-            .sign(&message(&legacy.backup).unwrap())
+            .sign(&recovery_archive::message(DOMAIN, &legacy.backup).unwrap())
             .as_ref()
             .to_vec();
         let old_bytes = Zeroizing::new(serde_json::to_vec(&legacy).unwrap());

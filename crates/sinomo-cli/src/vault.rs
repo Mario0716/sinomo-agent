@@ -29,7 +29,7 @@ enum Command {
         preview_only: bool,
         file: std::path::PathBuf,
         identity: std::path::PathBuf,
-        approved: Id,
+        destination: sinomo_client::vault::recovery::RestoreDestination,
     },
     SetField(ItemRef, String),
     ReplaceLogin(ItemRef),
@@ -104,8 +104,8 @@ fn spec() -> CliCommandSpec {
             CliCommandSpec::new("recovery-key","create a separately held recovery identity and print its public recipient").with_positionals([positional("private-key-path")]),
             CliCommandSpec::new("backup","export selected owned items, or all owned items, to a new encrypted archive").with_positionals([
                 positional("archive-path"),positional("public-recovery-recipient"),CliPositionalSpec::optional(CliValueSpec::new("item","VAULT_REFERENCE")).repeatable()]),
-            CliCommandSpec::new("restore","retire archived source bindings and restore them on the approved node with fresh grants").with_positionals([
-                positional("archive-path"),positional("private-recovery-key-path"),positional("approved-destination-node")]).with_options([CliOptionSpec::flag("--preview","show the references and destination without restoring")]),
+            CliCommandSpec::new("restore","review and restore a cluster archive on its approved node or copy a local archive with --local").with_positionals([
+                positional("archive-path"),positional("private-recovery-key-path"),CliPositionalSpec::optional(CliValueSpec::new("approved-destination-node","NODE_ID"))]).with_options([CliOptionSpec::flag("--preview","show the references and destination without restoring")]),
             CliCommandSpec::new("set-field","add or replace a private named field").with_positionals([positional("reference"),positional("field")]),
             CliCommandSpec::new("set-login","replace the username and password").with_positionals([positional("reference")]),
             CliCommandSpec::new("add-login","save a login for a protected billing endpoint").with_positionals([positional("label"),positional("https-endpoint")]),
@@ -219,7 +219,9 @@ fn spec() -> CliCommandSpec {
     for command in &mut root.children {
         if matches!(
             command.name.as_str(),
-            "add-note"
+            "backup"
+                | "restore"
+                | "add-note"
                 | "add-login"
                 | "add-fields"
                 | "put"
@@ -281,7 +283,11 @@ fn parse(m: &CliCommandMatches) -> Result<Command, CliParseError> {
             preview_only: m.contains("--preview"),
             file: args.first().ok_or_else(invalid)?.into(),
             identity: args.get(1).ok_or_else(invalid)?.into(),
-            approved: Id::new(args.get(2).ok_or_else(invalid)?).map_err(|_| invalid())?,
+            destination: match (m.contains("--local"),args.get(2)) {
+                (true,None)=> sinomo_client::vault::recovery::RestoreDestination::Local,
+                (false,Some(node))=> Id::new(node).map_err(|_|invalid())?.into(),
+                _=>return Err(CliParseError::Parse{detail:"Cluster restore requires a destination node ID. Use --local without a node ID for a local archive.".into()}),
+            },
         },
         "set-field" => Command::SetField(reference()?, args.get(1).cloned().ok_or_else(invalid)?),
         "set-login" => Command::ReplaceLogin(reference()?),
@@ -510,15 +516,20 @@ fn run(command: Command) -> Result<(), CliCommandError> {
             recipient,
             refs,
         } => {
-            sinomo_client::vault::recovery::backup(&data, passphrase, &file, recipient, refs)
-                .map_err(CliCommandError::new)?;
+            use sinomo_client::vault::recovery;
+            let export = if local {
+                recovery::backup_local
+            } else {
+                recovery::backup
+            };
+            export(&data, passphrase, &file, recipient, refs).map_err(CliCommandError::new)?;
             println!("Encrypted backup written.");
             return Ok(());
         }
         Command::Restore {
             file,
             identity,
-            approved,
+            destination,
             preview_only,
         } => {
             use sinomo_client::vault::recovery;
@@ -528,14 +539,14 @@ fn run(command: Command) -> Result<(), CliCommandError> {
                 SecretValue::new(passphrase.expose_secret().into()),
                 &file,
                 key,
-                approved.clone(),
+                destination.clone(),
             )
             .map_err(CliCommandError::new)?;
             if preview_only {
-                write_restore_preview(&mut std::io::stdout().lock(), &preview)?;
+                write_restore_preview(&mut std::io::stdout().lock(), &preview, local)?;
                 return Ok(());
             }
-            write_restore_preview(&mut private_terminal()?, &preview)?;
+            write_restore_preview(&mut private_terminal()?, &preview, local)?;
             if preview.items.iter().all(|item| item.already_restored) {
                 for item in preview.items {
                     println!("{} -> {}", item.source.encode(), item.replacement.encode());
@@ -547,9 +558,15 @@ fn run(command: Command) -> Result<(), CliCommandError> {
                 return Ok(());
             }
             let key = recovery::read_identity(&data, &identity).map_err(CliCommandError::new)?;
-            let reply =
-                recovery::confirm_restore(&data, passphrase, &file, key, approved, preview.review)
-                    .map_err(CliCommandError::new)?;
+            let reply = recovery::confirm_restore(
+                &data,
+                passphrase,
+                &file,
+                key,
+                destination,
+                preview.review,
+            )
+            .map_err(CliCommandError::new)?;
             for (prior, new) in reply.restored {
                 println!("{} -> {}", prior.encode(), new.encode());
             }
@@ -1064,15 +1081,19 @@ fn private_terminal() -> Result<std::fs::File, CliCommandError> {
 fn write_restore_preview(
     out: &mut impl std::io::Write,
     preview: &sinomo_runtime::api::vault::RestorePreview,
+    local: bool,
 ) -> Result<(), CliCommandError> {
     let mut write = || -> std::io::Result<()> {
-        writeln!(out, "Restore preview for node {}", preview.node)?;
+        let destination = if local { "local vault" } else { "node" };
+        writeln!(out, "Restore preview for {destination} {}", preview.node)?;
         for item in &preview.items {
             writeln!(
                 out,
                 "{} {:?}\n  {} -> {}",
                 if item.already_restored {
                     "Already restored"
+                } else if local {
+                    "Copy"
                 } else {
                     "Retire"
                 },
@@ -1082,10 +1103,14 @@ fn write_restore_preview(
             )?;
         }
         if preview.items.iter().any(|item| !item.already_restored) {
-            writeln!(
-                out,
-                "New replacements are held on this node with no use grants."
-            )?;
+            if local {
+                writeln!(out, "New copies stay in this local library with no grants.")?;
+            } else {
+                writeln!(
+                    out,
+                    "New replacements are held on this node with no use grants."
+                )?;
+            }
         }
         out.flush()
     };

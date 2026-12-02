@@ -9,6 +9,8 @@ mod test_nodes;
 mod claims;
 mod records;
 mod local_records;
+mod local_recovery;
+mod recovery_archive;
 #[cfg(feature = "service")]
 mod publication;
 #[cfg(feature = "service")]
@@ -63,6 +65,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Debug, Serialize, Deserialize, thiserror::Error)]
 pub enum Error {
+    #[error("There are no local items to back up.")]
+    NoLocalItems,
     #[error("Choose one field to reveal. For a login choose username or password.")]
     ChooseField,
     #[error("Cluster publication in progress. Resume or cancel publication on the owning device.")]

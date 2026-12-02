@@ -18,12 +18,21 @@ impl ReplicaStore {
 
     pub(crate) fn local_db(&self) -> Result<Connection> {
         let db = self.connect(false)?;
+        Self::ensure_local_tables(&db)?;
+        Ok(db)
+    }
+
+    pub(super) fn ensure_local_tables(db: &Connection) -> Result<()> {
         db.execute_batch(
             "CREATE TABLE IF NOT EXISTS local_records (
             reference TEXT PRIMARY KEY, revision INTEGER NOT NULL, sealed BLOB NOT NULL
         ) WITHOUT ROWID; CREATE TABLE IF NOT EXISTS local_publications(reference TEXT PRIMARY KEY, sealed BLOB NOT NULL) WITHOUT ROWID;",
         )?;
-        Ok(db)
+        Ok(())
+    }
+
+    pub(super) fn local_library_id(owner_key: &[u8; 32]) -> Id {
+        Id::derived("sinomo.vault.local-library.v1", owner_key)
     }
 
     fn local_aad(reference: &ItemRef, version: u64) -> Vec<u8> {
@@ -40,6 +49,15 @@ impl ReplicaStore {
         version: u64,
         item: &Item,
     ) -> Result<Vec<u8>> {
+        let bytes = Self::encode_local(item)?;
+        crypto::seal(
+            self.storage_key()?,
+            &Self::local_aad(reference, version),
+            &bytes,
+        )
+    }
+
+    pub(super) fn encode_local(item: &Item) -> Result<Zeroizing<Vec<u8>>> {
         if item.module_owner.is_some()
             || item.renewal.is_some()
             || !item.grants.is_empty()
@@ -53,11 +71,7 @@ impl ReplicaStore {
         if bytes.len() > MAX_RECORD_BYTES {
             return Err(Error::Invalid);
         }
-        crypto::seal(
-            self.storage_key()?,
-            &Self::local_aad(reference, version),
-            &bytes,
-        )
+        Ok(bytes)
     }
 
     pub(crate) fn local_item(&self, db: &Connection, reference: &ItemRef) -> Result<(u64, Item)> {
@@ -87,7 +101,7 @@ impl ReplicaStore {
             |row| row.get(0),
         )?)
     }
-    fn require_unpublished(db: &Connection, r: &ItemRef) -> Result<()> {
+    pub(super) fn require_unpublished(db: &Connection, r: &ItemRef) -> Result<()> {
         if Self::publication_pending(db, r)? {
             return Err(Error::PublicationPending);
         }
@@ -126,7 +140,7 @@ impl ReplicaStore {
                         grants: vec![],
                     });
                 }
-                reply.node = Some(Id::derived("sinomo.vault.local-library.v1", owner_key));
+                reply.node = Some(Self::local_library_id(&owner_key));
                 reply.execution_unlocked = Some(false);
             }
             OperatorCommand::Create { item, recipients } if recipients.is_empty() => {

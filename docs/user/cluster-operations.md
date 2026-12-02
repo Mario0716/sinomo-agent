@@ -224,7 +224,7 @@ at the upstream provider.
 On a fresh device, open **Settings → Credentials → Create local vault** and
 confirm a local passphrase. You can save, edit and reveal local items before
 running a daemon or joining a cluster. Reopen them with **Open local items**.
-Keep the passphrase and a separate backup of the encrypted vault for recovery.
+Keep an encrypted local archive and its recovery identity on separate storage.
 
 ```sh
 sinomo vault init
@@ -249,6 +249,41 @@ keeps the encrypted source while it checks the cluster decision. To cancel,
 choose **Cancel pending publication** or run
 `sinomo vault cancel-publication "$ITEM"`. A confirmed publication stays in
 the cluster library. A confirmed cancellation makes the local item editable again.
+
+### Recover local items on another device
+
+Open **Credentials → Open local items → Vault settings**. Under **Local recovery**,
+choose the items, enter a new archive path and the public recovery recipient,
+then reauthenticate and choose **Back up selected local items**. You can also
+start from **Back up this item** in the item’s detail view. To create a recovery
+identity, enter a new absolute path outside the Sinomo data directory and choose
+**Create recovery key**. Keep the private identity file separately from the archive.
+
+```sh
+sinomo vault recovery-key /secure/recovery/local.agekey
+sinomo vault backup --local /backups/personal.age "$RECOVERY_RECIPIENT" "$ITEM"
+```
+
+Omit the item references to export the entire local library. Each selected item
+must still be local. Resolve any pending cluster publication for a selected item
+before exporting it.
+
+On the destination, initialize a local vault and open its **Local recovery**
+settings. Enter the archive and private recovery identity paths, choose
+**Preview restore**, review the names and new local references, then
+reauthenticate and choose **Approve restore**. Both devices can be offline.
+
+```sh
+sinomo vault restore --local /backups/personal.age /secure/recovery/local.agekey --preview
+sinomo vault restore --local /backups/personal.age /secure/recovery/local.agekey
+```
+
+The destination stores new local copies under its own passphrase. The source
+items stay available on the original device. Restore creates no grants,
+replicas, or provider links. Retrying the same archive on the same vault keeps
+the recorded mappings, including after a copy is edited, published, or deleted.
+A separately exported archive is a new snapshot. Use cluster recovery for
+archives made from published items.
 
 ## Delegated logins and private fields
 
