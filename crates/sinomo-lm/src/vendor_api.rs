@@ -282,16 +282,7 @@ impl VendorApiProvider {
         }
         let provider = self.config.api.provider();
         if self.config.api == VendorApi::Kimi {
-            if !value
-                .pointer("/choices/0/message")
-                .is_some_and(Value::is_object)
-            {
-                return Err(self.error(model, "Kimi response is missing its assistant message"));
-            }
-            return Ok(restore_tool_names(
-                chat_completions::response(value, provider, model),
-                request,
-            ));
+            return decode_chat_response(request, model, provider, value);
         }
         if !value.get("output").is_some_and(Value::is_array) {
             return Err(self.error(model, "Grok response is missing its output items"));
@@ -405,6 +396,36 @@ impl LanguageModelProvider for VendorApiProvider {
         }?;
         Ok(restore_tool_names(response, request))
     }
+}
+
+pub(super) fn vault_chat_payload(
+    request: &LanguageModelRequest,
+    model: &str,
+    provider: &str,
+) -> Value {
+    chat_completions::payload(&request_with_wire_names(request), model, provider)
+}
+
+pub(super) fn decode_chat_response(
+    request: &LanguageModelRequest,
+    model: &str,
+    provider: &str,
+    value: &Value,
+) -> Result<LanguageModelResponse, LanguageModelError> {
+    if !value
+        .pointer("/choices/0/message")
+        .is_some_and(Value::is_object)
+    {
+        return Err(LanguageModelError::ProviderInvocationFailed {
+            provider: provider.into(),
+            model: model.into(),
+            detail: "Chat completion is missing its assistant message".into(),
+        });
+    }
+    Ok(restore_tool_names(
+        chat_completions::response(value, provider, model),
+        request,
+    ))
 }
 
 // Both APIs use flat function names. Keep qualified/long runtime names out of

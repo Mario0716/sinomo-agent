@@ -243,6 +243,23 @@ sinomo providers auth "$PROVIDER"
 sinomo providers test "$PROVIDER"
 ```
 
+Under **Chat and models**, **OpenRouter** takes an API key and an optional
+comma-separated list of upstream provider slugs, such as `anthropic,google-vertex`.
+Sinomo sends that list with this account’s chat requests. A blank list uses the
+key’s normal gateway routing. Edit **Allowed upstream providers** in the account’s
+advanced settings. For restrictions on every use of a key, configure
+[OpenRouter guardrails](https://openrouter.ai/docs/guides/features/guardrails/overview).
+
+For **Qwen**, enter the Model Studio endpoint for the same region and workspace
+as the API key. The field starts with the Singapore regional endpoint. For
+**Z.ai**, use a standard platform API key for the GLM chat API.
+
+```sh
+sinomo providers auth openrouter --account work --upstreams anthropic,google-vertex
+sinomo providers auth qwen --account work --base-url "https://${WORKSPACE_ID}.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1"
+sinomo providers auth zai --account work
+```
+
 Provider authentication may use an interactive login, a provider CLI, or an
 API key depending on the adapter. Relevant environment variables are listed by
 `sinomo help`. Sinomo-owned credential material lives in the selected data

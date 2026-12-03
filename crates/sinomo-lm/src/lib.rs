@@ -114,6 +114,10 @@ pub use scripted::{
 };
 #[cfg(feature = "test-cases")]
 pub use test_cases::register_lm_test_cases;
+pub use sinomo_runtime::api::lm::{
+    OPENROUTER_PROVIDER_ID, OPENROUTER_DEFAULT_MODEL, QWEN_PROVIDER_ID, QWEN_DEFAULT_MODEL,
+    ZAI_PROVIDER_ID, ZAI_DEFAULT_MODEL,
+};
 pub use vendor_api::{
     GROK_DEFAULT_MODEL, GROK_PROVIDER_ID, KIMI_DEFAULT_MODEL, KIMI_PROVIDER_ID, VendorApi,
     VendorApiConfig, VendorApiProvider,
@@ -451,6 +455,9 @@ pub fn language_model_prefers_native_tool_protocol(provider: &str, model: &str) 
         | NvidiaProvider::PROVIDER_ID
         | GROK_PROVIDER_ID
         | KIMI_PROVIDER_ID
+        | OPENROUTER_PROVIDER_ID
+        | QWEN_PROVIDER_ID
+        | ZAI_PROVIDER_ID
         | GitHubCopilotProvider::PROVIDER_ID
         | OLLAMA_PROVIDER_ID
         | LM_STUDIO_PROVIDER_ID => true,
@@ -2109,6 +2116,15 @@ pub fn set_provider_api_key(
     api_key: &str,
 ) -> Result<(), LanguageModelError> {
     let provider = normalize_model_provider(provider).unwrap_or_else(|| provider.to_string());
+    if matches!(
+        provider.as_str(),
+        OPENROUTER_PROVIDER_ID | QWEN_PROVIDER_ID | ZAI_PROVIDER_ID
+    ) {
+        return Err(LanguageModelError::AuthenticationRequired {
+            provider,
+            detail: "Connect an API key through Providers to store it in the vault.".into(),
+        });
+    }
     let credentials_path = Some(data_dir.provider_credentials_file(&provider));
     api_key::save_api_key_credential(&provider, &credentials_path, api_key, "manual")
 }
@@ -2221,6 +2237,9 @@ pub fn default_model_provider_ids() -> &'static [&'static str] {
         NvidiaProvider::PROVIDER_ID,
         GROK_PROVIDER_ID,
         KIMI_PROVIDER_ID,
+        OPENROUTER_PROVIDER_ID,
+        QWEN_PROVIDER_ID,
+        ZAI_PROVIDER_ID,
     ]
 }
 
@@ -2323,6 +2342,13 @@ pub fn provider_known_model_ids(provider: &str) -> Vec<String> {
         GROK_PROVIDER_ID => ["grok-4.7", "grok-4.6", "grok-4.5"]
             .map(str::to_string)
             .to_vec(),
+        OPENROUTER_PROVIDER_ID => vec![OPENROUTER_DEFAULT_MODEL.into()],
+        QWEN_PROVIDER_ID => [QWEN_DEFAULT_MODEL, "qwen-flash", "qwen3.8-max"]
+            .map(str::to_owned)
+            .to_vec(),
+        ZAI_PROVIDER_ID => [ZAI_DEFAULT_MODEL, "glm-5.3", "glm-5.3-flash"]
+            .map(str::to_owned)
+            .to_vec(),
         KIMI_PROVIDER_ID => [
             "kimi-k3",
             "kimi-k2.7-code",
@@ -2339,6 +2365,13 @@ pub fn provider_known_model_ids(provider: &str) -> Vec<String> {
 pub fn provider_available_model_ids(provider: &str) -> Result<Vec<String>, LanguageModelError> {
     let provider = model_transport_id(provider);
     match provider {
+        OPENROUTER_PROVIDER_ID | QWEN_PROVIDER_ID | ZAI_PROVIDER_ID => {
+            provider_available_model_ids_for_account_in_data_dir(
+                &provider_data_dir(provider)?,
+                provider,
+                None,
+            )
+        }
         GitHubCopilotProvider::PROVIDER_ID => {
             let (provider, _) = github_copilot_provider()?;
             provider.list_models()
@@ -2419,6 +2452,9 @@ pub fn provider_available_model_ids_for_account(
         .filter(|model| !model.trim().is_empty())
         .map(str::to_string);
     let mut models = match provider {
+        OPENROUTER_PROVIDER_ID | QWEN_PROVIDER_ID | ZAI_PROVIDER_ID => {
+            provider_known_model_ids(provider)
+        }
         AnthropicProvider::PROVIDER_ID => {
             let mut config = AnthropicConfig::default();
             apply_account_to_api_config(
@@ -2537,6 +2573,9 @@ pub fn provider_available_model_ids_for_account_in_data_dir(
 
     let provider = model_transport_id(provider);
     let mut models = match provider {
+        OPENROUTER_PROVIDER_ID | QWEN_PROVIDER_ID | ZAI_PROVIDER_ID => {
+            provider_known_model_ids(provider)
+        }
         CODEX_PROVIDER_ID => {
             let mut config = OpenAiResponsesCodexConfig {
                 credentials_path: Some(data_dir.provider_credentials_file(CODEX_PROVIDER_ID)),
@@ -3030,6 +3069,13 @@ fn configured_protocol_provider(
     let model = transport_model_id(provider, model);
     let provider_options = provider_options_for_model(account, model);
     match provider {
+        OPENROUTER_PROVIDER_ID | QWEN_PROVIDER_ID | ZAI_PROVIDER_ID => {
+            return Err(LanguageModelError::AuthenticationRequired {
+                provider: provider.into(),
+                detail: "Connect this provider account in Sinomo to use its vault credential."
+                    .into(),
+            });
+        }
         #[cfg(feature = "scripted-provider")]
         SCRIPTED_PROVIDER_ID => Ok(Box::new(scripted::configured_scripted_provider()?)),
         GitHubCopilotProvider::PROVIDER_ID => {

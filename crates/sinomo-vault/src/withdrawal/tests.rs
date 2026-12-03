@@ -356,6 +356,7 @@ async fn saved_provider_review_observes_withdrawals_and_reapproval_issues_a_fres
         account: name.into(),
         model: None,
         base: None,
+        openrouter_upstreams: String::new(),
         expected: AccountExpectation::New,
     };
     let scopes = vec![(

@@ -84,6 +84,7 @@ impl Library {
                     account: account.account.clone(),
                     base: account.api_base_url,
                     model: account.default_model,
+                    openrouter_upstreams: String::new(),
                     expected: api::vault::provider::AccountExpectation::Existing {
                         reference: Some(key.clone()),
                     },

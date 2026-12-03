@@ -277,6 +277,21 @@ pub(super) fn run_provider_command(command: ProviderCliCommand) -> Result<(), Cl
             ProviderName::Grok => {
                 auth_api_key_provider("Grok", sinomo_lm::GROK_PROVIDER_ID, &options.account)
             }
+            ProviderName::OpenRouter => connect_api_key(
+                "OpenRouter",
+                "openrouter",
+                &options.account,
+                None,
+                options.upstreams.as_deref(),
+            ),
+            ProviderName::Qwen => connect_api_key(
+                "Qwen",
+                "qwen",
+                &options.account,
+                options.base_url.as_deref(),
+                None,
+            ),
+            ProviderName::Zai => auth_api_key_provider("Z.ai", "zai", &options.account),
             ProviderName::Kimi => {
                 auth_api_key_provider("Kimi", sinomo_lm::KIMI_PROVIDER_ID, &options.account)
             }
@@ -323,6 +338,11 @@ pub(super) fn run_provider_command(command: ProviderCliCommand) -> Result<(), Cl
             ProviderName::Grok => {
                 test_api_key_provider("Grok", sinomo_lm::GROK_PROVIDER_ID, &options.account)
             }
+            ProviderName::OpenRouter => {
+                test_api_key_provider("OpenRouter", "openrouter", &options.account)
+            }
+            ProviderName::Qwen => test_api_key_provider("Qwen", "qwen", &options.account),
+            ProviderName::Zai => test_api_key_provider("Z.ai", "zai", &options.account),
             ProviderName::Kimi => {
                 test_api_key_provider("Kimi", sinomo_lm::KIMI_PROVIDER_ID, &options.account)
             }
@@ -430,14 +450,13 @@ fn auth_oauth_account(
         })
         .map_err(err)?
     };
-    let reference = connect_fresh_provider_credential(
-        &data,
+    let target = sinomo_runtime::api::vault::provider::ProviderAccountTarget::for_config(
         &config,
         protocol.provider(),
         account,
-        passphrase,
-        value,
-    )?;
+    );
+    let scopes = sinomo_lm::vault::provider_connection_scopes(&target).map_err(err)?;
+    let reference = connect_provider_target(&data, target, scopes, passphrase, value)?;
     println!("Account connected. Vault reference {}", reference.encode());
     Ok(())
 }
@@ -644,6 +663,15 @@ fn auth_api_key_provider(
     provider_id: &str,
     account: &str,
 ) -> Result<(), CliError> {
+    connect_api_key(provider_name, provider_id, account, None, None)
+}
+fn connect_api_key(
+    provider_name: &str,
+    provider_id: &str,
+    account: &str,
+    base: Option<&str>,
+    upstreams: Option<&str>,
+) -> Result<(), CliError> {
     use sinomo_runtime::api::vault::ApiKeyProvider;
     let error = |detail: String| CliError::AuthProvider { detail };
     ApiKeyProvider::from_id(provider_id)
@@ -659,14 +687,56 @@ fn auth_api_key_provider(
                 .into(),
         ));
     }
+    use sinomo_runtime::api::vault::provider::{ProviderAccountTarget, AccountExpectation};
+    let mut target = ProviderAccountTarget::for_config(&config, provider_id, account);
+    if matches!(target.expected, AccountExpectation::New) {
+        target.base = base.map(|url| url.trim().to_owned());
+        target.openrouter_upstreams = upstreams.unwrap_or_default().into();
+    } else {
+        if let Some(url) = base {
+            let current = target
+                .base
+                .as_deref()
+                .unwrap_or(sinomo_lm::vault::QWEN_SINGAPORE_BASE);
+            if current.trim_end_matches('/') != url.trim().trim_end_matches('/') {
+                return Err(error(
+                    "Edit the existing account’s endpoint in Settings before reconnecting.".into(),
+                ));
+            }
+        }
+        if let Some(input) = upstreams {
+            let selected = config
+                .accounts
+                .iter()
+                .find(|a| a.provider == provider_id && a.account == target.account)
+                .ok_or_else(|| error("Provider account changed.".into()))?;
+            let mut current = selected
+                .options
+                .openrouter_only()
+                .map_err(error)?
+                .unwrap_or_default();
+            let mut requested =
+                sinomo_runtime::api::lm::openrouter_upstreams(input).map_err(error)?;
+            current.sort();
+            requested.sort();
+            if requested != current {
+                return Err(error("Edit the existing account’s allowed upstream providers in Settings before reconnecting.".into()));
+            }
+        }
+    }
+    let scopes = sinomo_lm::vault::provider_connection_scopes(&target).map_err(error)?;
+    if matches!(provider_id, "openrouter" | "qwen" | "zai") {
+        for (action, url) in &scopes {
+            println!("{action} → {url}");
+        }
+    }
     let passphrase = vault::operator_passphrase(&data).map_err(|e| error(e.to_string()))?;
     let value =
         vault::prompt(&format!("{provider_name} API key: ")).map_err(|e| error(e.to_string()))?;
     if value.expose_secret().is_empty() {
         return Err(error("Empty API key.".into()));
     }
-    let reference =
-        connect_fresh_provider_credential(&data, &config, provider_id, account, passphrase, value)?;
+    let reference = connect_provider_target(&data, target, scopes, passphrase, value)?;
     println!(
         "{provider_name} account saved. Vault reference {}",
         reference.encode()
@@ -674,21 +744,15 @@ fn auth_api_key_provider(
     Ok(())
 }
 
-fn connect_fresh_provider_credential(
+fn connect_provider_target(
     data: &SinomoDataDir,
-    config: &sinomo_runtime::api::lm::ModelConfig,
-    provider: &str,
-    account: &str,
+    target: sinomo_runtime::api::vault::provider::ProviderAccountTarget,
+    scopes: Vec<(String, String)>,
     passphrase: sinomo_runtime::api::vault::SecretValue,
     value: sinomo_runtime::api::vault::SecretValue,
 ) -> Result<sinomo_runtime::api::vault::ItemRef, CliError> {
-    use sinomo_runtime::api::vault::{
-        OperatorCommand,
-        provider::{ProviderAccountTarget, ProviderCredential},
-    };
+    use sinomo_runtime::api::vault::{OperatorCommand, provider::ProviderCredential};
     let error = |detail: String| CliError::AuthProvider { detail };
-    let target = ProviderAccountTarget::for_config(config, provider, account);
-    let scopes = sinomo_lm::vault::provider_connection_scopes(&target).map_err(error)?;
     sinomo_client::vault::manage(
         data,
         passphrase,
@@ -718,6 +782,15 @@ fn test_api_key_provider(
                 ),
             }
         })?;
+    if provider_id == "openrouter" {
+        sinomo_lm::test_provider_account_credentials_in_data_dir(
+            &data_dir,
+            provider_id,
+            Some(account_config),
+        )?;
+        println!("{provider_name} connection verified.");
+        return Ok(());
+    }
     if let Some(encoded) = &account_config.credential_ref {
         use sinomo_runtime::api::vault::{ApiKeyProvider, ItemRef, OperatorCommand};
         let error = |detail: String| CliError::AuthProvider { detail };

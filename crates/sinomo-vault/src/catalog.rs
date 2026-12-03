@@ -197,6 +197,7 @@ mod tests {
                 &a.store,
                 &a.local,
                 ProviderAccountTarget {
+                    openrouter_upstreams: String::new(),
                     expected: AccountExpectation::New,
                     provider: "openai".into(),
                     account: "work".into(),
@@ -254,6 +255,7 @@ mod tests {
                 &a.store,
                 &a.local,
                 ProviderAccountTarget {
+                    openrouter_upstreams: String::new(),
                     expected: AccountExpectation::New,
                     provider: "openai".into(),
                     account: "other".into(),

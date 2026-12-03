@@ -432,6 +432,9 @@ pub enum ApiKeyProvider {
     Nvidia,
     Grok,
     Kimi,
+    OpenRouter,
+    Qwen,
+    Zai,
 }
 impl ApiKeyProvider {
     pub fn from_id(id: &str) -> Option<Self> {
@@ -443,6 +446,9 @@ impl ApiKeyProvider {
             "nvidia" => Self::Nvidia,
             "grok" => Self::Grok,
             "kimi" => Self::Kimi,
+            "openrouter" => Self::OpenRouter,
+            "qwen" => Self::Qwen,
+            "zai" => Self::Zai,
             _ => return None,
         })
     }
@@ -455,6 +461,9 @@ impl ApiKeyProvider {
             Self::Nvidia => "nvidia",
             Self::Grok => "grok",
             Self::Kimi => "kimi",
+            Self::OpenRouter => "openrouter",
+            Self::Qwen => "qwen",
+            Self::Zai => "zai",
         }
     }
     pub fn models_operation(self) -> &'static str {
@@ -466,6 +475,9 @@ impl ApiKeyProvider {
             Self::Nvidia => "provider.nvidia.models",
             Self::Grok => "provider.grok.models",
             Self::Kimi => "provider.kimi.models",
+            Self::OpenRouter => "provider.openrouter.models",
+            Self::Qwen => "provider.qwen.models",
+            Self::Zai => "provider.zai.models",
         }
     }
     pub fn chat_operation(self) -> &'static str {
@@ -477,6 +489,9 @@ impl ApiKeyProvider {
             Self::Nvidia => "provider.nvidia.chat",
             Self::Grok => "provider.grok.chat",
             Self::Kimi => "provider.kimi.chat",
+            Self::OpenRouter => "provider.openrouter.chat",
+            Self::Qwen => "provider.qwen.chat",
+            Self::Zai => "provider.zai.chat",
         }
     }
 }

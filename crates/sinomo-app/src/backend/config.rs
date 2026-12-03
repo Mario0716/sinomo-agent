@@ -1076,6 +1076,9 @@ pub fn provider_display_name(id: &str) -> String {
         "nvidia" => "NVIDIA",
         "grok" => "Grok (xAI)",
         "kimi" => "Kimi (Moonshot)",
+        "openrouter" => "OpenRouter",
+        "qwen" => "Qwen",
+        "zai" => "Z.ai",
         "agy" => "Antigravity (task delegation)",
         "codex-agent" => "Codex (task delegation)",
         "claude-code-agent" => "Claude Code (task delegation)",
@@ -1146,6 +1149,9 @@ pub const CONFIGURABLE_PROVIDERS: &[&str] = &[
     "nvidia",
     "grok",
     "kimi",
+    "openrouter",
+    "qwen",
+    "zai",
     "codex",
     "github-copilot",
     "claude",
@@ -1196,6 +1202,7 @@ pub struct ProviderForm {
     pub max_context_tokens: Option<u32>,
     pub auto_compact_token_limit: Option<u32>,
     pub vendor_options: String,
+    pub openrouter_upstreams: String,
     /// Whether reasoning effort applies to this provider/model at all.
     pub supports_reasoning: bool,
     /// Whether an API-key credential is stored for this account.
@@ -1292,6 +1299,18 @@ pub fn provider_forms(client: &dyn ConfigClient) -> Vec<ProviderForm> {
                 .options
                 .text_verbosity
                 .map(|value| value.as_config_value().to_string()),
+            openrouter_upstreams: account
+                .options
+                .openrouter_only()
+                .map(|v| v.unwrap_or_default().join(", "))
+                .unwrap_or_else(|_| {
+                    account
+                        .options
+                        .vendor_options
+                        .get(sinomo_runtime::api::lm::OPENROUTER_ONLY)
+                        .cloned()
+                        .unwrap_or_default()
+                }),
             vendor_options: serde_json::to_string(&account.options.vendor_options)
                 .unwrap_or_else(|_| "{}".to_string()),
             has_api_key,
@@ -1492,6 +1511,7 @@ pub(crate) fn chat_scope(form: &ProviderForm) -> Option<ChatScope> {
         account: form.account.clone(),
         model: Some(form.default_model.clone()).filter(|s| !s.is_empty()),
         base: Some(form.api_base_url.clone()).filter(|s| !s.is_empty()),
+        openrouter_upstreams: String::new(),
         expected: AccountExpectation::Existing {
             reference: form.credential_ref.clone(),
         },
@@ -1875,6 +1895,25 @@ pub fn set_provider_reasoning_budget(
     }
     update_provider_account(client, provider, account, move |account| {
         account.options.reasoning_budget_tokens = budget;
+    })
+}
+
+pub fn set_openrouter_upstreams(
+    client: &dyn ConfigClient,
+    account: &str,
+    raw: &str,
+) -> Result<(), String> {
+    use sinomo_runtime::api::lm::{OPENROUTER_ONLY, OPENROUTER_PROVIDER_ID, openrouter_upstreams};
+    let providers = openrouter_upstreams(raw)?;
+    update_provider_account(client, OPENROUTER_PROVIDER_ID, account, move |a| {
+        if providers.is_empty() {
+            a.options.vendor_options.remove(OPENROUTER_ONLY);
+        } else {
+            a.options.vendor_options.insert(
+                OPENROUTER_ONLY.into(),
+                serde_json::json!(providers).to_string(),
+            );
+        }
     })
 }
 

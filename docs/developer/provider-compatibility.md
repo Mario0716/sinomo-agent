@@ -27,6 +27,9 @@ existing APIs.
 | Gemini | Paginated Models API, filtered to `generateContent` models; default `gemini-3.8-flash` | Native function calls/results, thought signatures, function IDs and thinking controls. Thought text stays separate from answer text; output usage includes thought tokens. |
 | Grok | Authenticated Models API; default `grok-4.7` | Responses, encrypted reasoning replay, native function calls, and model-specific reasoning effort. |
 | Kimi | Authenticated Models API; default `kimi-k3`; K2.7 Code, K2.6, and K2.5 suggestions | Chat Completions, full assistant-message replay, native tools, K3 effort/output limits, and K2 thinking controls. |
+| OpenRouter | Gateway Models API; default `openrouter/auto` | Vault-backed Chat Completions. Account routing restrictions are sent in `provider.only`. |
+| Qwen | Regional Model Studio text-generation catalog; default `qwen-plus` | Vault-backed Chat Completions. The regional host serves both the compatible chat endpoint and native paginated catalog. |
+| Z.ai | GLM models and custom model IDs; default `glm-5.4` | Vault-backed Chat Completions at the standard Z.ai platform endpoint. |
 | DeepSeek | Authenticated Models API; default `deepseek-flash`; V4 Pro remains available | [Messages transport and harness-compatible editor](#deepseek). Explicit Chat Completions endpoints retain their previous wire contract. Signed thinking and native tool turns are preserved. |
 | NVIDIA | Authenticated `/models`; default Nemotron 3 Super retained | Shared Chat Completions codec carries native tools and results. Third-party IDs use their actual organization prefix. Vendor options reach the request. |
 | GitHub Copilot | Account catalog retained; direct default `gpt-6.1-sol` | GPT-5.5, GPT-5.6 and GPT-6 use Responses. Both API dialects retain tools and continuation state. |

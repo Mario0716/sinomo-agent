@@ -172,6 +172,7 @@ impl SettingsState {
             )),
             base: trimmed(&self.provider_add_base_url),
             model: trimmed(&self.provider_add_model),
+            openrouter_upstreams: self.provider_add_upstreams.clone(),
             expected: AccountExpectation::New,
         }
     }
@@ -224,6 +225,7 @@ impl SettingsState {
             account: f.account.clone(),
             base: trimmed(&f.api_base_url),
             model: trimmed(&f.default_model),
+            openrouter_upstreams: String::new(),
             expected: AccountExpectation::Existing {
                 reference: f.credential_ref.clone(),
             },
@@ -271,7 +273,8 @@ fn run(s: &Shared) {
         };
         let task = (|| {
             if e.scopes.is_empty() {
-                return Err("Check the provider endpoint under Advanced.".into());
+                sinomo_lm::vault::provider_connection_scopes(&e.target)?;
+                return Err("Check the provider endpoint.".into());
             }
             if duplicate {
                 return Err(
@@ -426,6 +429,14 @@ pub(super) fn view(s: &Shared, r: &ThemeReader, adding: bool) -> impl Widget + u
         if *pending {
             return WidgetPod::new(body.with_child(muted_label(&s, "Working…")));
         }
+        if e.target.provider == "openrouter" {
+            body=body.with_child(muted_label(&s,"OpenRouter routes prompts to upstream model providers. Leave the list blank to use the routing allowed by your key."));
+        } else if e.target.provider == "qwen" {
+            body = body.with_child(muted_label(
+                &s,
+                "Use the Model Studio endpoint for the region and workspace that issued your key.",
+            ));
+        }
         if e.mode == Mode::NewKey || e.login.is_some() {
             if let Some(login) = &e.login {
                 let state = s.clone();
@@ -470,19 +481,25 @@ pub(super) fn view(s: &Shared, r: &ThemeReader, adding: bool) -> impl Widget + u
             capabilities.insert(action.to_owned());
             destinations = destinations.with_child(muted_label(&s, format!("{action} · {url}")));
         }
-        body = body
-            .with_child(primary_label(
-                &s,
-                format!(
-                    "Allow Sinomo’s model service and provider tools on this device to use {}",
-                    capabilities.into_iter().collect::<Vec<_>>().join(", ")
-                ),
-            ))
-            .with_child(onboarding_disclosure(
-                &r,
-                "Exact destinations",
-                destinations,
-            ));
+        if e.scopes.is_empty() {
+            if let Err(detail) = sinomo_lm::vault::provider_connection_scopes(&e.target) {
+                body = body.with_child(muted_label(&s, detail));
+            }
+        } else {
+            body = body
+                .with_child(primary_label(
+                    &s,
+                    format!(
+                        "Allow Sinomo’s model service and provider tools on this device to use {}",
+                        capabilities.into_iter().collect::<Vec<_>>().join(", ")
+                    ),
+                ))
+                .with_child(onboarding_disclosure(
+                    &r,
+                    "Exact destinations",
+                    destinations,
+                ));
+        }
         if e.requires_passphrase {
             let state = s.clone();
             body = body.with_child(
@@ -893,6 +910,49 @@ mod tests {
                 .click()
         };
 
+        choose("Qwen")?;
+        let base = window
+            .get_by_role(sui::SemanticsRole::TextInput)
+            .with_name("qwen-workspace-endpoint");
+        base.expect()
+            .to_have_value(sinomo_lm::vault::QWEN_SINGAPORE_BASE)?;
+        base.fill("https://work.cn-beijing.maas.aliyuncs.com/compatible-mode/v1")?;
+        assert!(
+            shared
+                .settings()
+                .provider_editor
+                .as_ref()
+                .unwrap()
+                .scopes
+                .iter()
+                .all(|(_, url)| url.starts_with("https://work.cn-beijing.maas.aliyuncs.com/"))
+        );
+        choose("OpenRouter")?;
+        let routes = window
+            .get_by_role(sui::SemanticsRole::TextInput)
+            .with_name("openrouter-upstreams");
+        routes.fill("anthropic,google-vertex")?;
+        assert_eq!(
+            shared
+                .settings()
+                .provider_editor
+                .as_ref()
+                .unwrap()
+                .target
+                .openrouter_upstreams,
+            "anthropic,google-vertex"
+        );
+        choose("Z.ai")?;
+        assert!(
+            shared
+                .settings()
+                .provider_editor
+                .as_ref()
+                .unwrap()
+                .scopes
+                .iter()
+                .all(|(_, url)| url.starts_with("https://api.z.ai/api/paas/v4/"))
+        );
         choose("Codex")?;
         button("Get Codex device code").expect().to_be_visible()?;
         assert_eq!(

@@ -52,6 +52,12 @@ pub const GEMINI_DEFAULT_MODEL: &str = "gemini-3.8-flash";
 pub const GEMINI_PROVIDER_ID: &str = "gemini";
 pub const GROK_PROVIDER_ID: &str = "grok";
 pub const GROK_DEFAULT_MODEL: &str = "grok-4.7";
+pub const OPENROUTER_PROVIDER_ID: &str = "openrouter";
+pub const OPENROUTER_DEFAULT_MODEL: &str = "openrouter/auto";
+pub const QWEN_PROVIDER_ID: &str = "qwen";
+pub const QWEN_DEFAULT_MODEL: &str = "qwen-plus";
+pub const ZAI_PROVIDER_ID: &str = "zai";
+pub const ZAI_DEFAULT_MODEL: &str = "glm-5.4";
 pub const KIMI_PROVIDER_ID: &str = "kimi";
 pub const KIMI_DEFAULT_MODEL: &str = "kimi-k3";
 pub const GITHUB_COPILOT_CLI_DEFAULT_MODEL: &str = "copilot-default";
@@ -181,7 +187,49 @@ pub struct LanguageModelProviderOptions {
     pub vendor_options: BTreeMap<String, String>,
 }
 
+pub const OPENROUTER_ONLY: &str = "provider.only";
+
+/// OpenRouter accepts provider slugs and optional endpoint variants such as google-vertex/us-east5.
+fn valid_openrouter_slug(slug: &str) -> bool {
+    slug.len() <= 128
+        && slug.split('/').all(|part| {
+            part.bytes()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric())
+                && part.bytes().all(|c| {
+                    c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'-' | b'_' | b'.')
+                })
+        })
+}
+pub fn openrouter_upstreams(input: &str) -> Result<Vec<String>, String> {
+    if input.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut providers = Vec::new();
+    for slug in input.split(',').map(str::trim) {
+        if !valid_openrouter_slug(slug) {
+            return Err("Enter comma-separated OpenRouter provider slugs, such as anthropic or google-vertex.".into());
+        }
+        if !providers.iter().any(|p| p == slug) {
+            providers.push(slug.to_owned());
+        }
+    }
+    Ok(providers)
+}
+
 impl LanguageModelProviderOptions {
+    pub fn openrouter_only(&self) -> Result<Option<Vec<String>>, String> {
+        let Some(raw) = self.vendor_options.get(OPENROUTER_ONLY) else {
+            return Ok(None);
+        };
+        let providers: Vec<String> = serde_json::from_str(raw)
+            .map_err(|_| "OpenRouter provider.only must be a list of provider slugs.")?;
+        if providers.is_empty() || !providers.iter().all(|s| valid_openrouter_slug(s)) {
+            return Err("OpenRouter provider.only must contain valid provider slugs.".into());
+        }
+        Ok(Some(providers))
+    }
+
     pub fn is_default(&self) -> bool {
         self == &Self::default()
     }
@@ -582,6 +630,9 @@ pub fn effective_model_name(provider: &str, configured_model: &str) -> String {
         DEEPSEEK_PROVIDER_ID => DEEPSEEK_DEFAULT_MODEL.to_string(),
         GEMINI_PROVIDER_ID => GEMINI_DEFAULT_MODEL.to_string(),
         GROK_PROVIDER_ID => GROK_DEFAULT_MODEL.to_string(),
+        OPENROUTER_PROVIDER_ID => OPENROUTER_DEFAULT_MODEL.to_string(),
+        QWEN_PROVIDER_ID => QWEN_DEFAULT_MODEL.to_string(),
+        ZAI_PROVIDER_ID => ZAI_DEFAULT_MODEL.to_string(),
         KIMI_PROVIDER_ID => KIMI_DEFAULT_MODEL.to_string(),
         NVIDIA_PROVIDER_ID => NVIDIA_DEFAULT_MODEL.to_string(),
         _ => configured_model.to_string(),
@@ -612,6 +663,9 @@ pub fn normalize_model_provider(provider: &str) -> Option<String> {
         DEEPSEEK_PROVIDER_ID | "deepseek-api" => Some(DEEPSEEK_PROVIDER_ID.to_string()),
         GEMINI_PROVIDER_ID | "google-gemini" => Some(GEMINI_PROVIDER_ID.to_string()),
         GROK_PROVIDER_ID | "xai" | "x-ai" => Some(GROK_PROVIDER_ID.to_string()),
+        OPENROUTER_PROVIDER_ID => Some(OPENROUTER_PROVIDER_ID.into()),
+        QWEN_PROVIDER_ID => Some(QWEN_PROVIDER_ID.into()),
+        ZAI_PROVIDER_ID => Some(ZAI_PROVIDER_ID.into()),
         KIMI_PROVIDER_ID | "moonshot" | "moonshot-ai" => Some(KIMI_PROVIDER_ID.to_string()),
         NVIDIA_PROVIDER_ID | "nvidia-nim" => Some(NVIDIA_PROVIDER_ID.to_string()),
         _ => None,

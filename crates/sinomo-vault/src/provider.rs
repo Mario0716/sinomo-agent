@@ -62,6 +62,17 @@ fn bind_document(
             if let Some(base) = &target.base {
                 row["api_base_url"] = base.clone().into();
             }
+            if !target.openrouter_upstreams.is_empty() {
+                if target.provider != sinomo_api::lm::OPENROUTER_PROVIDER_ID {
+                    return Err(Error::Invalid);
+                }
+                let providers = sinomo_api::lm::openrouter_upstreams(&target.openrouter_upstreams)
+                    .map_err(|_| Error::Invalid)?;
+                if !providers.is_empty() {
+                    row["options"]["vendor_options"][sinomo_api::lm::OPENROUTER_ONLY] =
+                        json!(json!(providers).to_string());
+                }
+            }
             rows.push(row);
         }
         (AccountExpectation::Existing { reference: prior }, Some(i)) => {
@@ -460,6 +471,35 @@ mod tests {
         }
     }
     #[test]
+    fn gateway_account_stores_routing_and_reconnecting_preserves_it() {
+        let mut doc = json!({"value":{"accounts":[]}});
+        let mut target = ProviderAccountTarget::for_config(
+            &sinomo_api::lm::ModelConfig::default(),
+            "openrouter",
+            "work",
+        );
+        target.openrouter_upstreams = "anthropic, google-vertex/us-east5, anthropic".into();
+        let key = reference();
+        bind_document(&mut doc, &target, &key).unwrap();
+        let config: sinomo_api::lm::ModelConfig =
+            serde_json::from_value(doc["value"].clone()).unwrap();
+        assert_eq!(
+            config.accounts[0]
+                .options
+                .openrouter_only()
+                .unwrap()
+                .unwrap(),
+            ["anthropic", "google-vertex/us-east5"]
+        );
+        let reconnect = ProviderAccountTarget::for_config(&config, "openrouter", "work");
+        bind_document(&mut doc, &reconnect, &reference()).unwrap();
+        assert_eq!(
+            doc["value"]["accounts"][0]["options"],
+            serde_json::to_value(&config.accounts[0].options).unwrap()
+        );
+    }
+
+    #[test]
     fn reconnect_changes_only_the_reviewed_account_binding() {
         let old = reference();
         let fresh = reference();
@@ -472,6 +512,7 @@ mod tests {
             account: "work".into(),
             model: Some("work-model".into()),
             base: None,
+            openrouter_upstreams: String::new(),
             expected: AccountExpectation::Existing {
                 reference: Some(old.encode()),
             },

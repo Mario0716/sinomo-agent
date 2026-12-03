@@ -41,6 +41,9 @@ pub struct ProviderAccountTarget {
     pub account: String,
     pub base: Option<String>,
     pub model: Option<String>,
+    /// Optional routing preference saved with a newly connected OpenRouter account.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub openrouter_upstreams: String,
     pub expected: AccountExpectation,
 }
 #[derive(Serialize, Deserialize)]
@@ -106,6 +109,7 @@ impl ProviderAccountTarget {
             account,
             base: existing.and_then(|a| a.api_base_url.clone()),
             model: existing.and_then(|a| a.default_model.clone()),
+            openrouter_upstreams: String::new(),
             expected: existing.map_or(AccountExpectation::New, |a| AccountExpectation::Existing {
                 reference: a.credential_ref.clone(),
             }),

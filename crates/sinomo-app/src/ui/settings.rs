@@ -338,6 +338,7 @@ pub struct SettingsState {
     provider_editor_epoch: u64,
     pub provider_add_model: String,
     pub provider_add_base_url: String,
+    provider_add_upstreams: String,
     pub provider_add_error: Option<String>,
     pub provider_action_error: Option<String>,
     pub provider_action_status: Option<ProviderActionStatus>,
@@ -594,6 +595,7 @@ struct SettingsConfigurationStructure {
 struct SettingsProviderStructure {
     add_open: bool,
     add_provider_index: Option<usize>,
+    new_provider_id: Option<&'static str>,
     add_auth: ProviderAddAuth,
     action_error: Option<String>,
     action_status: Option<ProviderActionStatus>,
@@ -806,6 +808,19 @@ pub(crate) fn settings_structure_key(shared: &Shared) -> SettingsStructureKey {
             available_delegates: settings.delegate_availability.snapshot(),
             add_open: settings.provider_add_open,
             add_provider_index: settings.provider_add_provider_index,
+            new_provider_id: settings
+                .provider_add_provider_index
+                .and_then(|i| CONFIGURABLE_PROVIDERS.get(i).copied())
+                .filter(|id| {
+                    let name = sinomo_runtime::api::lm::normalize_provider_account_name(Some(
+                        &settings.provider_add_account,
+                    ));
+                    settings.provider_add_open
+                        && !settings
+                            .provider_forms
+                            .iter()
+                            .any(|f| f.provider == *id && f.account == name)
+                }),
             add_auth: if settings.provider_add_provider_index.is_none() {
                 ProviderAddAuth::Unselected
             } else if settings.provider_add_uses_device_login()
@@ -1621,6 +1636,7 @@ pub enum ProviderField {
     MaxContextTokens,
     AutoCompactTokenLimit,
     VendorOptions,
+    OpenRouterUpstreams,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -1982,6 +1998,7 @@ impl SettingsState {
             provider_status_checked: None,
             provider_add_model: provider_default_model(CONFIGURABLE_PROVIDERS[0]),
             provider_add_base_url: String::new(),
+            provider_add_upstreams: String::new(),
             provider_add_error: None,
             provider_action_error: None,
             provider_action_status: None,
@@ -2113,6 +2130,7 @@ impl SettingsState {
             provider_status_checked: None,
             provider_add_model: provider_default_model(CONFIGURABLE_PROVIDERS[0]),
             provider_add_base_url: String::new(),
+            provider_add_upstreams: String::new(),
             provider_add_error: None,
             provider_action_error: None,
             provider_action_status: None,
@@ -3362,6 +3380,7 @@ impl SettingsState {
         self.provider_add_account.clear();
         self.provider_add_model.clear();
         self.provider_add_base_url.clear();
+        self.provider_add_upstreams.clear();
     }
 
     fn toggle_connection_detail(&mut self, tab: Tab) {
@@ -3848,6 +3867,12 @@ impl SettingsState {
             return;
         }
         self.provider_add_provider_index = Some(index);
+        self.provider_add_base_url = if self.provider_add_provider() == "qwen" {
+            sinomo_lm::vault::QWEN_SINGAPORE_BASE.into()
+        } else {
+            String::new()
+        };
+        self.provider_add_upstreams.clear();
         self.provider_add_model = provider_default_model(self.provider_add_provider());
         self.provider_add_error = None;
         self.mark_draft_changed(SettingsOperationDomain::Providers);
@@ -3870,6 +3895,11 @@ impl SettingsState {
         self.update_add_credentials();
     }
 
+    fn set_provider_add_upstreams(&mut self, value: String) {
+        self.provider_add_upstreams = value;
+        self.mark_draft_changed(SettingsOperationDomain::Providers);
+        self.update_add_credentials();
+    }
     fn set_provider_add_base_url(&mut self, value: String) {
         self.provider_add_base_url = value;
         self.mark_draft_changed(SettingsOperationDomain::Providers);
@@ -4296,6 +4326,7 @@ impl SettingsState {
                     .auto_compact_token_limit
                     .map(|value| value.to_string())
                     .unwrap_or_default(),
+                ProviderField::OpenRouterUpstreams => form.openrouter_upstreams.clone(),
                 ProviderField::VendorOptions => form.vendor_options.clone(),
             });
         Some(SettingsOperation::SetProviderField {
@@ -4712,6 +4743,13 @@ fn execute_settings_operation(
                     &account,
                     &raw,
                 ),
+                ProviderField::OpenRouterUpstreams => {
+                    crate::backend::config::set_openrouter_upstreams(
+                        backend.config.as_ref(),
+                        &account,
+                        &raw,
+                    )
+                }
                 ProviderField::VendorOptions => {
                     set_provider_vendor_options(backend.config.as_ref(), &provider, &account, &raw)
                 }
@@ -5688,6 +5726,7 @@ fn provider_field_key(provider: &str, account: &str, field: ProviderField) -> St
         ProviderField::ReasoningBudget => "reasoning_budget_tokens",
         ProviderField::MaxContextTokens => "max_context_tokens",
         ProviderField::AutoCompactTokenLimit => "auto_compact_token_limit",
+        ProviderField::OpenRouterUpstreams => "openrouter_upstreams",
         ProviderField::VendorOptions => "vendor_options",
     };
     format!("provider:{provider}:{account}:{suffix}")
@@ -5700,6 +5739,7 @@ fn provider_field_saved_message(field: ProviderField) -> &'static str {
         ProviderField::ReasoningBudget => "Reasoning budget saved to lm.providers",
         ProviderField::MaxContextTokens => "Maximum context saved to lm.providers",
         ProviderField::AutoCompactTokenLimit => "Compaction limit saved to lm.providers",
+        ProviderField::OpenRouterUpstreams => "Upstream routing saved",
         ProviderField::VendorOptions => "Provider options saved to lm.providers",
     }
 }
@@ -10197,6 +10237,7 @@ fn provider_card(
                     card.form.credential_ref.clone(),
                     card.form.chat_access.clone(),
                     card.form.supports_reasoning,
+                    card.form.openrouter_upstreams.clone(),
                 )
             }),
             move |_| WidgetPod::new(provider_advanced_settings(&s, &r, index, card.clone())),
@@ -10670,37 +10711,45 @@ fn provider_advanced_settings(
             on_change,
         ));
     }
-    if provider_supports_vendor_options(&form.provider) {
-        let options_key =
-            provider_field_key(&form.provider, &form.account, ProviderField::VendorOptions);
+    if provider_supports_vendor_options(&form.provider) || form.provider == "openrouter" {
+        let (field, label, placeholder, current) = if form.provider == "openrouter" {
+            (
+                ProviderField::OpenRouterUpstreams,
+                "Allowed upstream providers",
+                "Any allowed by this key",
+                &form.openrouter_upstreams,
+            )
+        } else {
+            (
+                ProviderField::VendorOptions,
+                "Provider options",
+                "{}",
+                &form.vendor_options,
+            )
+        };
+        let options_key = provider_field_key(&form.provider, &form.account, field);
         let options_value = shared
             .settings()
-            .field_draft_or(&options_key, || form.vendor_options.clone());
+            .field_draft_or(&options_key, || current.clone());
         body = body.with_child(text_save_inline_row(
             shared,
             reader,
             &format!("provider-{index}-vendor-options"),
-            "Provider options",
+            label,
             options_key,
             options_value,
-            "{}",
+            placeholder,
             {
                 let s = shared.clone();
                 move |value| {
-                    s.settings_mut().set_provider_field_draft(
-                        index,
-                        ProviderField::VendorOptions,
-                        value,
-                    );
+                    s.settings_mut()
+                        .set_provider_field_draft(index, field, value);
                 }
             },
             {
                 let s = shared.clone();
                 move || {
-                    if let Some(operation) = s
-                        .settings()
-                        .provider_field_operation(index, ProviderField::VendorOptions)
-                    {
+                    if let Some(operation) = s.settings().provider_field_operation(index, field) {
                         queue_settings_operation(&s, SettingsOperationScope::Providers, operation);
                     }
                 }
@@ -11581,6 +11630,8 @@ fn provider_tile_labels(provider: &str) -> (String, &'static str) {
         "Device sign-in"
     } else if provider == "claude" {
         "Account sign-in"
+    } else if provider == "openrouter" {
+        "Model gateway · API key"
     } else if provider_requires_api_key(provider) {
         "API key"
     } else {
@@ -11772,7 +11823,14 @@ fn provider_add_view(shared: &Shared, reader: &ThemeReader) -> impl Widget + use
                     shared,
                     "settings provider add CLI endpoint",
                     |snapshot| {
-                        usize::from(snapshot.providers.add_auth == ProviderAddAuth::NativeCli)
+                        usize::from(
+                            snapshot.providers.add_auth == ProviderAddAuth::NativeCli
+                                || snapshot
+                                    .providers
+                                    .add_provider_index
+                                    .and_then(|i| CONFIGURABLE_PROVIDERS.get(i))
+                                    == Some(&"qwen"),
+                        )
                     },
                 )),
         );
@@ -11780,6 +11838,30 @@ fn provider_add_view(shared: &Shared, reader: &ThemeReader) -> impl Widget + use
         .fill_width(true)
         .gap(8.)
         .with_child(setup_provider_picker(shared, reader))
+        .with_child(revealed(
+            field(
+                "qwen-workspace-endpoint",
+                "Model Studio regional endpoint",
+                "Workspace URL ending in /compatible-mode/v1",
+                |settings| settings.provider_add_base_url.clone(),
+                |settings, value| settings.set_provider_add_base_url(value),
+            ),
+            settings_projection(shared, "Qwen regional endpoint", |s| {
+                s.providers.new_provider_id == Some("qwen")
+            }),
+        ))
+        .with_child(revealed(
+            field(
+                "openrouter-upstreams",
+                "Allowed upstream providers",
+                "anthropic, google-vertex",
+                |settings| settings.provider_add_upstreams.clone(),
+                |settings, value| settings.set_provider_add_upstreams(value),
+            ),
+            settings_projection(shared, "OpenRouter routing", |s| {
+                s.providers.new_provider_id == Some("openrouter")
+            }),
+        ))
         .with_child(provider_credentials::view(shared, reader, true))
         .with_child(revealed(
             {

@@ -87,6 +87,8 @@ impl Drop for ModelVaultHost {
 use crate::{LanguageModelProviderOptions, VendorApi, VendorApiConfig, VendorApiProvider};
 use sinomo_runtime::api::vault::ApiKeyProvider;
 
+pub const QWEN_SINGAPORE_BASE: &str = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1";
+
 pub fn api_key_provider_base(provider: ApiKeyProvider) -> String {
     match provider {
         ApiKeyProvider::Deepseek => DeepSeekConfig::default().api_base_url,
@@ -95,6 +97,9 @@ pub fn api_key_provider_base(provider: ApiKeyProvider) -> String {
         ApiKeyProvider::Nvidia => crate::NvidiaConfig::default().api_base_url,
         ApiKeyProvider::Gemini => crate::GeminiConfig::default().api_base_url,
         ApiKeyProvider::Grok => VendorApiConfig::new(VendorApi::Grok).api_base_url,
+        ApiKeyProvider::OpenRouter => "https://openrouter.ai/api/v1".into(),
+        ApiKeyProvider::Qwen => QWEN_SINGAPORE_BASE.into(),
+        ApiKeyProvider::Zai => "https://api.z.ai/api/paas/v4".into(),
         ApiKeyProvider::Kimi => VendorApiConfig::new(VendorApi::Kimi).api_base_url,
     }
 }
@@ -107,7 +112,14 @@ pub fn completion_endpoint(provider: ApiKeyProvider, base: &str, model: &str) ->
         }
         ApiKeyProvider::Anthropic => crate::catalog::endpoint(base, "v1/messages"),
         ApiKeyProvider::Nvidia => crate::nvidia::nvidia_chat_completions_url(base),
-        ApiKeyProvider::Kimi => crate::catalog::endpoint(base, "chat/completions"),
+        ApiKeyProvider::Kimi
+        | ApiKeyProvider::OpenRouter
+        | ApiKeyProvider::Qwen
+        | ApiKeyProvider::Zai => crate::catalog::endpoint(
+            base.trim_end_matches('/')
+                .trim_end_matches("/chat/completions"),
+            "chat/completions",
+        ),
         ApiKeyProvider::Gemini => format!(
             "{}/{}:generateContent",
             base.trim_end_matches('/'),
@@ -124,7 +136,16 @@ pub fn catalog_endpoint(provider: ApiKeyProvider, base: &str) -> String {
             "{}models",
             crate::nvidia::nvidia_chat_completions_url(base).trim_end_matches("chat/completions")
         ),
-        ApiKeyProvider::Grok | ApiKeyProvider::Kimi => crate::catalog::endpoint(
+        ApiKeyProvider::Qwen => crate::catalog::endpoint(
+            base.trim_end_matches('/')
+                .trim_end_matches("/chat/completions")
+                .trim_end_matches("/compatible-mode/v1"),
+            "api/v1/models",
+        ),
+        ApiKeyProvider::Grok
+        | ApiKeyProvider::Kimi
+        | ApiKeyProvider::OpenRouter
+        | ApiKeyProvider::Zai => crate::catalog::endpoint(
             base.trim_end_matches('/')
                 .trim_end_matches("/chat/completions")
                 .trim_end_matches("/responses"),
@@ -241,6 +262,25 @@ pub(crate) fn list_models(
     Ok(models)
 }
 
+fn openrouter_routes(
+    account: &LanguageModelProviderOptions,
+    effective: &LanguageModelProviderOptions,
+) -> Result<Option<Vec<String>>, String> {
+    let allowed = account.openrouter_only()?;
+    let selected = effective.openrouter_only()?;
+    if let (Some(account), Some(model)) = (&allowed, &selected) {
+        let permitted = |route: &String| {
+            account
+                .iter()
+                .any(|a| a == route || route.split_once('/').is_some_and(|(base, _)| base == a))
+        };
+        if !model.iter().all(permitted) {
+            return Err("Model routing must stay within this OpenRouter account’s allowed upstream providers.".into());
+        }
+    }
+    Ok(selected.or(allowed))
+}
+
 pub(crate) struct VaultProvider {
     data: SinomoDataDir,
     reference: ItemRef,
@@ -248,6 +288,7 @@ pub(crate) struct VaultProvider {
     base: String,
     model: String,
     options: LanguageModelProviderOptions,
+    allowed_upstreams: Option<Vec<String>>,
     info: LanguageModelProviderInfo,
 }
 
@@ -272,14 +313,46 @@ impl VaultProvider {
             .api_base_url
             .clone()
             .unwrap_or_else(|| api_key_provider_base(provider));
-        let info = crate::configured_protocol_provider(data, provider.id(), model, None)?.info();
+        let mut model_name = model.to_owned();
+        let info = match provider {
+            ApiKeyProvider::OpenRouter | ApiKeyProvider::Qwen | ApiKeyProvider::Zai => {
+                let selected = if model.trim().is_empty() || model == crate::PROVIDER_DEFAULT_MODEL
+                {
+                    account
+                        .default_model
+                        .as_deref()
+                        .filter(|m| !m.trim().is_empty())
+                        .unwrap_or(crate::PROVIDER_DEFAULT_MODEL)
+                } else {
+                    model
+                };
+                model_name = crate::effective_model_name(provider.id(), selected);
+                LanguageModelProviderInfo {
+                    provider: provider.id().into(),
+                    default_model: model_name.clone(),
+                    invocation: crate::LanguageModelInvocation::Http,
+                    host_access: crate::LanguageModelHostAccess::NetworkOnly,
+                    capabilities: Default::default(),
+                    supports_json_object: true,
+                    supports_tool_permissions: false,
+                }
+            }
+            _ => crate::configured_protocol_provider(data, provider.id(), model, None)?.info(),
+        };
+        let options = crate::provider_options_for_model(Some(account), &model_name);
+        let allowed_upstreams = if provider == ApiKeyProvider::OpenRouter {
+            openrouter_routes(&account.options, &options).map_err(|e| fail(&e))?
+        } else {
+            None
+        };
         Ok(Self {
             data: data.clone(),
             reference,
             provider,
             base,
-            model: model.into(),
-            options: crate::provider_options_for_model(Some(account), model),
+            model: model_name,
+            options,
+            allowed_upstreams,
             info,
         })
     }
@@ -324,6 +397,21 @@ impl VaultProvider {
             }
             ApiKeyProvider::Gemini => {
                 crate::gemini::gemini_payload_with_options(request, model, &self.options)?
+            }
+            ApiKeyProvider::OpenRouter | ApiKeyProvider::Qwen | ApiKeyProvider::Zai => {
+                let mut payload =
+                    crate::vendor_api::vault_chat_payload(request, model, self.provider.id());
+                if self.provider == ApiKeyProvider::OpenRouter
+                    && (!request.tools.is_empty()
+                        || request.response_format
+                            == crate::LanguageModelResponseFormat::JsonObject)
+                {
+                    payload["provider"]["require_parameters"] = serde_json::json!(true);
+                }
+                if let Some(allowed) = &self.allowed_upstreams {
+                    payload["provider"]["only"] = serde_json::json!(allowed);
+                }
+                payload
             }
             ApiKeyProvider::Grok => self.vendor(VendorApi::Grok).vault_payload(request, model)?,
             ApiKeyProvider::Kimi => self.vendor(VendorApi::Kimi).vault_payload(request, model)?,
@@ -393,6 +481,14 @@ impl LanguageModelProvider for VaultProvider {
                 crate::chat_completions::response(&reply, self.provider.id(), &model)
             }
             ApiKeyProvider::Gemini => crate::gemini::vault_response(&reply, &model)?,
+            ApiKeyProvider::OpenRouter | ApiKeyProvider::Qwen | ApiKeyProvider::Zai => {
+                crate::vendor_api::decode_chat_response(
+                    request,
+                    &model,
+                    self.provider.id(),
+                    &reply,
+                )?
+            }
             ApiKeyProvider::Grok => self
                 .vendor(VendorApi::Grok)
                 .decode_response(request, &model, &reply)?,
@@ -413,6 +509,48 @@ mod tests {
     use super::*;
     use crate::{LanguageModelMessage, LanguageModelResponseFormat, LanguageModelRole};
     use serde_json::json;
+    #[test]
+    fn regional_catalog_and_gateway_routing_are_scoped_to_the_account() {
+        let mut target = sinomo_runtime::api::vault::provider::ProviderAccountTarget::for_config(
+            &crate::ModelConfig::default(),
+            "qwen",
+            "work",
+        );
+        target.base =
+            Some("https://workspace.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/".into());
+        let scopes = provider_connection_scopes(&target).unwrap();
+        assert_eq!(scopes, [
+            ("provider.qwen.chat".into(),"https://workspace.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/chat/completions".into()),
+            ("provider.qwen.models".into(),"https://workspace.cn-beijing.maas.aliyuncs.com/api/v1/models".into()),
+        ]);
+        target.base = Some("https://example.test/?region=cn".into());
+        assert!(provider_connection_scopes(&target).is_err());
+        let mut options = LanguageModelProviderOptions::default();
+        assert!(openrouter_routes(&options, &options).unwrap().is_none());
+        let mut account = LanguageModelProviderOptions::default();
+        account
+            .vendor_options
+            .insert("provider.only".into(), json!(["google-vertex"]).to_string());
+        options.vendor_options.insert(
+            "provider.only".into(),
+            json!(["google-vertex/us-east5"]).to_string(),
+        );
+        assert_eq!(
+            openrouter_routes(&account, &options).unwrap().unwrap(),
+            ["google-vertex/us-east5"]
+        );
+        options
+            .vendor_options
+            .insert("provider.only".into(), json!(["anthropic"]).to_string());
+        assert!(openrouter_routes(&account, &options).is_err());
+        for invalid in ["[]", "not-json", r#"[""]"#, r#"["anthropic,openai"]"#] {
+            options
+                .vendor_options
+                .insert("provider.only".into(), invalid.into());
+            assert!(openrouter_routes(&account, &options).is_err());
+        }
+    }
+
     #[test]
     fn vaulted_api_providers_keep_their_wire_protocols_and_never_fall_back() {
         let tmp = sinomo_testdir::TestDir::new("vault-api-provider-protocols");
@@ -439,6 +577,18 @@ mod tests {
             };
             assert!(endpoint.starts_with("https://"));
             assert_ne!(payload["stream"],true);
+            if matches!(provider,ApiKeyProvider::OpenRouter|ApiKeyProvider::Qwen|ApiKeyProvider::Zai) {
+                let name=payload["tools"][0]["function"]["name"].as_str().unwrap();
+                assert!(name.starts_with("sinomo_"));
+                assert_eq!(payload["tool_choice"]["function"]["name"],name);
+                if provider==ApiKeyProvider::OpenRouter {
+                    assert_eq!(payload["provider"]["only"],json!(["anthropic","google-vertex/us-east5"]));
+                    assert_eq!(payload["provider"]["require_parameters"],true);
+                    assert_eq!(endpoint,"https://openrouter.ai/api/v1/chat/completions");
+                }
+                if provider==ApiKeyProvider::Zai {assert_eq!(endpoint,"https://api.z.ai/api/paas/v4/chat/completions");}
+                return Ok(json!({"choices":[{"message":{"role":"assistant","content":"done","tool_calls":[{"type":"function","id":"call-1","function":{"name":name,"arguments":"{}"}}]}}],"usage":{"prompt_tokens":4,"completion_tokens":2}}));
+            }
             Ok(match provider {
                 ApiKeyProvider::Openai|ApiKeyProvider::Grok=>{
                     assert!(endpoint.ends_with("/responses"));assert!(payload.get("input").is_some());
@@ -452,7 +602,7 @@ mod tests {
                     assert!(endpoint.ends_with(":generateContent"));assert!(payload["contents"].is_array());
                     json!({"candidates":[{"content":{"parts":[{"text":"done"}]},"finishReason":"STOP"}]})
                 }
-                ApiKeyProvider::Nvidia|ApiKeyProvider::Kimi=>{
+                ApiKeyProvider::Nvidia|ApiKeyProvider::Kimi|ApiKeyProvider::Qwen|ApiKeyProvider::OpenRouter|ApiKeyProvider::Zai=>{
                     assert!(endpoint.ends_with("/chat/completions"));assert!(payload["messages"].is_array());
                     json!({"choices":[{"message":{"role":"assistant","content":"done"},"finish_reason":"stop"}]})
                 }
@@ -467,10 +617,13 @@ mod tests {
             ApiKeyProvider::Nvidia,
             ApiKeyProvider::Grok,
             ApiKeyProvider::Kimi,
+            ApiKeyProvider::OpenRouter,
+            ApiKeyProvider::Qwen,
+            ApiKeyProvider::Zai,
         ] {
             let id = provider.id();
             let model = crate::effective_model_name(id, crate::PROVIDER_DEFAULT_MODEL);
-            let account = ProviderAccountConfig {
+            let mut account = ProviderAccountConfig {
                 node_account: None,
                 provider: id.into(),
                 account: "work".into(),
@@ -482,9 +635,28 @@ mod tests {
                 options: Default::default(),
                 model_options: vec![],
             };
+            if provider == ApiKeyProvider::OpenRouter {
+                account.options.vendor_options.insert(
+                    "provider.only".into(),
+                    json!(["anthropic", "google-vertex/us-east5"]).to_string(),
+                );
+            }
+            if id == crate::OPENROUTER_PROVIDER_ID {
+                let mut custom = account.clone();
+                custom.default_model = Some("acme/selected-model".into());
+                let adapter = VaultProvider::new(
+                    &data,
+                    id,
+                    crate::PROVIDER_DEFAULT_MODEL,
+                    &custom,
+                    &reference,
+                )
+                .unwrap();
+                assert_eq!(adapter.info().default_model, "acme/selected-model");
+            }
             let provider =
                 crate::configured_model_provider(&data, id, &model, Some(&account)).unwrap();
-            let request = LanguageModelRequest {
+            let mut request = LanguageModelRequest {
                 provider: id.into(),
                 model: model.clone(),
                 messages: vec![LanguageModelMessage {
@@ -500,7 +672,22 @@ mod tests {
                 response_format: LanguageModelResponseFormat::Text,
                 metadata: json!({}),
             };
-            assert_eq!(provider.complete(&request).unwrap().content, "done", "{id}");
+            let native = matches!(
+                id,
+                crate::QWEN_PROVIDER_ID | crate::OPENROUTER_PROVIDER_ID | crate::ZAI_PROVIDER_ID
+            );
+            if native {
+                request.tools.push(serde_json::from_value(json!({"name":"workspace/read","description":"Read file","input_schema":{"type":"object"}})).unwrap());
+                request.tool_choice = Some(crate::LanguageModelToolChoice::Tool {
+                    name: "workspace/read".into(),
+                });
+            }
+            let reply = provider.complete(&request).unwrap();
+            assert_eq!(reply.content, "done", "{id}");
+            if native {
+                assert_eq!(reply.tool_calls[0].name, "workspace/read");
+                assert_eq!(reply.usage.unwrap().output_tokens, Some(2));
+            }
             assert!(
                 crate::provider_available_model_ids_for_account_in_data_dir(
                     &data,
@@ -1218,6 +1405,25 @@ pub fn provider_connection_scopes(
             .as_deref()
             .unwrap_or(crate::PROVIDER_DEFAULT_MODEL),
     );
+    if target.provider == crate::OPENROUTER_PROVIDER_ID {
+        sinomo_runtime::api::lm::openrouter_upstreams(&target.openrouter_upstreams)?;
+    }
+    if target.provider == crate::QWEN_PROVIDER_ID {
+        let base = target.base.as_deref().unwrap_or(QWEN_SINGAPORE_BASE);
+        let url = reqwest::Url::parse(base)
+            .map_err(|_| "Enter your regional Model Studio HTTPS base URL.")?;
+        if url.scheme() != "https"
+            || url.username() != ""
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+            || url.path().trim_end_matches('/') != "/compatible-mode/v1"
+        {
+            return Err(
+                "Use your regional Model Studio HTTPS URL ending in /compatible-mode/v1.".into(),
+            );
+        }
+    }
     let scopes = if let Some(p) = ApiKeyProvider::from_id(&target.provider) {
         let base = target
             .base

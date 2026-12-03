@@ -20,6 +20,9 @@ pub enum ProviderName {
     Nvidia,
     Grok,
     Kimi,
+    OpenRouter,
+    Qwen,
+    Zai,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,6 +54,8 @@ pub enum ProviderCliCommand {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderCommandOptions {
+    pub base_url: Option<String>,
+    pub upstreams: Option<String>,
     pub provider: ProviderName,
     pub account: String,
 }
@@ -75,6 +80,9 @@ fn provider_value() -> CliValueSpec {
             CliAutocompleteChoice::new("nvidia", "NVIDIA API provider"),
             CliAutocompleteChoice::new("grok", "Grok API provider"),
             CliAutocompleteChoice::new("xai", "Grok API provider alias"),
+            CliAutocompleteChoice::new("openrouter", "OpenRouter model gateway"),
+            CliAutocompleteChoice::new("qwen", "Qwen on Alibaba Cloud Model Studio"),
+            CliAutocompleteChoice::new("zai", "Z.ai standard API"),
             CliAutocompleteChoice::new("kimi", "Kimi API provider"),
             CliAutocompleteChoice::new("moonshot", "Kimi API provider alias"),
         ])
@@ -83,12 +91,27 @@ fn provider_value() -> CliValueSpec {
 
 fn providers_cli_spec() -> CliCommandSpec {
     let action = |name: &'static str, about: &'static str| {
+        let mut options = vec![CliOptionSpec::value(
+            "--account",
+            "provider account",
+            CliValueSpec::new("account", "provider account"),
+        )];
+        if name == "auth" {
+            options.extend([
+                CliOptionSpec::value(
+                    "--base-url",
+                    "regional Qwen Model Studio endpoint",
+                    CliValueSpec::new("url", "HTTPS workspace base URL"),
+                ),
+                CliOptionSpec::value(
+                    "--upstreams",
+                    "allowed OpenRouter providers",
+                    CliValueSpec::new("slugs", "comma-separated routing slugs"),
+                ),
+            ]);
+        }
         CliCommandSpec::new(name, about)
-            .with_options([CliOptionSpec::value(
-                "--account",
-                "provider account",
-                CliValueSpec::new("account", "provider account"),
-            )])
+            .with_options(options)
             .with_positionals([CliPositionalSpec::required(provider_value())])
     };
     CliCommandSpec::new("providers", "manage model provider credentials")
@@ -245,6 +268,9 @@ fn parse_provider_matches(
         id if let Some(kind) = crate::TaskDelegate::for_provider(id) => ProviderName::Delegate(kind),
         "nvidia" => ProviderName::Nvidia,
         "grok" | "xai" => ProviderName::Grok,
+        "openrouter" => ProviderName::OpenRouter,
+        "qwen" => ProviderName::Qwen,
+        "zai" => ProviderName::Zai,
         "kimi" | "moonshot" => ProviderName::Kimi,
         value => {
             return Err(CliParseError::Parse {
@@ -253,7 +279,28 @@ fn parse_provider_matches(
         }
     };
     let account = normalize_provider_account_name(matches.value("--account"));
-    let options = ProviderCommandOptions { provider, account };
+    let base_url = matches.value("--base-url").map(str::to_owned);
+    let upstreams = matches.value("--upstreams").map(str::to_owned);
+    if base_url.is_some() && provider != ProviderName::Qwen {
+        return Err(CliParseError::Parse {
+            detail: "--base-url applies to Qwen setup.".into(),
+        });
+    }
+    if let Some(value) = &upstreams {
+        if provider != ProviderName::OpenRouter {
+            return Err(CliParseError::Parse {
+                detail: "--upstreams applies to OpenRouter setup.".into(),
+            });
+        }
+        sinomo_runtime::api::lm::openrouter_upstreams(value)
+            .map_err(|detail| CliParseError::Parse { detail })?;
+    }
+    let options = ProviderCommandOptions {
+        provider,
+        account,
+        base_url,
+        upstreams,
+    };
     match matches.command_name() {
         "auth" => Ok(ProviderCliCommand::Auth(options)),
         "test" => Ok(ProviderCliCommand::Test(options)),

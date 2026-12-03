@@ -7901,7 +7901,7 @@ fn skill_entry_is_active_for_app(
 
 /// Curated provider list with a small starter set of models each.
 pub fn provider_summaries() -> Vec<ProviderSummary> {
-    vec![
+    let mut providers = vec![
         ProviderSummary {
             shared_account_id: None,
             id: "anthropic".to_string(),
@@ -7997,7 +7997,22 @@ pub fn provider_summaries() -> Vec<ProviderSummary> {
             models: vec![sinomo_lm::LM_STUDIO_DEFAULT_MODEL.to_string()],
             capabilities: app_provider_capabilities(sinomo_lm::LM_STUDIO_PROVIDER_ID),
         },
-    ]
+    ];
+    for (id, name) in [
+        ("openrouter", "OpenRouter"),
+        ("qwen", "Qwen"),
+        ("zai", "Z.ai"),
+    ] {
+        providers.push(ProviderSummary {
+            shared_account_id: None,
+            id: id.into(),
+            account: sinomo_lm::DEFAULT_PROVIDER_ACCOUNT.into(),
+            name: name.into(),
+            models: sinomo_lm::provider_known_model_ids(id),
+            capabilities: app_provider_capabilities(id),
+        });
+    }
+    providers
 }
 
 fn app_provider_capabilities(

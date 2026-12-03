@@ -672,6 +672,8 @@ fn provider_commands_parse_action_before_provider() {
         parse_provider_schema_for_test(&["auth".to_string(), "gemini".to_string(),])
             .expect("provider command"),
         ProviderCliCommand::Auth(ProviderCommandOptions {
+            base_url: None,
+            upstreams: None,
             provider: ProviderName::Gemini,
             account: "default".to_string(),
         })
@@ -680,6 +682,8 @@ fn provider_commands_parse_action_before_provider() {
         parse_provider_schema_for_test(&["test".to_string(), "github-copilot".to_string(),])
             .expect("provider command"),
         ProviderCliCommand::Test(ProviderCommandOptions {
+            base_url: None,
+            upstreams: None,
             provider: ProviderName::GitHubCopilot,
             account: "default".to_string(),
         })
@@ -693,6 +697,8 @@ fn provider_commands_parse_action_before_provider() {
         ])
         .expect("provider command"),
         ProviderCliCommand::Auth(ProviderCommandOptions {
+            base_url: None,
+            upstreams: None,
             provider: ProviderName::Claude,
             account: "personal".to_string(),
         })
@@ -706,6 +712,8 @@ fn provider_commands_parse_action_before_provider() {
         ])
         .expect("provider command"),
         ProviderCliCommand::Auth(ProviderCommandOptions {
+            base_url: None,
+            upstreams: None,
             provider: ProviderName::Codex,
             account: "team-a".to_string(),
         })
@@ -719,6 +727,8 @@ fn provider_commands_parse_action_before_provider() {
         ])
         .expect("provider command"),
         ProviderCliCommand::Auth(ProviderCommandOptions {
+            base_url: None,
+            upstreams: None,
             provider: ProviderName::DeepSeek,
             account: "bench".to_string(),
         })
@@ -18191,12 +18201,15 @@ fn quorum_admission_uses_resident_promotions_when_checkpoint_has_only_seed() {
 }
 
 #[test]
-fn provider_schema_accepts_grok_and_kimi_with_accounts() {
+fn provider_schema_accepts_named_api_accounts() {
     for (provider, expected) in [
         ("grok", ProviderName::Grok),
         ("xai", ProviderName::Grok),
         ("kimi", ProviderName::Kimi),
         ("moonshot", ProviderName::Kimi),
+        ("openrouter", ProviderName::OpenRouter),
+        ("qwen", ProviderName::Qwen),
+        ("zai", ProviderName::Zai),
     ] {
         assert_eq!(
             parse_provider_schema_for_test(&[
@@ -18207,9 +18220,21 @@ fn provider_schema_accepts_grok_and_kimi_with_accounts() {
             ])
             .unwrap(),
             ProviderCliCommand::Auth(ProviderCommandOptions {
+                base_url: None,
+                upstreams: None,
                 provider: expected,
                 account: "work".into()
             })
         );
     }
+    let parse = |args: &[&str]| {
+        parse_provider_schema_for_test(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+    };
+    assert!(
+        matches!(parse(&["auth","openrouter","--account","work","--upstreams","anthropic,google-vertex"]),Ok(ProviderCliCommand::Auth(o)) if o.upstreams.as_deref()==Some("anthropic,google-vertex") && o.account=="work")
+    );
+    assert!(
+        matches!(parse(&["auth","qwen","--base-url","https://example.test/compatible-mode/v1"]),Ok(ProviderCliCommand::Auth(o)) if o.base_url.is_some())
+    );
+    assert!(parse(&["auth", "zai", "--upstreams", "anthropic"]).is_err());
 }

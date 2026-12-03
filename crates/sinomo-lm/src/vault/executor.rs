@@ -68,7 +68,21 @@ async fn execute(action: &VaultAction, secret: &str) -> Result<Value, Error> {
                 return Err(Error::Invalid);
             }
             let mut request = client.get(url);
-            if let Some(cursor) = cursor {
+            if *provider == Provider::Qwen {
+                let page = cursor
+                    .as_deref()
+                    .unwrap_or("1")
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|n| (1..=256).contains(n))
+                    .ok_or(Error::Invalid)?;
+                request = request.query(&[
+                    ("page_no", page.to_string()),
+                    ("page_size", "100".into()),
+                    ("capabilities", "TG".into()),
+                    ("providers", "qwen".into()),
+                ]);
+            } else if let Some(cursor) = cursor {
                 if cursor.is_empty() || cursor.len() > 4096 {
                     return Err(Error::Invalid);
                 }
@@ -103,7 +117,12 @@ async fn execute(action: &VaultAction, secret: &str) -> Result<Value, Error> {
                 {
                     "messages"
                 }
-                Provider::Nvidia | Provider::Deepseek | Provider::Kimi
+                Provider::Nvidia
+                | Provider::Deepseek
+                | Provider::Kimi
+                | Provider::OpenRouter
+                | Provider::Qwen
+                | Provider::Zai
                     if url.path().ends_with("/chat/completions")
                         && payload["messages"].is_array() =>
                 {
@@ -133,6 +152,19 @@ async fn execute(action: &VaultAction, secret: &str) -> Result<Value, Error> {
             Error::Uncertain
         }
     })?;
+    // Some standard GLM deployments expose chat but no Models API.
+    // Only an unsupported catalog may use the curated IDs; authentication
+    // and connectivity failures must still reach the caller.
+    if provider == Provider::Zai
+        && wire == "models"
+        && matches!(response.status().as_u16(), 404 | 405)
+    {
+        let models = crate::provider_known_model_ids(provider.id())
+            .into_iter()
+            .map(|id| json!({"id":id}))
+            .collect::<Vec<_>>();
+        return Ok(json!({"data":models}));
+    }
     if !response.status().is_success() {
         return Err(Error::Upstream(response.status().as_u16()));
     }
@@ -177,6 +209,29 @@ fn messages_headers(request: reqwest::RequestBuilder, secret: &str) -> reqwest::
         .header("anthropic-version", "2023-06-01")
 }
 fn project_catalog(provider: Provider, value: &Value) -> Result<Value, Error> {
+    if provider == Provider::Qwen {
+        let output = &value["output"];
+        let rows = output["models"].as_array().ok_or(Error::Invalid)?;
+        let page = output["page_no"]
+            .as_u64()
+            .filter(|n| (1..=256).contains(n))
+            .ok_or(Error::Invalid)?;
+        let size = output["page_size"]
+            .as_u64()
+            .filter(|n| *n > 0)
+            .ok_or(Error::Invalid)?;
+        let total = output["total"].as_u64().ok_or(Error::Invalid)?;
+        if value["success"] != true {
+            return Err(Error::Invalid);
+        }
+        let data = rows
+            .iter()
+            .map(|r| Ok(json!({"id":r["model"].as_str().ok_or(Error::Invalid)?})))
+            .collect::<Result<Vec<_>, Error>>()?;
+        return Ok(
+            json!({"data":data,"has_more":page.saturating_mul(size)<total,"last_id":(page+1).to_string()}),
+        );
+    }
     if provider == Provider::Gemini {
         let models=value["models"].as_array().ok_or(Error::Invalid)?.iter()
             .map(|v|json!({"name":v["name"],"supportedGenerationMethods":v["supportedGenerationMethods"]})).collect::<Vec<_>>();
@@ -288,6 +343,22 @@ pub(super) fn contains_private_media(result: &Value, secret: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn qwen_native_catalog_pages_expose_only_ids_and_the_next_page() {
+        let mut page = json!({"success":true,"output":{"page_no":1,"page_size":100,"total":101,
+            "models":[{"model":"qwen-plus","description":"extra metadata"}]}});
+        assert_eq!(
+            project_catalog(Provider::Qwen, &page).unwrap(),
+            json!({"data":[{"id":"qwen-plus"}],"has_more":true,"last_id":"2"})
+        );
+        page["output"]["page_no"] = json!(2);
+        assert_eq!(
+            project_catalog(Provider::Qwen, &page).unwrap()["has_more"],
+            false
+        );
+        page["success"] = json!(false);
+        assert!(project_catalog(Provider::Qwen, &page).is_err());
+    }
     #[test]
     fn a_media_response_cannot_return_a_literal_token_as_image_bytes() {
         use base64::{Engine as _, engine::general_purpose::STANDARD};
