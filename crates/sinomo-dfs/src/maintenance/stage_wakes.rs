@@ -65,7 +65,21 @@ pub(crate) fn refused_stages_noted(root: &Path) -> usize {
 
 fn with_root<R>(root: &Path, f: impl FnOnce(&mut RootWakes) -> R) -> R {
     let mut roots = ROOTS.lock().unwrap_or_else(|error| error.into_inner());
-    f(roots.entry(root.to_path_buf()).or_default())
+    let wakes = roots.entry(root.to_path_buf()).or_default();
+    let result = f(wakes);
+    if wakes.wake.is_none() && wakes.due.is_empty() && wakes.watches.is_empty() {
+        roots.remove(root);
+    }
+    result
+}
+
+/// The component has drained the stage producers and stopped its maintenance
+/// loop. On remount, unfinished writes recover from their durable intents.
+pub(crate) fn release_for_stopped_node(root: &Path) {
+    let mut roots = ROOTS.lock().unwrap_or_else(|error| error.into_inner());
+    if roots.get(root).is_some_and(|wakes| wakes.wake.is_none()) {
+        roots.remove(root);
+    }
 }
 
 /// The stage of the write `intent_id` to `member` on the node at `data_dir`
@@ -220,6 +234,60 @@ impl Drop for DfsWritesTurnWakeRegistration {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn closing_a_node_releases_a_parked_stage_and_its_path_watch() {
+        let (mut runtime, service, shard) = crate::test_support::current_native_metadata_service(
+            "stage-watch-retirement",
+            2,
+            "/services",
+        )
+        .unwrap();
+        drop(service);
+        let local = &shard.primary_node_id;
+        let peer = &shard.replica_node_ids[0];
+        let data_dir = runtime.data_dir(local).clone();
+        // Keep the retry parked across shutdown. This is the volatile stage
+        // scheduler's input; no write or acknowledgement is synthesized.
+        note_stage_refused(&data_dir, "parked-stage", peer, Duration::from_secs(3600));
+        let (callback, thread_signal) = {
+            let roots = ROOTS.lock().unwrap();
+            let watch = &roots[&data_dir.root()].watches[peer];
+            (
+                Arc::downgrade(&watch._on_path_back),
+                watch._watch.as_ref().unwrap().stop_signal_for_test(),
+            )
+        };
+        runtime.stop_node(local).unwrap();
+        assert!(
+            callback.upgrade().is_none(),
+            "stopped component still owns the path-back callback"
+        );
+        assert!(next_due(&data_dir.root()).is_none());
+        assert!(!ROOTS.lock().unwrap().contains_key(&data_dir.root()));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while thread_signal.upgrade().is_some() {
+            assert!(Instant::now() < deadline, "path watcher did not exit");
+            std::thread::yield_now();
+        }
+        runtime.close().unwrap();
+    }
+
+    #[test]
+    fn retiring_an_old_registration_preserves_the_replacement_retry() {
+        let data = SinomoDataDir::new(PathBuf::from("/nonexistent/replaced-stage-wake"));
+        let root = data.root();
+        let first = register_writes_turn_wake(&root, || {});
+        let peer = NodeId::from_legacy_named("replacement-stage-peer").unwrap();
+        note_stage_refused(&data, "waiting", &peer, Duration::from_secs(60));
+        let replacement = register_writes_turn_wake(&root, || {});
+        drop(first);
+        release_for_stopped_node(&root);
+        assert!(next_due(&root).is_some());
+        drop(replacement);
+        release_for_stopped_node(&root);
+        assert!(next_due(&root).is_none());
+    }
 
     #[test]
     fn a_refused_stage_is_due_after_its_backoff_and_taken_once() {

@@ -480,6 +480,13 @@ pub(crate) struct DfsPeerPathBackWatch {
     stop: Arc<tokio::sync::Notify>,
 }
 
+#[cfg(test)]
+impl DfsPeerPathBackWatch {
+    pub(crate) fn stop_signal_for_test(&self) -> Weak<tokio::sync::Notify> {
+        Arc::downgrade(&self.stop)
+    }
+}
+
 impl Drop for DfsPeerPathBackWatch {
     fn drop(&mut self) {
         // A stored permit ends the watch whether or not it is waiting now.
