@@ -167,6 +167,67 @@ fn crashed_native_host_releases_routing_mount_without_touching_host_siblings() {
     assert!(!guest.exists());
 }
 
+#[test]
+fn inaccessible_sibling_submount_preserves_declared_mount() {
+    struct DeniedMount;
+    impl fuser::Filesystem for DeniedMount {
+        fn getattr(
+            &self,
+            _: &fuser::Request,
+            _: fuser::INodeNo,
+            _: Option<fuser::FileHandle>,
+            reply: fuser::ReplyAttr,
+        ) {
+            reply.error(fuser::Errno::EACCES);
+        }
+    }
+
+    if !available() {
+        return;
+    }
+    let (dir, store, id) = create_store();
+    let host = dir.path().join("host");
+    let denied = host.join("private");
+    fs::create_dir_all(&denied).unwrap();
+    let session = fuser::spawn_mount2(DeniedMount, &denied, &fuser::Config::default()).unwrap();
+    assert_eq!(
+        fs::symlink_metadata(&denied).unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+
+    let source = dir.path().join("sifs");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("value"), b"projected").unwrap();
+    let guest = host.join("missing");
+    let (mut manifest, _) = store.load(&id).unwrap();
+    manifest.cwd = SandboxPath::new(guest.to_string_lossy()).unwrap();
+    manifest.mounts = vec![SandboxMount {
+        source_sifs_path: "/sifs".into(),
+        mount_path: manifest.cwd.clone(),
+        mode: SandboxMountMode::ReadOnly,
+    }];
+    store.save_manifest(&manifest).unwrap();
+    let result = start_shell(
+        &store,
+        &id,
+        dir.path(),
+        "test ! -e ../private && ! touch forbidden && cat value",
+        &[],
+    )
+    .wait()
+    .unwrap();
+    session.umount_and_join().unwrap();
+    assert_eq!(
+        result.response.exit_status,
+        0,
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(result.stdout, b"projected");
+    assert!(!source.join("forbidden").exists());
+    assert!(!guest.exists());
+}
+
 /// Also exercises the real logical home on hosts where its absence is guaranteed
 /// by the host directory permissions. Writable-host cases use a disposable parent.
 #[test]
