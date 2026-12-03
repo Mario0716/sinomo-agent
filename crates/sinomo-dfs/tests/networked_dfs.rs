@@ -1818,6 +1818,12 @@ fn networked_dfs_confirmed_read_uses_backend_current_metadata() {
             placement,
         )
         .expect("normal confirmed W2/N2 policy Apply");
+    // The writer and the primary resolve placement from their own publications.
+    for node in [&writer_node, &owner_node] {
+        runtime
+            .wait_published_configuration_current(node)
+            .expect("confirmed placement published before creating the file");
+    }
     let mut writer = runtime.client(&writer_node).expect("writer client");
     let mut content_policy = DfsReplicationPolicy::new(2, 2).expect("content policy");
     content_policy.required_node_ids = required;
@@ -1833,6 +1839,7 @@ fn networked_dfs_confirmed_read_uses_backend_current_metadata() {
             },
         )
         .expect("normal replicated publication");
+    assert_eq!(stat.policy, DfsObjectPolicy::ReplicatedConfirmed);
     writer
         .posix_sync_file(path, sinomo_dfs::DfsPosixSyncKind::File)
         .expect("real durability certificate");

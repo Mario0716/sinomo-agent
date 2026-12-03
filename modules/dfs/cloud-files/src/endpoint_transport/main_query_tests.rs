@@ -1,13 +1,12 @@
 use super::*;
-use dfs::test_support::DfsTestRuntime;
 
 #[test]
 fn cloud_files_root_stat_queries_its_resident_main() {
-    let (runtime, nodes) =
-        DfsTestRuntime::start_cluster("cloud-files-root-main-query", 1).expect("native Main");
-    let local = nodes[0].clone();
     let root = "/services/cloud-files-root-main-query";
-    let mut main = runtime.client(&local).expect("registered Main client");
+    let (runtime, mut main, assignment) =
+        dfs::test_support::current_native_metadata_service("cloud-files-root-main-query", 2, root)
+            .expect("native Main");
+    let local = assignment.primary_node_id.clone();
     main.posix_mkdir_all(root).expect("actual root publication");
     let expected = main.posix_lstat_distributed(root).expect("Main root stat");
     let capture = runtime
@@ -59,10 +58,11 @@ fn cloud_files_root_stat_queries_its_resident_main() {
         .find(|message| {
             matches!(&message.message,
             dfs::DfsNetworkMessage::NamespaceRequest(command)
-                if matches!(command.operation, dfs::DfsNamespaceOperation::MetadataQuery { .. }))
+                if matches!(&command.operation, dfs::DfsNamespaceOperation::MetadataQuery { query }
+                    if query.shard_id.0 == assignment.shard_id && query.epoch == assignment.epoch))
         })
         .expect("actual successful query, with native authority stamps");
-    for (index, fault) in ["stale-epoch", "foreign-filesystem"]
+    for (index, fault) in ["foreign-filesystem", "stale-epoch"]
         .into_iter()
         .enumerate()
     {
@@ -78,19 +78,32 @@ fn cloud_files_root_stat_queries_its_resident_main() {
             unreachable!();
         };
         if fault == "stale-epoch" {
-            query.epoch += 1;
-            for shard in &mut command.authority_shards {
-                shard.epoch += 1;
-            }
+            // Replay the previously successful query after its authority has retired.
+            let successor = assignment.replica_node_ids.first().expect("native replica");
+            let active = runtime
+                .reassign_metadata_shard(
+                    &assignment.file_system_id,
+                    &assignment.shard_id,
+                    successor.clone(),
+                    vec![local.clone()],
+                )
+                .expect("native primary handoff");
+            assert!(active.epoch > query.epoch);
+            runtime
+                .wait_published_configuration_current(&local)
+                .expect("former primary observed the handoff");
         } else {
             let foreign = dfs::DfsFileSystemId::from_legacy_named("cloud-files-foreign-fs")
                 .expect("foreign ID");
             query.file_system_id = foreign.clone();
             command.file_system_id = foreign.clone();
+            // The captured storage revision belongs to the original filesystem.
+            command.storage_revision = None;
             for shard in &mut command.authority_shards {
                 shard.file_system_id = foreign.clone();
             }
         }
+        transport.set_operation_deadline(Some(Instant::now() + network::DEFAULT_NETWORK_TIMEOUT));
         transport
             .send_local_metadata_query_to_main(message)
             .expect("Main returns the normal authority rejection");
