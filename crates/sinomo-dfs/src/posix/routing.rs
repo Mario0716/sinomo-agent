@@ -814,7 +814,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
     pub(crate) fn route_namespace_operation_with_request_id_and_result(
         &mut self,
         operation_id: String,
-        primary_node_id: NodeId,
+        initial: impl Into<crate::service_record_follow::DfsInitialNamespaceRoute>,
         operation: DfsNamespaceOperation,
     ) -> Result<Option<DfsPosixCoordinationResult>> {
         let file_system_id = sifs_file_system_id();
@@ -825,7 +825,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             .route_namespace_following_record(
                 &operation_id,
                 &file_system_id,
-                primary_node_id,
+                initial,
                 &operation,
                 DFS_NO_CALLER_BUDGET,
                 replay,

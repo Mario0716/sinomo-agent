@@ -634,6 +634,49 @@ fn native_content_stage_answers_while_an_unrelated_shard_publishes() {
 }
 
 #[test]
+fn browser_write_stamps_the_first_attempt_from_one_authoritative_shard_read() {
+    let path = "/services/one-shard-read";
+    let (native, owner, shard) =
+        crate::test_support::current_native_metadata_service("one-shard-read", 3, path).unwrap();
+    drop(owner);
+    let caller = &shard.replica_node_ids[0];
+    let service = native.client(caller).unwrap();
+    native.wait_published_configuration_current(caller).unwrap();
+    let held = native.hold_configuration_projection(caller).unwrap();
+    let mut control = DaemonDfsControlPlaneKvClient::new_daemon_client_on_runtime(
+        &ClusterPaths::new(native.data_dir(caller)),
+        &native.runtime_handle(),
+    );
+    let publication = control
+        .retained_metadata_authority
+        .as_ref()
+        .unwrap()
+        .configuration_snapshot();
+    let revision = crate::DfsControlPlaneKvClient::put(
+        &mut control,
+        "/cluster-tests/one-shard-read".into(),
+        vec![1],
+    )
+    .unwrap();
+    assert!(publication.revision().unwrap() < revision);
+    let reads = Arc::clone(&control.authoritative_prefix_calls);
+    let mut service = service.with_boxed_control_plane(Box::new(control));
+    let receipt = service
+        .try_route_browser_write(path, b"one observation", None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        receipt.content_hash,
+        Some(crate::content_hash(b"one observation"))
+    );
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
+    held.release_held_publication();
+    drop(service);
+    drop(held);
+    native.close().unwrap();
+}
+
+#[test]
 fn warm_content_only_holder_answers_while_local_raft_is_checked_out() {
     let name = "warm-content-only-holder";
     let path = "/services/content-only-stage.bin";

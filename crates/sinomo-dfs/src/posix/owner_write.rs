@@ -179,9 +179,9 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         bytes: &[u8],
         expected: Option<DfsNamespaceObjectPrecondition>,
     ) -> Result<Option<crate::DaemonDfsBrowserWriteReceipt>> {
-        if self.control_plane.is_none() {
+        let Some(shards) = self.refresh_sifs_metadata_shards()? else {
             return Ok(None);
-        }
+        };
         let operation_id = self.next_request_id();
         let expected_object = expected.as_ref().map(|guard| guard.object_id.clone());
         let operation = DfsNamespaceOperation::WriteFile {
@@ -191,10 +191,15 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             )),
             expected,
         };
-        let result = if let Some(primary) = self.routed_namespace_primary_for_path(path)? {
+        let result = if let Some(primary) =
+            self.routed_namespace_primary_for_path_from_snapshot(path, &shards)?
+        {
             self.route_namespace_operation_with_request_id_and_result(
                 operation_id.clone(),
-                primary,
+                crate::service_record_follow::DfsInitialNamespaceRoute {
+                    primary,
+                    shards: Some(shards),
+                },
                 operation,
             )?
         } else {
