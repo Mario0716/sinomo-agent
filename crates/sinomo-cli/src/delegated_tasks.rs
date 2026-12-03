@@ -50,6 +50,7 @@ struct State {
     input: Option<zeroize::Zeroizing<String>>,
     tool_result: Option<(u64, serde_json::Value, bool)>,
     review: Option<node_accounts::LoginReview>,
+    prepared: Option<native_cli::PreparedLogin>,
     last_result: u64,
     last_seen: Instant,
 }
@@ -72,6 +73,7 @@ impl Job {
                 input: None,
                 tool_result: None,
                 review: None,
+                prepared: None,
                 last_result: 0,
                 last_seen: Instant::now(),
             }),
@@ -133,6 +135,9 @@ impl Job {
 struct Jobs {
     closing: bool,
     entries: BTreeMap<Id, Arc<Job>>,
+    // Status checks briefly use the same vendor home as a task. Serialize
+    // admission so a check cannot make a free execution slot appear busy.
+    admissions: BTreeMap<std::path::PathBuf, std::sync::Weak<Mutex<()>>>,
     workers: Vec<thread::JoinHandle<()>>,
 }
 #[derive(Clone)]
@@ -212,6 +217,21 @@ impl NativeService {
         job.state.lock().unwrap().last_seen = Instant::now();
         Ok(job.clone())
     }
+    fn admission(&self, data: &SinomoDataDir, kind: TaskDelegate, label: &str) -> Arc<Mutex<()>> {
+        let path = native_cli::profile_dir(data, kind, label);
+        let mut jobs = self.jobs.lock().unwrap();
+        jobs.admissions.retain(|_, gate| gate.strong_count() > 0);
+        if let Some(gate) = jobs
+            .admissions
+            .get(&path)
+            .and_then(std::sync::Weak::upgrade)
+        {
+            return gate;
+        }
+        let gate = Arc::new(Mutex::new(()));
+        jobs.admissions.insert(path, Arc::downgrade(&gate));
+        gate
+    }
     fn handle_action(
         &self,
         data: SinomoDataDir,
@@ -222,8 +242,13 @@ impl NativeService {
             check_management(&data, &owner)?;
         }
         match action {
-            action @ (Action::Login { .. } | Action::UseLogin { .. }) => {
-                let resume = matches!(action, Action::UseLogin { .. });
+            action @ (Action::Login { .. }
+            | Action::UseLogin { .. }
+            | Action::ManageAccess { .. }
+            | Action::ReplaceLogin { .. }) => {
+                let replacing = matches!(action, Action::ReplaceLogin { .. });
+                let manage_bound = matches!(action, Action::ManageAccess { .. });
+                let resume = manage_bound || matches!(action, Action::UseLogin { .. });
                 let (id, provider, mut profile, account_id) = match action {
                     Action::Login {
                         id,
@@ -237,13 +262,30 @@ impl NativeService {
                         profile,
                         account_id,
                     } => (id, provider, profile, account_id),
+                    Action::ManageAccess {
+                        id,
+                        provider,
+                        account,
+                        account_id,
+                    }
+                    | Action::ReplaceLogin {
+                        id,
+                        provider,
+                        account,
+                        account_id,
+                    } => (id, provider, account, Some(account_id)),
                     _ => unreachable!(),
                 };
+                let mut bound_generation = None;
                 if let Some(expected) = &account_id
-                    && let Some(private) =
+                    && let Some((private, generation)) =
                         node_accounts::holder_profile(&data, provider, &profile, expected)?
                 {
                     profile = private;
+                    bound_generation = generation;
+                }
+                if (manage_bound || replacing) && bound_generation.is_none() {
+                    return Err("This node no longer has a linked login.".into());
                 }
                 let login = Login {
                     kind: provider,
@@ -263,7 +305,17 @@ impl NativeService {
                     ),
                     move |job| {
                         if resume {
-                            process::confirm(&data, &login, job)
+                            process::confirm(
+                                &data,
+                                &login,
+                                job,
+                                if manage_bound {
+                                    bound_generation.as_deref()
+                                } else {
+                                    None
+                                },
+                                manage_bound,
+                            )
                         } else {
                             process::login(&data, &login, job)
                         }
@@ -314,6 +366,10 @@ impl NativeService {
                 let login = job.login.as_ref().unwrap();
                 let mut st = job.state.lock().unwrap();
                 if matches!(st.reply, Reply::Linked { .. }) {
+                    if let Some(prepared) = st.prepared.as_mut() {
+                        prepared.activate()?;
+                    }
+                    st.prepared = None;
                     return Ok(st.reply.clone());
                 }
                 let Reply::Confirm {
@@ -329,7 +385,13 @@ impl NativeService {
                 if allow_from.len() > 64 {
                     return Err("Too many device grants.".into());
                 }
-                let review = st.review.as_ref().ok_or("Sign-in verification expired.")?;
+                if job.cancel.load(Ordering::Acquire) {
+                    return Err("Sign-in was cancelled.".into());
+                }
+                let State {
+                    prepared, review, ..
+                } = &mut *st;
+                let review = review.as_ref().ok_or("Sign-in verification expired.")?;
                 let linked = node_accounts::link_login(
                     &data,
                     login.kind,
@@ -337,16 +399,24 @@ impl NativeService {
                     account_id.as_ref(),
                     &allow_from,
                     review,
-                    &|| {
+                    || {
                         if job.cancel.load(Ordering::Acquire) {
                             return Err("Sign-in was cancelled.".into());
                         }
-                        check_management(&data, &owner)
+                        check_management(&data, &owner)?;
+                        if let Some(prepared) = prepared.as_mut() {
+                            prepared.preserve();
+                        }
+                        Ok(())
                     },
                 )?;
                 st.reply = Reply::Linked {
                     account_id: linked.id,
                 };
+                if let Some(prepared) = st.prepared.as_mut() {
+                    prepared.activate()?;
+                }
+                st.prepared = None;
                 Ok(st.reply.clone())
             }
             Action::Unlink {
@@ -364,14 +434,21 @@ impl NativeService {
                 Ok(Reply::Ready)
             }
             Action::CancelLogin { id } => {
-                self.job(&id, &owner, true)?
-                    .cancel
-                    .store(true, Ordering::Release);
+                let job = self.job(&id, &owner, true)?;
+                job.cancel.store(true, Ordering::Release);
+                job.state.lock().unwrap().prepared = None;
                 Ok(Reply::Ready)
             }
             Action::Probe(selection) => {
                 let label = authorized(&data, &owner, &selection)?;
-                let profile = native_cli::Profile::open(&data, selection.provider, &label)?;
+                let gate = self.admission(&data, selection.provider, &label.0);
+                let _admission = gate.lock().unwrap();
+                let profile = native_cli::Profile::open_generation(
+                    &data,
+                    selection.provider,
+                    &label.0,
+                    &label.1,
+                )?;
                 profile.executable()?;
                 node_accounts::verify_delegate_identity(&data, &selection, || {
                     native_cli::profile_identity(&profile)
@@ -402,6 +479,7 @@ impl NativeService {
                     return Err("Invalid delegated task.".into());
                 }
                 let profile = authorized(&data, &owner, &selection)?;
+                let gate = self.admission(&data, selection.provider, &profile.0);
                 let job = Job::new(owner.clone(), None, Some(selection.clone()), Reply::Running);
                 self.start(id.clone(), job, move |job| {
                     let path = data
@@ -420,8 +498,15 @@ impl NativeService {
                     .map_err(|e| {
                         format!("Cannot admit task {id} again or establish a durable receipt: {e}")
                     })?;
-                    let profile_guard =
-                        native_cli::Profile::open(&data, selection.provider, &profile)?;
+                    let profile_guard = {
+                        let _admission = gate.lock().unwrap();
+                        native_cli::Profile::open_generation(
+                            &data,
+                            selection.provider,
+                            &profile.0,
+                            &profile.1,
+                        )?
+                    };
                     if authorized(&data, &owner, &selection)? != profile {
                         return Err("The login changed during admission.".into());
                     }
@@ -527,7 +612,11 @@ fn check_management(data: &SinomoDataDir, owner: &Owner) -> Result<(), String> {
     }
     Ok(())
 }
-fn authorized(data: &SinomoDataDir, owner: &Owner, s: &Selection) -> Result<String, String> {
+fn authorized(
+    data: &SinomoDataDir,
+    owner: &Owner,
+    s: &Selection,
+) -> Result<(String, String), String> {
     let account = node_accounts::account(data, s.provider.id(), &s.account)?;
     let (_, host, key) = node_accounts::local_member(data)?;
     if account.credential_ref.is_some()
@@ -541,7 +630,9 @@ fn authorized(data: &SinomoDataDir, owner: &Owner, s: &Selection) -> Result<Stri
     {
         return Err("The selected account or login has changed.".into());
     }
-    node_accounts::authorized_profile(data, &account, &owner.node, &owner.key)
+    let (label, generation) =
+        node_accounts::authorized_profile(data, &account, &owner.node, &owner.key)?;
+    Ok((label, generation.ok_or("Missing linked CLI login.")?))
 }
 
 impl Service for NativeService {

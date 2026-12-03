@@ -222,7 +222,11 @@ pub fn verify_delegate_identity(
         let identity = read_identity()
             .ok_or("The CLI could not confirm the linked identity. Check sign-in in Settings.")?;
         if shared.identity_hint.as_ref()
-            != Some(&identity_hint(selection.provider.id(), &identity, &shared.id))
+            != Some(&identity_hint(
+                selection.provider.id(),
+                &identity,
+                &shared.id,
+            ))
         {
             return Err("The CLI is signed into a different account.".into());
         }
@@ -264,10 +268,14 @@ pub fn unlink(
 pub struct LoginReview {
     pub generation: String,
     identity: Option<String>,
+    retained_observation: Option<bool>,
     binding: Option<Id>,
     allowed: BTreeMap<Id, String>,
 }
 impl LoginReview {
+    pub fn identity_observed(&self) -> bool {
+        self.retained_observation.unwrap_or(self.identity.is_some())
+    }
     pub fn allowed_nodes(&self) -> Vec<Id> {
         self.allowed.keys().cloned().collect()
     }
@@ -278,17 +286,25 @@ pub fn review_login(
     label: &str,
     generation: String,
     identity: Option<String>,
+    manage_bound: bool,
     shared: Option<(&str, &Id)>,
 ) -> Result<LoginReview, String> {
     let mut review = LoginReview {
         generation,
         identity,
         binding: None,
+        retained_observation: None,
         allowed: BTreeMap::new(),
     };
     if let Some((name, id)) = shared
-        && let Some((binding, receipt)) = holder_binding(data, kind, name, id)?
+        && let Some((binding, receipt, observed)) = holder_binding(data, kind, name, id)?
     {
+        if manage_bound
+            && receipt.login_generation.as_ref() == Some(&review.generation)
+            && receipt.profile.as_deref().unwrap_or(&receipt.account) == label
+        {
+            review.retained_observation = Some(observed);
+        }
         review.binding = Some(binding);
         // Removing a former member is always possible. A changed key needs a
         // fresh explicit grant and must not appear as an already approved node.
@@ -307,9 +323,10 @@ pub fn review_login(
             }
         }
     }
-    if crate::native_cli::generation(data, kind, label)? != review.generation {
-        return Err("The CLI login changed. Review it again.".into());
+    if manage_bound && review.retained_observation.is_none() {
+        return Err("Device access changed. Open Manage access again.".into());
     }
+    crate::native_cli::verify_generation(data, kind, label, &review.generation)?;
     Ok(review)
 }
 
@@ -320,7 +337,7 @@ pub fn link_login(
     id: Option<&Id>,
     allowed: &[Id],
     review: &LoginReview,
-    authorize: &dyn Fn() -> Result<(), String>,
+    authorize: impl FnMut() -> Result<(), String>,
 ) -> Result<NodeProviderAccount, String> {
     change(
         data,
@@ -338,16 +355,22 @@ pub fn holder_profile(
     kind: crate::TaskDelegate,
     name: &str,
     id: &Id,
-) -> Result<Option<String>, String> {
-    Ok(holder_binding(data, kind, name, id)?
-        .map(|(_, receipt)| receipt.profile.unwrap_or(receipt.account)))
+) -> Result<Option<(String, Option<String>)>, String> {
+    Ok(
+        holder_binding(data, kind, name, id)?.map(|(_, receipt, _)| {
+            (
+                receipt.profile.unwrap_or(receipt.account),
+                receipt.login_generation,
+            )
+        }),
+    )
 }
 fn holder_binding(
     data: &SinomoDataDir,
     kind: crate::TaskDelegate,
     name: &str,
     id: &Id,
-) -> Result<Option<(Id, LocalBinding)>, String> {
+) -> Result<Option<(Id, LocalBinding, bool)>, String> {
     let account = account(data, kind.id(), name)?;
     let shared = account.node_account.ok_or("Missing shared account.")?;
     if &shared.id != id {
@@ -371,7 +394,11 @@ fn holder_binding(
     {
         return Err("Invalid local binding.".into());
     }
-    Ok(Some((location.binding.clone(), binding)))
+    Ok(Some((
+        location.binding.clone(),
+        binding,
+        location.identity_observed,
+    )))
 }
 pub fn unlink_expected(
     data: &SinomoDataDir,
@@ -397,7 +424,7 @@ fn change(
     confirmed_id: Option<&Id>,
     allowed: Option<&[Id]>,
     reviewed_login: Option<&LoginReview>,
-    authorize: &dyn Fn() -> Result<(), String>,
+    mut authorize: impl FnMut() -> Result<(), String>,
 ) -> Result<NodeProviderAccount, String> {
     if name.is_empty() || name.len() > 256 || name.chars().any(char::is_control) {
         return Err("Invalid shared account name.".into());
@@ -551,14 +578,16 @@ fn change(
                 }
             }
             let mut login_generation = None;
-            let mut observed = false;
+            let mut observed = reviewed_login
+                .and_then(|r| r.retained_observation)
+                .unwrap_or(false);
             if let Some(kind) = crate::TaskDelegate::for_provider(provider) {
-                let before = crate::native_cli::generation(data, kind, name)?;
-                if reviewed_login.is_some_and(|r| r.generation != before) {
-                    return Err(
-                        "This CLI profile signed in again. Review the current login.".into(),
-                    );
-                }
+                let before = if let Some(review) = reviewed_login {
+                    crate::native_cli::verify_generation(data, kind, name, &review.generation)?;
+                    review.generation.clone()
+                } else {
+                    crate::native_cli::generation(data, kind, name)?
+                };
                 let reported = match reviewed_login {
                     Some(review) => review.identity.clone(),
                     None => crate::native_cli::reported_identity(data, kind, name),
@@ -592,7 +621,9 @@ fn change(
                     shared.identity_hint = Some(hint);
                     observed = true;
                 }
-                if crate::native_cli::generation(data, kind, name)? != before {
+                if reviewed_login.is_none()
+                    && crate::native_cli::generation(data, kind, name)? != before
+                {
                     return Err("Sign-in changed while linking. Retry.".into());
                 }
                 login_generation = Some(before);
@@ -716,7 +747,7 @@ pub fn authorized_profile(
     account: &ProviderAccountConfig,
     origin: &Id,
     origin_key: &str,
-) -> Result<String, String> {
+) -> Result<(String, Option<String>), String> {
     let shared = account
         .node_account
         .as_ref()
@@ -767,13 +798,18 @@ pub fn authorized_profile(
         return Err("This account binding does not authorize this request.".into());
     }
     let profile = binding.profile.unwrap_or_else(|| account.account.clone());
-    if let Some(kind) = crate::TaskDelegate::for_provider(&account.provider)
-        && binding.login_generation.as_deref()
-            != Some(crate::native_cli::generation(data, kind, &profile)?.as_str())
-    {
-        return Err("CLI sign-in changed. Link this login again.".into());
+    if let Some(kind) = crate::TaskDelegate::for_provider(&account.provider) {
+        crate::native_cli::verify_generation(
+            data,
+            kind,
+            &profile,
+            binding
+                .login_generation
+                .as_deref()
+                .ok_or("Missing linked CLI login.")?,
+        )?;
     }
-    Ok(profile)
+    Ok((profile, binding.login_generation))
 }
 
 /// Check the actual model catalog before placing an agent. The default model

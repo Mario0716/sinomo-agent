@@ -265,13 +265,19 @@ node authorizes that node to run agents for itself. To let another device send
 work, approve its member ID on the execution node.
 
 Install the official Codex, Claude Code or Antigravity CLI on each execution node.
-In **Settings → Providers**, choose its **(task delegation)** entry, then
+In **Settings → Providers → Add provider**, choose the CLI under **Delegate a task**, then
 **Set up CLI login**. Pick the execution node and start sign-in. For Codex,
-open the sign-in link and enter the displayed device code in the browser.
+use **Copy code**, open the sign-in link, and enter the code in the browser.
 Settings updates when authorization completes. For Claude Code and Antigravity,
 enter the provider’s authorization response in Settings. Confirm the shared
-account and select the other devices that may delegate work to it. To link an existing Sinomo CLI profile, open
-**Manage CLI login** and choose **Link an existing Sinomo CLI login**.
+account and select the devices that may delegate work to it. The account card
+shows which linked nodes can currently accept tasks from this device.
+
+To change grants on a linked node, open **Manage CLI login → Manage access**.
+Use an updated execution node for **Manage access** and **Replace login**.
+Choose **Replace login** to sign in again. The previous login continues to serve
+tasks until you link the replacement. On an unlinked node, **Link an existing
+Sinomo CLI login** lets you reuse a login saved there.
 
 Remote sign-in requires remote management on the execution node. An operator
 enables it locally in that node's Settings. Running a delegated task uses the

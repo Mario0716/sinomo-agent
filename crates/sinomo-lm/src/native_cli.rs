@@ -5,9 +5,7 @@ use ring::{
     digest,
     rand::{SecureRandom, SystemRandom},
 };
-use sinomo_runtime::core::storage::durable_file::{
-    DurableAtomicFileOptions, remove_file_if_exists_and_sync_parent, write_file_atomic,
-};
+use sinomo_runtime::core::storage::durable_file::{DurableAtomicFileOptions, write_file_atomic};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -58,20 +56,160 @@ pub fn profile_dir(data: &SinomoDataDir, kind: TaskDelegate, label: &str) -> Pat
 }
 
 pub fn generation(data: &SinomoDataDir, kind: TaskDelegate, label: &str) -> Result<String, String> {
-    let path = profile_dir(data, kind, label).join("signed-in");
+    let base = profile_dir(data, kind, label);
+    if let Some(current) = current_revision(&base)? {
+        checked_root(&base, &current)?;
+        return Ok(current);
+    }
+    let path = base.join("signed-in");
     let value = fs::read_to_string(&path)
         .map_err(|_| "Sign in to this CLI profile on the execution node.")?;
-    if value.len() == 32 && value.bytes().all(|c| c.is_ascii_hexdigit()) {
-        return Ok(value);
-    }
     if value.is_empty() && kind == TaskDelegate::Antigravity {
-        let guard = Profile::open(data, kind, label)?;
+        let guard = Profile::at(kind, base)?;
         if fs::read(&path).map_err(|e| e.to_string())?.is_empty() {
-            guard.finish_login()?;
+            write_marker(&path, &nonce()?)?;
         }
+        drop(guard);
         return fs::read_to_string(path).map_err(|e| e.to_string());
     }
-    Err("Invalid local sign-in marker. Sign in again.".into())
+    validate_generation(&value)?;
+    Ok(value)
+}
+
+fn nonce() -> Result<String, String> {
+    let mut bytes = [0; 16];
+    SystemRandom::new()
+        .fill(&mut bytes)
+        .map_err(|_| "Cannot create login identity.")?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+fn validate_generation(id: &str) -> Result<(), String> {
+    if id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Ok(())
+    } else {
+        Err("Invalid CLI login revision.".into())
+    }
+}
+fn write_marker(path: &Path, value: &str) -> Result<(), String> {
+    write_file_atomic(
+        path,
+        value.as_bytes(),
+        DurableAtomicFileOptions::new("provider", "login"),
+    )
+    .map_err(|e| e.to_string())
+}
+fn current_revision(base: &Path) -> Result<Option<String>, String> {
+    match fs::read_to_string(base.join("current")) {
+        Ok(id) => {
+            validate_generation(&id)?;
+            Ok(Some(id))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.to_string()),
+    }
+}
+fn checked_root(base: &Path, id: &str) -> Result<PathBuf, String> {
+    validate_generation(id)?;
+    let revision = base.join("revisions").join(id);
+    for dir in [revision, base.to_path_buf()] {
+        if fs::read_to_string(dir.join("signed-in")).is_ok_and(|v| v == id) {
+            return Ok(dir);
+        }
+    }
+    Err("The linked CLI login is unavailable on this node.".into())
+}
+pub fn verify_generation(
+    data: &SinomoDataDir,
+    kind: TaskDelegate,
+    label: &str,
+    id: &str,
+) -> Result<(), String> {
+    checked_root(&profile_dir(data, kind, label), id).map(|_| ())
+}
+
+/// A returning user signs in to a fresh vendor home. The previous home remains
+/// usable under its existing binding throughout sign-in and account review.
+pub struct LoginAttempt {
+    pub profile: Profile,
+    base: PathBuf,
+    revision: Option<tempfile::TempDir>,
+    id: String,
+    _writer: fs::File,
+}
+impl LoginAttempt {
+    pub fn start(data: &SinomoDataDir, kind: TaskDelegate, label: &str) -> Result<Self, String> {
+        let base = Profile::base(data, kind, label)?;
+        fs::create_dir_all(&base).map_err(|e| e.to_string())?;
+        let writer = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(base.join("login.lock"))
+            .map_err(|e| e.to_string())?;
+        writer
+            .try_lock_exclusive()
+            .map_err(|_| "A sign-in is already in progress for this profile.")?;
+        let id = nonce()?;
+        let revision = if base
+            .join("signed-in")
+            .try_exists()
+            .map_err(|e| e.to_string())?
+            || current_revision(&base)?.is_some()
+        {
+            let parent = base.join("revisions");
+            fs::create_dir_all(&parent).map_err(|e| e.to_string())?;
+            Some(
+                tempfile::Builder::new()
+                    .prefix(&id)
+                    .rand_bytes(0)
+                    .tempdir_in(parent)
+                    .map_err(|e| e.to_string())?,
+            )
+        } else {
+            None
+        };
+        let root = revision.as_ref().map_or(base.as_path(), |r| r.path());
+        Ok(Self {
+            profile: Profile::at(kind, root.to_owned())?,
+            base,
+            revision,
+            id,
+            _writer: writer,
+        })
+    }
+    pub fn prepare(self) -> Result<PreparedLogin, String> {
+        write_marker(&self.profile.root.join("signed-in"), &self.id)?;
+        Ok(PreparedLogin {
+            id: self.id,
+            replacement: self.revision.is_some(),
+            revision: self.revision,
+            base: self.base,
+            _writer: self._writer,
+        })
+    }
+}
+
+/// Retain the candidate only once publication might have made its binding
+/// authoritative. Before that point cancellation drops its temporary home.
+pub struct PreparedLogin {
+    pub id: String,
+    revision: Option<tempfile::TempDir>,
+    replacement: bool,
+    base: PathBuf,
+    _writer: fs::File,
+}
+impl PreparedLogin {
+    pub fn preserve(&mut self) {
+        if let Some(dir) = self.revision.take() {
+            let _ = dir.keep();
+        }
+    }
+    pub fn activate(&mut self) -> Result<(), String> {
+        self.preserve();
+        if self.replacement {
+            write_marker(&self.base.join("current"), &self.id)?;
+        }
+        Ok(())
+    }
 }
 
 pub struct Profile {
@@ -81,11 +219,28 @@ pub struct Profile {
 }
 impl Profile {
     pub fn open(data: &SinomoDataDir, kind: TaskDelegate, label: &str) -> Result<Self, String> {
+        let base = Self::base(data, kind, label)?;
+        let root = match current_revision(&base)? {
+            Some(id) => checked_root(&base, &id)?,
+            None => base,
+        };
+        Self::at(kind, root)
+    }
+    pub fn open_generation(
+        data: &SinomoDataDir,
+        kind: TaskDelegate,
+        label: &str,
+        id: &str,
+    ) -> Result<Self, String> {
+        Self::at(kind, checked_root(&Self::base(data, kind, label)?, id)?)
+    }
+    fn base(data: &SinomoDataDir, kind: TaskDelegate, label: &str) -> Result<PathBuf, String> {
         if label.trim().is_empty() || label.len() > 256 || label.chars().any(char::is_control) {
             return Err("Invalid CLI account label.".into());
         }
-        let root =
-            std::path::absolute(profile_dir(data, kind, label)).map_err(|e| e.to_string())?;
+        std::path::absolute(profile_dir(data, kind, label)).map_err(|e| e.to_string())
+    }
+    fn at(kind: TaskDelegate, root: PathBuf) -> Result<Self, String> {
         let mut builder = fs::DirBuilder::new();
         builder.recursive(true);
         #[cfg(unix)]
@@ -108,24 +263,6 @@ impl Profile {
             kind,
             _lock: lock,
         })
-    }
-    pub fn invalidate(&self) -> Result<(), String> {
-        remove_file_if_exists_and_sync_parent(&self.root.join("signed-in"))
-            .map(|_| ())
-            .map_err(|e| e.to_string())
-    }
-    pub fn finish_login(&self) -> Result<(), String> {
-        let mut nonce = [0; 16];
-        SystemRandom::new()
-            .fill(&mut nonce)
-            .map_err(|_| "Cannot create login identity.")?;
-        let text: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
-        write_file_atomic(
-            &self.root.join("signed-in"),
-            text.as_bytes(),
-            DurableAtomicFileOptions::new("provider", "login"),
-        )
-        .map_err(|e| e.to_string())
     }
     pub fn executable(&self) -> Result<PathBuf, String> {
         let name = format!("{}{}", self.kind.program(), std::env::consts::EXE_SUFFIX);
@@ -235,14 +372,13 @@ pub fn interactive_login(
     kind: TaskDelegate,
     label: &str,
 ) -> Result<(), String> {
-    let profile = Profile::open(data, kind, label)?;
+    let attempt = LoginAttempt::start(data, kind, label)?;
     let cwd = tempfile::tempdir().map_err(|e| e.to_string())?;
-    let mut command = profile.login(cwd.path())?;
-    profile.invalidate()?;
+    let mut command = attempt.profile.login(cwd.path())?;
     if !command.status().map_err(|e| e.to_string())?.success() {
         return Err("Provider sign-in did not complete.".into());
     }
-    profile.finish_login()
+    attempt.prepare()?.activate()
 }
 
 /// Read only the public identity the vendor CLI reports. No token store is opened.

@@ -582,9 +582,21 @@ pub(super) fn access_row(
                 c.form.credential_ref.clone(),
                 c.form.chat_access.clone(),
                 c.form.enabled,
+                c.owner_name.clone(),
+                c.requester_name.clone(),
+                c.requester_id.clone(),
             )
         }),
-        move |(provider, account, reference, access, enabled)| {
+        move |(
+            provider,
+            account,
+            reference,
+            access,
+            enabled,
+            owner_name,
+            requester_name,
+            requester_id,
+        )| {
             use sinomo_runtime::api::vault::provider::ChatAccess;
             if reference.is_none() {
                 return WidgetPod::new(SizedBox::new());
@@ -628,16 +640,19 @@ pub(super) fn access_row(
                     SettingRow::new("Device access").help("Enable this account to use it in chat.")
                 }
                 Some(ChatAccess::NeedsAccess { owner }) => {
-                    let location = owner.as_ref().map_or_else(
-                        || "the credential’s owner device".to_string(),
-                        |id| format!("the credential’s owner device ({id})"),
+                    let owner_id = owner.as_ref().map(|id| id.as_str()).unwrap_or("Unknown");
+                    let title = SettingRow::new("This device needs access")
+                        .help(format!(
+                            "On {owner_name}, grant {requester_name} access to {} · {account}.",
+                            provider_display_name(provider)
+                        ))
+                        .build(&s);
+                    let detail = format!(
+                        "On the owner device ({owner_id}), open Settings → Credentials, select {provider} · {account}, then Access → Grant use. Choose device {requester_id}, Model service, and Chat."
                     );
-                    let settings = s.settings();
-                    let requester = settings
-                        .cluster_node_id
-                        .as_deref()
-                        .unwrap_or(&settings.node_id);
-                    SettingRow::new("This device needs access").help(format!("On {location}, open Settings → Credentials, select {provider} · {account}, then Access → Grant use. Choose device {requester}, Model service, and Chat."))
+                    return WidgetPod::new(FieldGroup::new().gap(4.).with_child(title).with_child(
+                        onboarding_disclosure(&r, "Grant details", muted_label(&s, detail)),
+                    ));
                 }
                 Some(ChatAccess::Missing) => SettingRow::new("Credential removed")
                     .help("Reconnect this account to replace its missing credential."),
@@ -718,6 +733,14 @@ mod tests {
             .unwrap();
             let mut st = shared.settings_mut();
             st.provider_forms = crate::backend::config::provider_forms(config.as_ref());
+            st.module_snapshot
+                .nodes
+                .push(crate::backend::modules::ModuleConfigNodeSummary {
+                    node_id: owner.to_string(),
+                    display_name: "Desk".into(),
+                    availability: "online".into(),
+                    local: false,
+                });
             st.open_used_account("openai", "shared");
             crate::backend::config::provider_chat_scopes(&st.provider_forms)
                 .pop()
@@ -751,6 +774,18 @@ mod tests {
                 .with_name(name)
         };
         assert!(window.get_by_text("This device needs access").count()? > 0);
+        assert!(!window.snapshot()?.accessibility.nodes.iter().any(|n| {
+            n.name
+                .as_deref()
+                .is_some_and(|s| s.contains(owner.as_str()))
+        }));
+        assert!(window.snapshot()?.accessibility.nodes.iter().any(|n| {
+            n.name
+                .as_deref()
+                .is_some_and(|s| s.contains("On Desk, grant"))
+        }));
+        assert_eq!(button("Test connection").count()?, 0);
+        button("Grant details").click()?;
         assert!(window.snapshot()?.accessibility.nodes.iter().any(|n| {
             n.name
                 .as_deref()
@@ -847,7 +882,9 @@ mod tests {
                 .with_name(name)
         };
         let choose = |name: &str| -> sui::Result<()> {
-            button("Choose provider").click()?;
+            if shared.settings().provider_add_provider_index.is_some() {
+                button("Choose provider").click()?;
+            }
             window
                 .get_by_role(sui::SemanticsRole::RadioButton)
                 .with_name(name)
@@ -921,6 +958,7 @@ mod tests {
             st.open_provider_add();
         }
         app.run_until_idle()?;
+        choose("Claude (account sign-in)")?;
         button("Sign in to this account").click()?;
         window
             .get_by_role(sui::SemanticsRole::Link)
@@ -966,6 +1004,10 @@ mod tests {
                 .get_by_role(sui::SemanticsRole::Button)
                 .with_name(name)
         };
+        window
+            .get_by_role(sui::SemanticsRole::RadioButton)
+            .with_name("Anthropic (API key)")
+            .click()?;
         button("Choose provider").expect().to_be_visible()?;
         window
             .get_by_role(sui::SemanticsRole::TextInput)

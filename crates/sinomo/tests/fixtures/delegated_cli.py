@@ -14,7 +14,10 @@ home = Path.home()
 login = home / "fixture-login"
 assert not any(key in os.environ for key in ("ANTHROPIC_API_KEY", "GOOGLE_API_KEY",
                                              "CLAUDE_CODE_OAUTH_TOKEN", "OPENAI_API_KEY", "CODEX_API_KEY", "SINOMO_DATA_DIR"))
-assert home.name == "home" and home.parent.parent.name == "accounts"
+assert home.name == "home"
+assert home.parent.parent.name == "accounts" or (
+    home.parent.parent.name == "revisions" and home.parents[3].name == "accounts"
+)
 if claude:
     assert Path(os.environ["CLAUDE_CONFIG_DIR"]).parent == home
 elif codex:

@@ -327,12 +327,13 @@ pub struct SettingsState {
     /// An in-progress provider device-login flow (Providers section), if any.
     pub device_login: Option<DeviceLogin>,
     pub provider_add_open: bool,
-    pub provider_add_provider_index: usize,
+    pub provider_add_provider_index: Option<usize>,
     pub provider_add_account: String,
     credentials: credentials::CredentialForm,
     provider_editor: Option<provider_credentials::Editor>,
     native_login: Option<native_login::Panel>,
     native_login_epoch: u64,
+    delegate_availability: provider_availability::Availability,
     provider_status_checked: Option<Instant>,
     provider_editor_epoch: u64,
     pub provider_add_model: String,
@@ -592,7 +593,7 @@ struct SettingsConfigurationStructure {
 #[derive(Clone, Debug, Default, PartialEq)]
 struct SettingsProviderStructure {
     add_open: bool,
-    add_provider_index: usize,
+    add_provider_index: Option<usize>,
     add_auth: ProviderAddAuth,
     action_error: Option<String>,
     action_status: Option<ProviderActionStatus>,
@@ -600,6 +601,9 @@ struct SettingsProviderStructure {
     usage_expanded: Vec<String>,
     expanded: Vec<String>,
     providers: Vec<(ProviderForm, ProviderHealthState)>,
+    device_names: std::collections::BTreeMap<String, String>,
+    available_delegates: std::collections::BTreeMap<sinomo_runtime::core::Id, bool>,
+    requesting_node: String,
     pending: bool,
 }
 
@@ -607,6 +611,7 @@ struct SettingsProviderStructure {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 enum ProviderAddAuth {
     #[default]
+    Unselected,
     DeviceLogin,
     None,
     NativeCli,
@@ -791,10 +796,19 @@ pub(crate) fn settings_structure_key(shared: &Shared) -> SettingsStructureKey {
             expanded: settings.advanced_detail_expanded.clone(),
             ui_revision: settings.config_ui_revision,
         };
+        let device_names = provider_device_names(shared, &settings);
         let providers = SettingsProviderStructure {
+            device_names,
+            requesting_node: settings
+                .cluster_node_id
+                .clone()
+                .unwrap_or_else(|| settings.node_id.clone()),
+            available_delegates: settings.delegate_availability.snapshot(),
             add_open: settings.provider_add_open,
             add_provider_index: settings.provider_add_provider_index,
-            add_auth: if settings.provider_add_uses_device_login()
+            add_auth: if settings.provider_add_provider_index.is_none() {
+                ProviderAddAuth::Unselected
+            } else if settings.provider_add_uses_device_login()
                 || settings.provider_add_provider() == "claude"
             {
                 ProviderAddAuth::DeviceLogin
@@ -1957,13 +1971,14 @@ impl SettingsState {
             field_errors: std::collections::HashMap::new(),
             device_login: None,
             provider_add_open: false,
-            provider_add_provider_index: 0,
+            provider_add_provider_index: None,
             provider_add_account: "default".to_string(),
             credentials: Default::default(),
             provider_editor: None,
             native_login: None,
             native_login_epoch: 0,
             provider_editor_epoch: 0,
+            delegate_availability: Default::default(),
             provider_status_checked: None,
             provider_add_model: provider_default_model(CONFIGURABLE_PROVIDERS[0]),
             provider_add_base_url: String::new(),
@@ -2087,13 +2102,14 @@ impl SettingsState {
             field_errors: std::collections::HashMap::new(),
             device_login: None,
             provider_add_open: false,
-            provider_add_provider_index: 0,
+            provider_add_provider_index: None,
             provider_add_account: "default".to_string(),
             credentials: Default::default(),
             provider_editor: None,
             native_login: None,
             native_login_epoch: 0,
             provider_editor_epoch: 0,
+            delegate_availability: Default::default(),
             provider_status_checked: None,
             provider_add_model: provider_default_model(CONFIGURABLE_PROVIDERS[0]),
             provider_add_base_url: String::new(),
@@ -3308,6 +3324,9 @@ impl SettingsState {
         if section == SettingsSection::Providers && self.selected != Some(section) {
             self.provider_refresh_needed = true;
         }
+        if section != SettingsSection::Providers && self.native_login.is_some() {
+            native_login::close(self);
+        }
         if section != SettingsSection::Providers && self.provider_editor.is_some() {
             self.close_provider_add();
         }
@@ -3338,10 +3357,11 @@ impl SettingsState {
         self.provider_action_error = None;
         self.provider_action_status = None;
         self.provider_remove_confirming = None;
-        if self.provider_add_model.trim().is_empty() {
-            self.provider_add_model = provider_default_model(self.provider_add_provider());
-        }
-        self.start_add_credentials();
+        self.close_provider_editor();
+        self.provider_add_provider_index = None;
+        self.provider_add_account.clear();
+        self.provider_add_model.clear();
+        self.provider_add_base_url.clear();
     }
 
     fn toggle_connection_detail(&mut self, tab: Tab) {
@@ -3813,10 +3833,10 @@ impl SettingsState {
     }
 
     fn provider_add_provider(&self) -> &'static str {
-        CONFIGURABLE_PROVIDERS
-            .get(self.provider_add_provider_index)
+        self.provider_add_provider_index
+            .and_then(|i| CONFIGURABLE_PROVIDERS.get(i))
             .copied()
-            .unwrap_or(CONFIGURABLE_PROVIDERS[0])
+            .unwrap_or("")
     }
 
     fn provider_add_uses_device_login(&self) -> bool {
@@ -3827,7 +3847,7 @@ impl SettingsState {
         if index >= CONFIGURABLE_PROVIDERS.len() {
             return;
         }
-        self.provider_add_provider_index = index;
+        self.provider_add_provider_index = Some(index);
         self.provider_add_model = provider_default_model(self.provider_add_provider());
         self.provider_add_error = None;
         self.mark_draft_changed(SettingsOperationDomain::Providers);
@@ -3891,6 +3911,10 @@ impl SettingsState {
     /// section menu. Wide layouts normally have no back affordance, but clearing
     /// `selected` is harmless because the wide view always supplies a fallback.
     pub(crate) fn navigate_back(&mut self) -> bool {
+        if self.native_login.is_some() {
+            native_login::close(self);
+            return true;
+        }
         if self.provider_editor.is_some() {
             self.close_provider_add();
             return true;
@@ -5701,7 +5725,7 @@ fn provider_enabled_count(forms: &[ProviderForm]) -> usize {
 fn provider_ready_count(forms: &[ProviderForm]) -> usize {
     forms
         .iter()
-        .filter(|form| form.enabled && form.signed_in)
+        .filter(|form| chat_account(form) && form.enabled && form.signed_in)
         .count()
 }
 
@@ -5711,10 +5735,39 @@ fn provider_accounts_summary(forms: &[ProviderForm]) -> String {
     format!("{total} total · {enabled} enabled")
 }
 
+fn chat_account(form: &ProviderForm) -> bool {
+    sinomo_lm::TaskDelegate::for_provider(&form.provider).is_none()
+}
+
+fn provider_device_names(
+    shared: &Shared,
+    settings: &SettingsState,
+) -> std::collections::BTreeMap<String, String> {
+    let cluster = shared.cluster();
+    cluster
+        .snapshot
+        .nodes
+        .iter()
+        .map(|n| (&n.node_id, &n.display_name))
+        .chain(
+            settings
+                .module_snapshot
+                .nodes
+                .iter()
+                .map(|n| (&n.node_id, &n.display_name)),
+        )
+        .filter(|(id, name)| !name.is_empty() && id != name)
+        .map(|(id, name)| (id.clone(), name.clone()))
+        .collect()
+}
+
 fn provider_ready_summary(forms: &[ProviderForm]) -> String {
-    let enabled = provider_enabled_count(forms);
+    let enabled = forms
+        .iter()
+        .filter(|f| chat_account(f) && f.enabled)
+        .count();
     let ready = provider_ready_count(forms);
-    if forms.is_empty() {
+    if !forms.iter().any(chat_account) {
         "0 ready".to_string()
     } else if enabled == 0 {
         "0 ready · all accounts disabled".to_string()
@@ -5730,7 +5783,13 @@ fn provider_sidebar_preview(forms: &[ProviderForm]) -> String {
     if forms.is_empty() {
         return "Not set up".to_string();
     }
-    let enabled = provider_enabled_count(forms);
+    if !forms.iter().any(chat_account) {
+        return "Task delegation".into();
+    }
+    let enabled = forms
+        .iter()
+        .filter(|f| chat_account(f) && f.enabled)
+        .count();
     let ready = provider_ready_count(forms);
     if ready > 0 {
         format!("{ready} ready")
@@ -6082,15 +6141,6 @@ where
     ThemedPadding::new(reader, |theme| theme.metrics.data_row_padding, child)
 }
 
-fn provider_model_label(form: &ProviderForm) -> String {
-    let model = form.default_model.trim();
-    if model.is_empty() {
-        "provider default".to_string()
-    } else {
-        model.to_string()
-    }
-}
-
 fn provider_capabilities_summary(provider: &str) -> String {
     let capabilities = provider_capabilities(provider);
     let mut labels = Vec::new();
@@ -6146,34 +6196,20 @@ fn provider_credential_note(form: &ProviderForm) -> &'static str {
 }
 
 fn provider_chat_default_summary(forms: &[ProviderForm]) -> String {
-    if forms.is_empty() {
-        return "not configured".to_string();
-    }
-    let (form, fallback) = forms
-        .iter()
-        .find(|form| form.is_default)
-        .map(|form| (form, false))
-        .or_else(|| {
-            forms
-                .iter()
-                .find(|form| form.enabled && form.signed_in)
-                .or_else(|| forms.iter().find(|form| form.enabled))
-                .or_else(|| forms.first())
-                .map(|form| (form, true))
-        })
-        .expect("forms is not empty");
-
+    // provider_forms marks the account selected by the runtime's configured_chat_default.
+    let Some((form, model)) = forms.iter().filter(|f| chat_account(f)).find_map(|f| {
+        f.chat_default_model.as_deref().map(|model| (f, model))
+    }) else {
+        return "No chat provider configured".into();
+    };
     let mut notes = Vec::new();
-    if fallback {
-        notes.push("fallback");
-    }
     if !form.enabled {
         notes.push("disabled");
     } else if !form.signed_in {
         notes.push(provider_credential_note(form));
     }
 
-    let summary = format!("{} / {}", form.display_name, provider_model_label(form));
+    let summary = format!("{} / {model}", form.display_name);
     if notes.is_empty() {
         summary
     } else {
@@ -6806,7 +6842,7 @@ fn queue_settings_operation(
 }
 
 pub(crate) fn pump_background_operations(shared: &Shared) -> bool {
-    let native_changed = native_login::pump(shared);
+    let native_changed = native_login::pump(shared) | provider_availability::pump(shared);
     if matches!(shared.active_tab(), Tab::Settings | Tab::Sinomo) {
         let in_chat = shared.active_tab() == Tab::Sinomo;
         let keys = {
@@ -9744,6 +9780,10 @@ const COPY_DIAGNOSTIC_SUMMARY_LABEL: &str = "Copy summary";
 /// One provider account card's state. `index` addresses the account in the provider forms.
 #[derive(Clone, Debug, PartialEq)]
 struct ProviderCardStructure {
+    delegate_status: String,
+    requester_name: String,
+    owner_name: String,
+    requester_id: String,
     index: usize,
     form: ProviderForm,
     health: ProviderHealthState,
@@ -9778,7 +9818,28 @@ fn provider_cards(providers: &SettingsProviderStructure) -> Vec<ProviderCardStru
         .enumerate()
         .map(|(index, (form, health))| {
             let key = provider_account_key(&form.provider, &form.account);
+            let name = |id: &str| providers.device_names.get(id).map(String::as_str);
+            let owner_name = match &form.chat_access {
+                Some(sinomo_runtime::api::vault::provider::ChatAccess::NeedsAccess {
+                    owner: Some(owner),
+                }) => name(owner.as_str()),
+                _ => None,
+            }
+            .unwrap_or("the credential owner’s device")
+            .to_owned();
+            let delegate_status = provider_availability::label(
+                form,
+                &providers.available_delegates,
+                &providers.device_names,
+                &providers.requesting_node,
+            );
             ProviderCardStructure {
+                delegate_status,
+                requester_id: providers.requesting_node.clone(),
+                owner_name,
+                requester_name: name(&providers.requesting_node)
+                    .unwrap_or("this device")
+                    .to_owned(),
                 index,
                 form: form.clone(),
                 health: health.clone(),
@@ -9844,14 +9905,12 @@ fn provider_card(
         let account = form.account.clone();
         return widgets::Boxed::new(
             SectionCard::new(form.display_name.clone())
-                .description_from(text("delegate locations", |c| {
-                    provider_card_description(&c.form)
-                }))
+                .description_from(text("delegate locations", |c| c.delegate_status.clone()))
                 .header_action(enable_switch)
                 .row(
                     SettingRow::new("Task delegation")
-                        .help("Sign in independently on each execution node.")
-                        .control(sui::Button::new("Manage CLI login").on_press(move || {
+                        .help("Manage the login and which devices may send tasks to its execution node.")
+                        .control(sui::Button::new("Manage CLI login").theme_when(clone_reader(reader)).on_press(move || {
                             let binding = state
                                 .settings()
                                 .provider_forms
@@ -9862,6 +9921,14 @@ fn provider_card(
                         }))
                         .build(shared),
                 )
+                .row(revealed(
+                    onboarding_disclosure(
+                        reader, "Account details",
+                        settings_label(shared, "", TextSize::Sm)
+                            .text_from(text("linked account details", |c| provider_card_description(&c.form))),
+                    ),
+                    watch("shared delegation account", |c| c.form.node_account.is_some()),
+                ))
                 .build(shared, reader),
         );
     }
@@ -9899,9 +9966,28 @@ fn provider_card(
     let header_actions = Stack::horizontal()
         .gap(8.0)
         .alignment(Alignment::Center)
-        .with_child(health_badge)
+        .with_child(revealed(
+            health_badge,
+            watch("show connection health", |c| {
+                !matches!(
+                    c.form.chat_access,
+                    Some(sinomo_runtime::api::vault::provider::ChatAccess::NeedsAccess { .. })
+                )
+            }),
+        ))
         .with_child(enable_switch);
 
+    let needs_access = watch("provider grant required", |c| {
+        matches!(
+            c.form.chat_access,
+            Some(sinomo_runtime::api::vault::provider::ChatAccess::NeedsAccess { .. })
+        )
+    });
+    let show_operations = derived(
+        needs_access.clone(),
+        "provider operations available",
+        |needs| !*needs,
+    );
     let test_button = {
         let s = shared.clone();
         let provider = form.provider.clone();
@@ -9998,7 +10084,7 @@ fn provider_card(
                 .theme_when(clone_reader(reader)),
         )
         .selected_from(card.select_named("settings provider chat default", |card| {
-            usize::from(card.form.is_default)
+            usize::from(card.form.chat_default_model.is_some())
         }));
 
     // The model select's options have no reader form; only this row follows the option list.
@@ -10133,16 +10219,23 @@ fn provider_card(
                     sinomo_lm::node_accounts::manages(&card.form.provider)
                 }),
             ))
-            .row(
+            .row(revealed(
                 SettingRow::new("Connection")
                     .help_from(connection_help)
                     .control(test_control)
                     .build(shared),
-            )
+                show_operations.clone(),
+            ))
             .row(revealed(
                 error_row,
                 watch("settings provider has error", |card| {
                     card.health.error.is_some()
+                        && !matches!(
+                            card.form.chat_access,
+                            Some(
+                                sinomo_runtime::api::vault::provider::ChatAccess::NeedsAccess { .. }
+                            )
+                        )
                 }),
             ))
             .row(revealed(
@@ -10151,17 +10244,20 @@ fn provider_card(
                     .control(chat_default_control)
                     .build(shared),
                 watch("settings inference routing", |card| {
-                    card.form.provider != "agy" || card.form.node_account.is_none()
+                    !matches!(
+                        card.form.chat_access,
+                        Some(sinomo_runtime::api::vault::provider::ChatAccess::NeedsAccess { .. })
+                    )
                 }),
             ))
-            .row(model_row)
+            .row(revealed(model_row, show_operations.clone()))
             .row(revealed(
                 SettingRow::new("Model discovery")
                     .help_from(discovery_error)
                     .build(shared),
                 has_discovery_error,
             ))
-            .row(usage_summary)
+            .row(revealed(usage_summary, show_operations))
             .row(revealed(
                 usage_details,
                 watch("settings provider usage shown", |card| {
@@ -11286,7 +11382,7 @@ fn provider_section_signature(shared: &Shared) -> String {
     let settings = shared.settings();
     let mut parts = vec![
         format!("add:{}", settings.provider_add_open),
-        format!("add-provider:{}", settings.provider_add_provider_index),
+        format!("add-provider:{:?}", settings.provider_add_provider_index),
         format!("action-error:{:?}", settings.provider_action_error),
         format!("action-status:{:?}", settings.provider_action_status),
         format!("remove:{:?}", settings.provider_remove_confirming),
@@ -11301,7 +11397,7 @@ fn provider_section_signature(shared: &Shared) -> String {
             form.account,
             form.enabled,
             form.signed_in,
-            form.is_default,
+            form.chat_default_model.is_some(),
             form.default_model,
             form.display_name,
             form.reasoning_budget_tokens,
@@ -11351,9 +11447,7 @@ fn provider_list_view(shared: &Shared, reader: &ThemeReader) -> impl Widget + us
     };
 
     let empty = SectionCard::new("No provider accounts yet")
-        .description(
-            "Add an account to start chatting. Providers sign in with an API key or a device login.",
-        )
+        .description("Connect a model for chat or sign in to a CLI agent to delegate tasks.")
         .row(Align::new(Alignment::Start, Alignment::Center, add(true)))
         .row(revealed(error_row(error.clone()), has_error.clone()))
         .row(details(
@@ -11481,53 +11575,72 @@ fn provider_setup_label(provider: &str) -> String {
 }
 
 fn setup_provider_picker(shared: &Shared, reader: &ThemeReader) -> impl Widget + use<> {
-    let open = Signal::named("provider choices open", false);
-    let selected = settings_projection(shared, "provider choice", |s| {
-        s.providers.add_provider_index
+    let chosen = settings_projection(shared, "provider chosen", |s| {
+        s.providers.add_provider_index.is_some()
     });
-    let mut choices = Flex::horizontal().wrap(FlexWrap::Wrap).gap(8.0);
-    for (index, provider) in CONFIGURABLE_PROVIDERS.iter().enumerate() {
-        let s = shared.clone();
+    let state = shared.clone();
+    let theme = reader.clone();
+    RebuildOnChange::key_from(chosen, move |chosen| {
+        let shared = &state;
+        let reader = &theme;
+        let open = Signal::named("provider choices open", !*chosen);
+        let selected = settings_projection(shared, "provider choice", |s| {
+            s.providers.add_provider_index
+        });
+        let mut chat = Flex::horizontal().wrap(FlexWrap::Wrap).gap(8.0);
+        let mut delegates = Flex::horizontal().wrap(FlexWrap::Wrap).gap(8.0);
+        for (index, provider) in CONFIGURABLE_PROVIDERS.iter().enumerate() {
+            let s = shared.clone();
+            let expanded = open.clone();
+            let choice = sui::RadioButton::new(provider_setup_label(provider))
+                .theme_when(clone_reader(reader))
+                .checked_from(derived(selected.clone(), "selected provider", move |i| {
+                    *i == Some(index)
+                }))
+                .on_change(move |_| {
+                    if s.settings().provider_add_provider_index != Some(index) {
+                        s.settings_mut().set_provider_add_provider(index);
+                    }
+                    expanded.set(false);
+                });
+            if sinomo_lm::TaskDelegate::for_provider(provider).is_some() {
+                delegates = delegates.with_child(choice);
+            } else {
+                chat = chat.with_child(choice);
+            }
+        }
+        let choices = FieldGroup::new()
+            .gap(6.)
+            .with_child(primary_label(shared, "Chat and models"))
+            .with_child(chat)
+            .with_child(primary_label(shared, "Delegate a task"))
+            .with_child(delegates);
+        let current = derived(selected, "selected provider name", |i| {
+            i.and_then(|i| CONFIGURABLE_PROVIDERS.get(i))
+                .map(|id| provider_setup_label(id))
+                .unwrap_or_default()
+        });
         let expanded = open.clone();
-        let choice = sui::RadioButton::new(provider_setup_label(provider))
-            .theme_when(clone_reader(reader))
-            .checked_from(derived(selected.clone(), "selected provider", move |i| {
-                *i == index
-            }))
-            .on_change(move |_| {
-                if s.settings().provider_add_provider_index != index {
-                    s.settings_mut().set_provider_add_provider(index);
-                }
-                expanded.set(false);
-            });
-        choices = choices.with_child(choice);
-    }
-    let current = derived(selected, "selected provider name", |i| {
-        provider_setup_label(
-            CONFIGURABLE_PROVIDERS
-                .get(*i)
-                .unwrap_or(&CONFIGURABLE_PROVIDERS[0]),
-        )
-    });
-    let expanded = open.clone();
-    let control = Flex::horizontal()
-        .wrap(FlexWrap::Wrap)
-        .gap(8.0)
-        .with_child(value_text_from(shared, current))
-        .with_child(disclosure_toggle(
-            reader,
-            open.clone(),
-            "Choose provider",
-            "Hide providers",
-            move || {
-                expanded.set(!expanded.get());
-            },
-        ));
-    FieldGroup::new()
-        .fill_width(true)
-        .gap(8.0)
-        .with_child(inline_row("Provider", control).theme_when(clone_reader(reader)))
-        .with_child(revealed(choices, open))
+        let control = Flex::horizontal()
+            .wrap(FlexWrap::Wrap)
+            .gap(8.0)
+            .with_child(value_text_from(shared, current))
+            .with_child(disclosure_toggle(
+                reader,
+                open.clone(),
+                "Choose provider",
+                "Hide providers",
+                move || {
+                    expanded.set(!expanded.get());
+                },
+            ));
+        let mut group = FieldGroup::new().fill_width(true).gap(8.);
+        if *chosen {
+            group =
+                group.with_child(inline_row("Provider", control).theme_when(clone_reader(reader)));
+        }
+        WidgetPod::new(group.with_child(revealed(choices, open)))
+    })
 }
 
 fn provider_add_view(shared: &Shared, reader: &ThemeReader) -> impl Widget + use<> {
@@ -11560,7 +11673,10 @@ fn provider_add_view(shared: &Shared, reader: &ThemeReader) -> impl Widget + use
     let private = settings_projection(shared, "provider uses protected setup", |s| {
         matches!(
             s.providers.add_auth,
-            ProviderAddAuth::DeviceLogin | ProviderAddAuth::Vault | ProviderAddAuth::NativeCli
+            ProviderAddAuth::Unselected
+                | ProviderAddAuth::DeviceLogin
+                | ProviderAddAuth::Vault
+                | ProviderAddAuth::NativeCli
         )
     });
     let advanced = FieldGroup::new()
@@ -11572,12 +11688,17 @@ fn provider_add_view(shared: &Shared, reader: &ThemeReader) -> impl Widget + use
             |settings| settings.provider_add_account.clone(),
             |settings, value| settings.set_provider_add_account(value),
         ))
-        .with_child(field(
-            "provider-add-model",
-            "Default model",
-            "Provider default",
-            |settings| settings.provider_add_model.clone(),
-            |settings, value| settings.set_provider_add_model(value),
+        .with_child(revealed(
+            field(
+                "provider-add-model",
+                "Default model",
+                "Provider default",
+                |settings| settings.provider_add_model.clone(),
+                |settings, value| settings.set_provider_add_model(value),
+            ),
+            settings_projection(shared, "model provider defaults", |s| {
+                s.providers.add_auth != ProviderAddAuth::NativeCli
+            }),
         ))
         .with_child(
             SwitchView::new()
@@ -11601,28 +11722,42 @@ fn provider_add_view(shared: &Shared, reader: &ThemeReader) -> impl Widget + use
         .fill_width(true)
         .gap(8.)
         .with_child(setup_provider_picker(shared, reader))
-        .with_child(onboarding_disclosure(reader, "Advanced", advanced))
         .with_child(provider_credentials::view(shared, reader, true))
         .with_child(revealed(
             {
                 let state = shared.clone();
-                sui::Button::new("Set up CLI login").on_press(move || {
-                    let (kind, label) = {
-                        let st = state.settings();
-                        (
-                            sinomo_lm::TaskDelegate::for_provider(st.provider_add_provider()),
-                            sinomo_runtime::api::lm::normalize_provider_account_name(Some(
-                                &st.provider_add_account,
-                            )),
-                        )
-                    };
-                    if let Some(kind) = kind {
-                        native_login::open(&state, kind, label, None);
-                    }
-                })
+                sui::Button::new("Set up CLI login")
+                    .theme_when(clone_reader(reader))
+                    .primary_action()
+                    .on_press(move || {
+                        let (kind, label) = {
+                            let st = state.settings();
+                            (
+                                sinomo_lm::TaskDelegate::for_provider(st.provider_add_provider()),
+                                sinomo_runtime::api::lm::normalize_provider_account_name(Some(
+                                    &st.provider_add_account,
+                                )),
+                            )
+                        };
+                        if let Some(kind) = kind {
+                            let binding = state
+                                .settings()
+                                .provider_forms
+                                .iter()
+                                .find(|f| f.provider == kind.id() && f.account == label)
+                                .and_then(|f| f.node_account.clone());
+                            native_login::open(&state, kind, label, binding);
+                        }
+                    })
             },
             settings_projection(shared, "provider uses external CLI", |s| {
                 s.providers.add_auth == ProviderAddAuth::NativeCli
+            }),
+        ))
+        .with_child(revealed(
+            onboarding_disclosure(reader, "Advanced", advanced),
+            settings_projection(shared, "provider selected for advanced", |s| {
+                s.providers.add_provider_index.is_some()
             }),
         ))
         .with_child(feedback_slot(shared, reader, |s| {
@@ -11684,12 +11819,15 @@ fn provider_add_view(shared: &Shared, reader: &ThemeReader) -> impl Widget + use
         .with_child(revealed(
             {
                 let s = shared.clone();
-                sui::Button::new("Cancel").on_press(move || s.settings_mut().close_provider_add())
+                sui::Button::new("Cancel")
+                    .theme_when(clone_reader(reader))
+                    .on_press(move || s.settings_mut().close_provider_add())
             },
             settings_projection(shared, "protected entry unavailable", |s| {
                 matches!(
                     s.providers.add_auth,
-                    ProviderAddAuth::DeviceLogin
+                    ProviderAddAuth::Unselected
+                        | ProviderAddAuth::DeviceLogin
                         | ProviderAddAuth::Vault
                         | ProviderAddAuth::NativeCli
                 ) && !s.provider_editor_open
@@ -11697,16 +11835,16 @@ fn provider_add_view(shared: &Shared, reader: &ThemeReader) -> impl Widget + use
         ));
 
     let title = settings_projection(shared, "settings provider add title", |snapshot| {
-        CONFIGURABLE_PROVIDERS
-            .get(snapshot.providers.add_provider_index)
+        snapshot
+            .providers
+            .add_provider_index
+            .and_then(|index| CONFIGURABLE_PROVIDERS.get(index))
             .map(|provider| format!("Add {}", provider_display_name(provider)))
             .unwrap_or_else(|| ADD_PROVIDER_LABEL.to_string())
     });
     SectionCard::new(title.get())
         .title_from(title)
-        .description(
-            "Add an account, then adjust low-level defaults from the provider card when needed.",
-        )
+        .description("Choose an account for chat or an agent to run delegated tasks.")
         .row(body)
         .build(shared, reader)
 }
@@ -18354,7 +18492,7 @@ mod tests {
         parts.extend(settings.provider_forms.iter().map(|form| {
             format!(
                 "{}@{}:{}:{}",
-                form.provider, form.account, form.is_default, form.default_model
+                form.provider, form.account, form.chat_default_model.is_some(), form.default_model
             )
         }));
         parts.join("\u{1f}")
@@ -19769,7 +19907,11 @@ mod tests {
                 "provider-add-model",
                 "Choose provider",
             ],
-            |shared| shared.settings_mut().open_provider_add(),
+            |shared| {
+                let mut st = shared.settings_mut();
+                st.open_provider_add();
+                st.set_provider_add_provider(0);
+            },
             &[
                 ("picking another provider", &|shared: &Shared| {
                     shared.settings_mut().set_provider_add_provider(1)
@@ -21114,8 +21256,8 @@ mod tests {
         assert_eq!(config.default_provider.as_deref(), Some("deepseek"));
         assert_eq!(config.default_account.as_deref(), Some("default"));
         assert_eq!(config.default_model.as_deref(), Some("deepseek-v4-flash"));
-        assert!(state.provider_forms[1].is_default);
-        assert!(!state.provider_forms[0].is_default);
+        assert!(state.provider_forms[1].chat_default_model.is_some());
+        assert!(state.provider_forms[0].chat_default_model.is_none());
         assert_ne!(
             before_signature,
             provider_section_signature_for_state(&state),
@@ -21864,9 +22006,7 @@ mod tests {
             {
                 break;
             }
-            if pump_background_operations(&shared) {
-                break;
-            }
+            pump_background_operations(&shared);
             std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(
@@ -22062,9 +22202,7 @@ mod tests {
             {
                 break;
             }
-            if pump_background_operations(&shared) {
-                break;
-            }
+            pump_background_operations(&shared);
             std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(
@@ -22153,7 +22291,7 @@ mod tests {
         assert!(
             window
                 .get_by_text(
-                    "Add an account to start chatting. Providers sign in with an API key or a device login."
+                    "Connect a model for chat or sign in to a CLI agent to delegate tasks."
                 )
                 .count()?
                 >= 1,
@@ -22180,6 +22318,10 @@ mod tests {
             .click()?;
 
         assert!(shared.settings().provider_add_open);
+        window
+            .get_by_role(sui::SemanticsRole::RadioButton)
+            .with_name("Anthropic (API key)")
+            .click()?;
         assert!(
             window.get_by_text("Add Anthropic").count()? >= 1,
             "Add provider should switch into the add form"
@@ -23503,8 +23645,9 @@ mod tests {
 }
 
 mod credentials;
-mod provider_credentials;
 mod native_login;
+mod provider_availability;
+mod provider_credentials;
 mod usage_settings;
 pub(crate) fn open_usage_skill(shared: &Shared, id: &str, version: &str) {
     let selected = (id.to_string(), version.to_string());

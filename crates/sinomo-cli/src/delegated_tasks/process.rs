@@ -42,12 +42,11 @@ fn login_text(bytes: &[u8]) -> String {
 }
 
 pub(super) fn login(data: &SinomoDataDir, login: &Login, job: &Job) -> Result<Reply, String> {
-    let profile = native_cli::Profile::open(data, login.kind, &login.label)?;
+    let attempt = native_cli::LoginAttempt::start(data, login.kind, &login.label)?;
     let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
-    let mut cmd = profile.login(dir.path())?;
+    let mut cmd = attempt.profile.login(dir.path())?;
     cmd.stderr(Stdio::piped());
     job.live(data)?;
-    profile.invalidate()?;
     let mut child = Process::spawn(&mut cmd)?;
     let (tx, rx) = mpsc::sync_channel(32);
     chunks(child.0.stdout.take().unwrap(), tx.clone());
@@ -99,27 +98,31 @@ pub(super) fn login(data: &SinomoDataDir, login: &Login, job: &Job) -> Result<Re
         }
     }
     job.live(data)?;
-    profile.finish_login()?;
     drop(child);
-    let completed = native_cli::generation(data, login.kind, &login.label)?;
-    drop(profile);
-    let reply = confirm(data, login, job)?;
-    if reply != Reply::SavedLocal
-        && job
-            .state
-            .lock()
-            .unwrap()
-            .review
-            .as_ref()
-            .map(|r| &r.generation)
-            != Some(&completed)
-    {
-        return Err("Sign-in changed during confirmation.".into());
+    let mut prepared = attempt.prepare()?;
+    let reply = confirm(data, login, job, Some(&prepared.id), false)?;
+    let mut state = job.state.lock().unwrap();
+    if job.cancel.load(Ordering::Acquire) {
+        return Err("Sign-in was cancelled.".into());
+    }
+    if reply == Reply::SavedLocal {
+        prepared.activate()?;
+    } else {
+        state.prepared = Some(prepared);
     }
     Ok(reply)
 }
-pub(super) fn confirm(data: &SinomoDataDir, login: &Login, job: &Job) -> Result<Reply, String> {
-    let generation = native_cli::generation(data, login.kind, &login.label)?;
+pub(super) fn confirm(
+    data: &SinomoDataDir,
+    login: &Login,
+    job: &Job,
+    bound: Option<&str>,
+    manage_bound: bool,
+) -> Result<Reply, String> {
+    let generation = match bound {
+        Some(id) => id.to_owned(),
+        None => native_cli::generation(data, login.kind, &login.label)?,
+    };
     if !sinomo_runtime::network::ClusterPaths::new(data)
         .state
         .try_exists()
@@ -136,7 +139,13 @@ pub(super) fn confirm(data: &SinomoDataDir, login: &Login, job: &Job) -> Result<
     let config = sinomo_lm::vault::provider_configuration(data)
         .map_err(|e| e.to_string())?
         .0;
-    let identity = native_cli::reported_identity(data, login.kind, &login.label);
+    let identity = if manage_bound {
+        None
+    } else {
+        let profile =
+            native_cli::Profile::open_generation(data, login.kind, &login.label, &generation)?;
+        native_cli::profile_identity(&profile)
+    };
     let suggested = if let Some(id) = &login.expected {
         Some(
             config
@@ -151,18 +160,16 @@ pub(super) fn confirm(data: &SinomoDataDir, login: &Login, job: &Job) -> Result<
     } else {
         node_accounts::suggested_account(&config, login.kind, &login.label, identity.as_deref())
     };
-    if native_cli::generation(data, login.kind, &login.label)? != generation {
-        return Err("Sign-in changed during confirmation.".into());
-    }
-    let identity_observed = identity.is_some();
     let review = node_accounts::review_login(
         data,
         login.kind,
         &login.label,
         generation,
         identity,
+        manage_bound,
         suggested.and_then(|a| a.node_account.as_ref().map(|s| (a.account.as_str(), &s.id))),
     )?;
+    let identity_observed = review.identity_observed();
     let allowed = review.allowed_nodes();
     job.state.lock().unwrap().review = Some(review);
     Ok(Reply::Confirm {

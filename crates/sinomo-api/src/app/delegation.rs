@@ -82,6 +82,19 @@ pub enum Action {
     Cancel {
         id: Id,
     },
+    ManageAccess {
+        id: Id,
+        provider: TaskDelegate,
+        account: String,
+        account_id: Id,
+    },
+    /// Requires a holder which stages replacements in a fresh vendor home.
+    ReplaceLogin {
+        id: Id,
+        provider: TaskDelegate,
+        account: String,
+        account_id: Id,
+    },
 }
 impl Action {
     pub fn operator(&self) -> bool {
@@ -89,6 +102,8 @@ impl Action {
             self,
             Self::Login { .. }
                 | Self::UseLogin { .. }
+                | Self::ManageAccess { .. }
+                | Self::ReplaceLogin { .. }
                 | Self::LoginStatus { .. }
                 | Self::LoginInput { .. }
                 | Self::Link { .. }

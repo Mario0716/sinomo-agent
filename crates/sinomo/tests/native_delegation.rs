@@ -177,7 +177,7 @@ fn check(
         .node_account
         .unwrap();
     assert_eq!(row.id, shared);
-    let selection = Selection {
+    let mut selection = Selection {
         provider: kind,
         account: "work".into(),
         account_id: shared.clone(),
@@ -274,13 +274,23 @@ fn check(
     if let Some(host) = remote_host {
         cli(host, &["node", "permissions", "allow", "remote-management"]);
     }
+    if kind == TaskDelegate::Codex {
+        check_replacement(
+            origin,
+            remote_host.unwrap_or(origin),
+            &rpc,
+            &node,
+            &local,
+            &mut selection,
+        );
+    }
     // Access can be edited without repeating the vendor sign-in.
     let review = Id::generate();
-    let mut state = rpc(Action::UseLogin {
+    let mut state = rpc(Action::ManageAccess {
         id: review.clone(),
         provider: kind,
-        profile: "work".into(),
-        account_id: Some(shared.clone()),
+        account: "work".into(),
+        account_id: shared.clone(),
     })
     .unwrap();
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -330,6 +340,103 @@ fn check(
     })
     .unwrap();
     assert!(rpc(Action::Probe(selection)).is_err());
+}
+// An approved holder remains usable during the browser step and after the CLI
+// exits. Only the confirmed shared binding selects the replacement.
+fn check_replacement(
+    origin: &SinomoDataDir,
+    host: &SinomoDataDir,
+    rpc: &impl Fn(Action) -> Result<Reply, String>,
+    node: &Id,
+    local: &Id,
+    selection: &mut Selection,
+) {
+    let directory =
+        sinomo_lm::native_cli::profile_dir(host, selection.provider, &selection.account);
+    let wait_for = |id: &Id, wanted: fn(&Reply) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let reply = rpc(Action::LoginStatus { id: id.clone() }).unwrap();
+            if wanted(&reply) {
+                return reply;
+            }
+            if let Reply::Failed(error) = reply {
+                panic!("{error}");
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(40));
+        }
+    };
+    for step in 0..3 {
+        let id = Id::generate();
+        rpc(Action::ReplaceLogin {
+            id: id.clone(),
+            provider: selection.provider,
+            account: selection.account.clone(),
+            account_id: selection.account_id.clone(),
+        })
+        .unwrap();
+        wait_for(
+            &id,
+            |r| matches!(r,Reply::Login{output,..} if output.contains("CODE-1234")),
+        );
+        assert!(matches!(
+            rpc(Action::Probe(selection.clone())).unwrap(),
+            Reply::Ready
+        ));
+        let revisions = directory.join("revisions");
+        let candidate = std::fs::read_dir(&revisions)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        if step != 0 {
+            std::fs::write(candidate.join("home/device-approved"), "approved").unwrap();
+            wait_for(&id, |r| matches!(r, Reply::Confirm { .. }));
+            assert!(matches!(
+                rpc(Action::Probe(selection.clone())).unwrap(),
+                Reply::Ready
+            ));
+        }
+        if step != 2 {
+            rpc(Action::CancelLogin { id }).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while candidate.exists() {
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(20));
+            }
+            assert!(matches!(
+                rpc(Action::Probe(selection.clone())).unwrap(),
+                Reply::Ready
+            ));
+        } else {
+            rpc(Action::Link {
+                id,
+                account_id: Some(selection.account_id.clone()),
+                allow_from: vec![local.clone()],
+            })
+            .unwrap();
+            assert!(rpc(Action::Probe(selection.clone())).is_err());
+            let row = sinomo_lm::node_accounts::account(
+                origin,
+                selection.provider.id(),
+                &selection.account,
+            )
+            .unwrap();
+            selection.binding = row.node_account.unwrap().nodes[node].binding.clone();
+            assert!(matches!(
+                rpc(Action::Probe(selection.clone())).unwrap(),
+                Reply::Ready
+            ));
+            assert_eq!(
+                sinomo_lm::native_cli::Profile::open(host, selection.provider, &selection.account)
+                    .unwrap()
+                    .root,
+                candidate
+            );
+        }
+    }
 }
 fn node_id(data: &SinomoDataDir) -> Id {
     sinomo_lm::node_accounts::local_member(data).unwrap().1

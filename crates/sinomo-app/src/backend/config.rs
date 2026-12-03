@@ -876,7 +876,7 @@ mod tests {
         assert!(config.default_provider.is_none());
         let selected = provider_forms(&client)
             .into_iter()
-            .find(|a| a.is_default)
+            .find(|a| a.chat_default_model.is_some())
             .unwrap();
         assert_eq!(
             (
@@ -920,12 +920,12 @@ mod tests {
 
         let forms = provider_forms(&client);
         assert!(forms.iter().any(|form| {
-            form.account == "personal" && form.default_model == "gpt-5-mini" && form.is_default
+            form.account == "personal" && form.default_model == "gpt-5-mini" && form.chat_default_model.is_some()
         }));
         assert!(
             forms
                 .iter()
-                .any(|form| form.account == "work" && !form.is_default)
+                .any(|form| form.account == "work" && !form.chat_default_model.is_some())
         );
     }
 
@@ -1182,8 +1182,8 @@ pub struct ProviderForm {
     pub account: String,
     pub display_name: String,
     pub account_label: String,
-    /// Whether this account is the configured chat default.
-    pub is_default: bool,
+    /// Model selected by the runtime when this account is the chat default.
+    pub chat_default_model: Option<String>,
     pub enabled: bool,
     pub default_model: String,
     /// Complete built-in model options available without credential or network discovery.
@@ -1273,9 +1273,9 @@ pub fn provider_forms(client: &dyn ConfigClient) -> Vec<ProviderForm> {
             } else {
                 account_name.clone()
             },
-            is_default: selected
-                .as_ref()
-                .is_some_and(|s| s.provider == provider && s.account == account_name),
+            chat_default_model: selected.as_ref()
+                .filter(|s| s.provider == provider && s.account == account_name)
+                .map(|s| s.model.clone()),
             enabled: account.enabled,
             supports_reasoning: model_supports_reasoning_effort(&provider, &default_model),
             known_models: sinomo_lm::provider_known_model_ids(&provider),
