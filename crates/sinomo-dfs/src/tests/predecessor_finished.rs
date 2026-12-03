@@ -6,6 +6,7 @@
 //! them first. One test per kind of producer.
 
 use super::*;
+use crate::namespace::next_version;
 
 /// `node`'s copy of `shard`, opened for inspection.
 fn copy_of(
@@ -70,6 +71,19 @@ impl CutShort {
         shard: &str,
         object_id: &DfsObjectId,
     ) -> Self {
+        let object_id = object_id.clone();
+        Self::first_matching(runtime, node, shard, move |effect| {
+            matches!(effect, crate::DfsPreparedMetadataEffect::PutObject { object }
+                if object.object_id == object_id)
+        })
+    }
+
+    fn first_matching(
+        runtime: &crate::test_runtime::DfsTestRuntime,
+        node: &NodeId,
+        shard: &str,
+        matches_effect: impl Fn(&crate::DfsPreparedMetadataEffect) -> bool + Send + Sync + 'static,
+    ) -> Self {
         let shard_root = crate::local_dfs_metadata_shard_path(
             runtime.data_dir(node),
             &crate::DfsMetadataShardId::new(shard),
@@ -80,7 +94,6 @@ impl CutShort {
             runtime.data_dir(node),
             Arc::new({
                 let held = Arc::clone(&held);
-                let object_id = object_id.clone();
                 move |point, _, _| {
                     let crate::runtime_host::DaemonDfsPreDispatchTestPoint::BeforeMetadataEffectPrepare {
                         payload,
@@ -88,10 +101,8 @@ impl CutShort {
                     else {
                         return Ok(());
                     };
-                    if payload.metadata_effects.iter().any(|effect| {
-                        matches!(effect, crate::DfsPreparedMetadataEffect::PutObject { object }
-                            if object.object_id == object_id)
-                    }) && armed.swap(false, Ordering::SeqCst)
+                    if payload.metadata_effects.iter().any(&matches_effect)
+                        && armed.swap(false, Ordering::SeqCst)
                     {
                         *held.lock().unwrap() = Some((
                             payload.operation_id.clone(),
@@ -352,5 +363,165 @@ fn a_job_step_refused_after_a_cut_short_touch_runs_again_and_completes() {
             .unwrap();
         std::thread::sleep(Duration::from_millis(50));
     }
+    cluster.close();
+}
+
+#[test]
+fn a_resumed_directory_move_uses_its_prepared_child_checkpoint() {
+    const FROM: &str = "/users/prepared-child";
+    const TO: &str = "/services/prepared-child";
+    let mut cluster = sifs_two_primary_cluster("predecessor-finished-directory-move");
+    let writer = cluster.replica_node.clone();
+    tree(&mut cluster.replica, &writer, FROM);
+    let users = cluster.users_primary_node.clone();
+    let runtime = &cluster._runtime;
+    let cut = CutShort::first_matching(runtime, &users, "users", |effect| {
+        matches!(effect, crate::DfsPreparedMetadataEffect::PutNamespaceJob { job }
+            if job.root_path == FROM && matches!(job.pending_frames.last(),
+                Some(DfsNamespaceJobFrame::CrossShardAdopt { old_path, .. }) if old_path != FROM))
+    });
+    cluster
+        .replica
+        .set_transport_operation_deadline(Some(Instant::now() + Duration::from_secs(10)));
+    assert!(cluster.replica.posix_rename(FROM, TO).is_err());
+    cluster.replica.set_transport_operation_deadline(None);
+    let job_id = runtime
+        .with_main_maintenance_service(&users, |service| {
+            let (operation_id, hold) = cut
+                .held
+                .lock()
+                .unwrap()
+                .take()
+                .expect("child checkpoint was prepared");
+            let backend = service.metadata_backend().unwrap();
+            let prepare = backend
+                .prepared_operation_record(&operation_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(prepare.status, DfsPreparedOperationStatus::Prepared);
+            let planned = prepare
+                .metadata_effects
+                .iter()
+                .find_map(|effect| match effect {
+                    crate::DfsPreparedMetadataEffect::PutNamespaceJob { job } => Some(job.clone()),
+                    _ => None,
+                })
+                .unwrap();
+            let before = backend.get_namespace_job(&planned.job_id).unwrap().unwrap();
+            assert!(before.processed_object_count < planned.processed_object_count);
+            drop(hold);
+            let resumed = service.run_cross_shard_namespace_job(before, 0).unwrap();
+            assert_eq!(
+                resumed, planned,
+                "resumption must keep the prepared child versions and frames"
+            );
+            assert_eq!(
+                status(service, &operation_id),
+                Some(DfsPreparedOperationStatus::Committed)
+            );
+            planned.job_id
+        })
+        .unwrap();
+    // The zero-step inspection above yielded the job back to its native
+    // driver. Let the registered owner carry any remaining remote phases.
+    crate::maintenance::job_triggers::request_jobs_turn_while_running(
+        &runtime.data_dir(&users).root(),
+        [crate::DfsMetadataShardId::new("users")],
+    );
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let snapshot = copy_of(runtime, &users, "users");
+        if snapshot
+            .tables
+            .namespace_jobs
+            .iter()
+            .any(|job| job.job_id == job_id && job.status == DfsNamespaceJobStatus::Completed)
+            || snapshot
+                .tables
+                .namespace_job_receipts
+                .iter()
+                .any(|receipt| {
+                    receipt.job_id == job_id && receipt.status == DfsNamespaceJobStatus::Completed
+                })
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "original job did not finish: {:?}",
+            snapshot.tables.namespace_jobs
+        );
+        runtime.checkpoint_rpc_observation_window().unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    for name in ["a", "b"] {
+        assert_eq!(
+            cluster
+                .replica
+                .posix_read_file_distributed(&format!("{TO}/{name}"))
+                .unwrap(),
+            name.as_bytes()
+        );
+    }
+    cluster.close();
+}
+
+#[test]
+fn an_interrupted_directory_move_parent_touch_commits_its_original_version_once() {
+    let mut cluster = sifs_two_primary_cluster("predecessor-finished-directory-parent-touch");
+    let users = cluster.users_primary_node.clone();
+    cluster
+        .replica
+        .posix_mkdir_all("/users/timestamp-parent")
+        .unwrap();
+    let runtime = &cluster._runtime;
+    let parent = row(runtime, &users, "users", "/users/timestamp-parent");
+    let cut = CutShort::first_write_of(runtime, &users, "users", &parent.object_id);
+    runtime
+        .with_main_maintenance_service(&users, |service| {
+            let mut original = parent.clone();
+            original.version = next_version(&parent.version);
+            original.modified_at_unix_nanos += 1;
+            original.changed_at_unix_nanos += 1;
+            let phase = "test-directory-move-touch".to_string();
+            assert!(
+                service
+                    .put_visible_object_and_version_with_operation_id(
+                        &original,
+                        None,
+                        Some(phase.clone())
+                    )
+                    .is_err()
+            );
+            assert_eq!(cut.release(service), phase);
+            let mut later = original.clone();
+            later.version = next_version(&original.version);
+            later.modified_at_unix_nanos += 1;
+            for _ in 0..2 {
+                service
+                    .put_visible_object_and_version_with_operation_id(
+                        &later,
+                        None,
+                        Some(phase.clone()),
+                    )
+                    .unwrap();
+            }
+            let backend = service.metadata_backend().unwrap();
+            assert_eq!(
+                backend.get_object(&parent.object_id).unwrap().unwrap(),
+                original
+            );
+            assert!(
+                backend
+                    .get_version(&parent.object_id, &later.version)
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(
+                status(service, &phase),
+                Some(DfsPreparedOperationStatus::Committed)
+            );
+        })
+        .unwrap();
     cluster.close();
 }

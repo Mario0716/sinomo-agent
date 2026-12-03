@@ -7034,6 +7034,20 @@ impl DfsMetadataBackend for LocalShardedMetadataBackend {
         Ok(found)
     }
 
+    fn namespace_job_step_state(
+        &self,
+        file_system_id: &DfsFileSystemId,
+        root_path: &str,
+        job_id: &str,
+    ) -> Result<(
+        Option<DfsNamespaceJobRecord>,
+        Vec<DfsPreparedOperationRecord>,
+    )> {
+        let shard = self.select_shard_id_for_path(file_system_id, root_path)?;
+        self.shard_backend(&shard)?
+            .namespace_job_step_state(file_system_id, root_path, job_id)
+    }
+
     fn get_namespace_job_receipt(&self, job_id: &str) -> Result<Option<DfsNamespaceJobReceipt>> {
         let mut found = None;
         // Every copy: a job receipt lookup meets a closed copy's refusal.

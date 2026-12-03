@@ -1502,6 +1502,19 @@ impl<T: crate::DfsMessageTransport> crate::NetworkedDfsService<T> {
                 &payload.file_system_id,
                 &payload.operation_id,
             )?;
+        // A directory move writes its whole checkpoint. It has no object
+        // version predicate that would reject a plan computed before an
+        // earlier checkpoint took effect. Let its driver read that row again.
+        if existing_prepare.is_none() && !predecessors.is_empty()
+            && matches!(payload.metadata_effects.as_slice(),
+                [crate::DfsPreparedMetadataEffect::PutNamespaceJob { job }]
+                    if job.kind == crate::DfsNamespaceJobKind::RenameDirectoryAcrossShardPrimaries)
+        {
+            return Err(MetadataBackendError::PredecessorFinished {
+                operation_id: payload.operation_id,
+                predecessors,
+            });
+        }
         // A recorded original always keeps its exact filesystem effect (or
         // absence). Only a fresh content/namespace producer supplies a policy.
         if existing_prepare.is_none()

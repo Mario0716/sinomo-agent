@@ -2131,6 +2131,30 @@ impl DfsMetadataTables {
             .collect()
     }
 
+    pub(crate) fn prepared_updates_for_job(
+        &self,
+        job_id: &str,
+    ) -> Result<Vec<DfsPreparedOperationRecord>> {
+        let key = DfsPreparedRowKey::Job(job_id.to_owned());
+        let mut records = Vec::new();
+        if let Some(ids) = self.namespace_prepare_row_owners.get(&key) {
+            for id in ids {
+                let record = self
+                    .prepared_operations_v7
+                    .get(id)
+                    .filter(|record| record.status == DfsPreparedOperationStatus::Prepared)
+                    .ok_or_else(|| {
+                        MetadataBackendError::Serde(format!(
+                            "job {job_id} indexes an unavailable prepare {id}"
+                        ))
+                    })?;
+                records.push(record.clone());
+            }
+        }
+        records.sort_by_key(|record| record.digest.prepare_sequence);
+        Ok(records)
+    }
+
     pub(crate) fn namespace_prepare_object_owner_other_than(
         &self,
         file_system_id: &DfsFileSystemId,
