@@ -1172,14 +1172,18 @@ impl DfsDataPlaneHost for DaemonDfsDataPlaneHost {
             else {
                 return Ok(None);
             };
-            let preflight = warm_daemon_dfs_replica_authority_for_peer_snapshot_before(
-                &cluster_paths,
-                &peer_snapshot,
-                &runtime,
-                peer_deadline,
+            let preflight = tracing::Instrument::instrument(
+                warm_daemon_dfs_replica_authority_for_peer_snapshot_before(
+                    &cluster_paths, &peer_snapshot, &runtime, peer_deadline,
+                ),
+                tracing::trace_span!(target: "sinomo.perf", "dfs.metadata.replica_context.preflight",
+                    stage = "dfs.metadata.replica_context.preflight"),
             )
             .await
             .map_err(|source| DfsDataPlaneHostError::new(source.to_string()))?;
+            let _resolve = tracing::trace_span!(target: "sinomo.perf",
+                "dfs.metadata.replica_context.resolve", stage = "dfs.metadata.replica_context.resolve")
+                .entered();
             let projection = preflight
                 .authority
                 .retained_complete_prefix_for_generation(preflight.generation)

@@ -1706,6 +1706,9 @@ pub(super) fn read_native_dfs_peer_configuration(
     state: &sinomo_core::ClusterBootstrapState,
     deadline: impl Into<Option<Instant>>,
 ) -> Result<(Vec<sinomo_core::kv::KvEntry>, Vec<sinomo_core::kv::KvEntry>), sinomo_dfs::DfsError> {
+    let _configuration = tracing::trace_span!(target: "sinomo.perf",
+        "dfs.peer_snapshot.configuration", stage = "dfs.peer_snapshot.configuration")
+    .entered();
     let wal_paths = cluster_paths
         .kv_paths()
         .raft_wal_paths(&state.local_node_id);
@@ -1714,6 +1717,9 @@ pub(super) fn read_native_dfs_peer_configuration(
         &state.local_node_id,
         deadline.into(),
         |projection| {
+            let _entries = tracing::trace_span!(target: "sinomo.perf",
+                "dfs.peer_snapshot.read_entries", stage = "dfs.peer_snapshot.read_entries")
+            .entered();
             let members = projection.read_index_prefix_limited_by_payload_bytes(
                 "/cluster/members/",
                 sinomo_core::kv::CLUSTER_KV_RANGE_PREFIX_MAX_ENTRIES,
@@ -1760,6 +1766,9 @@ pub(super) fn peer_snapshot_from_configuration_entries(
     members: Vec<sinomo_core::kv::KvEntry>,
     services: Vec<sinomo_core::kv::KvEntry>,
 ) -> Result<DaemonDfsMessagePeerSnapshot, sinomo_dfs::DfsError> {
+    let _derive = tracing::trace_span!(target: "sinomo.perf",
+        "dfs.peer_snapshot.derive", stage = "dfs.peer_snapshot.derive")
+    .entered();
     let same_identity = |derived: &DerivedPeerSnapshot| {
         derived.snapshot.cluster_id == state.cluster_id
             && derived.snapshot.local_node_id == state.local_node_id
@@ -1902,7 +1911,7 @@ pub(crate) async fn read_daemon_dfs_message_peer_snapshot_before(
     let task_owner = Arc::clone(&host);
     // Register the SAME blocking task before awaiting. A canceled caller must
     // not detach native/data-owner custody from the component's ordinary drain.
-    let task = runtime.spawn_blocking(move || {
+    let lookup = sinomo_core::service::observed_blocking_task("dfs.peer_snapshot", move || {
         let result = (|| -> Result<Option<DaemonDfsMessagePeerSnapshot>, sinomo_dfs::DfsError> {
             let (members, services) = read_native_dfs_peer_configuration(
                 &peer_paths,
@@ -1935,6 +1944,7 @@ pub(crate) async fn read_daemon_dfs_message_peer_snapshot_before(
         drop(host);
         let _ = result_tx.send(result);
     });
+    let task = runtime.spawn_blocking(lookup);
     task_owner.own_task(task);
     result_rx
         .await

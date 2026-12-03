@@ -1630,7 +1630,19 @@ async fn authoritative_metadata_replica_shard_context(
             shard_id.clone(),
         )
     }) {
-        let context = retained.await.map_err(service_error)?;
+        let lookup = tracing::trace_span!(target: "sinomo.perf",
+            "dfs.metadata.replica_context.lookup", stage = "dfs.metadata.replica_context.lookup",
+            shard = %shard_id.0, outcome = tracing::field::Empty);
+        let result = tracing::Instrument::instrument(retained, lookup.clone()).await;
+        lookup.record(
+            "outcome",
+            match &result {
+                Ok(Some(_)) => "ok",
+                Ok(None) => "unavailable",
+                Err(_) => "error",
+            },
+        );
+        let context = result.map_err(service_error)?;
         dfs_service_perf_trace(format_args!(
             "metadata-replica-authority-context shard={} mode=host-retained handoff={} total_ms={}",
             shard_id.0,
