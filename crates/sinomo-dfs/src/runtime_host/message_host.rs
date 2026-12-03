@@ -1875,6 +1875,73 @@ pub(super) async fn read_daemon_dfs_replica_owner_snapshot_before(
     read_daemon_dfs_message_peer_snapshot_before(cluster_paths, runtime, deadline).await
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum IngressPeerRouting {
+    Canonical,
+    ContentStage,
+    NamespaceWrite,
+}
+
+impl IngressPeerRouting {
+    pub(super) fn for_message(message: &crate::DfsNetworkMessage) -> Self {
+        match message {
+            crate::DfsNetworkMessage::StageBlob(_) => Self::ContentStage,
+            crate::DfsNetworkMessage::NamespaceRequest(request)
+                if matches!(
+                    request.operation,
+                    crate::DfsNamespaceOperation::WriteFile { .. }
+                ) =>
+            {
+                Self::NamespaceWrite
+            }
+            _ => Self::Canonical,
+        }
+    }
+
+    /// The shared transport can send follow-up work. Reuse its bounded peers
+    /// only when the current publication still covers the exact inputs.
+    fn published_peers(
+        self,
+        data_dir: &SinomoDataDir,
+        state: &sinomo_core::ClusterBootstrapState,
+    ) -> Result<Option<DaemonDfsMessagePeerSnapshot>, crate::DfsError> {
+        let _span = match self {
+            Self::Canonical => return Ok(None),
+            Self::ContentStage => tracing::trace_span!(target: "sinomo.perf",
+                "dfs.peer_snapshot.stage_published", stage = "dfs.peer_snapshot.stage_published"),
+            Self::NamespaceWrite => tracing::trace_span!(target: "sinomo.perf",
+                "dfs.peer_snapshot.namespace_write_published", stage = "dfs.peer_snapshot.namespace_write_published"),
+        }.entered();
+        let Some(slot) = daemon_dfs_message_service_cache().existing_root(&data_dir.root())? else {
+            return Ok(None);
+        };
+        let authority = {
+            let Ok(cache) = slot.try_lock() else {
+                return Ok(None);
+            };
+            let Some(entry) = cache.as_ref() else {
+                return Ok(None);
+            };
+            if entry.signature.cluster_id != state.cluster_id
+                || entry.signature.local_node_id != state.local_node_id
+            {
+                return Ok(None);
+            }
+            Arc::clone(&entry.metadata_authority_generation)
+        };
+        let Some(config) = authority.routing_configuration_at_resident_revision() else {
+            return Ok(None);
+        };
+        let (Some(members), Some(services)) = (
+            config.entries("/cluster/members/"),
+            config.entries(sinomo_core::service::CLUSTER_SERVICES_KV_PREFIX),
+        ) else {
+            return Ok(None);
+        };
+        Ok(cached_peer_snapshot(state, members, services))
+    }
+}
+
 /// Join only the actual native owner's routing projection before DFS admission.
 /// Both bounded prefixes come from one resident borrow. They grant no publication
 /// authority; the same retained authority preflight follows before admission.
@@ -1884,14 +1951,20 @@ pub(crate) async fn read_daemon_dfs_message_peer_snapshot_before(
     runtime: &tokio::runtime::Handle,
     deadline: impl Into<Option<tokio::time::Instant>>,
 ) -> Result<Option<DaemonDfsMessagePeerSnapshot>, sinomo_dfs::DfsError> {
-    read_daemon_dfs_ingress_peers(cluster_paths, runtime, deadline.into(), false).await
+    read_daemon_dfs_ingress_peers(
+        cluster_paths,
+        runtime,
+        deadline.into(),
+        IngressPeerRouting::Canonical,
+    )
+    .await
 }
 
 pub(super) async fn read_daemon_dfs_ingress_peers(
     cluster_paths: &ClusterPaths,
     runtime: &tokio::runtime::Handle,
     deadline: Option<tokio::time::Instant>,
-    stage: bool,
+    routing: IngressPeerRouting,
 ) -> Result<Option<DaemonDfsMessagePeerSnapshot>, sinomo_dfs::DfsError> {
     // No deadline means the read waits for the resident Raft node to be idle:
     // the caller's budget or departure is the only other end of this wait.
@@ -1931,11 +2004,7 @@ pub(super) async fn read_daemon_dfs_ingress_peers(
     // not detach native/data-owner custody from the component's ordinary drain.
     let lookup = sinomo_core::service::observed_blocking_task("dfs.peer_snapshot", move || {
         let result = (|| -> Result<Option<DaemonDfsMessagePeerSnapshot>, sinomo_dfs::DfsError> {
-            let published = if stage {
-                stage_answer::published_peers(&data_dir, &state)?
-            } else {
-                None
-            };
+            let published = routing.published_peers(&data_dir, &state)?;
             let snapshot = match published {
                 Some(snapshot) => snapshot,
                 None => {
@@ -5626,12 +5695,9 @@ async fn handle_served_daemon_dfs_message(
     // Only the requester's budget bounds the authority reads before
     // admission. Without one they wait for the projection's own event.
     let peer_deadline = served.tokio_deadline();
-    let stage = matches!(
-        &command.routed_message.message,
-        crate::DfsNetworkMessage::StageBlob(_)
-    );
+    let routing = IngressPeerRouting::for_message(&command.routed_message.message);
     let Some(peer_snapshot) =
-        read_daemon_dfs_ingress_peers(&cluster_paths, runtime, peer_deadline, stage).await?
+        read_daemon_dfs_ingress_peers(&cluster_paths, runtime, peer_deadline, routing).await?
     else {
         return Err(DaemonError::ClusterOrphan);
     };

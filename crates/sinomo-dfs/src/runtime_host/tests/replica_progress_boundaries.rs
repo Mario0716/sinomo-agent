@@ -677,6 +677,93 @@ fn browser_write_stamps_the_first_attempt_from_one_authoritative_shard_read() {
 }
 
 #[test]
+fn warm_namespace_write_resolves_current_peers_while_primary_raft_is_checked_out() {
+    let path = "/services/warm-namespace-routing";
+    let (native, owner, shard) =
+        crate::test_support::current_native_metadata_service("warm-namespace-routing", 3, path)
+            .unwrap();
+    drop(owner);
+    let primary = &shard.primary_node_id;
+    let caller = &shard.replica_node_ids[0];
+    let mut client = native.client(caller).unwrap();
+    client
+        .try_route_browser_write(path, b"warm", None)
+        .unwrap()
+        .unwrap();
+    let id = "warm-namespace-overwrite";
+    let operation = crate::DfsNamespaceOperation::WriteFile {
+        path: path.into(),
+        bytes: crate::protocol::DfsOwnerWriteContent::Inline(bytes::Bytes::from_static(b"updated")),
+        expected: None,
+    };
+    let (command, _) = client
+        .prepare_routed_namespace_request(
+            id,
+            shard.file_system_id,
+            primary,
+            operation,
+            false,
+            false,
+        )
+        .unwrap();
+    let message = crate::DfsMessageCommand {
+        request_id: id.into(),
+        routed_message: crate::routes::build_dfs_routed_message(
+            caller,
+            primary,
+            1,
+            1,
+            DfsNetworkMessage::NamespaceRequest(command),
+        ),
+    };
+    let paths = ClusterPaths::new(native.data_dir(primary));
+    let runtime = native.runtime_handle();
+    native
+        .wait_published_configuration_current(primary)
+        .unwrap();
+    let expected = runtime
+        .block_on(read_daemon_dfs_message_peer_snapshot_before(
+            &paths, &runtime, None,
+        ))
+        .unwrap()
+        .unwrap();
+    let held = sinomo_core::kv::hold_resident_raft_checkout_for_test(
+        &paths.kv_paths().raft_wal_paths(primary),
+    )
+    .unwrap();
+    let routing = crate::runtime_host::message_host::IngressPeerRouting::for_message(
+        &message.routed_message.message,
+    );
+    let peers = runtime.block_on(
+        crate::runtime_host::message_host::read_daemon_dfs_ingress_peers(
+            &paths,
+            &runtime,
+            Some(tokio::time::Instant::now() + sinomo_core::network::DEFAULT_NETWORK_TIMEOUT),
+            routing,
+        ),
+    );
+    drop(held);
+    assert_eq!(
+        peers.unwrap().unwrap().peer_node_ids,
+        expected.peer_node_ids
+    );
+    let response: crate::DfsMessageResponse = native
+        .rpc_request(
+            caller,
+            primary,
+            crate::dfs_message_rpc_request(&message).unwrap(),
+            sinomo_core::network::DEFAULT_NETWORK_TIMEOUT,
+        )
+        .unwrap()
+        .decode_body()
+        .unwrap();
+    assert!(response.outbound_messages.iter().any(|r| matches!(&r.message,
+        DfsNetworkMessage::NamespaceResponse(reply) if reply.request_id == id && reply.result == crate::DfsNamespaceResult::Applied)));
+    drop(client);
+    native.close().unwrap();
+}
+
+#[test]
 fn warm_content_only_holder_answers_while_local_raft_is_checked_out() {
     let name = "warm-content-only-holder";
     let path = "/services/content-only-stage.bin";

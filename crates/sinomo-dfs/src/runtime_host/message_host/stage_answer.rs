@@ -1,50 +1,6 @@
 use super::*;
 use crate::DfsMetadataBackend;
 
-/// A served stage also shares its peer destinations with deferred sends.
-/// Reuse a bounded, previously derived route only against the current complete
-/// membership and service scopes. Cold, busy or changed inputs take the
-/// ordinary resident routing read before admission.
-#[tracing::instrument(
-    target = "sinomo.perf",
-    level = "trace",
-    skip_all,
-    name = "dfs.peer_snapshot.stage_published",
-    fields(stage = "dfs.peer_snapshot.stage_published")
-)]
-pub(super) fn published_peers(
-    data_dir: &SinomoDataDir,
-    state: &sinomo_core::ClusterBootstrapState,
-) -> Result<Option<DaemonDfsMessagePeerSnapshot>, crate::DfsError> {
-    let Some(slot) = daemon_dfs_message_service_cache().existing_root(&data_dir.root())? else {
-        return Ok(None);
-    };
-    let authority = {
-        let Ok(cache) = slot.try_lock() else {
-            return Ok(None);
-        };
-        let Some(entry) = cache.as_ref() else {
-            return Ok(None);
-        };
-        if entry.signature.cluster_id != state.cluster_id
-            || entry.signature.local_node_id != state.local_node_id
-        {
-            return Ok(None);
-        }
-        Arc::clone(&entry.metadata_authority_generation)
-    };
-    let Some(config) = authority.routing_configuration_at_resident_revision() else {
-        return Ok(None);
-    };
-    let (Some(members), Some(services)) = (
-        config.entries("/cluster/members/"),
-        config.entries(sinomo_core::service::CLUSTER_SERVICES_KV_PREFIX),
-    ) else {
-        return Ok(None);
-    };
-    Ok(cached_peer_snapshot(state, members, services))
-}
-
 /// Borrow the existing replica-transfer owner with only the shard certified by
 /// its native intent. The ordinary global service keeps all active-stage and
 /// pending-write fences; this does not create another transfer-state owner.
