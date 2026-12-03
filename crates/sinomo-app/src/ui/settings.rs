@@ -11353,24 +11353,70 @@ fn onboarding_disclosure<W: Widget + 'static>(
         .with_child(revealed(content, open))
 }
 
-fn provider_add_view(shared: &Shared, reader: &ThemeReader) -> impl Widget + use<> {
-    let provider_labels: Vec<String> = CONFIGURABLE_PROVIDERS
-        .iter()
-        .map(|provider| provider_display_name(provider))
-        .collect();
-    let provider_select = {
+fn provider_setup_label(provider: &str) -> String {
+    let name = provider_display_name(provider);
+    if provider_uses_device_login(provider) {
+        format!("{name} (device sign-in)")
+    } else if provider == "claude" {
+        "Claude (account sign-in)".into()
+    } else if sinomo_runtime::api::vault::ApiKeyProvider::from_id(provider).is_some() {
+        format!("{name} (API key)")
+    } else {
+        name
+    }
+}
+
+fn setup_provider_picker(shared: &Shared, reader: &ThemeReader) -> impl Widget + use<> {
+    let open = Signal::named("provider choices open", false);
+    let selected = settings_projection(shared, "provider choice", |s| {
+        s.providers.add_provider_index
+    });
+    let mut choices = Flex::horizontal().wrap(FlexWrap::Wrap).gap(8.0);
+    for (index, provider) in CONFIGURABLE_PROVIDERS.iter().enumerate() {
         let s = shared.clone();
-        Select::new("provider-add-provider")
-            .options(provider_labels)
-            .selected_when({
-                let s = s.clone();
-                move || Some(s.settings().provider_add_provider_index)
-            })
+        let expanded = open.clone();
+        let choice = sui::RadioButton::new(provider_setup_label(provider))
             .theme_when(clone_reader(reader))
-            .on_change(move |index, _label| {
-                s.settings_mut().set_provider_add_provider(index);
-            })
-    };
+            .checked_from(derived(selected.clone(), "selected provider", move |i| {
+                *i == index
+            }))
+            .on_change(move |_| {
+                if s.settings().provider_add_provider_index != index {
+                    s.settings_mut().set_provider_add_provider(index);
+                }
+                expanded.set(false);
+            });
+        choices = choices.with_child(choice);
+    }
+    let current = derived(selected, "selected provider name", |i| {
+        provider_setup_label(
+            CONFIGURABLE_PROVIDERS
+                .get(*i)
+                .unwrap_or(&CONFIGURABLE_PROVIDERS[0]),
+        )
+    });
+    let expanded = open.clone();
+    let control = Flex::horizontal()
+        .wrap(FlexWrap::Wrap)
+        .gap(8.0)
+        .with_child(value_text_from(shared, current))
+        .with_child(disclosure_toggle(
+            reader,
+            open.clone(),
+            "Choose provider",
+            "Hide providers",
+            move || {
+                expanded.set(!expanded.get());
+            },
+        ));
+    FieldGroup::new()
+        .fill_width(true)
+        .gap(8.0)
+        .with_child(inline_row("Provider", control).theme_when(clone_reader(reader)))
+        .with_child(revealed(choices, open))
+}
+
+fn provider_add_view(shared: &Shared, reader: &ThemeReader) -> impl Widget + use<> {
     // Opening the form or picking another provider resets some fields in the model; the retained
     // fields adopt those values without being rebuilt.
     let resets = settings_projection(shared, "settings provider add resets", |snapshot| {
@@ -11438,7 +11484,7 @@ fn provider_add_view(shared: &Shared, reader: &ThemeReader) -> impl Widget + use
     let body = FieldGroup::new()
         .fill_width(true)
         .gap(8.)
-        .with_child(inline_row("Provider", provider_select).theme_when(clone_reader(reader)))
+        .with_child(setup_provider_picker(shared, reader))
         .with_child(onboarding_disclosure(reader, "Advanced", advanced))
         .with_child(provider_credentials::view(shared, reader, true))
         .with_child(revealed(
@@ -19605,7 +19651,7 @@ mod tests {
             &[
                 "provider-add-account",
                 "provider-add-model",
-                "provider-add-provider",
+                "Choose provider",
             ],
             |shared| shared.settings_mut().open_provider_add(),
             &[

@@ -282,9 +282,17 @@ sinomo models runtime
 sinomo models help
 ```
 
-Connect an account in **Settings → Providers** or run
-`sinomo providers auth "$PROVIDER" --account "$ACCOUNT"` on a trusted cluster
-member. Enter the account’s API key or complete the provider’s sign-in flow.
+On a cluster member with remote management disabled, open **Settings →
+Providers → Add provider → Choose provider**. From the CLI, run
+`sinomo providers auth "$PROVIDER" --account "$ACCOUNT"`.
+
+- For **Codex (device sign-in)**, select **Get Codex device code**, open the
+  sign-in page, and enter the displayed code.
+- For **Claude (account sign-in)**, select **Open Claude sign-in**, paste the
+  returned authorization code including its state suffix, and select **Connect
+  credential**.
+- For an API-key provider, enter the key for the selected account.
+
 Use **Advanced** to change the account name, model or endpoint. Review the
 capabilities and expand **Exact destinations** to inspect the addresses before
 connecting. Sinomo stores the credential in the vault and connects it to the

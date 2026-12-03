@@ -346,13 +346,21 @@ pub(super) fn view(s: &Shared, r: &ThemeReader, adding: bool) -> impl Widget + u
             .fill_width(true)
             .max_width(650.0);
         if adding
-            && settings
+            && let Some(form) = settings
                 .provider_forms
                 .iter()
-                .any(|f| f.provider == e.target.provider && f.account == e.target.account)
+                .find(|f| f.provider == e.target.provider && f.account == e.target.account)
         {
             let state = s.clone();
             let (provider, account) = (e.target.provider.clone(), e.target.account.clone());
+            let needs_sign_in = e.mode == Mode::SignIn
+                && (form.credential_ref.is_none()
+                    || form.chat_access == Some(vault::provider::ChatAccess::Missing));
+            let action = if needs_sign_in {
+                "Sign in to this account"
+            } else {
+                "View account access"
+            };
             return WidgetPod::new(
                 body.with_child(primary_label(
                     &s,
@@ -360,13 +368,22 @@ pub(super) fn view(s: &Shared, r: &ThemeReader, adding: bool) -> impl Widget + u
                 ))
                 .with_child(muted_label(
                     &s,
-                    "View this account, or enter a different account name under Advanced.",
+                    "To add another account, enter a different name under Advanced.",
                 ))
                 .with_child(
-                    sui::Button::new("View account access")
+                    sui::Button::new(action)
                         .theme_when(clone_reader(&r))
                         .on_press(move || {
-                            state.settings_mut().open_used_account(&provider, &account)
+                            let mut st = state.settings_mut();
+                            st.open_used_account(&provider, &account);
+                            if needs_sign_in
+                                && let Some(index) = st
+                                    .provider_forms
+                                    .iter()
+                                    .position(|f| f.provider == provider && f.account == account)
+                            {
+                                st.edit_credential(index, Mode::SignIn);
+                            }
                         }),
                 ),
             );
@@ -481,7 +498,9 @@ pub(super) fn view(s: &Shared, r: &ThemeReader, adding: bool) -> impl Widget + u
         let device = e.mode == Mode::SignIn && e.login.is_none();
         let target = e.target.clone();
         let state = s.clone();
-        let confirm = sui::Button::new(if device {
+        let confirm = sui::Button::new(if device && e.target.provider == "codex" {
+            "Get Codex device code"
+        } else if device {
             "Start sign-in"
         } else {
             "Connect credential"
@@ -796,6 +815,132 @@ mod tests {
     }
 
     #[test]
+    fn provider_picker_opens_codex_device_and_claude_account_sign_in() -> sui::Result<()> {
+        let temp = tempfile::tempdir().unwrap();
+        let shared = Shared::new(AppState::ready(Backend::local_fallback_for_data_dir(
+            SinomoDataDir::new(temp.path()),
+        )));
+        shared.set_active_tab(Tab::Settings);
+        shared.settings_mut().open_provider_add();
+        let reader: ThemeReader = {
+            let s = shared.clone();
+            Rc::new(move || settings_control_theme(&s, ControlSize::Small))
+        };
+        let runtime = sui::Application::new()
+            .window(
+                sui::WindowBuilder::new()
+                    .initial_size(Size::new(520., 820.))
+                    .root(section_providers(&shared, &reader)),
+            )
+            .build()?;
+        let app = sui_testing::TestApp::from_runtime(runtime)?;
+        let window = app.main_window()?;
+        window
+            .root()
+            .dispatch_event(sui::Event::Window(sui::WindowEvent::Resized(Size::new(
+                520., 820.,
+            ))))?;
+        app.run_until_idle()?;
+        let button = |name: &str| {
+            window
+                .get_by_role(sui::SemanticsRole::Button)
+                .with_name(name)
+        };
+        let choose = |name: &str| -> sui::Result<()> {
+            button("Choose provider").click()?;
+            window
+                .get_by_role(sui::SemanticsRole::RadioButton)
+                .with_name(name)
+                .click()
+        };
+
+        choose("Codex (device sign-in)")?;
+        button("Get Codex device code").expect().to_be_visible()?;
+        assert_eq!(
+            window
+                .get_by_role(sui::SemanticsRole::TextInput)
+                .with_name("provider-private-key")
+                .count()?,
+            0
+        );
+        button("Get Codex device code").click()?;
+        {
+            let mut st = shared.settings_mut();
+            let login = st.device_login.as_mut().expect("device login started");
+            assert_eq!((&*login.provider, &*login.account), ("codex", "default"));
+            // Deliver a synthetic provider reply through the real event pump.
+            let (tx, rx) = mpsc::channel();
+            login.rx = rx;
+            tx.send(DeviceLoginEvent::Prompt {
+                verification_uri: "https://example.test/device".into(),
+                user_code: "ABCD-1234".into(),
+            })
+            .unwrap();
+            assert!(st.pump_device_login());
+        }
+        app.run_until_idle()?;
+        button("Copy pairing code").expect().to_be_visible()?;
+        window
+            .get_by_role(sui::SemanticsRole::Link)
+            .with_name("Open sign-in page")
+            .expect()
+            .to_be_visible()?;
+
+        choose("Claude (account sign-in)")?;
+        window
+            .get_by_role(sui::SemanticsRole::Link)
+            .with_name("Open Claude sign-in")
+            .expect()
+            .to_be_visible()?;
+        window
+            .get_by_role(sui::SemanticsRole::TextInput)
+            .with_name("provider-private-key")
+            .expect()
+            .to_be_visible()?;
+        assert!(
+            shared
+                .settings()
+                .provider_editor
+                .as_ref()
+                .unwrap()
+                .login
+                .is_some()
+        );
+        button("Connect credential").click()?;
+        window
+            .get_by_text("Enter the authorization code from Claude.")
+            .expect()
+            .to_be_visible()?;
+
+        // A retained default account without a binding must still be able to sign in.
+        let config = shared.settings().config.clone();
+        add_provider_account(config.as_ref(), "claude", "default", "", "", "").unwrap();
+        {
+            let mut st = shared.settings_mut();
+            st.provider_forms = crate::backend::config::provider_forms(config.as_ref());
+            st.open_provider_add();
+        }
+        app.run_until_idle()?;
+        button("Sign in to this account").click()?;
+        window
+            .get_by_role(sui::SemanticsRole::Link)
+            .with_name("Open Claude sign-in")
+            .expect()
+            .to_be_visible()?;
+        assert!(matches!(
+            shared
+                .settings()
+                .provider_editor
+                .as_ref()
+                .unwrap()
+                .target
+                .expected,
+            AccountExpectation::Existing { reference: None }
+        ));
+        Ok(())
+    }
+
+    #[test]
     fn fresh_provider_setup_accepts_a_key_without_vault_configuration() -> sui::Result<()> {
         let temp = tempfile::tempdir().unwrap();
         let shared = Shared::new(AppState::ready(Backend::local_fallback_for_data_dir(
@@ -821,11 +966,7 @@ mod tests {
                 .get_by_role(sui::SemanticsRole::Button)
                 .with_name(name)
         };
-        window
-            .get_by_role(sui::SemanticsRole::ComboBox)
-            .with_name("provider-add-provider")
-            .expect()
-            .to_be_visible()?;
+        button("Choose provider").expect().to_be_visible()?;
         window
             .get_by_role(sui::SemanticsRole::TextInput)
             .with_name("provider-add-model")
