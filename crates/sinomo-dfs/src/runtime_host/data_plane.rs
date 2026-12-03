@@ -1162,7 +1162,8 @@ impl DfsDataPlaneHost for DaemonDfsDataPlaneHost {
             validation?;
             let cluster_paths = ClusterPaths::new(data_dir.as_ref());
             let peer_deadline = None::<tokio::time::Instant>;
-            let Some(peer_snapshot) = read_daemon_dfs_message_peer_snapshot_before(
+            // Resolving the shard consumes the owner's identity, never its outbound peer list.
+            let Some(peer_snapshot) = read_daemon_dfs_replica_owner_snapshot_before(
                 &cluster_paths,
                 &runtime,
                 peer_deadline,
