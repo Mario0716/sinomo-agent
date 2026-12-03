@@ -16,6 +16,7 @@ pub use session::{
     SandboxNativeInteraction, interact_with_native_execution,
 };
 use sinomo_sandbox::{acquire_sandbox_native_launch_lease, begin_sandbox_native_command_lease};
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::io::Read;
@@ -61,10 +62,14 @@ use sinomo_sandbox::{
 use time::OffsetDateTime;
 
 pub const SINOMO_SANDBOX_SIMPLE_BACKEND: &str = "simple-native";
+#[deprecated(note = "simple-native ignores this setting")]
 pub const SINOMO_SANDBOX_SIMPLE_ALLOW_UNENFORCED_ENV: &str =
     "SINOMO_SANDBOX_SIMPLE_ALLOW_UNENFORCED";
+#[deprecated(note = "simple-native ignores this setting")]
 pub const SINOMO_SANDBOX_SIMPLE_READ_PATHS_ENV: &str = "SINOMO_SANDBOX_SIMPLE_READ_PATHS";
+#[deprecated(note = "simple-native ignores this setting")]
 pub const SINOMO_SANDBOX_SIMPLE_WRITE_PATHS_ENV: &str = "SINOMO_SANDBOX_SIMPLE_WRITE_PATHS";
+#[deprecated(note = "simple-native ignores this setting")]
 pub const SINOMO_SANDBOX_SIMPLE_EXECUTE_PATHS_ENV: &str = "SINOMO_SANDBOX_SIMPLE_EXECUTE_PATHS";
 pub const SINOMO_SANDBOX_SIMPLE_HOST_SIFS_ROOT_ENV: &str = "SINOMO_SANDBOX_SIMPLE_HOST_SIFS_ROOT";
 
@@ -79,9 +84,13 @@ fn effective_simple_native_output_limit(configured: u64) -> u64 {
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct SandboxSimpleNativeConfig {
+    #[deprecated(note = "simple-native commands use host filesystem permissions")]
     pub allow_unenforced: bool,
+    #[deprecated(note = "simple-native commands use host filesystem permissions")]
     pub extra_read_paths: Vec<PathBuf>,
+    #[deprecated(note = "simple-native commands use host filesystem permissions")]
     pub extra_write_paths: Vec<PathBuf>,
+    #[deprecated(note = "simple-native commands use host filesystem permissions")]
     pub extra_execute_paths: Vec<PathBuf>,
     /// Host path where the live SIFS/FUSE namespace is mounted. Declared
     /// sandbox mounts are projected from this tree without copying.
@@ -91,25 +100,41 @@ pub struct SandboxSimpleNativeConfig {
 impl SandboxSimpleNativeConfig {
     pub fn from_env() -> Result<Self, SandboxCommandExecutionError> {
         Ok(Self {
-            allow_unenforced: env_bool(SINOMO_SANDBOX_SIMPLE_ALLOW_UNENFORCED_ENV)?,
-            extra_read_paths: env_path_list(SINOMO_SANDBOX_SIMPLE_READ_PATHS_ENV),
-            extra_write_paths: env_path_list(SINOMO_SANDBOX_SIMPLE_WRITE_PATHS_ENV),
-            extra_execute_paths: env_path_list(SINOMO_SANDBOX_SIMPLE_EXECUTE_PATHS_ENV),
             host_sifs_root: env::var_os(SINOMO_SANDBOX_SIMPLE_HOST_SIFS_ROOT_ENV)
                 .filter(|value| !value.is_empty())
                 .map(PathBuf::from),
+            ..Self::default()
         })
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct SandboxSimpleNativeCommandRunner {
     config: SandboxSimpleNativeConfig,
+    launch_env: BTreeMap<String, String>,
+}
+
+impl std::fmt::Debug for SandboxSimpleNativeCommandRunner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SandboxSimpleNativeCommandRunner")
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
 }
 
 impl SandboxSimpleNativeCommandRunner {
     pub fn new(config: SandboxSimpleNativeConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            launch_env: BTreeMap::new(),
+        }
+    }
+
+    /// Supply process-local environment defaults. The audited environment consists
+    /// of manifest and process-plan overrides.
+    pub fn with_launch_environment(mut self, env: BTreeMap<String, String>) -> Self {
+        self.launch_env = env;
+        self
     }
 
     pub fn from_env() -> Result<Self, SandboxCommandExecutionError> {
@@ -118,6 +143,7 @@ impl SandboxSimpleNativeCommandRunner {
 
     /// Retained for API compatibility. The simple host backend deliberately
     /// does not install Landlock or mount-namespace restrictions.
+    #[deprecated(note = "simple-native always uses host filesystem permissions")]
     pub fn landlock_supported() -> bool {
         false
     }
@@ -217,16 +243,12 @@ impl SandboxSimpleNativeCommandRunner {
                 .into());
             }
         }
-        let mut env = manifest.env.clone();
-        if let Ok(path) = std::env::var("PATH") {
-            env.entry("PATH".to_string()).or_insert(path);
-        }
         let request = SandboxCommandRequest {
             sandbox_id: sandbox_id.clone(),
             argv,
             cwd: manifest.cwd.clone(),
             stdin,
-            env,
+            env: manifest.env.clone(),
             timeout_ms,
         };
         self.start_request(
@@ -351,9 +373,6 @@ impl SandboxSimpleNativeCommandRunner {
                 .validate_manifest(&manifest, execution_node_id)
                 .map_err(SandboxCommandExecutionError::PolicyDenied)?;
             let mut env = manifest.env.clone();
-            if let Ok(path) = std::env::var("PATH") {
-                env.entry("PATH".to_string()).or_insert(path);
-            }
             env.extend(step.env.clone());
             let request = SandboxCommandRequest {
                 sandbox_id: sandbox_id.clone(),
@@ -428,31 +447,26 @@ impl SandboxSimpleNativeCommandRunner {
         let timeout_ms =
             effective_sandbox_timeout_ms(request.timeout_ms, manifest.limits.wall_time_ms);
 
-        if let Some(stdin) = &request.stdin
-            && stdin.len() as u64 > manifest.limits.max_input_bytes
-        {
-            let error = SandboxWasiError::InputLimitExceeded {
-                limit: manifest.limits.max_input_bytes.min(usize::MAX as u64) as usize,
-            };
-            persist_failed_command(
-                store,
-                manifest,
-                layout,
-                &command_id,
-                &request,
-                started_at,
-                None,
-                Vec::new(),
-                Vec::new(),
-                sandbox_command_record_status_for_wasi_error(&error),
-                error.to_string(),
-            )?;
-            return Err(error.into());
-        }
-
-        let mount_projection = match prepare_native_mount_projection(&manifest.mounts, &self.config)
-        {
-            Ok(projection) => projection,
+        let preparation = (|| -> Result<_, SandboxCommandExecutionError> {
+            check_native_cancellation(cancellation_token)?;
+            if let Some(stdin) = &request.stdin
+                && stdin.len() as u64 > manifest.limits.max_input_bytes
+            {
+                return Err(SandboxWasiError::InputLimitExceeded {
+                    limit: manifest.limits.max_input_bytes.min(usize::MAX as u64) as usize,
+                }
+                .into());
+            }
+            let projection = prepare_native_mount_projection(&manifest.mounts, &self.config)?;
+            let fs = LocalSandboxFileSystem::new(layout.clone());
+            let cwd = resolve_native_cwd(&fs, layout, &request.cwd, projection.as_ref())?;
+            let before = fs.snapshot_with_checkpoints(|| {
+                check_native_cancellation(cancellation_token).map_err(Into::into)
+            })?;
+            Ok((projection, cwd, before))
+        })();
+        let (mount_projection, cwd, before) = match preparation {
+            Ok(prepared) => prepared,
             Err(error) => {
                 persist_failed_command(
                     store,
@@ -461,18 +475,11 @@ impl SandboxSimpleNativeCommandRunner {
                     &command_id,
                     &request,
                     started_at,
-                    None,
-                    Vec::new(),
-                    Vec::new(),
-                    sandbox_command_record_status_for_wasi_error(&error),
-                    error.to_string(),
+                    &error,
                 )?;
-                return Err(error.into());
+                return Err(error);
             }
         };
-        let sandbox_fs = LocalSandboxFileSystem::new(layout.clone());
-        let cwd = resolve_native_cwd(&sandbox_fs, layout, &request.cwd, mount_projection.as_ref())?;
-        let before = sandbox_fs.snapshot()?;
         let mut local_journal = begin_sandbox_local_execution_journal(
             store,
             local_execution_lease,
@@ -525,11 +532,10 @@ impl SandboxSimpleNativeCommandRunner {
         };
         let output = execute_native_command(
             &request,
-            layout,
+            native_environment(&request, layout, &cwd, &self.launch_env),
             &cwd,
             mount_projection.as_ref(),
             timeout_ms,
-            &self.config,
             &manifest.limits,
             cancellation_token,
             &command_id,
@@ -583,7 +589,10 @@ impl SandboxSimpleNativeCommandRunner {
                     response: None,
                     error: Some(error.to_string()),
                 };
-                let cancelled = matches!(error, SandboxWasiError::Cancelled);
+                let cancelled = matches!(
+                    error,
+                    SandboxWasiError::Cancelled | SandboxWasiError::CancelledCleanupFailed { .. }
+                );
                 settle_sandbox_local_execution_journal(
                     store,
                     local_execution_lease,
@@ -768,6 +777,14 @@ impl Drop for NativeCompletionGuard<'_> {
     }
 }
 
+fn check_native_cancellation(token: &SandboxCancellationToken) -> Result<(), SandboxWasiError> {
+    if token.is_cancelled() {
+        Err(SandboxWasiError::Cancelled)
+    } else {
+        Ok(())
+    }
+}
+
 fn transition_after_native_return(
     cancellation_token: &SandboxCancellationToken,
     result: Result<NativeCommandOutput, SandboxWasiError>,
@@ -775,14 +792,16 @@ fn transition_after_native_return(
     Result<NativeCommandOutput, SandboxWasiError>,
     NativeCompletionGuard<'_>,
 ) {
-    let cancelled = matches!(&result, Err(SandboxWasiError::Cancelled))
-        || matches!(
-            &result,
-            Ok(NativeCommandOutput {
-                terminal_error: Some(SandboxWasiError::Cancelled),
-                ..
-            })
-        );
+    let cancelled = matches!(
+        &result,
+        Err(SandboxWasiError::Cancelled | SandboxWasiError::CancelledCleanupFailed { .. })
+    ) || matches!(
+        &result,
+        Ok(NativeCommandOutput {
+            terminal_error: Some(SandboxWasiError::Cancelled),
+            ..
+        })
+    );
     if cancelled {
         return (
             result,
@@ -1133,11 +1152,10 @@ fn native_pipes(
 
 fn execute_native_command(
     request: &SandboxCommandRequest,
-    layout: &LocalSandboxInstanceLayout,
+    env: Vec<(String, String)>,
     cwd: &Path,
     mount_projection: Option<&NativeMountProjection>,
     timeout_ms: u64,
-    config: &SandboxSimpleNativeConfig,
     limits: &SandboxResourceLimits,
     cancellation_token: &SandboxCancellationToken,
     command_id: &SandboxCommandId,
@@ -1156,10 +1174,9 @@ fn execute_native_command(
         let _ = local_journal;
         return windows::execute_native_command(
             request,
-            layout,
+            env,
             cwd,
             timeout_ms,
-            config,
             limits,
             cancellation_token,
             command_id,
@@ -1176,10 +1193,9 @@ fn execute_native_command(
 
     #[cfg(unix)]
     {
-        let _ = config;
         execute_native_command_std(
             request,
-            layout,
+            env,
             cwd,
             mount_projection,
             timeout_ms,
@@ -1199,7 +1215,7 @@ fn execute_native_command(
 #[cfg(unix)]
 fn execute_native_command_std(
     request: &SandboxCommandRequest,
-    layout: &LocalSandboxInstanceLayout,
+    env: Vec<(String, String)>,
     cwd: &Path,
     mount_projection: Option<&NativeMountProjection>,
     timeout_ms: u64,
@@ -1219,8 +1235,12 @@ fn execute_native_command_std(
         .ok_or_else(|| SandboxWasiError::InvalidRequest {
             detail: "simple-native command argv must include argv[0]".to_string(),
         })?;
-    let env = native_environment(request, layout, cwd);
-    let program = resolve_native_program(argv0, &env, cwd)?;
+    // Bubblewrap searches PATH after chdir inside its mount namespace.
+    let program = if mount_projection.is_some() {
+        PathBuf::from(argv0)
+    } else {
+        resolve_native_program(argv0, &env, cwd)?
+    };
     #[cfg(target_os = "linux")]
     let view = mount_projection
         .map(|projection| mount_view::MountView::prepare(projection, local_execution_lease))
@@ -1325,6 +1345,7 @@ fn execute_native_command_std(
         }
     }
 
+    check_native_cancellation(cancellation_token)?;
     let mut child = command
         .spawn()
         .map_err(|source| SandboxWasiError::Runtime {
@@ -1361,6 +1382,16 @@ fn execute_native_command_std(
                     "failed to persist simple-native process identity before launch: {error}"
                 ),
             });
+        }
+        if cancellation_token.is_cancelled() {
+            drop(launch_handshake);
+            let _ = control.shutdown(std::net::Shutdown::Both);
+            child
+                .wait()
+                .map_err(|e| SandboxWasiError::CancelledCleanupFailed {
+                    detail: format!("wait for cancelled native launch: {e}"),
+                })?;
+            return Err(SandboxWasiError::Cancelled);
         }
         if let Err(source) = launch_handshake.write_all(b"go\n") {
             let _ = control.shutdown(std::net::Shutdown::Both);
@@ -1636,6 +1667,7 @@ fn resolve_native_program(
     }
     let path = envs
         .iter()
+        .rev()
         .find_map(|(name, value)| (name == "PATH").then_some(value.as_str()))
         .unwrap_or("/usr/local/bin:/usr/bin:/bin");
     for dir in env::split_paths(path) {
@@ -1667,13 +1699,10 @@ fn native_environment(
     request: &SandboxCommandRequest,
     layout: &LocalSandboxInstanceLayout,
     cwd: &Path,
+    launch_env: &BTreeMap<String, String>,
 ) -> Vec<(String, String)> {
     let mut envs = Vec::new();
-    let path = request
-        .env
-        .get("PATH")
-        .cloned()
-        .unwrap_or_else(|| "/usr/local/bin:/usr/bin:/bin".to_string());
+    let path = env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".to_string());
     envs.push(("PATH".to_string(), path));
     envs.push(("HOME".to_string(), layout.home.display().to_string()));
     envs.push(("USERPROFILE".to_string(), layout.home.display().to_string()));
@@ -1690,15 +1719,13 @@ fn native_environment(
         "SINOMO_SANDBOX_ID".to_string(),
         request.sandbox_id.to_string(),
     ));
-    for (name, value) in &request.env {
-        if name != "PATH" {
-            envs.push((name.clone(), value.clone()));
-        }
+    // Platform adapters apply entries in order (case-insensitively on Windows).
+    for (name, value) in launch_env.iter().chain(&request.env) {
+        envs.push((name.clone(), value.clone()));
     }
     envs
 }
 
-#[allow(clippy::too_many_arguments)]
 fn persist_failed_command(
     store: &LocalSandboxInstanceStore,
     manifest: &sinomo_sandbox::SandboxInstanceManifest,
@@ -1706,18 +1733,19 @@ fn persist_failed_command(
     command_id: &SandboxCommandId,
     request: &SandboxCommandRequest,
     started_at: OffsetDateTime,
-    response: Option<sinomo_sandbox::SandboxCommandResponse>,
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
-    status: SandboxCommandRecordStatus,
-    error: String,
+    error: &SandboxCommandExecutionError,
 ) -> Result<(), SandboxCommandExecutionError> {
     let _gate = acquire_sandbox_native_launch_lease(store, &manifest.sandbox_id)?;
     let completed_at = OffsetDateTime::now_utc();
     let record = SandboxCommandRecord {
         sandbox_id: manifest.sandbox_id.clone(),
         command_id: command_id.clone(),
-        status,
+        status: match error {
+            SandboxCommandExecutionError::Wasi(error) => {
+                sandbox_command_record_status_for_wasi_error(error)
+            }
+            _ => SandboxCommandRecordStatus::Failed,
+        },
         workspace_root: manifest.workspace_root.clone(),
         toolchain_id: manifest.toolchain_id.clone(),
         argv: request.argv.clone(),
@@ -1725,11 +1753,11 @@ fn persist_failed_command(
         env: request.env.clone(),
         started_at,
         completed_at: Some(completed_at),
-        response,
-        error: Some(error),
+        response: None,
+        error: Some(error.to_string()),
     };
     let mut sandbox_fs = LocalSandboxFileSystem::new(layout.clone());
-    persist_command_outputs(&mut sandbox_fs, &record, &stdout, &stderr)?;
+    persist_command_outputs(&mut sandbox_fs, &record, &[], &[])?;
     record_local_command_history(store, &manifest.sandbox_id, command_id, completed_at)?;
     Ok(())
 }
@@ -1742,28 +1770,6 @@ fn ensure_layout_dirs(layout: &LocalSandboxInstanceLayout) -> Result<(), Sandbox
         })?;
     }
     Ok(())
-}
-
-fn env_path_list(name: &str) -> Vec<PathBuf> {
-    env::var_os(name)
-        .map(|value| env::split_paths(&value).collect())
-        .unwrap_or_default()
-}
-
-fn env_bool(name: &str) -> Result<bool, SandboxCommandExecutionError> {
-    match env::var(name) {
-        Ok(value) => match value.trim().to_ascii_lowercase().as_str() {
-            "" | "0" | "false" | "no" | "off" => Ok(false),
-            "1" | "true" | "yes" | "on" => Ok(true),
-            _ => Err(invalid_request(format!(
-                "invalid simple-native boolean `{name}={value}`; expected true/false/1/0/yes/no/on/off"
-            ))),
-        },
-        Err(env::VarError::NotPresent) => Ok(false),
-        Err(env::VarError::NotUnicode(_)) => Err(invalid_request(format!(
-            "invalid non-unicode simple-native boolean `{name}`"
-        ))),
-    }
 }
 
 fn invalid_request(detail: impl Into<String>) -> SandboxCommandExecutionError {
@@ -1831,10 +1837,9 @@ mod windows {
     };
 
     use super::{
-        BoundedOutputBudget, LocalSandboxInstanceLayout, NativeCommandOutput,
-        SandboxCancellationToken, SandboxCommandId, SandboxCommandRequest, SandboxOutputSink,
-        SandboxResourceLimits, SandboxSimpleNativeConfig, SandboxWasiError,
-        effective_simple_native_output_limit, native_environment, native_wait_poll_duration,
+        BoundedOutputBudget, NativeCommandOutput, SandboxCancellationToken, SandboxCommandId,
+        SandboxCommandRequest, SandboxOutputSink, SandboxResourceLimits, SandboxWasiError,
+        effective_simple_native_output_limit, native_wait_poll_duration,
     };
 
     #[allow(dead_code)]
@@ -1842,10 +1847,9 @@ mod windows {
 
     pub(super) fn execute_native_command(
         request: &SandboxCommandRequest,
-        layout: &LocalSandboxInstanceLayout,
+        env: Vec<(String, String)>,
         cwd: &Path,
         timeout_ms: u64,
-        config: &SandboxSimpleNativeConfig,
         limits: &SandboxResourceLimits,
         cancellation_token: &SandboxCancellationToken,
         command_id: &SandboxCommandId,
@@ -1853,10 +1857,9 @@ mod windows {
         execution: &super::Execution,
         report_foreground: &dyn Fn(i32),
     ) -> Result<NativeCommandOutput, SandboxWasiError> {
-        let _ = config;
         execute_with_windows_process(
             request,
-            layout,
+            env,
             cwd,
             timeout_ms,
             limits,
@@ -1871,7 +1874,7 @@ mod windows {
 
     fn execute_with_windows_process(
         request: &SandboxCommandRequest,
-        layout: &LocalSandboxInstanceLayout,
+        env: Vec<(String, String)>,
         cwd: &Path,
         timeout_ms: u64,
         limits: &SandboxResourceLimits,
@@ -1936,7 +1939,7 @@ mod windows {
         }
         let mut process_info: PROCESS_INFORMATION = unsafe { mem::zeroed() };
         let mut command_line = wide_command_line(&request.argv)?;
-        let environment = wide_environment(request, layout, cwd)?;
+        let environment = wide_environment(env)?;
         let current_dir = wide_path(cwd)?;
         let creation_flags = CREATE_SUSPENDED
             | CREATE_UNICODE_ENVIRONMENT
@@ -1985,6 +1988,12 @@ mod windows {
                 let _ = TerminateProcess(process.raw(), 1);
             }
             return Err(last_error("failed to assign simple-native process to job"));
+        }
+        if cancellation_token.is_cancelled() {
+            terminate_job_and_wait(&job).map_err(|e| SandboxWasiError::CancelledCleanupFailed {
+                detail: e.to_string(),
+            })?;
+            return Err(SandboxWasiError::Cancelled);
         }
         if unsafe { ResumeThread(thread.raw()) } == u32::MAX {
             unsafe {
@@ -2404,13 +2413,9 @@ mod windows {
         quoted
     }
 
-    fn wide_environment(
-        request: &SandboxCommandRequest,
-        layout: &LocalSandboxInstanceLayout,
-        cwd: &Path,
-    ) -> Result<Vec<u16>, SandboxWasiError> {
+    fn wide_environment(env: Vec<(String, String)>) -> Result<Vec<u16>, SandboxWasiError> {
         let mut envs = BTreeMap::new();
-        for (name, value) in native_environment(request, layout, cwd) {
+        for (name, value) in env {
             if name.is_empty() || name.contains('=') || name.contains('\0') || value.contains('\0')
             {
                 return Err(SandboxWasiError::InvalidRequest {
@@ -2604,13 +2609,7 @@ mod tests {
     }
 
     fn runner() -> SandboxSimpleNativeCommandRunner {
-        SandboxSimpleNativeCommandRunner::new(SandboxSimpleNativeConfig {
-            allow_unenforced: false,
-            extra_read_paths: Vec::new(),
-            extra_write_paths: Vec::new(),
-            extra_execute_paths: Vec::new(),
-            host_sifs_root: None,
-        })
+        SandboxSimpleNativeCommandRunner::new(SandboxSimpleNativeConfig::default())
     }
 
     #[cfg(unix)]
@@ -2645,6 +2644,153 @@ mod tests {
             stderr: Vec::new(),
             terminal_error: None,
         }
+    }
+
+    #[test]
+    fn cancelled_native_launch_keeps_its_command_identity() {
+        let (_dir, store, id) = create_store();
+        let command_id = SandboxCommandId::generate();
+        let cancellation = SandboxCancellationToken::new();
+        cancellation.cancel();
+        let gate = acquire_sandbox_native_launch_lease(&store, &id).unwrap();
+        let result = runner().start_toolchain_command(
+            &store,
+            &id,
+            "cancelled-fixture",
+            vec!["cancelled-fixture".into()],
+            None,
+            5000,
+            &NodeId::from_legacy_named("cancelled-launch").unwrap(),
+            &SandboxPolicy::default(),
+            None,
+            cancellation,
+            gate,
+            command_id.clone(),
+            Default::default(),
+        );
+        assert!(matches!(
+            result,
+            Err(SandboxCommandExecutionError::Wasi(
+                SandboxWasiError::Cancelled
+            ))
+        ));
+        let (manifest, layout) = store.load(&id).unwrap();
+        assert!(manifest.active_processes.is_empty());
+        assert_eq!(manifest.command_history, [command_id.clone()]);
+        let record = sinomo_sandbox::load_command_record(
+            &mut LocalSandboxFileSystem::new(layout),
+            &command_id,
+        )
+        .unwrap();
+        assert_eq!(record.status, SandboxCommandRecordStatus::Cancelled);
+        assert!(record.response.is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cancellation_after_supervisor_spawn_keeps_guest_behind_launch_gate() {
+        // The worker's first child is the supervisor waiting on the handshake.
+        struct CancelOnSpawn;
+        impl sinomo_sandbox::SandboxCancellationSource for CancelOnSpawn {
+            fn is_cancelled(&self) -> bool {
+                !fs::read_to_string("/proc/thread-self/children")
+                    .unwrap()
+                    .trim()
+                    .is_empty()
+            }
+        }
+
+        let (_dir, store, id) = create_store();
+        let command_id = SandboxCommandId::generate();
+        let caller: Arc<dyn sinomo_sandbox::SandboxCancellationSource> = Arc::new(CancelOnSpawn);
+        let gate = acquire_sandbox_native_launch_lease(&store, &id).unwrap();
+        let result = runner().start_toolchain_command(
+            &store,
+            &id,
+            "sh",
+            vec![
+                "sh".into(),
+                "-c".into(),
+                r#"touch "$SINOMO_WORK/started""#.into(),
+            ],
+            None,
+            5000,
+            &NodeId::from_legacy_named("launch-gate").unwrap(),
+            &SandboxPolicy::default(),
+            None,
+            SandboxCancellationToken::for_call(&caller),
+            gate,
+            command_id.clone(),
+            Default::default(),
+        );
+        assert!(matches!(
+            result,
+            Err(SandboxCommandExecutionError::Wasi(
+                SandboxWasiError::Cancelled
+            ))
+        ));
+        let (manifest, layout) = store.load(&id).unwrap();
+        assert!(!layout.work.join("started").exists());
+        assert!(manifest.active_processes.is_empty());
+        assert_eq!(manifest.command_history, [command_id.clone()]);
+        let record = sinomo_sandbox::load_command_record(
+            &mut LocalSandboxFileSystem::new(layout),
+            &command_id,
+        )
+        .unwrap();
+        assert_eq!(record.status, SandboxCommandRecordStatus::Cancelled);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn settled_output_reads_only_the_requested_page() {
+        // rchar counts bytes returned by read syscalls on this test thread,
+        // including cached reads. A whole-log read cannot pass as a page read.
+        fn thread_read_bytes() -> u64 {
+            fs::read_to_string("/proc/thread-self/io")
+                .unwrap()
+                .lines()
+                .find_map(|line| line.strip_prefix("rchar: "))
+                .unwrap()
+                .parse()
+                .unwrap()
+        }
+        let (_dir, store, id) = create_store();
+        let result = run_shell(
+            &store,
+            &id,
+            "head -c 262144 /dev/zero; printf END; printf err >&2",
+            5000,
+        );
+        let node = NodeId::from_legacy_named("sandbox_simple_test").unwrap();
+        let page = |offset, limit| {
+            interact_with_native_execution(
+                &store,
+                &id,
+                &result.response.command_id,
+                &node,
+                &SandboxPolicy::default(),
+                SandboxNativeInteraction::Read,
+                offset,
+                1,
+                limit,
+            )
+            .unwrap()
+        };
+        let before = thread_read_bytes();
+        let tail = page(262144, 2);
+        let bytes_read = thread_read_bytes() - before;
+        assert!(
+            bytes_read < 64 * 1024,
+            "two-byte page read {bytes_read} bytes"
+        );
+        assert!(!tail.active);
+        assert_eq!(tail.stdout, b"EN");
+        assert_eq!(tail.stderr, b"rr");
+        assert_eq!(page(262146, 64).stdout, b"D");
+        assert!(page(262147, 64).stdout.is_empty());
+        assert!(page(u64::MAX, 64).stdout.is_empty());
+        assert!(page(0, 0).stdout.is_empty());
     }
 
     #[test]
@@ -4027,7 +4173,8 @@ printf done >> value"#,
 
     #[test]
     #[cfg(windows)]
-    fn simple_native_windows_allows_extra_write_paths() {
+    #[allow(deprecated)]
+    fn simple_native_windows_accepts_legacy_path_hints() {
         let (dir, store, sandbox_id) = create_store();
         let allowed = dir.path().join("allowed-write");
         fs::create_dir_all(&allowed).expect("allowed write dir");

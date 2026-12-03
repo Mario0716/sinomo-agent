@@ -1,16 +1,21 @@
-use std::sync::Arc;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 
 const CANCELLATION_ACTIVE: u8 = 0;
 const CANCELLATION_CANCELLED: u8 = 1;
 const CANCELLATION_COMPLETING: u8 = 2;
 const CANCELLATION_COMPLETED: u8 = 3;
 
+/// A calling operation can cancel a native launch until it returns its execution handle.
+pub trait SandboxCancellationSource: Send + Sync {
+    fn is_cancelled(&self) -> bool;
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct SandboxCancellationToken {
     state: Arc<AtomicU8>,
     parent: Option<Arc<SandboxCancellationToken>>,
+    caller: Option<Weak<dyn SandboxCancellationSource>>,
     lifecycle_mutation_fenced: Arc<AtomicBool>,
     durability_failure: Arc<Mutex<Option<String>>>,
 }
@@ -18,6 +23,15 @@ pub struct SandboxCancellationToken {
 impl SandboxCancellationToken {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Observe the caller synchronously at each checkpoint. Dropping the caller
+    /// detaches a returned execution. Cancellation already observed stays latched.
+    pub fn for_call(caller: &Arc<dyn SandboxCancellationSource>) -> Self {
+        Self {
+            caller: Some(Arc::downgrade(caller)),
+            ..Self::default()
+        }
     }
 
     /// A process-plan step owns its completion fence while also observing
@@ -44,6 +58,14 @@ impl SandboxCancellationToken {
     }
 
     pub fn is_cancelled(&self) -> bool {
+        if self
+            .caller
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .is_some_and(|caller| caller.is_cancelled())
+        {
+            self.cancel();
+        }
         self.state.load(Ordering::SeqCst) == CANCELLATION_CANCELLED
             || self.parent.as_ref().is_some_and(|p| p.is_cancelled())
     }

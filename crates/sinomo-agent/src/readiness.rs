@@ -2888,7 +2888,6 @@ pub fn run_agent_simple_sandbox_active_cancellation_readiness() -> AgentReadines
     let config = LocalWorkspaceAgentConfig::new(&workspace_root)
         .with_sandbox_runtime_root(&runtime_root)
         .with_sandbox_instance_id(sandbox_id.clone())
-        .allowing_unenforced_simple_sandbox(true)
         .allowing_shell_commands(true);
     // The readiness instance lives in an isolated scratch root, not a
     // daemon-managed node store, so it is provisioned in process.

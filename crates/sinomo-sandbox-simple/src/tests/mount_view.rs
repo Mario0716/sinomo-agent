@@ -223,6 +223,57 @@ fn absent_home_agent_mounts_without_host_directory() {
 }
 
 #[test]
+fn direct_command_resolves_path_inside_projected_mount() {
+    if !available() {
+        return;
+    }
+    let (dir, store, id) = create_store();
+    let source = dir.path().join("services/sandbox-shared/toolbox");
+    let guest = dir.path().join("guest");
+    fs::create_dir_all(source.join("bin")).unwrap();
+    fs::create_dir(&guest).unwrap();
+    let tool = source.join("bin/true");
+    fs::write(&tool, b"#!/bin/sh\nprintf projected").unwrap();
+    sinomo_testdir::install_shell_fixture(&tool).unwrap();
+
+    let (mut manifest, _) = store.load(&id).unwrap();
+    manifest.cwd = SandboxPath::new(guest.to_string_lossy()).unwrap();
+    manifest.mounts.push(SandboxMount {
+        source_sifs_path: "/services/sandbox-shared/toolbox".into(),
+        mount_path: manifest.cwd.clone(),
+        mode: SandboxMountMode::ReadOnly,
+    });
+    let runner = SandboxSimpleNativeCommandRunner::new(SandboxSimpleNativeConfig {
+        host_sifs_root: Some(dir.path().into()),
+        ..Default::default()
+    });
+    for path in [
+        format!("{}/bin:/bin", guest.display()),
+        "bin:/bin".to_owned(),
+    ] {
+        manifest.env.insert("PATH".into(), path);
+        store.save_manifest(&manifest).unwrap();
+        let result = runner
+            .run_toolchain_command_with_stdin_policy_and_output_sink(
+                &store,
+                &sinomo_sandbox::LocalSandboxToolchainStore::new(dir.path()),
+                &id,
+                "true",
+                vec!["true".into()],
+                None,
+                5000,
+                &NodeId::from_legacy_named("projected-tool").unwrap(),
+                &SandboxPolicy::default(),
+                None,
+            )
+            .unwrap();
+        assert_eq!(result.response.exit_status, 0);
+        assert_eq!(result.stdout, b"projected");
+        manifest = store.load(&id).unwrap().0;
+    }
+}
+
+#[test]
 fn nested_guest_only_mounts_preserve_read_only_parent_and_live_writable_child() {
     if !available() {
         return;

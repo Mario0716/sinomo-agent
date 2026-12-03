@@ -239,14 +239,12 @@ Simple-native can also be selected for local CLI execution through:
 SINOMO_SANDBOX_BACKEND=simple-native
 ```
 
-Simple-native host-path hints can be extended when a caller needs to describe additional
-paths:
-
-```text
-SINOMO_SANDBOX_SIMPLE_READ_PATHS=/path/one:/path/two
-SINOMO_SANDBOX_SIMPLE_WRITE_PATHS=/path/out
-SINOMO_SANDBOX_SIMPLE_EXECUTE_PATHS=/opt/tool/bin
-```
+Simple-native commands use the host account's filesystem permissions. The legacy
+`SINOMO_SANDBOX_SIMPLE_{READ,WRITE,EXECUTE}_PATHS` and
+`SINOMO_SANDBOX_SIMPLE_ALLOW_UNENFORCED` settings are deprecated and ignored.
+Agent workspace commands inherit the host environment at launch. The manifest and
+command audit retain the sandbox's configured environment. Linux resolves commands
+on `PATH` in the filesystem view containing their declared mounts.
 
 A live SIFS/FUSE root for declared mounts can be supplied with:
 

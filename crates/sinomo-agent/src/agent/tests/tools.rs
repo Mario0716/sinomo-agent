@@ -1736,16 +1736,42 @@ fn local_workspace_registry_blocks_shell_commands_by_default() {
 #[cfg(not(windows))]
 #[test]
 fn local_workspace_run_command_uses_simple_sandbox_by_default() {
-    if !sinomo_runtime::sandbox_simple::SandboxSimpleNativeCommandRunner::landlock_supported() {
+    use crate::local_workspace::{
+        agent_sandbox_id_for_session, provision_default_agent_session_sandbox,
+    };
+    use sinomo_runtime::sandbox::{
+        LocalSandboxFileSystem, LocalSandboxInstanceStore, SandboxLifecycleClient,
+        load_command_record,
+    };
+
+    // Give just this subprocess a known inherited value without mutating the test runner.
+    const KEY: &str = "SINOMO_TEST_NATIVE_INHERITED";
+    const VALUE: &str = "ephemeral-native-test-value";
+    if std::env::var(KEY).as_deref() != Ok(VALUE) {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env(KEY, VALUE)
+            .status()
+            .expect("run isolated agent test");
+        assert!(status.success());
         return;
     }
     let root = sinomo_testdir::TestDir::new("sinomo-agent-command-simple-sandbox");
-    let registry = AgentToolRegistry::local_workspace_with_config(
-        LocalWorkspaceAgentConfig::new(&root)
-            .without_agent_home_sifs_path()
-            .allowing_shell_commands(true),
-    );
     let input = agent_input("simple sandbox command");
+    let runtime_root = root.join("runtime");
+    let id = agent_sandbox_id_for_session(&input.session.session_id);
+    let config = LocalWorkspaceAgentConfig::new(&root)
+        .with_sandbox_runtime_root(&runtime_root)
+        .with_sandbox_instance_id(id.clone())
+        .allowing_shell_commands(true);
+    provision_default_agent_session_sandbox(
+        &SandboxLifecycleClient::in_process_at_runtime_root(&runtime_root),
+        &config,
+        Vec::new(),
+    )
+    .unwrap();
+    let registry =
+        with_remote_management_for_test(AgentToolRegistry::local_workspace_with_config(config));
 
     let outcome = registry.execute(
         &input.session,
@@ -1754,7 +1780,7 @@ fn local_workspace_run_command_uses_simple_sandbox_by_default() {
         &AgentToolCall {
             call_id: None,
             tool: "run_command".to_string(),
-            input: serde_json::json!({ "command": "printf ok > inside.txt" }),
+            input: serde_json::json!({ "command": "printf %s \"$SINOMO_TEST_NATIVE_INHERITED\" > inside.txt" }),
             r#async: false,
             summary: "run sandboxed command".to_string(),
         },
@@ -1763,8 +1789,20 @@ fn local_workspace_run_command_uses_simple_sandbox_by_default() {
     assert_eq!(outcome.status, AgentToolStatus::Succeeded);
     assert_eq!(
         fs::read_to_string(root.join("inside.txt")).expect("inside file"),
-        "ok"
+        VALUE
     );
+    let (manifest, layout) = LocalSandboxInstanceStore::new(runtime_root)
+        .load(&id)
+        .unwrap();
+    assert!(!manifest.env.contains_key(KEY));
+    assert_eq!(manifest.command_history.len(), 1);
+    let record = load_command_record(
+        &mut LocalSandboxFileSystem::new(layout),
+        &manifest.command_history[0],
+    )
+    .unwrap();
+    assert!(!record.env.contains_key(KEY));
+    assert_eq!(record.env, manifest.env);
     assert_eq!(
         outcome
             .evidence

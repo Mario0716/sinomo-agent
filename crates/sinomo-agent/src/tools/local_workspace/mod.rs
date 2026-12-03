@@ -59,7 +59,6 @@ use std::collections::BTreeMap;
 use std::env;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const DEFAULT_LOCAL_MAX_READ_BYTES: usize = 64 * 1024;
@@ -97,6 +96,7 @@ pub struct LocalWorkspaceAgentConfig {
     pub sandbox_runtime_node_id: Option<NodeId>,
     pub sandbox_portability: SandboxInstancePortability,
     pub agent_home_sifs_path: Option<String>,
+    #[deprecated(note = "simple-native commands use host filesystem permissions")]
     pub sandbox_allow_unenforced: bool,
     pub allow_shell_commands: bool,
     pub allow_file_writes: bool,
@@ -179,6 +179,7 @@ impl LocalWorkspaceAgentConfig {
             // live host mount. A path label without a mounted filesystem would
             // falsely imply synchronization.
             agent_home_sifs_path: None,
+            #[allow(deprecated)]
             sandbox_allow_unenforced: false,
             allow_shell_commands: false,
             allow_file_writes: false,
@@ -286,6 +287,8 @@ impl LocalWorkspaceAgentConfig {
         self
     }
 
+    #[deprecated(note = "simple-native commands use host filesystem permissions")]
+    #[allow(deprecated)]
     pub fn allowing_unenforced_simple_sandbox(mut self, allow_unenforced: bool) -> Self {
         self.sandbox_allow_unenforced = allow_unenforced;
         self
@@ -1029,7 +1032,6 @@ fn execute_simple_sandbox_command(
     let local_execution_lease = acquire_sandbox_native_launch_lease(&store, &sandbox_id).map_err(
         sandbox_store_failure("acquire simple sandbox execution lease"),
     )?;
-    let agent_home_host_path = agent_home_live_host_path(config);
     let (manifest, _layout) = prepare_agent_sandbox_manifest(
         config,
         &store,
@@ -1038,29 +1040,14 @@ fn execute_simple_sandbox_command(
         sandbox_cwd,
         &root,
         &cwd,
-        &prepared.path_prefixes,
         &node_id,
         Some(&local_execution_lease),
     )?;
     let runner = SandboxSimpleNativeCommandRunner::new(SandboxSimpleNativeConfig {
-        allow_unenforced: config.sandbox_allow_unenforced,
         host_sifs_root: config.sandbox_sifs_mount_root.clone(),
-        extra_read_paths: sandbox_extra_read_paths(
-            config,
-            &root,
-            &cwd,
-            &prepared.path_prefixes,
-            agent_home_host_path.as_deref(),
-        ),
-        // Shell execution is a generic host capability. Structured file-tool
-        // authorization must not silently turn it into a read-only command.
-        extra_write_paths: sandbox_extra_write_paths(
-            config,
-            &root,
-            agent_home_host_path.as_deref(),
-        ),
-        extra_execute_paths: sandbox_extra_execute_paths(&prepared.path_prefixes),
-    });
+        ..Default::default()
+    })
+    .with_launch_environment(sandbox_launch_environment(&prepared.path_prefixes));
     let policy = agent_sandbox_policy(&manifest);
     let command_text = std::iter::once(program.to_string())
         .chain(args.iter().cloned())
@@ -1089,48 +1076,9 @@ fn execute_simple_sandbox_command(
             config.max_command_output_bytes,
         ),
     });
-    if cancellation_token.is_cancelled() {
-        let output = LocalCommandOutput {
-            captured: None,
-            stdout: Vec::new(),
-            stderr: b"command cancelled before sandbox start".to_vec(),
-            status_code: None,
-            success: false,
-        };
-        progress_sink.emit(AgentToolProgressEvent::ProcessCompleted {
-            call: None,
-            process: sandbox_process_snapshot(
-                &process_id,
-                &command_text,
-                program,
-                args,
-                &cwd,
-                AgentProcessLifecycleStatus::Cancelled,
-                None,
-                false,
-                true,
-                Some("command cancelled before sandbox start".into()),
-                started.elapsed(),
-                timeout_ms,
-                &output.stdout,
-                &output.stderr,
-                config.max_command_output_bytes,
-            ),
-        });
-        return Ok(LocalCommandExecution {
-            execution_id: None,
-            root,
-            cwd,
-            output,
-            timed_out: false,
-            cancelled: true,
-            cleanup_pending: false,
-            duration_ms: duration_ms_from_elapsed(started.elapsed()),
-        });
-    }
-
-    let (sandbox_cancellation, cancellation_bridge) =
-        bridge_agent_sandbox_cancellation(cancellation_token);
+    let caller: Arc<dyn sinomo_runtime::sandbox::SandboxCancellationSource> =
+        Arc::new(cancellation_token.clone());
+    let sandbox_cancellation = SandboxCancellationToken::for_call(&caller);
     let started_execution = runner.start_toolchain_command(
         &store,
         &sandbox_id,
@@ -1168,7 +1116,7 @@ fn execute_simple_sandbox_command(
         Ok(handle) => handle.wait(),
         Err(e) => Err(e),
     };
-    drop(cancellation_bridge);
+    drop(caller);
     let lifecycle_cleanup_failure = if outcome.is_err() {
         acquire_sandbox_native_launch_lease(&store, &sandbox_id)
             .map_err(sandbox_store_failure("settle sandbox process"))
@@ -1386,47 +1334,10 @@ fn command_stderr_with_cleanup_failure(
     stderr
 }
 
-struct AgentSandboxCancellationBridge {
-    done: Arc<AtomicBool>,
-    join: Option<std::thread::JoinHandle<()>>,
-}
-
-impl Drop for AgentSandboxCancellationBridge {
-    fn drop(&mut self) {
-        self.done.store(true, Ordering::Release);
-        if let Some(join) = self.join.take() {
-            let _ = join.join();
-        }
+impl sinomo_runtime::sandbox::SandboxCancellationSource for AgentCancellationToken {
+    fn is_cancelled(&self) -> bool {
+        AgentCancellationToken::is_cancelled(self)
     }
-}
-
-fn bridge_agent_sandbox_cancellation(
-    agent_token: &AgentCancellationToken,
-) -> (SandboxCancellationToken, AgentSandboxCancellationBridge) {
-    let sandbox_token = SandboxCancellationToken::new();
-    if agent_token.is_cancelled() {
-        let _ = sandbox_token.cancel();
-    }
-    let agent_token = agent_token.clone();
-    let monitored_token = sandbox_token.clone();
-    let done = Arc::new(AtomicBool::new(false));
-    let monitor_done = Arc::clone(&done);
-    let join = std::thread::spawn(move || {
-        while !monitor_done.load(Ordering::Acquire) {
-            if agent_token.is_cancelled() {
-                let _ = monitored_token.cancel();
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    });
-    (
-        sandbox_token,
-        AgentSandboxCancellationBridge {
-            done,
-            join: Some(join),
-        },
-    )
 }
 
 struct PreparedSandboxCommand {
@@ -1496,7 +1407,6 @@ fn prepare_agent_sandbox_manifest(
     sandbox_cwd: SandboxPath,
     root: &Path,
     cwd: &Path,
-    path_prefixes: &[PathBuf],
     node_id: &NodeId,
     local_execution_lease: Option<&SandboxLocalExecutionLease>,
 ) -> Result<(SandboxInstanceManifest, LocalSandboxInstanceLayout), AgentToolResult> {
@@ -1560,13 +1470,7 @@ fn prepare_agent_sandbox_manifest(
             )
         })?;
     }
-    manifest.env = sandbox_environment(
-        config,
-        root,
-        cwd,
-        path_prefixes,
-        agent_home_host_path.as_deref(),
-    );
+    manifest.env = sandbox_environment(config, root, cwd, agent_home_host_path.as_deref());
     // Mounts belong to the persistent sandbox and are configured by the
     // orchestration layer before tool execution. Never clear or rewrite them
     // from a tool call.
@@ -1736,17 +1640,9 @@ fn agent_sandbox_policy(manifest: &SandboxInstanceManifest) -> SandboxPolicy {
     policy
 }
 
-fn sandbox_environment(
-    config: &LocalWorkspaceAgentConfig,
-    root: &Path,
-    cwd: &Path,
-    path_prefixes: &[PathBuf],
-    agent_home_host_path: Option<&Path>,
-) -> BTreeMap<String, String> {
-    // A simple-native command is a generic host command. Preserve the host
-    // environment by default, then add the sandbox/workspace context that the
-    // runner owns. Environment entries that cannot cross the string-based
-    // sandbox request ABI are omitted.
+fn sandbox_launch_environment(path_prefixes: &[PathBuf]) -> BTreeMap<String, String> {
+    // Host variables and the command-specific PATH live only for this launch.
+    // The manifest is also readable through sandbox management and history.
     let mut envs = env::vars_os()
         .filter_map(|(name, value)| {
             let name = name.into_string().ok()?;
@@ -1757,6 +1653,16 @@ fn sandbox_environment(
     if let Some(path) = sandbox_path_env(path_prefixes) {
         envs.insert("PATH".to_string(), path);
     }
+    envs
+}
+
+fn sandbox_environment(
+    config: &LocalWorkspaceAgentConfig,
+    root: &Path,
+    cwd: &Path,
+    agent_home_host_path: Option<&Path>,
+) -> BTreeMap<String, String> {
+    let mut envs = BTreeMap::new();
     envs.insert(
         "SINOMO_AGENT_TOOL_RUNTIME".to_string(),
         "simple_sandbox".to_string(),
@@ -1782,43 +1688,6 @@ fn sandbox_environment(
         envs.insert("SINOMO_AGENT_HOME_HOST_PATH".to_string(), home);
     }
     envs
-}
-
-fn sandbox_extra_read_paths(
-    config: &LocalWorkspaceAgentConfig,
-    root: &Path,
-    cwd: &Path,
-    path_prefixes: &[PathBuf],
-    agent_home_host_path: Option<&Path>,
-) -> Vec<PathBuf> {
-    let mut paths = vec![root.to_path_buf(), cwd.to_path_buf()];
-    paths.extend(config.additional_workspace_roots.iter().cloned());
-    paths.extend(path_prefixes.iter().cloned());
-    if let Some(home) = agent_home_host_path {
-        paths.push(home.to_path_buf());
-    }
-    paths.extend(current_path_dirs());
-    dedup_pathbufs(paths)
-}
-
-fn sandbox_extra_write_paths(
-    config: &LocalWorkspaceAgentConfig,
-    root: &Path,
-    agent_home_host_path: Option<&Path>,
-) -> Vec<PathBuf> {
-    let mut paths = vec![root.to_path_buf()];
-    paths.extend(config.additional_workspace_roots.iter().cloned());
-    if let Some(home) = agent_home_host_path {
-        paths.push(home.to_path_buf());
-    }
-    dedup_pathbufs(paths)
-}
-
-fn sandbox_extra_execute_paths(path_prefixes: &[PathBuf]) -> Vec<PathBuf> {
-    let mut paths = Vec::new();
-    paths.extend(path_prefixes.iter().cloned());
-    paths.extend(current_path_dirs());
-    dedup_pathbufs(paths)
 }
 
 fn sandbox_path_env(path_prefixes: &[PathBuf]) -> Option<String> {
@@ -2210,7 +2079,7 @@ fn local_workspace_sandbox_metadata(config: &LocalWorkspaceAgentConfig) -> serde
         LocalWorkspaceCommandRuntime::SimpleSandbox => serde_json::json!({
             "runtime": SIMPLE_SANDBOX_RUNTIME,
             "checked": true,
-            "allow_unenforced": config.sandbox_allow_unenforced,
+            "filesystem_access": "host_account",
             "runtime_root": config.sandbox_runtime_root,
             "sandbox_instance_id": config.sandbox_instance_id,
             "runtime_node_id": config.sandbox_runtime_node_id,
@@ -2705,22 +2574,6 @@ mod tests {
             vec!["remote-management"]
         );
 
-        let unenforced = LocalWorkspaceAgentConfig::new(&root)
-            .using_simple_sandbox_commands()
-            .allowing_unenforced_simple_sandbox(true);
-        assert_eq!(
-            run_command::descriptor_for_config(&unenforced).required_local_permissions,
-            vec!["remote-management"]
-        );
-
-        let enforced_explicit = LocalWorkspaceAgentConfig::new(&root)
-            .using_simple_sandbox_commands()
-            .allowing_unenforced_simple_sandbox(false);
-        assert_eq!(
-            run_command::descriptor_for_config(&enforced_explicit).required_local_permissions,
-            vec!["remote-management"]
-        );
-
         assert_eq!(
             changed_files::descriptor().required_local_permissions,
             vec!["remote-management"]
@@ -2974,11 +2827,6 @@ mod tests {
             .with_sandbox_runtime_root(runtime_root)
             .allowing_shell_commands(true);
         let config = provision_test_agent_sandbox(config, &session);
-
-        let read_paths = sandbox_extra_read_paths(&config, &primary, &primary, &[], None);
-        let write_paths = sandbox_extra_write_paths(&config, &primary, None);
-        assert!(read_paths.iter().any(|path| path == &additional));
-        assert!(write_paths.iter().any(|path| path == &additional));
 
         let registry =
             with_remote_management_for_test(AgentToolRegistry::local_workspace_with_config(config));
@@ -3271,7 +3119,6 @@ mod tests {
             sandbox_cwd,
             &canonical_workspace,
             &canonical_workspace,
-            &[],
             &node_id,
             None,
         )
@@ -3621,7 +3468,6 @@ mod tests {
             sandbox_cwd.clone(),
             &canonical_workspace,
             &canonical_workspace,
-            &[],
             &node_a,
             None,
         )
@@ -3634,7 +3480,6 @@ mod tests {
             sandbox_cwd,
             &canonical_workspace,
             &canonical_workspace,
-            &[],
             &node_b,
             None,
         );

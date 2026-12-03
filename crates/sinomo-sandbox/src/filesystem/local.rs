@@ -1,5 +1,5 @@
 use crate::internal::*;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 
 use super::support::{ensure_host_path_is_within, reject_symlink_chain};
 use super::virtual_devices::*;
@@ -435,34 +435,43 @@ impl SandboxFileSystem for LocalSandboxFileSystem {
             return read_sandbox_virtual_device(path, range);
         }
         let host_path = self.host_path_follow_final(path)?;
-        let bytes = fs::read(&host_path).map_err(|source| {
+        let read_error = |source: std::io::Error| {
             if source.kind() == std::io::ErrorKind::NotFound {
                 SandboxFsError::NotFound { path: path.clone() }
             } else {
                 SandboxFsError::Unavailable {
-                    reason: format!("read {}: {source}", path),
+                    reason: format!("read {path}: {source}"),
                 }
             }
-        })?;
-        let Some(range) = range else {
-            return Ok(bytes);
         };
-        let start = usize::try_from(range.start).map_err(|_| SandboxFsError::Unavailable {
-            reason: format!("range start too large for {}", path),
-        })?;
-        let end = range
-            .end
-            .map(usize::try_from)
-            .transpose()
-            .map_err(|_| SandboxFsError::Unavailable {
-                reason: format!("range end too large for {}", path),
-            })?
-            .unwrap_or(bytes.len())
-            .min(bytes.len());
-        if start >= bytes.len() || start >= end {
+        let Some(range) = range else {
+            return fs::read(host_path).map_err(read_error);
+        };
+        let mut file = fs::File::open(host_path).map_err(read_error)?;
+        let metadata = file.metadata().map_err(read_error)?;
+        if metadata.is_dir() {
+            return Err(read_error(std::io::ErrorKind::IsADirectory.into()));
+        }
+        let length = range.end.unwrap_or(u64::MAX).saturating_sub(range.start);
+        if length == 0 {
             return Ok(Vec::new());
         }
-        Ok(bytes[start..end].to_vec())
+        if metadata.is_file() {
+            if range.start >= metadata.len() {
+                return Ok(Vec::new());
+            }
+            file.seek(SeekFrom::Start(range.start))
+                .map_err(read_error)?;
+        } else {
+            // A native sandbox may contain FIFOs and other non-seekable files.
+            std::io::copy(&mut (&mut file).take(range.start), &mut std::io::sink())
+                .map_err(read_error)?;
+        }
+        let mut bytes = Vec::new();
+        file.take(length)
+            .read_to_end(&mut bytes)
+            .map_err(read_error)?;
+        Ok(bytes)
     }
 
     fn create_dir(&mut self, path: &SandboxPath) -> Result<(), SandboxFsError> {
