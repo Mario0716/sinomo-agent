@@ -1249,3 +1249,125 @@ fn sifs_posix_write_at_retries_lost_patch_attachment() {
     drop(owner_dfs);
     runtime.close().unwrap();
 }
+
+#[test]
+fn truncate_streams_the_exact_remote_base_and_keeps_the_requester_out_of_placement() {
+    use crate::test_support::DfsTestRuntime;
+    const PATH: &str = "/users/streamed-truncate.bin";
+    let (runtime, nodes) = DfsTestRuntime::start_cluster("streamed-truncate-placement", 3).unwrap();
+    let config = crate::select_metadata_shard_config_for_path(
+        &runtime.file_system().file_system_id,
+        &runtime.metadata_shards().unwrap(),
+        PATH,
+    )
+    .unwrap()
+    .unwrap();
+    let owner = config.primary_node_id;
+    let caller = nodes.iter().find(|n| **n != owner).unwrap().clone();
+    let mut placement =
+        crate::DfsPlacementPolicy::new(DfsObjectPolicy::ReplicatedEventual, 1, 1).unwrap();
+    placement.required_node_ids = vec![owner.clone()];
+    placement.forbidden_node_ids = vec![caller.clone()];
+    runtime
+        .apply_placement_policy(&owner, PATH, crate::DfsPlacementScope::SelfOnly, placement)
+        .unwrap();
+    runtime
+        .wait_published_configuration_current(&caller)
+        .unwrap();
+    let mut policy = DfsReplicationPolicy::new(1, 1).unwrap();
+    policy.required_node_ids = vec![owner.clone()];
+    policy.forbidden_node_ids = vec![caller.clone()];
+    let options = DfsWriteOptions {
+        policy,
+        replica_candidates: nodes,
+        wait_for_commit: true,
+        foreground_replica_repair: false,
+    };
+    let mut primary = runtime.client(&owner).unwrap();
+    let base: Vec<_> = (0..143_017).map(|n| (n % 251) as u8).collect();
+    let original = primary
+        .posix_write_file(PATH, &base, options.clone())
+        .unwrap();
+    let mut mount = runtime.client(&caller).unwrap();
+    let new_len = base.len() + 91_001;
+    let resized = mount
+        .posix_truncate_file_for_object_with_operation_id(
+            &original.object_id,
+            new_len as u64,
+            options.clone(),
+            "mounted-resize-grow",
+        )
+        .unwrap();
+    assert_eq!(resized.size_bytes, Some(new_len as u64));
+    let mut expected = base.clone();
+    expected.resize(new_len, 0);
+    assert_eq!(primary.posix_read_file_distributed(PATH).unwrap(), expected);
+    let local_binding = mount.content.read_manifest(resized.object_id.as_str(), resized.version.as_str());
+    assert!(
+        matches!(&local_binding, Err(crate::ContentStoreError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound),
+        "the excluded caller must have no version binding: {local_binding:?}"
+    );
+    let repeated = mount
+        .posix_truncate_file_with_operation_id(
+            PATH,
+            new_len as u64,
+            options.clone(),
+            "mounted-resize-grow",
+        )
+        .unwrap();
+    assert_eq!(repeated.version, resized.version);
+    assert!(matches!(
+        mount.posix_truncate_file_with_operation_id(PATH, 4, options.clone(), "mounted-resize-grow"),
+        Err(DfsPosixError::Dfs(DfsError::WriteOperationIdConflict { .. }))
+    ));
+    let shrunk = mount
+        .posix_truncate_file_with_operation_id(PATH, 79_133, options, "mounted-resize-shrink")
+        .unwrap();
+    assert_eq!(shrunk.size_bytes, Some(79_133));
+    assert_eq!(
+        primary.posix_read_file_distributed(PATH).unwrap(),
+        &base[..79_133]
+    );
+    drop(mount);
+    drop(primary);
+    runtime.close().unwrap();
+}
+
+#[test]
+fn truncate_rejects_unavailable_staging_before_changing_the_file() {
+    let node = NodeId::from_legacy_named("truncate-capacity-owner").unwrap();
+    let (runtime, mut dfs) = native_sifs_service("truncate-capacity-refusal", node.clone());
+    let path = "/users/quota-truncate";
+    let options = DfsWriteOptions::replicated_eventual(vec![node]);
+    let original = dfs
+        .posix_write_file(path, b"original", options.clone())
+        .unwrap();
+    dfs.content = dfs.content.clone().with_quota(crate::ContentStoreQuota {
+        max_staging_bytes: Some(8192),
+        ..Default::default()
+    });
+    let result = dfs.posix_truncate_file_with_operation_id(
+        path,
+        32768,
+        options.clone(),
+        "fixture-quota-resize",
+    );
+    assert!(
+        matches!(
+            result,
+            Err(DfsPosixError::Dfs(
+                DfsError::InsufficientContentSpace { .. }
+            ))
+        ),
+        "{result:?}"
+    );
+    assert_eq!(
+        dfs.posix_stat_distributed(path).unwrap().version,
+        original.version
+    );
+    assert_eq!(dfs.posix_read_file_distributed(path).unwrap(), b"original");
+    dfs.posix_truncate_file(path, 3, options).unwrap();
+    assert_eq!(dfs.posix_read_file_distributed(path).unwrap(), b"ori");
+    drop(dfs);
+    runtime.close().unwrap();
+}

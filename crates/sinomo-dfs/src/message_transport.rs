@@ -303,10 +303,10 @@ impl std::fmt::Debug for DfsMetadataAuthorityFanout {
 }
 
 impl DfsOutboundAttachment {
-    pub(crate) fn from_quarantined_patch(
+    pub(crate) fn from_quarantined_blob(
         blob: std::sync::Arc<crate::content_store::ContentStoreQuarantinedBlob>,
     ) -> Result<Self, crate::DfsError> {
-        let reader = blob.open_patch_reader()?;
+        let reader = blob.open_reader()?;
         Ok(Self {
             descriptor: DfsRpcAttachmentDescriptor {
                 total_size_bytes: blob.size_bytes,

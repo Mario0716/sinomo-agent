@@ -2831,7 +2831,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             authority_shard: canonical.authority_shard.clone(),
             command: None,
             attachment_bytes: None,
-            patch_attachment: None,
+            file_attachment: None,
             follow: None,
             remote_intent_id: canonical.remote_intent_id.clone(),
             durable_receipts: canonical.durable_receipts,
@@ -2889,7 +2889,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         {
             pending.command = None;
             pending.attachment_bytes = None;
-            pending.patch_attachment = None;
+            pending.file_attachment = None;
             pending.follow = None;
             pending.result = Some(result.clone());
             pending.compact_retained_at = Some(Instant::now());
@@ -2964,7 +2964,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             }
             pending.command = None;
             pending.attachment_bytes = None;
-            pending.patch_attachment = None;
+            pending.file_attachment = None;
             // Keep the last observation separate from a definitive result so a
             // late response can settle this identity after its caller leaves.
             pending.compact_retained_at = Some(Instant::now());

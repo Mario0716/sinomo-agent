@@ -439,6 +439,8 @@ fn nfs_error_code(error: &dfs::DfsPosixError) -> &'static str {
         dfs::DfsPosixError::Dfs(error) if error.is_commit_outcome_unknown() => {
             "nfs-dfs-commit-outcome-unknown"
         }
+        dfs::DfsPosixError::Dfs(dfs::DfsError::ContentFileTooLarge { .. }) => "nfs-dfs-file-too-large",
+        dfs::DfsPosixError::Dfs(dfs::DfsError::InsufficientContentSpace { .. }) => "nfs-dfs-no-space",
         dfs::DfsPosixError::Dfs(_) => "nfs-dfs-error",
         dfs::DfsPosixError::Metadata(_) => "nfs-metadata-error",
     }

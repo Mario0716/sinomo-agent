@@ -41,6 +41,10 @@ pub enum DfsError {
     Serialization { message: String },
     #[error("content store error: {message}")]
     ContentStore { message: String },
+    #[error("DFS content file too large: {message}")]
+    ContentFileTooLarge { message: String },
+    #[error("insufficient DFS content storage: {message}")]
+    InsufficientContentSpace { message: String },
     #[error("distributed DFS error: {message}")]
     Distributed { message: String },
     #[error("DFS write precondition failed: {failure:?}")]
@@ -458,6 +462,26 @@ impl From<ContentStoreError> for DfsError {
                 root,
                 processed_records,
             },
+            ContentStoreError::Io { path, source }
+                if source.kind() == std::io::ErrorKind::FileTooLarge =>
+            {
+                Self::ContentFileTooLarge {
+                    message: format!("{}: {source}", path.display()),
+                }
+            }
+            error @ ContentStoreError::QuotaExceeded { .. } => Self::InsufficientContentSpace {
+                message: error.to_string(),
+            },
+            ContentStoreError::Io { path, source }
+                if matches!(
+                    source.kind(),
+                    std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded
+                ) =>
+            {
+                Self::InsufficientContentSpace {
+                    message: format!("{}: {source}", path.display()),
+                }
+            }
             error => Self::ContentStore {
                 message: error.to_string(),
             },

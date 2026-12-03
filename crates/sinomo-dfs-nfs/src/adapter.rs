@@ -1125,6 +1125,8 @@ fn map_posix_error(error: DfsPosixError) -> nfsstat3 {
         // An unknown outcome is what is left once the call has followed its
         // shard's record for as long as its caller allowed. It is an I/O
         // error, and the export keeps serving.
+        DfsPosixError::Dfs(dfs::DfsError::ContentFileTooLarge { .. }) => nfsstat3::NFS3ERR_FBIG,
+        DfsPosixError::Dfs(dfs::DfsError::InsufficientContentSpace { .. }) => nfsstat3::NFS3ERR_NOSPC,
         DfsPosixError::Dfs(_) | DfsPosixError::Metadata(_) => nfsstat3::NFS3ERR_IO,
     }
 }
@@ -1166,6 +1168,24 @@ mod tests {
                 required_receipts: 2,
             }),
             nfsstat3::NFS3ERR_JUKEBOX
+        );
+    }
+
+    #[test]
+    fn exhausted_content_capacity_is_reported_as_no_space() {
+        assert_eq!(
+            map_posix_error(DfsPosixError::Dfs(dfs::DfsError::ContentFileTooLarge {
+                message: "file limit".into()
+            })),
+            nfsstat3::NFS3ERR_FBIG
+        );
+        assert_eq!(
+            map_posix_error(DfsPosixError::Dfs(
+                dfs::DfsError::InsufficientContentSpace {
+                    message: "staging quota".into(),
+                }
+            )),
+            nfsstat3::NFS3ERR_NOSPC
         );
     }
 

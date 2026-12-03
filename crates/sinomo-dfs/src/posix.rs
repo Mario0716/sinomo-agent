@@ -31,6 +31,7 @@ mod namespace_ops;
 pub(crate) mod owner_write;
 mod query;
 mod read;
+mod truncate;
 mod range_write;
 mod routing;
 mod stat;
@@ -5636,27 +5637,23 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         let stable_target = operation_id.map(|operation_id| {
             stable_write_target_version(&self.node_id, &object.object_id, operation_id)
         });
-        if stable_target.as_ref() == Some(&object.version) {
+        if let Some(operation_id) = operation_id
+            && stable_target.as_ref() == Some(&object.version)
+        {
             // A repeat of a truncate that committed: the object read above
             // is its commit.
-            return self.stat_object_for_path(&object, &path);
+            let committed = self.stat_object_for_path(&object, &path)?;
+            if committed.size_bytes != Some(len) {
+                return Err(DfsError::WriteOperationIdConflict {
+                    operation_id: operation_id.to_owned(),
+                    object_id: object.object_id.clone(),
+                }
+                .into());
+            }
+            return Ok(committed);
         }
         let base_version = object.version.clone();
-        let mut current = match self.posix_patch_current_bytes(&path, &object)? {
-            NetworkedDfsReadOutcome::Found {
-                data: DfsReadData { bytes, .. },
-                ..
-            } => bytes,
-            NetworkedDfsReadOutcome::PendingReplication { .. }
-            | NetworkedDfsReadOutcome::NotConfirmed { .. } => {
-                return Err(DfsError::Busy { path }.into());
-            }
-            NetworkedDfsReadOutcome::NotFound => return Err(DfsPosixError::NotFound { path }),
-        };
-        let len = usize::try_from(len).map_err(|_| DfsPosixError::InvalidPath {
-            path: format!("{path}@len={len}"),
-        })?;
-        current.resize(len, 0);
+        let body = self.truncate_body(&object, &path, len)?;
         let target_version = stable_target.unwrap_or_else(|| next_version(&object.version));
         let candidates = self.posix_replica_candidates_for_write(&object, &options)?;
         let request = DfsWriteRequest {
@@ -5672,10 +5669,10 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             &request.target_version,
             options.wait_for_commit,
         );
-        let outcome = self.write_distributed_bytes_with_base(
+        let outcome = self.write_replacement_body(
             request,
-            Some(base_version),
-            current,
+            base_version,
+            body,
             plan.desired_replica_nodes.clone(),
             options.policy,
             DfsDistributedWriteOptions {
@@ -5710,7 +5707,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                     &object,
                     version,
                     content_hash,
-                    Some(len as u64),
+                    Some(len),
                     plan.desired_replica_nodes,
                     &repair_jobs,
                 );
@@ -5722,7 +5719,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 required_receipts,
             } if !options.wait_for_commit => {
                 let mut stat = self.committed_write_stat(&path)?;
-                stat.size_bytes = Some(len as u64);
+                stat.size_bytes = Some(len);
                 let _ = intent_id;
                 let _ = durable_receipts;
                 let _ = required_receipts;

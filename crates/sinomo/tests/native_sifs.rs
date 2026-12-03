@@ -711,9 +711,16 @@ fn native_sifs_kernel_roundtrip_restart_and_cleanup() {
     file.write_all(kernel_payload.as_bytes()).unwrap();
     file.sync_all()
         .expect("commit kernel write through the native DFS boundary");
+    file.set_len(96 * 1024).expect("grow the opened inode");
+    let peer_path = second.mount_root().join(written.trim_start_matches('/'));
+    let extended = fs::read(&peer_path).expect("read the extension from the other mount");
+    assert_eq!(extended.len(), 96 * 1024);
+    assert_eq!(&extended[..kernel_payload.len()], kernel_payload.as_bytes());
+    assert!(extended[kernel_payload.len()..].iter().all(|&byte| byte == 0));
+    file.set_len(kernel_payload.len() as u64).expect("shrink the same inode");
     drop(file);
     assert_eq!(
-        fs::read(second.mount_root().join(written.trim_start_matches('/'))).unwrap(),
+        fs::read(peer_path).unwrap(),
         kernel_payload.as_bytes()
     );
     second.shutdown().unwrap();

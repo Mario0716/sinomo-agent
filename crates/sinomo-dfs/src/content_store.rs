@@ -70,6 +70,26 @@ const MANIFEST_ABSENCE_OBSERVATION_DIR: &str = "manifest-absence-observations";
 const VERSION_GC_DELETE_BATCH_SIZE: usize = 1024;
 pub(crate) const INLINE_BLOB_SMALL_LIMIT_BYTES: u64 = 16 * 1024;
 
+/// This representation needs a complete dense file on one staging volume.
+/// An impossible file size is distinct from an otherwise valid allocation
+/// that happens to exceed the caller's remaining space.
+fn check_dense_staging_space(bytes: u64, total: u64, available: u64) -> io::Result<()> {
+    let maximum = total.min(i64::MAX as u64);
+    if bytes > maximum {
+        return Err(io::Error::new(
+            io::ErrorKind::FileTooLarge,
+            format!("dense content length {bytes} exceeds the staging volume file limit {maximum}"),
+        ));
+    }
+    if bytes > available {
+        return Err(io::Error::new(
+            io::ErrorKind::StorageFull,
+            format!("resizing requires {bytes} staging bytes with {available} available"),
+        ));
+    }
+    Ok(())
+}
+
 fn intrinsic_empty_content_hash() -> &'static str {
     static HASH: OnceLock<String> = OnceLock::new();
     HASH.get_or_init(|| content_hash(&[]))
@@ -150,7 +170,7 @@ pub struct ContentStoreQuarantinedBlob {
 }
 
 impl ContentStoreQuarantinedBlob {
-    pub(crate) fn open_patch_reader(&self) -> Result<fs::File> {
+    pub(crate) fn open_reader(&self) -> Result<fs::File> {
         // Unix validates the opaque synchronized capability even when the
         // bounded read intentionally selects no payload bytes. The transport
         // also verifies the complete declared digest/length at Main ingress.
@@ -171,7 +191,7 @@ impl ContentStoreQuarantinedBlob {
             != self.size_bytes
         {
             return Err(ContentStoreError::InvalidContentLayout {
-                message: "quarantined patch length changed before transport".into(),
+                message: "quarantined content length changed before transport".into(),
             });
         }
         Ok(file)
@@ -1885,6 +1905,22 @@ impl LocalContentStore {
         expected_hash: Option<&str>,
     ) -> Result<ContentStoreObjectIngest<'_>> {
         self.begin_content_ingest(object_id, version, expected_size_bytes, expected_hash)
+    }
+
+    /// A dense private replacement must fit on its staging volume. Admission
+    /// is an early refusal; later allocation and write errors still propagate.
+    pub(crate) fn check_dense_staging_capacity(&self, bytes: u64) -> Result<()> {
+        let io_error = |source| ContentStoreError::Io {
+            path: self.root.clone(),
+            source,
+        };
+        let volume = fs2::statvfs(&self.root).map_err(io_error)?;
+        check_dense_staging_space(bytes, volume.total_space(), volume.available_space())
+            .map_err(io_error)?;
+        self.ensure_quota_delta(ContentStoreQuotaDelta {
+            staging_bytes: bytes,
+            ..Default::default()
+        })
     }
 
     /// Starts a streamed ingest whose finalized bytes do not reserve an object
@@ -11047,6 +11083,19 @@ mod tests {
         );
 
         cleanup(&root);
+    }
+
+    #[test]
+    fn dense_resize_distinguishes_a_file_limit_from_remaining_space() {
+        assert!(check_dense_staging_space(12, 16, 12).is_ok());
+        assert_eq!(
+            check_dense_staging_space(13, 16, 12).unwrap_err().kind(),
+            io::ErrorKind::StorageFull
+        );
+        assert_eq!(
+            check_dense_staging_space(17, 16, 12).unwrap_err().kind(),
+            io::ErrorKind::FileTooLarge
+        );
     }
 
     #[test]
