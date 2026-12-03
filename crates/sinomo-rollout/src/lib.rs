@@ -497,6 +497,7 @@ pub fn register_storage_paths(
         "rollout/pending-shadow-rollout.sobj",
         ObjectSchema::new("PendingShadowRollout", STORAGE_CONTRACT_OBJECT_VERSION),
     )?;
+    layout.register_binary("sinomo-rollout", StorageRing::R1, "rollout/repository.lock")?;
     for (relative_path, reason) in [
         ("bin", "installed runtime binaries"),
         (
@@ -504,6 +505,10 @@ pub fn register_storage_paths(
             "admission fence for planned daemon replacement",
         ),
         ("rollout/staged", "staged rollout build artifacts"),
+        (
+            "rollout/repository-sources",
+            "temporary rollout workspaces and prepared Git checkouts retained for recovery",
+        ),
         (
             "rollout/desktop",
             "immutable desktop bundles, activation journal, and launcher ownership",

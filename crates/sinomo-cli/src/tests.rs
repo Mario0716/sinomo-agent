@@ -7438,6 +7438,29 @@ fn doctor_storage_contract_covers_cli_and_app_sessions() {
 }
 
 #[test]
+fn doctor_storage_contract_covers_repository_rollout() {
+    let root = sinomo_testdir::TestDir::new("sinomo-cli-doctor-repository-rollout");
+    for path in [
+        "rollout/repository.lock",
+        "rollout/repository-sources/revision/.git/objects/pack/pack-1.pack",
+        "rollout/repository-sources/revision/crates/example/src/lib.rs",
+        "rollout/repository-sources/.tmp-abcdef/prepared/.git/HEAD",
+    ] {
+        let file = root.join(path);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, []).unwrap();
+    }
+    assert!(data_dir_storage_contract_findings(&root).unwrap().is_empty());
+
+    let unexpected = "rollout/repository-sources.backup";
+    fs::write(root.join(unexpected), []).unwrap();
+    let findings = data_dir_storage_contract_findings(&root).unwrap();
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0].code, "storage-unregistered-paths");
+    assert!(findings[0].detail.contains(unexpected));
+}
+
+#[test]
 fn memory_storage_contract_covers_exact_private_files_across_catalog_profiles() {
     use sinomo_runtime::storage::{StorageEncoding, StorageLayout, StoragePathOwner, StorageRing};
 

@@ -351,7 +351,7 @@ fn prepare<'a>(
     rev: &str,
     targets: impl IntoIterator<Item = &'a Target>,
     scratch: &Path,
-    root: &Path,
+    repository_sources: &Path,
 ) -> Result<PathBuf, CliError> {
     let platforms = targets
         .into_iter()
@@ -367,8 +367,7 @@ fn prepare<'a>(
     let prepared =
         build::prepare_deployment_source_at(source, rev, &next, &platforms).map_err(invalid)?;
     // Recovery can need this checkout to resolve abbreviated runtime revisions.
-    let destination = root.join("repository-sources").join(&prepared);
-    fs::create_dir_all(destination.parent().unwrap()).map_err(invalid)?;
+    let destination = repository_sources.join(&prepared);
     if !destination.exists() {
         if let Err(e) = fs::rename(&next, &destination)
             && !destination.exists()
@@ -504,7 +503,8 @@ pub(super) fn run(path: &Path) -> Result<(), CliError> {
     let source = build::rollout_repository_root(path).map_err(invalid)?;
     let data = SinomoDataDir::from_env_or_home()?;
     let paths = SelfRolloutPaths::new(&data.root());
-    fs::create_dir_all(&paths.root).map_err(invalid)?;
+    let repository_sources = paths.root.join("repository-sources");
+    fs::create_dir_all(&repository_sources).map_err(invalid)?;
     let lock = fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -512,9 +512,10 @@ pub(super) fn run(path: &Path) -> Result<(), CliError> {
         .map_err(invalid)?;
     fs2::FileExt::try_lock_exclusive(&lock)
         .map_err(|e| invalid(format!("Could not lock repository rollout: {e}")))?;
+    // Publish the prepared checkout by renaming it within the same filesystem.
     let scratch = tempfile::Builder::new()
-        .prefix("repository-")
-        .tempdir_in(&paths.root)
+        .prefix(".tmp-")
+        .tempdir_in(&repository_sources)
         .map_err(invalid)?;
     let revision = build::repository_input_revision(&source, &scratch.path().join("input"))
         .map_err(invalid)?;
@@ -536,7 +537,13 @@ pub(super) fn run(path: &Path) -> Result<(), CliError> {
     let members = targets()?;
     println!("Repository {} at {revision}", source.display());
     let product_source = if let Some(core) = core {
-        let prepared = prepare(&source, &revision, &members, scratch.path(), &paths.root)?;
+        let prepared = prepare(
+            &source,
+            &revision,
+            &members,
+            scratch.path(),
+            &repository_sources,
+        )?;
         core.apply(&prepared).map_err(invalid)?;
         let commit = build::build_source_head(&prepared).map_err(invalid)?;
         let targets = members.iter().map(|t| t.id.clone()).collect();
@@ -666,7 +673,7 @@ pub(super) fn run(path: &Path) -> Result<(), CliError> {
             &inventories,
             product_source.as_deref(),
             scratch.path(),
-            &paths.root,
+            &repository_sources,
         )?;
     }
     if let Some(prepared) = product_source {
@@ -691,7 +698,7 @@ fn update_modules(
     inventories: &Inventory,
     product_source: Option<&Path>,
     scratch: &Path,
-    root: &Path,
+    repository_sources: &Path,
 ) -> Result<(), CliError> {
     let mut native = ModuleTargets::new();
     let mut packages = BTreeMap::<ModuleId, (Vec<u8>, Vec<(&Target, String)>)>::new();
@@ -750,7 +757,7 @@ fn update_modules(
                 .iter()
                 .filter(|node| native.values().any(|n| n.contains_key(&node.id))),
             scratch,
-            root,
+            repository_sources,
         )?)
     };
     for (id, plan) in &modules {
