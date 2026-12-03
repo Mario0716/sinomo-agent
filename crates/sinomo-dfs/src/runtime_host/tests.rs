@@ -9349,7 +9349,7 @@ fn daemon_dfs_peer_membership_refresh_reuses_resident_lane() {
                 &cluster_paths,
                 &runtime,
                 Some(tokio::time::Instant::now() + sinomo_core::network::DEFAULT_NETWORK_TIMEOUT),
-                true,
+                message_host::IngressPeerRouting::ContentStage,
             ))
             .unwrap()
             .unwrap()

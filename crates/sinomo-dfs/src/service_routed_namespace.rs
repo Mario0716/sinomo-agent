@@ -4840,6 +4840,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             operation,
             replay_journal_batches,
             apply_synced_path_object,
+            None,
         )?;
         if let Some(dispatch) = &pending.dispatch_authority_shard
             && &dispatch.primary_node_id != primary_node_id
@@ -4863,6 +4864,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         operation: DfsNamespaceOperation,
         replay_journal_batches: bool,
         apply_synced_path_object: bool,
+        initial_shards: Option<&[DfsMetadataShardConfig]>,
     ) -> Result<(DfsNamespaceCommand, PendingRoutedNamespaceOp), DfsError> {
         // A routed request other than a read can change what its authority
         // answers, on a request shell that cannot reach this caller's
@@ -4883,7 +4885,13 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             replay_journal_batches && !self.transport.delegates_local_namespace_authority();
         let apply_synced_path_object =
             apply_synced_path_object && !self.transport.delegates_local_namespace_authority();
-        let authority_shards = if self.control_plane.is_some() {
+        let authority_shards = if let Some(shards) = initial_shards {
+            self.namespace_operation_effect_authority_shards_from_snapshot(
+                &file_system_id,
+                &operation,
+                shards,
+            )?
+        } else if self.control_plane.is_some() {
             self.namespace_operation_effect_authority_shards(&file_system_id, &operation)?
         } else {
             if replay_journal_batches {

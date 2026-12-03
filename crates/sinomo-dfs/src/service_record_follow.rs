@@ -132,6 +132,22 @@ pub(crate) enum NamespaceAttemptEvidence {
     Failed(DfsError),
 }
 
+/// The first dispatch may already have selected its primary from a complete
+/// shard list. Only that attempt can use the same observation to stamp its command.
+pub(crate) struct DfsInitialNamespaceRoute {
+    pub(crate) primary: NodeId,
+    pub(crate) shards: Option<Vec<DfsMetadataShardConfig>>,
+}
+
+impl From<NodeId> for DfsInitialNamespaceRoute {
+    fn from(primary: NodeId) -> Self {
+        Self {
+            primary,
+            shards: None,
+        }
+    }
+}
+
 /// Where one followed namespace call stands between its attempts.
 #[derive(Debug)]
 pub(crate) struct DfsNamespaceFollow {
@@ -700,7 +716,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         &mut self,
         request_id: &str,
         file_system_id: &DfsFileSystemId,
-        primary_node_id: NodeId,
+        initial: impl Into<DfsInitialNamespaceRoute>,
         operation: &DfsNamespaceOperation,
         timeout: Option<Duration>,
         replay_journal_batches: bool,
@@ -709,7 +725,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         self.route_namespace_following_record_with(
             Some(request_id),
             file_system_id,
-            primary_node_id,
+            initial.into(),
             operation,
             timeout,
             replay_journal_batches,
@@ -730,7 +746,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         self.route_namespace_following_record_with(
             None,
             file_system_id,
-            primary_node_id,
+            primary_node_id.into(),
             operation,
             timeout,
             false,
@@ -743,7 +759,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         &mut self,
         request_id: Option<&str>,
         file_system_id: &DfsFileSystemId,
-        primary_node_id: NodeId,
+        initial: DfsInitialNamespaceRoute,
         operation: &DfsNamespaceOperation,
         timeout: Option<Duration>,
         replay_journal_batches: bool,
@@ -779,6 +795,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 file_system_id,
                 &parked.operation,
                 parked.follow,
+                None,
                 mounted.then_some(own_deadline),
                 replay_journal_batches,
                 apply_synced_path_object,
@@ -787,7 +804,8 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 request_id,
                 file_system_id,
                 operation,
-                DfsNamespaceFollow::new(primary_node_id),
+                DfsNamespaceFollow::new(initial.primary),
+                initial.shards,
                 mounted.then_some(own_deadline),
                 replay_journal_batches,
                 apply_synced_path_object,
@@ -811,6 +829,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         file_system_id: &DfsFileSystemId,
         operation: &DfsNamespaceOperation,
         mut follow: DfsNamespaceFollow,
+        mut initial_shards: Option<Vec<DfsMetadataShardConfig>>,
         mounted: Option<Option<Instant>>,
         replay_journal_batches: bool,
         apply_synced_path_object: bool,
@@ -914,6 +933,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 operation.clone(),
                 replay_journal_batches,
                 apply_synced_path_object,
+                initial_shards.take().as_deref(),
             ) {
                 Ok(prepared) => prepared,
                 Err(error) => {
