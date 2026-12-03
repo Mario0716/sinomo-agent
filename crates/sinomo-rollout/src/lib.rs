@@ -39,6 +39,34 @@ pub const SINOMO_ROLLOUT_MODULE_OWNER: &str = "sinomo-rollout";
 pub const SINOMO_ROLLOUT_NATIVE_REGISTRATION_KEY: &str = "sinomo-rollout";
 pub const ROLLOUT_TRANSITION_COMPLETED_EVENT_KIND: &str = "rollout.transition.completed";
 pub const ROLLOUT_RPC_CATEGORY: &str = "rollout";
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct RolloutInstallation {
+    pub desktop: bool,
+    pub deployed: std::collections::BTreeMap<sinomo_module::ModuleId, String>,
+    pub sources: std::collections::BTreeMap<sinomo_module::ModuleId, ModuleRepositoryOrigin>,
+    pub declarative: std::collections::BTreeMap<sinomo_module::ModuleId, String>,
+}
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct ModuleRepositoryOrigin {
+    pub revision: String,
+    pub package: Option<std::path::PathBuf>,
+}
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct DeclarativeRolloutRequest {
+    pub module: sinomo_module::ModuleId,
+    pub expected_payload: String,
+    pub revision: String,
+    #[serde(with = "serde_bytes")]
+    pub archive: Vec<u8>,
+}
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct CachedModuleUpdate {
+    pub artifact: ClusterRolloutNativeDylibModuleArtifact,
+    pub expected_hash: String,
+}
+pub const ROLLOUT_CACHED_MODULE_ROUTE: &str = "/rollout/cached-native-module";
+pub const ROLLOUT_DECLARATIVE_ROUTE: &str = "/rollout/declarative-module";
+pub const ROLLOUT_INSTALLATION_ROUTE: &str = "/rollout/installation";
 pub const ROLLOUT_DIAGNOSTICS_ROUTE: &str = "/rollout/diagnostics";
 pub const ROLLOUT_UPLOAD_STATUS_ROUTE: &str = "/rollout/upload/status";
 pub const ROLLOUT_BINARY_ROUTE: &str = "/rollout/binary";
@@ -51,6 +79,9 @@ pub const SHADOW_MAIN_PORT_ENV: &str = "SINOMO_SHADOW_MAIN_PORT";
 pub const SHADOW_MAIN_BINARY_ENV: &str = "SINOMO_SHADOW_MAIN_BINARY";
 pub const SHADOW_START_DELAY_MS_ENV: &str = "SINOMO_SHADOW_START_DELAY_MS";
 pub const ROLLOUT_OBJECT_RPC_ROUTES: &[&str] = &[
+    ROLLOUT_INSTALLATION_ROUTE,
+    ROLLOUT_DECLARATIVE_ROUTE,
+    ROLLOUT_CACHED_MODULE_ROUTE,
     ROLLOUT_DIAGNOSTICS_ROUTE,
     ROLLOUT_UPLOAD_STATUS_ROUTE,
     ROLLOUT_BINARY_ROUTE,
@@ -135,7 +166,7 @@ pub use module_load::{
 };
 pub use native_install::{
     install_cluster_rollout_native_dylib_modules, install_local_rollout_native_dylib_modules,
-    native_dylib_module_install_request,
+    native_dylib_module_install_request, replace_cluster_native_module,
 };
 pub use paths::{
     NativeDylibModulePlatformPolicy, NativeDylibPlatformReconciliationReport, SelfRolloutPaths,
@@ -260,6 +291,24 @@ pub fn rollout_module_surfaces() -> sinomo_module::ModuleSurfaces {
             ModuleRouteAuth::Admin,
         ))
         .with_object_rpc_route(ModuleObjectRpcRoute::new(
+            ROLLOUT_CACHED_MODULE_ROUTE,
+            ROLLOUT_RPC_CATEGORY,
+            "rollout.module.native-dylib.apply",
+            ModuleRouteAuth::Admin,
+        ))
+        .with_object_rpc_route(ModuleObjectRpcRoute::new(
+            ROLLOUT_DECLARATIVE_ROUTE,
+            ROLLOUT_RPC_CATEGORY,
+            "rollout.module.declarative.apply",
+            ModuleRouteAuth::Admin,
+        ))
+        .with_object_rpc_route(ModuleObjectRpcRoute::new(
+            ROLLOUT_INSTALLATION_ROUTE,
+            ROLLOUT_RPC_CATEGORY,
+            "rollout.diagnostics.read",
+            ModuleRouteAuth::Admin,
+        ))
+        .with_object_rpc_route(ModuleObjectRpcRoute::new(
             ROLLOUT_DIAGNOSTICS_ROUTE,
             ROLLOUT_RPC_CATEGORY,
             "rollout.diagnostics.read",
@@ -346,6 +395,7 @@ pub fn rollout_module_capabilities() -> sinomo_core::ModuleCapabilities {
             rollout_capability("rollout.diagnostics.read"),
             rollout_capability("rollout.binary.apply"),
             rollout_capability("rollout.module.native-dylib.apply"),
+            rollout_capability("rollout.module.declarative.apply"),
             rollout_capability("rollout.build.apply"),
             rollout_capability("rollout.shadow.finalize"),
             rollout_capability("rollout.status.clear"),

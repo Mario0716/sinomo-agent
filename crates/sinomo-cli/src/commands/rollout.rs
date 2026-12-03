@@ -7,6 +7,8 @@ pub(crate) use sinomo_runtime::rollout_host::cli::{
 mod build_log;
 mod desktop;
 mod recovery;
+mod repository;
+pub(crate) use repository::record_package_source;
 use sinomo_runtime::build::{
     BuildArtifactKind, BuildArtifactRequest, BuildArtifactResponse, BuildArtifactSetManifest,
     BuildCandidate, BuildCapabilitiesRequest, BuildCapabilitiesResponse, BuildJobState,
@@ -188,6 +190,7 @@ pub(crate) fn run_rollout_cli_command(command: RolloutCliCommand) -> Result<(), 
         RolloutCliCommand::ApplyExternal(options) => rollout_apply_external(options),
         RolloutCliCommand::Apply(options) => rollout_apply(options),
         RolloutCliCommand::Cluster(options) => rollout_cluster(options),
+        RolloutCliCommand::Repository(path) => repository::run(&path),
         RolloutCliCommand::Desktop(options) => desktop::run(options),
         RolloutCliCommand::Verify(options) => recovery::verify(options),
         RolloutCliCommand::Resume(options) => recovery::resume(options),
@@ -224,6 +227,13 @@ pub(crate) fn rollout_paths_from_defaults() -> Result<SelfRolloutPaths, CliError
 
 pub(crate) fn rollout_module_native_dylib(
     options: RolloutModuleNativeDylibOptions,
+) -> Result<(), CliError> {
+    rollout_native_module_targets(options, None)
+}
+
+fn rollout_native_module_targets(
+    options: RolloutModuleNativeDylibOptions,
+    installed: Option<&std::collections::BTreeMap<String, repository::InstalledNative>>,
 ) -> Result<(), CliError> {
     let targets = rollout_cluster_targets(&options.rollout)?;
     if targets.is_empty() {
@@ -312,8 +322,31 @@ pub(crate) fn rollout_module_native_dylib(
             Ok((group.group, Arc::new(request)))
         })
         .collect::<Result<Vec<_>, CliError>>()?;
+    let source_modules = prepared
+        .iter()
+        .map(|(_, request)| request.artifact.module_id.clone())
+        .collect::<std::collections::BTreeSet<_>>();
     for (group, request) in prepared {
         for target in &group.rollout_targets {
+            let mut request = Arc::clone(&request);
+            if let Some(installed) = installed {
+                let id = match target.rollout_node_id() {
+                    Some(id) => id.to_string(),
+                    None => read_rollout_target_status(target)?
+                        .cluster
+                        .map(|c| c.node_id.to_string())
+                        .unwrap_or_else(|| target.address.clone()),
+                };
+                let expected = installed.get(&id).ok_or_else(|| {
+                    build_service_cli_error("module target no longer matches the installation plan")
+                })?;
+                if repository::deliver_if_cached(target, &request, expected)? {
+                    continue;
+                }
+                if let repository::InstalledNative::Active(hash) = expected {
+                    Arc::make_mut(&mut request).expected_active_hash = Some(hash.clone());
+                }
+            }
             let preflight = match read_rollout_target_status_before_cluster_activation(target) {
                 Ok(status) => status,
                 Err(error) => {
@@ -392,7 +425,22 @@ pub(crate) fn rollout_module_native_dylib(
             }
         }
     }
-    outcomes.finish()
+    outcomes.finish()?;
+    if installed.is_none() {
+        for id in source_modules {
+            if let Err(error) = repository::remember_native(
+                &source,
+                &sinomo_runtime::module::ModuleId::new(&id)
+                    .or_else(|_| sinomo_runtime::module::ModuleId::from_legacy_named(&id))
+                    .map_err(build_service_cli_error)?,
+            ) {
+                eprintln!(
+                    "Module {id} was deployed, but its repository could not be recorded: {error}"
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn rollout_init_source(options: RolloutOptions) -> Result<(), CliError> {

@@ -43,21 +43,45 @@ pub fn install_cluster_rollout_native_dylib_modules(
     data_dir: &Path,
     artifacts: &[ClusterRolloutNativeDylibModuleArtifact],
 ) -> Result<Vec<sinomo_module::NativeDylibModuleInstallResult>, RolloutError> {
+    install_cluster_modules(data_dir, artifacts, None)
+}
+
+pub fn replace_cluster_native_module(
+    data: &Path,
+    artifact: &ClusterRolloutNativeDylibModuleArtifact,
+    expected: &str,
+) -> Result<Vec<sinomo_module::NativeDylibModuleInstallResult>, RolloutError> {
+    install_cluster_modules(data, std::slice::from_ref(artifact), Some(expected))
+}
+
+fn install_cluster_modules(
+    data_dir: &Path,
+    artifacts: &[ClusterRolloutNativeDylibModuleArtifact],
+    expected: Option<&str>,
+) -> Result<Vec<sinomo_module::NativeDylibModuleInstallResult>, RolloutError> {
     let installed = artifacts
         .iter()
         .map(|artifact| {
-            sinomo_module::install_native_dylib_module_from_bytes(
-                data_dir,
-                &artifact.library,
-                native_dylib_module_install_request(
-                    &artifact.module_id,
-                    &artifact.interface_version,
-                    &artifact.cache_key,
-                    &artifact.library_name,
-                    &artifact.source,
+            let request = native_dylib_module_install_request(
+                &artifact.module_id,
+                &artifact.interface_version,
+                &artifact.cache_key,
+                &artifact.library_name,
+                &artifact.source,
+            )?;
+            Ok(match expected {
+                Some(hash) => sinomo_module::replace_active_native_module(
+                    data_dir,
+                    &artifact.library,
+                    request,
+                    hash,
                 )?,
-            )
-            .map_err(Into::into)
+                None => sinomo_module::install_native_dylib_module_from_bytes(
+                    data_dir,
+                    &artifact.library,
+                    request,
+                )?,
+            })
         })
         .collect::<Result<Vec<_>, RolloutError>>()?;
     if !installed.is_empty() {

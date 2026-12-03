@@ -17,6 +17,9 @@ pub struct ClusterRolloutNativeDylibModuleArtifact {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ClusterRolloutNativeDylibModuleRequest {
+    /// Repository rollout may replace only the active installation it observed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_active_hash: Option<String>,
     pub source: String,
     pub host: String,
     /// Explicit operator-requested replacement for the target main and shadow
@@ -293,6 +296,7 @@ pub fn prepare_cluster_rollout_native_dylib_module_request(
     requested_at: impl Into<String>,
 ) -> Result<ClusterRolloutNativeDylibModuleRequest, RolloutError> {
     Ok(ClusterRolloutNativeDylibModuleRequest {
+        expected_active_hash: None,
         source: source.into(),
         host: host.into(),
         host_override: None,

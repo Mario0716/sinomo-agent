@@ -4048,6 +4048,75 @@ pub fn install_declarative_module_package(
     request: DeclarativeModuleInstallRequest,
 ) -> Result<DeclarativeModuleInstallResult, DeclarativeModuleInstallError> {
     let package = collect_declarative_module_package(source_path)?;
+    install_collected_declarative_package(data_dir_root, package, request, None)
+}
+
+/// Read the canonical package identity from a candidate rollout archive.
+pub fn declarative_package_identity(
+    path: &Path,
+) -> Result<(ModuleId, String), DeclarativeModuleInstallError> {
+    let file = fs::File::open(path).map_err(|e| DeclarativeModuleInstallError::Io {
+        path: path.display().to_string(),
+        detail: e.to_string(),
+    })?;
+    let package = collect_declarative_zip(file, path, Some(MAX_DECLARATIVE_ROLLOUT_BYTES))?;
+    Ok((
+        parse_declarative_module_id(&package.manifest.module_id)?,
+        declarative_module_content_hash(&package.files),
+    ))
+}
+
+pub const MAX_DECLARATIVE_ROLLOUT_BYTES: usize = 32 * 1024 * 1024;
+
+pub fn update_installed_declarative_package(
+    data: &Path,
+    id: &ModuleId,
+    prior: &str,
+    bytes: &[u8],
+    source: String,
+) -> Result<DeclarativeModuleInstallResult, DeclarativeModuleInstallError> {
+    if bytes.len() > MAX_DECLARATIVE_ROLLOUT_BYTES {
+        return Err(DeclarativeModuleInstallError::Descriptor {
+            detail: "declarative update exceeds the transfer limit".into(),
+        });
+    }
+    let package = collect_declarative_zip(
+        std::io::Cursor::new(bytes),
+        Path::new("module.zip"),
+        Some(MAX_DECLARATIVE_ROLLOUT_BYTES),
+    )?;
+    install_collected_declarative_package(
+        data,
+        package,
+        DeclarativeModuleInstallRequest::new(source),
+        Some((id, prior)),
+    )
+}
+
+fn install_collected_declarative_package(
+    data_dir_root: &Path,
+    package: CollectedDeclarativeModulePackage,
+    mut request: DeclarativeModuleInstallRequest,
+    installed: Option<(&ModuleId, &str)>,
+) -> Result<DeclarativeModuleInstallResult, DeclarativeModuleInstallError> {
+    let lock_dir = declarative_module_catalog_dir(data_dir_root);
+    fs::create_dir_all(&lock_dir).map_err(|e| DeclarativeModuleInstallError::Io {
+        path: lock_dir.display().to_string(),
+        detail: e.to_string(),
+    })?;
+    let path = lock_dir.with_extension("install.lock");
+    let _guard = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .and_then(|f| {
+            fs2::FileExt::lock_exclusive(&f)?;
+            Ok(f)
+        })
+        .map_err(|e| DeclarativeModuleInstallError::Io {
+            path: path.display().to_string(),
+            detail: e.to_string(),
+        })?;
     validate_declarative_module_resource_paths(&package.files, &package.manifest)?;
 
     let content_hash = declarative_module_content_hash(&package.files);
@@ -4055,6 +4124,29 @@ pub fn install_declarative_module_package(
     let module_id = parse_declarative_module_id(&package_manifest.module_id)?;
     let version = package_manifest.version.clone();
     let payload_ref = declarative_module_payload_ref(&module_id, &version, &content_hash);
+    let already_published = if let Some((id, prior)) = installed {
+        let current = read_declarative_module_registration(data_dir_root, id)?;
+        let current_payload =
+            current
+                .as_ref()
+                .and_then(|registration| match &registration.backend {
+                    ModuleBackendRegistration::Declarative { payload_ref } => {
+                        Some(payload_ref.as_str())
+                    }
+                    _ => None,
+                });
+        let same = current_payload == Some(payload_ref.as_str());
+        if &module_id != id || !(same || current_payload == Some(prior)) {
+            return Err(DeclarativeModuleInstallError::Descriptor {
+                detail: "installed module changed during rollout".into(),
+            });
+        }
+        request.activate = read_declarative_module_loader_state(data_dir_root, id)?
+            .is_some_and(|state| state.active);
+        same
+    } else {
+        false
+    };
     let registration = package_manifest.into_registration(payload_ref.clone())?;
     if registration.manifest.kind != ModuleKind::Declarative {
         return Err(DeclarativeModuleInstallError::Descriptor {
@@ -4073,7 +4165,9 @@ pub fn install_declarative_module_package(
 
     let payload_path =
         declarative_module_payload_cache_path(data_dir_root, &module_id, &version, &content_hash);
-    copy_declarative_module_package_files(&payload_path, &package.files)?;
+    if !already_published {
+        copy_declarative_module_package_files(&payload_path, &package.files)?;
+    }
     let catalog_path = write_declarative_module_registration(data_dir_root, &registration)?;
     let state = DeclarativeModuleLoaderState {
         module_id,
@@ -4084,7 +4178,7 @@ pub fn install_declarative_module_package(
         installed_at: module_loader_applied_at_now(),
         source: request.source,
     };
-    let state_path = if request.activate {
+    let state_path = if request.activate || installed.is_some() {
         Some(write_declarative_module_loader_state(
             data_dir_root,
             &state,
@@ -4140,12 +4234,25 @@ fn collect_declarative_module_zip_package(
         path: source_path.display().to_string(),
         detail: source.to_string(),
     })?;
+    collect_declarative_zip(file, source_path, None)
+}
+fn collect_declarative_zip(
+    reader: impl std::io::Read + std::io::Seek,
+    source_path: &Path,
+    limit: Option<usize>,
+) -> Result<CollectedDeclarativeModulePackage, DeclarativeModuleInstallError> {
     let mut archive =
-        zip::ZipArchive::new(file).map_err(|source| DeclarativeModuleInstallError::Archive {
+        zip::ZipArchive::new(reader).map_err(|source| DeclarativeModuleInstallError::Archive {
             path: source_path.display().to_string(),
             detail: source.to_string(),
         })?;
     let mut files = Vec::new();
+    let mut remaining = limit.unwrap_or(usize::MAX);
+    if limit.is_some() && archive.len() > 65536 {
+        return Err(DeclarativeModuleInstallError::Descriptor {
+            detail: "too many package entries".into(),
+        });
+    }
     for index in 0..archive.len() {
         let mut entry =
             archive
@@ -4170,13 +4277,23 @@ fn collect_declarative_module_zip_package(
         .map_err(|source| DeclarativeModuleInstallError::Descriptor {
             detail: source.to_string(),
         })?;
+        if entry.size() > remaining as u64 {
+            return Err(DeclarativeModuleInstallError::Descriptor {
+                detail: "expanded package exceeds the transfer limit".into(),
+            });
+        }
         let mut bytes = Vec::new();
-        entry
+        std::io::Read::take(&mut entry, (remaining as u64).saturating_add(1))
             .read_to_end(&mut bytes)
-            .map_err(|source| DeclarativeModuleInstallError::Io {
-                path: format!("{}:{}", source_path.display(), relative_path.display()),
-                detail: source.to_string(),
+            .map_err(|e| DeclarativeModuleInstallError::Archive {
+                path: source_path.display().to_string(),
+                detail: e.to_string(),
             })?;
+        remaining = remaining.checked_sub(bytes.len()).ok_or_else(|| {
+            DeclarativeModuleInstallError::Descriptor {
+                detail: "expanded package exceeds the transfer limit".into(),
+            }
+        })?;
         files.push((relative_path, bytes));
     }
     normalize_declarative_zip_package_prefix(&mut files)?;
@@ -4422,6 +4539,9 @@ fn collect_declarative_module_package_file_paths(
             path: current.display().to_string(),
             detail: source.to_string(),
         })?;
+        if entry.file_name() == ".git" {
+            continue;
+        }
         let path = entry.path();
         let file_type = entry
             .file_type()
@@ -4509,13 +4629,63 @@ pub fn install_native_dylib_module_from_file(
     })?;
     let _lock = acquire_native_dylib_module_state_lock(data_dir_root)?;
     recover_native_dylib_module_loader_state_transaction_unlocked(data_dir_root)?;
-    install_native_dylib_module_from_path_and_bytes(data_dir_root, source_path, &bytes, request)
+    install_native_dylib_module_from_path_and_bytes(
+        data_dir_root,
+        source_path,
+        &bytes,
+        request,
+        true,
+    )
 }
 
 pub fn install_native_dylib_module_from_bytes(
     data_dir_root: &Path,
     bytes: &[u8],
     request: NativeDylibModuleInstallRequest,
+) -> Result<NativeDylibModuleInstallResult, NativeDylibModuleInstallError> {
+    install_native_bytes(data_dir_root, bytes, request, NativeInstallMode::Activate)
+}
+
+enum NativeInstallMode<'a> {
+    Activate,
+    ReplaceActive(&'a str),
+    UpdateCache(&'a str),
+}
+
+pub fn replace_active_native_module(
+    data: &Path,
+    bytes: &[u8],
+    request: NativeDylibModuleInstallRequest,
+    expected: &str,
+) -> Result<NativeDylibModuleInstallResult, NativeDylibModuleInstallError> {
+    install_native_bytes(
+        data,
+        bytes,
+        request,
+        NativeInstallMode::ReplaceActive(expected),
+    )
+}
+
+pub fn update_cached_native_dylib_module(
+    data: &Path,
+    bytes: &[u8],
+    request: NativeDylibModuleInstallRequest,
+    expected: &str,
+) -> Result<String, NativeDylibModuleInstallError> {
+    install_native_bytes(
+        data,
+        bytes,
+        request,
+        NativeInstallMode::UpdateCache(expected),
+    )
+    .map(|r| r.state.content_hash)
+}
+
+fn install_native_bytes(
+    data_dir_root: &Path,
+    bytes: &[u8],
+    request: NativeDylibModuleInstallRequest,
+    mode: NativeInstallMode<'_>,
 ) -> Result<NativeDylibModuleInstallResult, NativeDylibModuleInstallError> {
     let Some(library_name) = request.library_name.as_deref() else {
         return Err(NativeDylibModuleInstallError::Descriptor {
@@ -4525,6 +4695,47 @@ pub fn install_native_dylib_module_from_bytes(
     let library_name = validate_native_dylib_module_library_name(library_name)?;
     let _lock = acquire_native_dylib_module_state_lock(data_dir_root)?;
     recover_native_dylib_module_loader_state_transaction_unlocked(data_dir_root)?;
+    if let NativeInstallMode::ReplaceActive(expected) = mode {
+        let id = request.expected_module_id.as_ref().ok_or_else(|| {
+            NativeDylibModuleInstallError::Descriptor {
+                detail: "missing active module identity".into(),
+            }
+        })?;
+        let path = native_dylib_module_loader_state_path(data_dir_root, id);
+        let current = path
+            .is_file()
+            .then(|| read_object::<NativeDylibModuleLoaderState>(&path))
+            .transpose()?;
+        if !current.is_some_and(|state| {
+            state.content_hash == expected
+                || state.content_hash == native_module_content_hash(bytes)
+        }) {
+            return Err(NativeDylibModuleInstallError::Descriptor {
+                detail: format!("active module {id} changed before replacement"),
+            });
+        }
+    }
+    if let NativeInstallMode::UpdateCache(expected) = mode {
+        let id = request.expected_module_id.as_ref().ok_or_else(|| {
+            NativeDylibModuleInstallError::Descriptor {
+                detail: "missing cached module identity".into(),
+            }
+        })?;
+        if native_dylib_module_loader_state_path(data_dir_root, id)
+            .try_exists()
+            .map_err(|e| NativeDylibModuleInstallError::Io {
+                path: id.to_string(),
+                detail: e.to_string(),
+            })?
+            || !read_native_dylib_module_cache_entries(data_dir_root)?
+                .iter()
+                .any(|e| &e.module_id == id && e.content_hash == expected)
+        {
+            return Err(NativeDylibModuleInstallError::Descriptor {
+                detail: "installed module changed before cache update".into(),
+            });
+        }
+    }
     let staging_path = native_dylib_module_staging_path(data_dir_root, &library_name);
     write_native_dylib_module_file(&staging_path, bytes)?;
     let result = install_native_dylib_module_from_path_and_bytes(
@@ -4532,6 +4743,7 @@ pub fn install_native_dylib_module_from_bytes(
         &staging_path,
         bytes,
         request,
+        !matches!(mode, NativeInstallMode::UpdateCache(_)),
     );
     if let Some(parent) = staging_path.parent() {
         let _ = fs::remove_dir_all(parent);
@@ -4546,6 +4758,7 @@ fn install_native_dylib_module_from_path_and_bytes(
     descriptor_path: &Path,
     bytes: &[u8],
     request: NativeDylibModuleInstallRequest,
+    activate: bool,
 ) -> Result<NativeDylibModuleInstallResult, NativeDylibModuleInstallError> {
     let content_hash = native_module_content_hash(bytes);
     let library_name = match request.library_name.as_deref() {
@@ -4611,7 +4824,11 @@ fn install_native_dylib_module_from_path_and_bytes(
         activated_at: module_loader_applied_at_now(),
         source: request.source,
     };
-    let state_path = write_native_dylib_module_loader_state_unlocked(data_dir_root, &state)?;
+    let state_path = if activate {
+        write_native_dylib_module_loader_state_unlocked(data_dir_root, &state)?
+    } else {
+        previous_state_path
+    };
     Ok(NativeDylibModuleInstallResult {
         descriptor_module_id,
         state,
@@ -6955,6 +7172,58 @@ mod tests {
         assert_eq!(result.registration.surfaces.declarative_resources.len(), 1);
         assert!(result.payload_path.join("prompts/repair.md").exists());
         assert!(result.state_path.as_ref().expect("state path").exists());
+    }
+
+    #[test]
+    fn repository_updates_only_the_observed_declarative_installation() {
+        use std::io::{Cursor, Write};
+        fn archive(id: &str, version: &str) -> Vec<u8> {
+            let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+            zip.start_file(
+                "sinomo.module.json",
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+            serde_json::to_writer(
+                &mut zip,
+                &serde_json::json!({"module_id":id,"version":version}),
+            )
+            .unwrap();
+            zip.flush().unwrap();
+            zip.finish().unwrap().into_inner()
+        }
+        let name = "module.fixture.repository";
+        for active in [false, true] {
+            let data = unique_temp("repository-package-update");
+            let file = data.join("module.zip");
+            fs::write(&file, archive(name, "1")).unwrap();
+            let mut install = DeclarativeModuleInstallRequest::new("fixture");
+            install.activate = active;
+            let installed = install_declarative_module_package(&data, &file, install).unwrap();
+            let id = installed.registration.module_id();
+            let initial = &installed.state.payload_ref;
+            let update = |prior: &str, bytes: &[u8]| {
+                update_installed_declarative_package(&data, id, prior, bytes, "git:fixture".into())
+            };
+            assert!(update("stale", &archive(name, "2")).is_err());
+            assert!(update(initial, &archive("module.fixture.other", "2")).is_err());
+            let next = archive(name, "2");
+            let changed = update(initial, &next).unwrap();
+            assert_eq!(changed.state.version, "2");
+            assert_eq!(changed.state.active, active);
+            assert_eq!(
+                changed.state.payload_ref,
+                update(initial, &next).unwrap().state.payload_ref
+            );
+            assert!(update(initial, &archive(name, "3")).is_err());
+            assert_eq!(
+                read_declarative_module_loader_state(&data, id)
+                    .unwrap()
+                    .unwrap()
+                    .active,
+                active
+            );
+        }
     }
 
     #[test]

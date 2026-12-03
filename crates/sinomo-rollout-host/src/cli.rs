@@ -8,6 +8,7 @@ use sinomo_rollout::DEFAULT_SHADOW_TELEMETRY_LIMIT;
 use std::path::PathBuf;
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub enum RolloutCliCommand {
+    Repository(PathBuf),
     InitSource(RolloutOptions),
     ImportSource(RolloutOptions),
     ExportSource(RolloutOptions),
@@ -162,8 +163,16 @@ fn rollout_cli_spec() -> CliCommandSpec {
         option("--module", "native module selector", "module"),
         CliOptionSpec::flag("--skip-local", "exclude the local node"),
     ]);
-    CliCommandSpec::new("rollout", "manage source, binary, and module rollout")
-        .help_on_empty()
+    CliCommandSpec::new("rollout", "deploy the current repository")
+        .with_options([option(
+            "--repo",
+            "fast-forward and deploy this installed repository",
+            "path",
+        )])
+        .with_positionals([CliPositionalSpec::optional(CliValueSpec::new(
+            "repository",
+            "installed repository path",
+        ))])
         .with_children([
             desktop_cli_spec(),
             CliCommandSpec::new("init-source", "initialize the managed source repository")
@@ -379,6 +388,22 @@ fn parse_rollout_matches(matches: &CliCommandMatches) -> Result<RolloutCliComman
         .map(String::as_str)
         .collect::<Vec<_>>();
     match path.as_slice() {
+        ["rollout"] => {
+            let path = match (matches.value("--repo"), matches.positionals().first()) {
+                (Some(path), None) => path,
+                (None, Some(path)) => path.as_str(),
+                (None, None) => ".",
+                (Some(_), Some(_)) => {
+                    return Err(semantic_parse_error(
+                        "specify one repository with --repo PATH or rollout PATH".to_string(),
+                    ));
+                }
+            };
+            if path.is_empty() {
+                return Err(semantic_parse_error("empty repository path".to_string()));
+            }
+            Ok(RolloutCliCommand::Repository(PathBuf::from(path)))
+        }
         ["rollout", "app", _] => Ok(RolloutCliCommand::Desktop(parse_desktop_matches(matches)?)),
         ["rollout", "prepare-source"] => {
             Ok(RolloutCliCommand::PrepareSource {
@@ -925,6 +950,44 @@ mod cross_target_tests {
             ],
         ] {
             assert!(parse(&args).is_err(), "{args:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod repository_syntax {
+    use super::*;
+    #[test]
+    fn rollout_defaults_to_the_current_repository_and_accepts_explicit_paths() {
+        let parse = |s: &[&str]| {
+            parse_rollout_command(&s.iter().map(|v| v.to_string()).collect::<Vec<_>>())
+        };
+        assert_eq!(
+            parse(&[]).unwrap(),
+            RolloutCliCommand::Repository(".".into())
+        );
+        assert_eq!(parse(&["."]).unwrap(), parse(&[]).unwrap());
+        assert_eq!(
+            parse(&["--repo", "repo path"]).unwrap(),
+            parse(&["repo path"]).unwrap()
+        );
+        for args in [
+            &["--repo", "a", "b"][..],
+            &["a", "b"],
+            &[".", "--force-source"],
+            &["--repo", ""],
+        ] {
+            assert!(parse(args).is_err());
+        }
+        assert!(matches!(
+            parse(&["cluster", "--repo", "."]).unwrap(),
+            RolloutCliCommand::Cluster(_)
+        ));
+        for token in ["help", "--help"] {
+            assert!(matches!(
+                rollout_cli_spec().parse(&[token.to_owned()]).unwrap(),
+                CliCommandParseOutcome::Help(_)
+            ));
         }
     }
 }

@@ -26,10 +26,13 @@ use crate::{
 };
 
 const ROLLOUT_ROUTES: &[&str] = &[
+    crate::ROLLOUT_INSTALLATION_ROUTE,
     ROLLOUT_DIAGNOSTICS_ROUTE,
     crate::ROLLOUT_UPLOAD_STATUS_ROUTE,
 ];
 const ROLLOUT_HOST_ROUTES: &[&str] = &[
+    crate::ROLLOUT_DECLARATIVE_ROUTE,
+    crate::ROLLOUT_CACHED_MODULE_ROUTE,
     ROLLOUT_BINARY_ROUTE,
     ROLLOUT_NATIVE_DYLIB_MODULE_ROUTE,
     ROLLOUT_BUILD_ROUTE,
@@ -137,6 +140,69 @@ impl Service for RolloutService {
                     ctx.respond_value(crate::ROLLOUT_UPLOAD_STATUS_ROUTE, status)?;
                     Ok(ServiceDisposition::Continue)
                 }
+                crate::ROLLOUT_INSTALLATION_ROUTE => {
+                    let (): () = ctx.decode_request_body(&request).await?;
+                    let root = ctx.data_dir.root();
+                    let installed = tokio::task::spawn_blocking(
+                        move || -> Result<crate::RolloutInstallation, String> {
+                            let desktop = crate::desktop::DesktopReleases::new(&root)
+                                .status()?
+                                .active_release
+                                .is_some();
+                            let mut declarative = std::collections::BTreeMap::new();
+                            for r in sinomo_module::read_declarative_module_registrations(&root)
+                                .map_err(|e| e.to_string())?
+                            {
+                                if let sinomo_module::ModuleBackendRegistration::Declarative {
+                                    payload_ref,
+                                } = &r.backend
+                                {
+                                    declarative.insert(r.module_id().clone(), payload_ref.clone());
+                                }
+                            }
+                            let build = sinomo_build::BuildPaths::new(&root);
+                            let mut sources = std::collections::BTreeMap::new();
+                            for (id, managed) in build
+                                .known_module_repositories()
+                                .map_err(|e| e.to_string())?
+                            {
+                                let package = sinomo_build::managed_package_path(&managed)
+                                    .map_err(|e| e.to_string())?;
+                                let revision = sinomo_build::build_source_head(&managed)
+                                    .map_err(|e| e.to_string())?;
+                                sources.insert(
+                                    id,
+                                    crate::ModuleRepositoryOrigin { revision, package },
+                                );
+                            }
+                            let deployed =
+                                sinomo_module::read_declarative_module_loader_states(&root)
+                                    .map_err(|e| e.to_string())?
+                                    .into_iter()
+                                    .filter_map(|s| {
+                                        s.source
+                                            .strip_prefix("git:")
+                                            .filter(|r| {
+                                                matches!(r.len(), 40 | 64)
+                                                    && r.bytes().all(|b| b.is_ascii_hexdigit())
+                                            })
+                                            .map(|r| (s.module_id, r.to_owned()))
+                                    })
+                                    .collect();
+                            Ok(crate::RolloutInstallation {
+                                desktop,
+                                declarative,
+                                sources,
+                                deployed,
+                            })
+                        },
+                    )
+                    .await
+                    .map_err(|e| ServiceError::Service(e.to_string()))?
+                    .map_err(ServiceError::Service)?;
+                    ctx.respond_value(crate::ROLLOUT_INSTALLATION_ROUTE, installed)?;
+                    Ok(ServiceDisposition::Continue)
+                }
                 ROLLOUT_DIAGNOSTICS_ROUTE => {
                     let _: () = ctx.decode_request_body(&request).await?;
                     let rollout_paths = SelfRolloutPaths::new(&ctx.data_dir.root());
@@ -227,6 +293,60 @@ impl Service for HostedRolloutService {
                     } else {
                         ServiceDisposition::Continue
                     })
+                }
+                crate::ROLLOUT_CACHED_MODULE_ROUTE => {
+                    let update: crate::CachedModuleUpdate =
+                        ctx.decode_request_body(&request).await?;
+                    let root = ctx.data_dir.root();
+                    let hash = tokio::task::spawn_blocking(move || -> Result<String, String> {
+                        let a = update.artifact;
+                        let req = crate::native_dylib_module_install_request(
+                            &a.module_id,
+                            &a.interface_version,
+                            &a.cache_key,
+                            &a.library_name,
+                            &a.source,
+                        )
+                        .map_err(|e| e.to_string())?;
+                        sinomo_module::update_cached_native_dylib_module(
+                            &root,
+                            &a.library,
+                            req,
+                            &update.expected_hash,
+                        )
+                        .map_err(|e| e.to_string())
+                    })
+                    .await
+                    .map_err(|e| ServiceError::Service(e.to_string()))?
+                    .map_err(ServiceError::Service)?;
+                    ctx.respond_value(crate::ROLLOUT_CACHED_MODULE_ROUTE, hash)?;
+                    Ok(ServiceDisposition::Continue)
+                }
+                crate::ROLLOUT_DECLARATIVE_ROUTE => {
+                    let update: crate::DeclarativeRolloutRequest = ctx
+                        .decode_request_body_bounded(
+                            &request,
+                            sinomo_module::MAX_DECLARATIVE_ROLLOUT_BYTES + 4096,
+                        )
+                        .await?;
+                    let root = ctx.data_dir.root();
+                    let installed = tokio::task::spawn_blocking(move || {
+                        sinomo_module::update_installed_declarative_package(
+                            &root,
+                            &update.module,
+                            &update.expected_payload,
+                            &update.archive,
+                            format!("git:{}", update.revision),
+                        )
+                    })
+                    .await
+                    .map_err(|e| ServiceError::Service(e.to_string()))?
+                    .map_err(|e| ServiceError::Service(e.to_string()))?;
+                    ctx.respond_value(
+                        crate::ROLLOUT_DECLARATIVE_ROUTE,
+                        installed.state.payload_ref,
+                    )?;
+                    Ok(ServiceDisposition::Continue)
                 }
                 ROLLOUT_NATIVE_DYLIB_MODULE_ROUTE => {
                     let payload = ctx.decode_request_body(&request).await?;

@@ -2030,10 +2030,15 @@ fn install_cluster_rollout_native_dylib_module(
     data_dir: &Path,
     request: &ClusterRolloutNativeDylibModuleRequest,
 ) -> Result<ClusterRolloutNativeDylibModuleResponse, DaemonError> {
-    let mut installed = sinomo_rollout::install_cluster_rollout_native_dylib_modules(
-        data_dir,
-        std::slice::from_ref(&request.artifact),
-    )?;
+    let mut installed = match &request.expected_active_hash {
+        Some(expected) => {
+            sinomo_rollout::replace_cluster_native_module(data_dir, &request.artifact, expected)?
+        }
+        None => sinomo_rollout::install_cluster_rollout_native_dylib_modules(
+            data_dir,
+            std::slice::from_ref(&request.artifact),
+        )?,
+    };
     let result = installed.pop().ok_or_else(|| DaemonError::Parse {
         detail: "native module install returned no result".to_string(),
     })?;

@@ -26,7 +26,7 @@ pub use artifact::*;
 pub use client_protocol::*;
 pub use deployment_source::{
     DeploymentDependencyPin, DeploymentSourcePins, prepare_deployment_source,
-    validate_deployment_source,
+    prepare_deployment_source_at, validate_deployment_source,
 };
 pub use executor::*;
 pub use log::{BUILD_LOG_MAX_BYTES, BUILD_LOG_ROUTE, BuildLogRequest, BuildLogResponse};

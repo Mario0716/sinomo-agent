@@ -35,6 +35,7 @@ pub struct ModuleCliCommandConfig {
     pub toggleable_native_rust_modules: Vec<ModuleNativeRustToggleTarget>,
     pub native_dylib_modules: Vec<ModuleNativeDylibKnownTarget>,
     pub hot_unload: Option<ModuleHotUnloadClient>,
+    pub record_package_source: Option<fn(&Path, &Path, &ModuleId, &str) -> Result<(), String>>,
 }
 
 pub type ModuleHotUnloadClient =
@@ -718,7 +719,7 @@ fn run_module_cli_command(
     match command {
         ModuleCliCommand::Help => module_cli_help(config).write(context),
         ModuleCliCommand::List => list_modules(context, config),
-        ModuleCliCommand::Install(options) => install_declarative_module(context, options),
+        ModuleCliCommand::Install(options) => install_declarative_module(context, options, config),
         ModuleCliCommand::Inspect(options) => inspect_declarative_module(context, options),
         ModuleCliCommand::NativeDylib(ModuleNativeDylibCliCommand::Activate(options)) => {
             activate_native_dylib_module(context, options)
@@ -854,6 +855,7 @@ fn list_modules_from_root(
 fn install_declarative_module(
     context: &mut CliCommandContext<'_>,
     options: ModuleInstallOptions,
+    config: &ModuleCliCommandConfig,
 ) -> Result<(), CliCommandError> {
     let data_dir = SinomoDataDir::from_env_or_home().map_err(command_error)?;
     data_dir.ensure_root_layout().map_err(command_error)?;
@@ -869,6 +871,18 @@ fn install_declarative_module(
         install_declarative_module_package(&data_dir.root(), &options.source_path, request)
             .map_err(declarative_module_install_error_to_command)?;
 
+    if let Some(record) = config.record_package_source
+        && let Err(detail) = record(
+            &data_dir.root(),
+            &options.source_path,
+            result.registration.module_id(),
+            &result.state.content_hash,
+        )
+    {
+        context.stdout_line(format_args!(
+            "module installed; repository source was not registered: {detail}"
+        ))?;
+    }
     context.stdout_line(format_args!("module: {}", result.registration.module_id()))?;
     context.stdout_line(format_args!(
         "version: {}",

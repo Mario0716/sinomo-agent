@@ -1700,7 +1700,7 @@ pub(crate) fn with_cli_force_local_mode<T>(force_local: bool, f: impl FnOnce() -
 fn default_module_cli_command_config(
     local_data_dir: Option<&SinomoDataDir>,
 ) -> sinomo_runtime::module::ModuleCliCommandConfig {
-    let module_config = sinomo_runtime::module::ModuleCliCommandConfig::new()
+    let mut module_config = sinomo_runtime::module::ModuleCliCommandConfig::new()
         .with_hot_unload_client(module_hot_unload_cli)
         .with_toggleable_native_rust_module_name(
             sinomo_runtime::dfs::SINOMO_DFS_MODULE_LEGACY_ID,
@@ -1724,6 +1724,7 @@ fn default_module_cli_command_config(
             "operational observation module",
         )
         .expect("observe module id is valid");
+    module_config.record_package_source = Some(commands::record_package_source);
 
     local_data_dir
         .and_then(|data_dir| {

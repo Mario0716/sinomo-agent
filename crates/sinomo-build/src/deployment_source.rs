@@ -217,13 +217,41 @@ pub fn prepare_deployment_source(
     output: &Path,
     targets: &[String],
 ) -> Result<String> {
+    let revision = crate::build_source_head(source)?;
+    prepare_deployment_source_at(source, &revision, output, targets)
+}
+
+/// Prepare a pinned commit even if the operator changes branches during rollout.
+pub fn prepare_deployment_source_at(
+    source: &Path,
+    revision: &str,
+    output: &Path,
+    targets: &[String],
+) -> Result<String> {
+    materialize(source, revision, output, Some(targets))
+}
+
+pub(crate) fn reproduce_source_tree(
+    source: &Path,
+    revision: &str,
+    output: &Path,
+) -> Result<String> {
+    materialize(source, revision, output, None)
+}
+
+fn materialize(
+    source: &Path,
+    revision: &str,
+    output: &Path,
+    targets: Option<&[String]>,
+) -> Result<String> {
+    let revision = crate::resolve_build_source_commit(source, revision)?;
     let source = dunce::canonicalize(source).map_err(|error| io(source, error))?;
     if output.exists() {
         return Err(invalid(
             "deployment output already exists; choose a new directory",
         ));
     }
-    let revision = crate::build_source_head(&source)?;
     if let Some(parent) = output.parent() {
         fs::create_dir_all(parent).map_err(|error| io(parent, error))?;
     }
@@ -238,10 +266,17 @@ pub fn prepare_deployment_source(
     }
     git(output, &["config", "core.autocrlf", "false"])?;
     git(output, &["checkout", "--detach", &revision])?;
+    let source_manifests = manifests(output)?;
     let pin_path = output.join("rollout-source.json");
-    let pins: DeploymentSourcePins =
-        serde_json::from_slice(&fs::read(&pin_path).map_err(|error| io(&pin_path, error))?)
-            .map_err(|error| invalid(format!("invalid rollout-source.json: {error}")))?;
+    let pins: DeploymentSourcePins = match fs::read(&pin_path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map_err(|error| invalid(format!("invalid rollout-source.json: {error}")))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => DeploymentSourcePins {
+            schema_version: 1,
+            dependencies: vec![],
+        },
+        Err(e) => return Err(io(&pin_path, e)),
+    };
     if pins.schema_version != 1 {
         return Err(invalid("unsupported deployment source pin schema"));
     }
@@ -294,7 +329,7 @@ pub fn prepare_deployment_source(
     }
     // Only source manifests are rewritten. Vendored trees retain exact bytes,
     // modes and symlinks from the dependency commit.
-    for relative in manifests(&source)? {
+    for relative in source_manifests {
         let path = output.join(&relative);
         let original_parent = dependency_base(&source, &relative);
         let mut doc = document(&path)?;
@@ -352,25 +387,27 @@ pub fn prepare_deployment_source(
     )
     .map_err(|error| io(&provenance_path, error))?;
     validate_deployment_source(output)?;
-    let platforms: Vec<Option<&str>> = if targets.is_empty() {
-        vec![None]
-    } else {
-        targets.iter().map(|target| Some(target.as_str())).collect()
-    };
-    for platform in platforms {
-        let mut command = crate::process::noninteractive_command("cargo");
-        command
-            .current_dir(output)
-            .args(["metadata", "--locked", "--format-version", "1"]);
-        if let Some(platform) = platform {
-            command.args(["--filter-platform", platform]);
-        }
-        let result = command.output().map_err(|error| io(output, error))?;
-        if !result.status.success() {
-            return Err(invalid(format!(
-                "prepared metadata validation failed: {}",
-                String::from_utf8_lossy(&result.stderr)
-            )));
+    if let Some(targets) = targets {
+        let platforms: Vec<Option<&str>> = if targets.is_empty() {
+            vec![None]
+        } else {
+            targets.iter().map(|target| Some(target.as_str())).collect()
+        };
+        for platform in platforms {
+            let mut command = crate::process::noninteractive_command("cargo");
+            command
+                .current_dir(output)
+                .args(["metadata", "--locked", "--format-version", "1"]);
+            if let Some(platform) = platform {
+                command.args(["--filter-platform", platform]);
+            }
+            let result = command.output().map_err(|error| io(output, error))?;
+            if !result.status.success() {
+                return Err(invalid(format!(
+                    "prepared metadata validation failed: {}",
+                    String::from_utf8_lossy(&result.stderr)
+                )));
+            }
         }
     }
     git(output, &["add", "--all"])?;

@@ -50,6 +50,38 @@ impl BuildPaths {
         }
     }
 
+    pub fn managed_module_source(&self, module: &sinomo_module::ModuleId) -> PathBuf {
+        self.managed_modules().join(module.as_str())
+    }
+
+    pub fn managed_modules(&self) -> PathBuf {
+        self.managed_source.with_file_name("modules")
+    }
+
+    pub fn known_module_repositories(
+        &self,
+    ) -> std::io::Result<Vec<(sinomo_module::ModuleId, PathBuf)>> {
+        let root = self.managed_modules();
+        let entries = match fs::read_dir(&root) {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+            Err(e) => return Err(e),
+        };
+        let mut modules = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            if entry.file_type()?.is_dir()
+                && let Some(name) = entry.file_name().to_str()
+                && let Ok(id) = sinomo_module::ModuleId::new(name)
+                && entry.path().join(".git").exists()
+            {
+                modules.push((id, entry.path()));
+            }
+        }
+        modules.sort();
+        Ok(modules)
+    }
+
     pub fn ensure_layout(&self) -> Result<()> {
         for path in [
             &self.jobs,

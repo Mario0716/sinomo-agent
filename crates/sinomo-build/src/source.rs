@@ -1,5 +1,11 @@
+mod repository;
 use crate::{
     BuildError, BuildPaths, BuildSource, Result, build_content_hash, build_source_identity_hash,
+};
+pub use repository::{
+    ManagedFastForward, contains_source_revision, installed_native_build_sources,
+    managed_package_path, original_revision_at, package_revisions, remember_module_repository,
+    repository_input_revision, rollout_repository_root, write_repository_package,
 };
 use std::env;
 use std::fs;
@@ -245,6 +251,7 @@ pub fn deploy_managed_source_repo(
     if same_path_if_exists(source_repo, managed_repo) {
         return Ok(());
     }
+    let _lock = repository::lock_managed_checkout(managed_repo)?;
     if managed_repo.join(".git").exists() {
         require_git_repo(source_repo, "external source repo")?;
         merge_repo_head(managed_repo, source_repo, options, true)?;
@@ -303,6 +310,7 @@ pub fn deploy_managed_source_bundle(
             detail: "source bundle does not exist".to_string(),
         });
     }
+    let _lock = repository::lock_managed_checkout(managed_repo)?;
     if managed_repo.join(".git").exists() {
         require_git_repo(managed_repo, "managed source repo")?;
         let output = crate::process::noninteractive_command("git")
@@ -466,7 +474,7 @@ fn preserve_dirty_managed_source(repo: &Path) -> Result<()> {
     Ok(())
 }
 
-fn ensure_clean_git_worktree(repo: &Path) -> Result<()> {
+pub fn ensure_clean_git_worktree(repo: &Path) -> Result<()> {
     if git_one_line(repo, &["status", "--porcelain"])?.is_empty() {
         Ok(())
     } else {
