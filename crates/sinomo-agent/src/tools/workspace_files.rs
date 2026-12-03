@@ -493,7 +493,8 @@ fn lexical_components(path: &Path) -> Option<Vec<String>> {
                     components.pop();
                 }
             }
-            Component::Normal(name) => components.push(normalize_case(name.to_str()?)),
+            // Retain the caller's spelling in the part passed to the SIFS VFS.
+            Component::Normal(name) => components.push(name.to_str()?.to_owned()),
         }
     }
     saw_root.then_some(components)
@@ -519,7 +520,12 @@ fn normalize_case(segment: &str) -> String {
 }
 
 fn strip_root_prefix(path: &[String], root: &[String]) -> Option<Vec<String>> {
-    if path.len() < root.len() || path[..root.len()] != *root {
+    if path.len() < root.len()
+        || !path
+            .iter()
+            .zip(root)
+            .all(|(a, b)| a == b || (cfg!(windows) && normalize_case(a) == normalize_case(b)))
+    {
         return None;
     }
     Some(path[root.len()..].to_vec())

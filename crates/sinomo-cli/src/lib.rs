@@ -929,6 +929,8 @@ impl Drop for SimpleSandboxSifsMountOwner {
 #[derive(Clone)]
 struct SimpleSandboxSifsMount {
     mount_root: PathBuf,
+    #[cfg(windows)]
+    nfs: sinomo_runtime::dfs_nfs::WindowsNfsMount,
     #[cfg(all(unix, feature = "dfs-fuse"))]
     handle: Arc<Mutex<SimpleSandboxSifsMountOwner>>,
 }
@@ -971,6 +973,42 @@ impl ResolvedWorkspaceRoot {
 }
 
 impl SimpleSandboxSifsMount {
+    fn workspace_ref(&self, path: &Path) -> Result<WorkspaceRef, CliError> {
+        #[cfg(windows)]
+        {
+            let root = self
+                .nfs
+                .sifs_path(path)
+                .map_err(|e| CliError::Parse {
+                    detail: e.to_string(),
+                })?
+                .ok_or_else(|| CliError::Parse {
+                    detail: "workspace is outside the Windows NFS export".into(),
+                })?;
+            Ok(WorkspaceRef::sifs(format!("sifs:{root}"), root)
+                .with_write_policy(LIVE_POSIX_SIFS_WRITE_POLICY))
+        }
+        #[cfg(not(windows))]
+        workspace_ref_for_root_with_verified_sifs_mount(path, Some(self.mount_root()))
+    }
+
+    fn workspace_path(
+        &self,
+        session: &SessionId,
+        binding: &WorkspaceRef,
+    ) -> Result<PathBuf, CliError> {
+        #[cfg(windows)]
+        if let Some(root) = &binding.sifs_root {
+            return self
+                .nfs
+                .pin_directory(root)
+                .map(|dir| dir.path().to_owned())
+                .map_err(|e| CliError::Parse {
+                    detail: e.to_string(),
+                });
+        }
+        workspace_binding_root_with_verified_sifs_mount(session, binding, self.mount_root())
+    }
     fn mount_root(&self) -> &Path {
         &self.mount_root
     }
@@ -4689,12 +4727,10 @@ pub(crate) fn mutating_agent_workspace_binding(
             .as_ref()
             .map(SimpleSandboxSifsMount::mount_root),
     )?;
-    let binding = workspace_ref_for_root_with_verified_sifs_mount(
-        workspace_root,
-        verified_sifs_mount
-            .as_ref()
-            .map(SimpleSandboxSifsMount::mount_root),
-    )?;
+    let binding = match &verified_sifs_mount {
+        Some(mount) => mount.workspace_ref(workspace_root)?,
+        None => WorkspaceRef::local_path(absolute_normalized_path(workspace_root)?),
+    };
     Ok(ResolvedWorkspaceBinding {
         binding,
         _live_sifs_mount: verified_sifs_mount,
@@ -4708,18 +4744,17 @@ pub(crate) fn workspace_ref_for_selected_root(
     workspace_root: &Path,
 ) -> Result<ResolvedWorkspaceBinding, CliError> {
     let verified_sifs_mount = live_sifs_mount_for_selected_root(data_dir, workspace_root)?;
-    let binding = workspace_ref_for_root_with_verified_sifs_mount(
-        workspace_root,
-        verified_sifs_mount
-            .as_ref()
-            .map(SimpleSandboxSifsMount::mount_root),
-    )?;
+    let binding = match &verified_sifs_mount {
+        Some(mount) => mount.workspace_ref(workspace_root)?,
+        None => WorkspaceRef::local_path(absolute_normalized_path(workspace_root)?),
+    };
     Ok(ResolvedWorkspaceBinding {
         binding,
         _live_sifs_mount: verified_sifs_mount,
     })
 }
 
+#[cfg(any(not(windows), test))]
 pub(crate) fn workspace_ref_for_root_with_verified_sifs_mount(
     workspace_root: &Path,
     verified_sifs_mount: Option<&Path>,
@@ -4874,8 +4909,7 @@ pub(crate) fn workspace_binding_root_for_data_dir(
             workspace_binding_display(binding)
         ),
     })?;
-    let root =
-        workspace_binding_root_with_verified_sifs_mount(session_id, binding, mount.mount_root())?;
+    let root = mount.workspace_path(session_id, binding)?;
     Ok(ResolvedWorkspaceRoot::live_sifs(root, mount))
 }
 
@@ -5151,6 +5185,12 @@ fn configure_agent_tool_registry_for_workspace_projection_with_modules(
         agent_definition_has_workspace_mutation_authority(definition);
     let workspace_uses_live_mount =
         workspace_root_uses_simple_sandbox_sifs_mount(data_dir, workspace_root)?;
+    #[cfg(windows)]
+    let needs_live_sifs_mount = workspace_uses_live_mount
+        || workspace_grants
+            .iter()
+            .any(|workspace| workspace.sifs_root.is_some());
+    #[cfg(not(windows))]
     let needs_live_sifs_mount = session_id.is_some()
         || workspace_uses_live_mount
         || (allow_workspace_mutation && workspace_mutation_authority);
@@ -5233,6 +5273,14 @@ fn configure_agent_tool_registry_for_workspace_projection_with_modules(
             config = config
                 .with_sandbox_sifs_mount_root(mount.mount_root())
                 .with_workspace_sifs_vfs(sinomo_agent::WorkspaceSifsVfs::mounted(data_dir));
+            #[cfg(windows)]
+            {
+                config.windows_nfs_mount = Some(mount.nfs.clone());
+                if workspace_uses_live_mount && mount.nfs.read_only() {
+                    config = config.allowing_file_writes(false);
+                }
+            }
+            #[cfg(not(windows))]
             match prepare_simple_sandbox_agent_home(data_dir, definition.key()) {
                 Ok(home_sifs_path) => {
                     config = config.with_agent_home_sifs_path(home_sifs_path);
@@ -5267,10 +5315,13 @@ fn configure_agent_tool_registry_for_workspace_projection_with_modules(
         config = config.with_sandbox_runtime_node_id(sandbox_node_id);
     }
     if provision_default_sandbox {
-        let mut mounts = sandbox_mounts_for_workspace_grants(
-            workspace_grants,
-            allow_workspace_mutation && workspace_mutation_authority,
-        )?;
+        let writable = allow_workspace_mutation && workspace_mutation_authority;
+        #[cfg(windows)]
+        let writable = writable
+            && !live_sifs_mount
+                .as_ref()
+                .is_some_and(|mount| mount.nfs.read_only());
+        let mut mounts = sandbox_mounts_for_workspace_grants(workspace_grants, writable)?;
         if let Some(home_sifs_path) = config.agent_home_sifs_path.as_ref() {
             mounts.push(sinomo_runtime::sandbox::SandboxMount {
                 source_sifs_path: home_sifs_path.clone(),
@@ -5643,7 +5694,7 @@ fn prepare_simple_sandbox_agent_home(
     sinomo_agent::local_workspace::prepare_agent_home_sifs(data_dir, agent_id)
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn prepare_simple_sandbox_agent_home(
     _data_dir: &SinomoDataDir,
     _agent_id: &str,
@@ -5693,17 +5744,35 @@ fn ensure_simple_sandbox_sifs_mount(
     Ok(Some(SimpleSandboxSifsMount { mount_root, handle }))
 }
 
-#[cfg(not(all(unix, feature = "dfs-fuse")))]
+#[cfg(windows)]
+fn ensure_simple_sandbox_sifs_mount(
+    data_dir: &SinomoDataDir,
+) -> Result<Option<SimpleSandboxSifsMount>, CliError> {
+    sinomo_runtime::dfs_nfs::WindowsNfsMount::discover(data_dir)
+        .map(|mount| {
+            mount.map(|nfs| SimpleSandboxSifsMount {
+                mount_root: nfs.drive_root().into(),
+                nfs,
+            })
+        })
+        .map_err(|e| CliError::Parse {
+            detail: format!("inspect Windows SIFS NFS mount: {e}"),
+        })
+}
+
+#[cfg(not(any(windows, all(unix, feature = "dfs-fuse"))))]
 fn ensure_simple_sandbox_sifs_mount(
     _data_dir: &SinomoDataDir,
 ) -> Result<Option<SimpleSandboxSifsMount>, CliError> {
     Ok(None)
 }
 
+#[cfg(any(not(windows), test))]
 fn simple_sandbox_sifs_mount_point(data_dir: &SinomoDataDir) -> PathBuf {
     simple_sandbox_sifs_mount_point_for_process(data_dir, std::process::id())
 }
 
+#[cfg(any(not(windows), test))]
 fn simple_sandbox_sifs_mount_point_for_process(
     data_dir: &SinomoDataDir,
     process_id: u32,
@@ -5719,28 +5788,42 @@ fn live_sifs_mount_for_selected_root(
     data_dir: &SinomoDataDir,
     workspace_root: &Path,
 ) -> Result<Option<SimpleSandboxSifsMount>, CliError> {
+    #[cfg(not(windows))]
     if !workspace_root_uses_simple_sandbox_sifs_mount(data_dir, workspace_root)? {
         return Ok(None);
     }
-    let workspace_root = absolute_normalized_path(workspace_root)?;
     let Some(active_mount) = ensure_simple_sandbox_sifs_mount(data_dir)? else {
         return Ok(None);
     };
-    let active_mount_root = absolute_normalized_path(active_mount.mount_root())?;
-    if workspace_root.starts_with(&active_mount_root) {
-        Ok(Some(active_mount))
-    } else {
-        Ok(None)
-    }
+    #[cfg(windows)]
+    let matches = active_mount
+        .nfs
+        .sifs_path(workspace_root)
+        .map_err(|e| CliError::Parse {
+            detail: e.to_string(),
+        })?
+        .is_some();
+    #[cfg(not(windows))]
+    let matches = absolute_normalized_path(workspace_root)?
+        .starts_with(absolute_normalized_path(active_mount.mount_root())?);
+    Ok(matches.then_some(active_mount))
 }
 
 fn workspace_root_uses_simple_sandbox_sifs_mount(
     data_dir: &SinomoDataDir,
     workspace_root: &Path,
 ) -> Result<bool, CliError> {
-    let workspace_root = absolute_normalized_path(workspace_root)?;
-    let expected_mount_root = absolute_normalized_path(&simple_sandbox_sifs_mount_point(data_dir))?;
-    Ok(workspace_root.starts_with(expected_mount_root))
+    #[cfg(windows)]
+    {
+        Ok(live_sifs_mount_for_selected_root(data_dir, workspace_root)?.is_some())
+    }
+    #[cfg(not(windows))]
+    {
+        let workspace_root = absolute_normalized_path(workspace_root)?;
+        let expected_mount_root =
+            absolute_normalized_path(&simple_sandbox_sifs_mount_point(data_dir))?;
+        Ok(workspace_root.starts_with(expected_mount_root))
+    }
 }
 
 pub(crate) fn agent_definition_has_workspace_mutation_authority(
@@ -5756,7 +5839,27 @@ fn validate_mutating_workspace_root_with_live_mount(
 ) -> Result<(), CliError> {
     let workspace_root = absolute_normalized_path(workspace_root)?;
     if workspace_root.parent().is_none() {
-        return Err(unsafe_mutating_workspace_error(&workspace_root));
+        #[cfg(windows)]
+        let is_exported_subtree = match ensure_simple_sandbox_sifs_mount(data_dir)? {
+            Some(active)
+                if Some(active.mount_root()) == verified_sifs_mount
+                    && active.nfs.sifs_root() != "/" =>
+            {
+                let root = active
+                    .nfs
+                    .pin_directory(active.nfs.sifs_root())
+                    .map_err(|e| CliError::Parse {
+                        detail: e.to_string(),
+                    })?;
+                absolute_normalized_path(root.path())? == workspace_root
+            }
+            _ => false,
+        };
+        #[cfg(not(windows))]
+        let is_exported_subtree = false;
+        if !is_exported_subtree {
+            return Err(unsafe_mutating_workspace_error(&workspace_root));
+        }
     }
     if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
         let home = absolute_normalized_path(Path::new(&home))?;

@@ -192,6 +192,7 @@ sinomo-video = { path = "crates/sinomo-video", default-features = false }
 sinomo-lm = { path = "crates/sinomo-lm", default-features = false }
 sinomo-runtime = { path = "crates/sinomo-runtime" }
 sinomo-dfs = { path = "crates/sinomo-dfs" }
+sinomo-dfs-nfs = { path = "crates/sinomo-dfs-nfs" }
 sinomo-dfs-attachments = { path = "crates/sinomo-dfs-attachments" }
 sinomo-dfs-history = { path = "crates/sinomo-dfs-history" }
 sinomo-dfs-migration = { path = "crates/sinomo-dfs-migration" }

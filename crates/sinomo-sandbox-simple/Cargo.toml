@@ -23,6 +23,7 @@ libc.workspace = true
 fuser.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+sinomo-dfs-nfs.workspace = true
 windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation",
     "Win32_Security",

@@ -133,6 +133,7 @@ impl Drop for ExportLifetime {
 
 #[derive(Clone, Debug)]
 pub struct SifsNfsFileSystem {
+    default_create_owner: (u32, u32),
     service: Arc<ExportLock<MountedSifsService>>,
     state: Arc<ExportLock<SifsNfsState>>,
     handoff: Option<Arc<NfsMountedMutationHandoff>>,
@@ -221,6 +222,11 @@ impl SifsNfsFileSystem {
         self
     }
 
+    pub(crate) fn with_default_create_owner(mut self, owner: (u32, u32)) -> Self {
+        self.default_create_owner = owner;
+        self
+    }
+
     pub(crate) fn from_opened(
         opened: dfs::OpenedMountedSifsService,
         root_stat: DfsStat,
@@ -250,6 +256,7 @@ impl SifsNfsFileSystem {
         let mut write_options = DfsWriteOptions::replicated_eventual(replica_candidates);
         write_options.foreground_replica_repair = false;
         Ok(Self {
+            default_create_owner: (0, 0),
             service: Arc::new(ExportLock::new(service)),
             state: Arc::new(ExportLock::new(SifsNfsState {
                 root_path,
@@ -675,7 +682,7 @@ impl NfsFileSystem for SifsNfsFileSystem {
                 ))
             })
             .await?;
-        let attrs = create_attrs(&attr, false);
+        let attrs = create_attrs(&attr, false, self.default_create_owner);
         let operation_id = format!("nfs_create_{}", dfs::DfsVersion::generate());
         let stat = self
             .mutate(deadline, "nfs.create", None, move |service| {
@@ -722,11 +729,12 @@ impl NfsFileSystem for SifsNfsFileSystem {
                 state.child_path(service, &dirid, &name)
             })
             .await?;
+        let (uid, gid) = self.default_create_owner;
         let stat = self
             .mutate(deadline, "nfs.mkdir", None, move |service| {
                 service.posix_mkdir_with_create_attrs(
                     &path,
-                    DfsPosixCreateAttrs::new(DEFAULT_DIRECTORY_MODE, 0, 0),
+                    DfsPosixCreateAttrs::new(DEFAULT_DIRECTORY_MODE, uid, gid),
                 )
             })
             .await?;
@@ -811,7 +819,7 @@ impl NfsFileSystem for SifsNfsFileSystem {
         let target = std::str::from_utf8(symlink.as_ref())
             .map_err(|_| nfsstat3::NFS3ERR_INVAL)?
             .to_string();
-        let attrs = create_attrs(attr, true);
+        let attrs = create_attrs(attr, true, self.default_create_owner);
         let (path, write_options) = self
             .with_service_state(deadline, move |service, state| {
                 state.ensure_writable()?;
@@ -1080,7 +1088,7 @@ fn requested_mtime(time: set_mtime) -> Option<u64> {
     }
 }
 
-fn create_attrs(attrs: &sattr3, symlink: bool) -> DfsPosixCreateAttrs {
+fn create_attrs(attrs: &sattr3, symlink: bool, owner: (u32, u32)) -> DfsPosixCreateAttrs {
     let mode = match attrs.mode {
         Nfs3Option::Some(mode) => mode,
         Nfs3Option::None if symlink => 0o777,
@@ -1088,11 +1096,11 @@ fn create_attrs(attrs: &sattr3, symlink: bool) -> DfsPosixCreateAttrs {
     };
     let uid = match attrs.uid {
         Nfs3Option::Some(uid) => uid,
-        Nfs3Option::None => 0,
+        Nfs3Option::None => owner.0,
     };
     let gid = match attrs.gid {
         Nfs3Option::Some(gid) => gid,
-        Nfs3Option::None => 0,
+        Nfs3Option::None => owner.1,
     };
     DfsPosixCreateAttrs::new(mode, uid, gid)
 }

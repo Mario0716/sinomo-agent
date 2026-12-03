@@ -92,6 +92,8 @@ pub struct LocalWorkspaceAgentConfig {
     /// sandbox projects declared SIFS mounts from this live filesystem; it is
     /// never used as a copy-in/copy-back staging directory.
     pub sandbox_sifs_mount_root: Option<PathBuf>,
+    #[cfg(windows)]
+    pub windows_nfs_mount: Option<sinomo_runtime::dfs_nfs::WindowsNfsMount>,
     pub sandbox_instance_id: Option<SandboxId>,
     pub sandbox_runtime_node_id: Option<NodeId>,
     pub sandbox_portability: SandboxInstancePortability,
@@ -172,6 +174,8 @@ impl LocalWorkspaceAgentConfig {
             command_runtime: LocalWorkspaceCommandRuntime::SimpleSandbox,
             sandbox_runtime_root: default_agent_sandbox_runtime_root(),
             sandbox_sifs_mount_root: None,
+            #[cfg(windows)]
+            windows_nfs_mount: None,
             sandbox_instance_id: None,
             sandbox_runtime_node_id: None,
             sandbox_portability: SandboxInstancePortability::NonPortable,
@@ -204,8 +208,20 @@ impl LocalWorkspaceAgentConfig {
     pub(crate) fn workspace_files(&self) -> Result<WorkspaceFiles, String> {
         let grants = std::iter::once(&self.root)
             .chain(&self.additional_workspace_roots)
-            .map(|root| WorkspaceGrantSpec::classify(root, self.sandbox_sifs_mount_root.as_deref()))
-            .collect::<Vec<_>>();
+            .map(|root| {
+                #[cfg(windows)]
+                if let Some(mount) = &self.windows_nfs_mount {
+                    return Ok(WorkspaceGrantSpec {
+                        host_root: root.clone(),
+                        sifs_root: mount.sifs_path(root).map_err(|e| e.to_string())?,
+                    });
+                }
+                Ok(WorkspaceGrantSpec::classify(
+                    root,
+                    self.sandbox_sifs_mount_root.as_deref(),
+                ))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
         WorkspaceFiles::open(&grants, self.workspace_sifs_vfs.as_ref())
     }
 
@@ -987,7 +1003,6 @@ fn execute_simple_sandbox_command(
     }
     let config = &effective_config;
     let prepared = prepare_sandbox_command(program, args, &cwd)?;
-    let sandbox_cwd = sandbox_path_for_host_path(&cwd)?;
     let sandbox_id = agent_sandbox_id(config, &root);
     let node_id = requested_sandbox_runtime_node(config, session);
     if node_id != session.node_id {
@@ -1037,7 +1052,6 @@ fn execute_simple_sandbox_command(
         &store,
         &sandbox_id,
         &toolchain_id,
-        sandbox_cwd,
         &root,
         &cwd,
         &node_id,
@@ -1045,6 +1059,8 @@ fn execute_simple_sandbox_command(
     )?;
     let runner = SandboxSimpleNativeCommandRunner::new(SandboxSimpleNativeConfig {
         host_sifs_root: config.sandbox_sifs_mount_root.clone(),
+        #[cfg(windows)]
+        windows_nfs_mount: config.windows_nfs_mount.clone(),
         ..Default::default()
     })
     .with_launch_environment(sandbox_launch_environment(&prepared.path_prefixes));
@@ -1404,7 +1420,6 @@ fn prepare_agent_sandbox_manifest(
     store: &LocalSandboxInstanceStore,
     sandbox_id: &SandboxId,
     toolchain_id: &SandboxToolchainId,
-    sandbox_cwd: SandboxPath,
     root: &Path,
     cwd: &Path,
     node_id: &NodeId,
@@ -1454,7 +1469,7 @@ fn prepare_agent_sandbox_manifest(
             .extend(manifest.env.keys().cloned());
     }
     manifest.toolchain_id = toolchain_id.clone();
-    manifest.cwd = sandbox_cwd;
+    manifest.cwd = agent_command_cwd(config, &manifest, root, cwd)?;
     manifest.runtime_binding = Some(SandboxRuntimeBinding {
         runtime: SIMPLE_SANDBOX_RUNTIME.to_string(),
         node_id: node_id.clone(),
@@ -1836,6 +1851,44 @@ fn normalize_agent_home_sifs_path(path: String) -> String {
     } else {
         format!("/{path}")
     }
+}
+
+fn agent_command_cwd(
+    _config: &LocalWorkspaceAgentConfig,
+    _manifest: &SandboxInstanceManifest,
+    _root: &Path,
+    cwd: &Path,
+) -> Result<SandboxPath, AgentToolResult> {
+    #[cfg(windows)]
+    if let Some(mount) = &_config.windows_nfs_mount {
+        let blocked = |detail: String| {
+            AgentToolResult::blocked(
+                detail.clone(),
+                serde_json::json!({"error": "sandbox_nfs_work_mismatch", "detail":detail}),
+            )
+        };
+        if let Some(source) = mount.sifs_path(_root).map_err(|e| blocked(e.to_string()))? {
+            if !_manifest
+                .mounts
+                .iter()
+                .any(|m| m.mount_path.as_str() == "/work" && m.source_sifs_path == source)
+            {
+                return Err(blocked(
+                    "the attached sandbox has no matching NFS /work grant".into(),
+                ));
+            }
+            let Some(logical) = mount.sifs_path(cwd).map_err(|e| blocked(e.to_string()))? else {
+                // resolve_workspace_cwd also admits separately granted host workspaces.
+                return sandbox_path_for_host_path(cwd);
+            };
+            let suffix = Path::new(&logical)
+                .strip_prefix(&source)
+                .map_err(|_| blocked("command cwd is outside the NFS /work grant".into()))?;
+            return SandboxPath::new(format!("/work/{}", suffix.display()).replace('\\', "/"))
+                .map_err(|e| blocked(e.to_string()));
+        }
+    }
+    sandbox_path_for_host_path(cwd)
 }
 
 fn sandbox_path_for_host_path(path: &Path) -> Result<SandboxPath, AgentToolResult> {
@@ -3131,15 +3184,12 @@ mod tests {
                 time::OffsetDateTime::now_utc(),
             )
             .expect("provision sandbox before tool configuration");
-        let sandbox_cwd =
-            sandbox_path_for_host_path(&canonical_workspace).expect("sandbox cwd path");
 
         let (_manifest, layout) = prepare_agent_sandbox_manifest(
             &config,
             &store,
             &sandbox_id,
             &toolchain_id,
-            sandbox_cwd,
             &canonical_workspace,
             &canonical_workspace,
             &node_id,
@@ -3480,15 +3530,12 @@ mod tests {
                 time::OffsetDateTime::now_utc(),
             )
             .expect("provision sandbox before attachment configuration");
-        let sandbox_cwd =
-            sandbox_path_for_host_path(&canonical_workspace).expect("sandbox cwd path");
 
         prepare_agent_sandbox_manifest(
             &config_a,
             &store,
             &sandbox_id,
             &toolchain_id,
-            sandbox_cwd.clone(),
             &canonical_workspace,
             &canonical_workspace,
             &node_a,
@@ -3500,7 +3547,6 @@ mod tests {
             &store,
             &sandbox_id,
             &toolchain_id,
-            sandbox_cwd,
             &canonical_workspace,
             &canonical_workspace,
             &node_b,

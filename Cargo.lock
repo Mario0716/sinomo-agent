@@ -11292,6 +11292,7 @@ dependencies = [
  "image",
  "libc",
  "metrics",
+ "nfs3_client",
  "notify",
  "ratatui",
  "ring",
@@ -11613,6 +11614,7 @@ dependencies = [
  "time",
  "tokio",
  "tracing",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -12198,6 +12200,7 @@ dependencies = [
  "fuser",
  "libc",
  "sinomo-core",
+ "sinomo-dfs-nfs",
  "sinomo-sandbox",
  "sinomo-testdir",
  "tempfile",

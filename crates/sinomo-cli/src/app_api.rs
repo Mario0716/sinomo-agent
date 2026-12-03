@@ -10473,6 +10473,9 @@ mod node_scoped_rpc_tests;
 #[path = "app_api/channel_lost_reply_native_tests.rs"]
 mod channel_lost_reply_native_tests;
 
+#[cfg(all(test, windows))]
+mod windows_nfs_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;

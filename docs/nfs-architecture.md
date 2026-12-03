@@ -145,6 +145,9 @@ async listener threads.
 - NFSv3 has no native Windows ACL model. The adapter exposes SIFS POSIX mode,
   UID, and GID metadata.
 - The Windows mapping uses anonymous AUTH_SYS access and disables NLM locking.
+  When a create omits ownership, the native drive export uses the Windows
+  Client for NFS anonymous UID and GID. Existing SIFS ownership and mode
+  continue to govern access through the client.
   Applications that require Windows ACLs, byte-range locks, alternate data
   streams, or Cloud Files availability badges should continue to use Cloud
   Files.

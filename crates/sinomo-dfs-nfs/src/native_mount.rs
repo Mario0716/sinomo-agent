@@ -550,7 +550,7 @@ fn linux_client_resolution() -> &'static str {
 }
 
 #[cfg(windows)]
-fn normalize_windows_drive(value: &str) -> Result<String, NativeNfsMountError> {
+pub(crate) fn normalize_windows_drive(value: &str) -> Result<String, NativeNfsMountError> {
     let bytes = value.as_bytes();
     if bytes.len() != 2 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' {
         return Err(mount_error(

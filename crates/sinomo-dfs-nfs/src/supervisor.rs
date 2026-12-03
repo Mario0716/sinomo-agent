@@ -15,7 +15,7 @@ const CONFIG_WRITE_SETTLE_ATTEMPTS: usize = 100;
 
 enum SupervisorEvent {
     ConfigChanged,
-    ServerFinished(Result<(), String>),
+    ServerFinished(tokio::task::Id, Result<(), String>),
 }
 
 struct ActiveNfsMount {
@@ -149,7 +149,10 @@ async fn run_nfs_mount_supervisor(
                         await_config_write_settled(&data_dir).await;
                         reconcile = true;
                     }
-                    Some(SupervisorEvent::ServerFinished(result)) => {
+                    Some(SupervisorEvent::ServerFinished(id, result)) => {
+                        if !active.as_ref().is_some_and(|mount| mount.server_task.id() == id) {
+                            continue;
+                        }
                         if let Some(previous) = active.take() {
                             let detail = match result {
                                 Ok(()) => "NFS server stopped while the mount remained enabled".to_string(),
@@ -197,7 +200,7 @@ async fn start_active_mount(
     wait_for_local_daemon_if_clustered(data_dir)
         .await
         .map_err(StartMountError::Server)?;
-    let server = DfsNfsServer::bind(DfsNfsServerOptions {
+    let options = DfsNfsServerOptions {
         data_dir: Some(data_dir.root()),
         bind: config.bind.clone(),
         export_name: config.export_name.clone(),
@@ -207,16 +210,17 @@ async fn start_active_mount(
             config.operation_budget.as_deref().unwrap_or_default(),
         )
         .map_err(|detail| StartMountError::Server(DfsNfsError::InvalidConfiguration(detail)))?,
-    })
-    .await
-    .map_err(StartMountError::Server)?;
+    };
+    let server = DfsNfsServer::bind_native_mount(options, &target, Some(&config))
+        .await
+        .map_err(StartMountError::Server)?;
     let endpoint = server.local_addr();
     let server_task = tokio::spawn(async move {
         let result = server
             .serve_until_unmounted()
             .await
             .map_err(|error| error.to_string());
-        let _ = event_tx.send(SupervisorEvent::ServerFinished(result));
+        let _ = event_tx.send(SupervisorEvent::ServerFinished(tokio::task::id(), result));
     });
     if let Err(source) =
         mount_native_nfs_target(&target, endpoint, &config.export_name, config.read_only).await

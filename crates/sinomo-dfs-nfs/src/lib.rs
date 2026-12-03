@@ -9,6 +9,10 @@ mod handoff;
 mod module;
 mod native_mount;
 mod supervisor;
+#[cfg(windows)]
+mod windows_drive;
+#[cfg(windows)]
+pub use windows_drive::{WindowsNfsDirectory, WindowsNfsMount};
 
 use nfs3_server::tcp::{NFSTcp, NFSTcpListener};
 use std::net::SocketAddr;
@@ -70,6 +74,8 @@ pub struct DfsNfsServer {
     mount_events: tokio::sync::mpsc::Receiver<bool>,
     local_addr: SocketAddr,
     export_name: String,
+    #[cfg(windows)]
+    drive_owner: Option<std::fs::File>,
 }
 
 impl std::fmt::Debug for DfsNfsServer {
@@ -84,14 +90,21 @@ impl std::fmt::Debug for DfsNfsServer {
 
 impl DfsNfsServer {
     pub async fn bind(options: DfsNfsServerOptions) -> Result<Self> {
+        Self::bind_with_owner(options, (0, 0)).await
+    }
+
+    async fn bind_with_owner(options: DfsNfsServerOptions, owner: (u32, u32)) -> Result<Self> {
         validate_server_options(&options)?;
         let data_dir = options.data_dir.clone();
         let root_path = options.root_path.clone();
         let read_only = options.read_only;
         let operation_budget = options.operation_budget;
         let filesystem = tokio::task::spawn_blocking(move || {
-            SifsNfsFileSystem::open(data_dir, root_path, read_only)
-                .map(|filesystem| filesystem.with_operation_budget(operation_budget))
+            SifsNfsFileSystem::open(data_dir, root_path, read_only).map(|filesystem| {
+                filesystem
+                    .with_operation_budget(operation_budget)
+                    .with_default_create_owner(owner)
+            })
         })
         .await
         .map_err(|source| DfsNfsError::Dfs(format!("NFS open worker failed: {source}")))??;
@@ -110,6 +123,8 @@ impl DfsNfsServer {
             mount_events,
             local_addr,
             export_name: options.export_name,
+            #[cfg(windows)]
+            drive_owner: None,
         })
     }
 
@@ -119,6 +134,37 @@ impl DfsNfsServer {
 
     pub fn export_name(&self) -> &str {
         &self.export_name
+    }
+
+    /// Publish the bound server's identity for native consumers of this drive.
+    /// Consumers also open and verify the kernel mapping in their own logon session.
+    pub async fn bind_native_mount(
+        options: DfsNfsServerOptions,
+        _target: &str,
+        _supervised: Option<&NfsMountConfig>,
+    ) -> Result<Self> {
+        #[cfg(not(windows))]
+        {
+            Self::bind(options).await
+        }
+        #[cfg(windows)]
+        {
+            let owner = windows_drive::anonymous_create_owner().map_err(|e| {
+                DfsNfsError::InvalidConfiguration(format!(
+                    "read Windows anonymous NFS identity: {e}"
+                ))
+            })?;
+            let mut server = Self::bind_with_owner(options.clone(), owner).await?;
+            server.drive_owner = Some(
+                windows_drive::register(&options, _target, server.local_addr, _supervised.cloned())
+                    .map_err(|e| {
+                        DfsNfsError::InvalidConfiguration(format!(
+                            "register Windows NFS drive: {e}"
+                        ))
+                    })?,
+            );
+            Ok(server)
+        }
     }
 
     pub async fn serve(self) -> Result<()> {
@@ -136,15 +182,29 @@ impl DfsNfsServer {
     async fn serve_inner(mut self, stop_on_unmount: bool) -> Result<()> {
         let serving = self.listener.handle_forever();
         tokio::pin!(serving);
+        let mut mounted = false;
         loop {
             tokio::select! {
                 result = &mut serving => {
                     return result.map_err(|source| DfsNfsError::Serve(source.to_string()));
                 }
-                Some(mounted) = self.mount_events.recv() => {
-                    if stop_on_unmount && !mounted {
+                Some(connected) = self.mount_events.recv() => {
+                    // A client's cleanup of an earlier mapping can arrive as a
+                    // new listener starts. Only retire a server that served MOUNT.
+                    if stop_on_unmount && mounted && !connected {
+                        #[cfg(windows)]
+                        if let Some(registration) = &self.drive_owner {
+                            // UMNT is a client notification. Another client may
+                            // disconnect while a Windows job still owns this drive.
+                            match registration.try_lock() {
+                                Ok(()) => (),
+                                Err(std::fs::TryLockError::WouldBlock) => continue,
+                                Err(e) => return Err(DfsNfsError::Serve(e.to_string())),
+                            }
+                        }
                         return Ok(());
                     }
+                    mounted = connected;
                 }
             }
         }
@@ -245,6 +305,15 @@ mod tests {
         .expect("bind NFS server");
         let port = server.local_addr().port();
         let serving = tokio::spawn(server.serve_until_unmounted());
+
+        // A previous mapping can send its final cleanup after the port was rebound.
+        let stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        nfs3_client::MountClient::new(nfs3_client::tokio::TokioIo::new(stream))
+            .umntall()
+            .await
+            .expect("earlier client's UMNTALL");
 
         let mut connection = tokio::time::timeout(
             std::time::Duration::from_secs(2),

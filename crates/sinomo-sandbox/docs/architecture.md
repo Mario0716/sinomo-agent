@@ -206,11 +206,17 @@ through a routed directory publishes a host symlink to its live endpoint.
 Programs that leave a socket name behind can leave a dangling symlink after
 its routing mount is released.
 
-Other platforms reject manifests that declare mounts. There is no
-command-time copy-in or copy-back.
-Native programs therefore use the same POSIX filesystem objects as every other
-cluster client, and remote changes become visible according to the DFS
-filesystem's normal consistency rules.
+On Windows, simple-native can bind a single `/work` grant to a subtree of
+an operator-mounted [SIFS NFS drive](../../../docs/nfs-architecture.md).
+The source must be inside the live export and the export must enforce the
+declared read-only or read-write mode. The command host verifies the drive
+in its own Windows logon session and retains it while the job has descendants.
+Windows programs use the native working directory and `SINOMO_WORK` to address
+the grant. Other Windows mount targets and declared mounts on other platforms
+are rejected.
+
+Both adapters access live SIFS objects through their host filesystem client.
+Visibility follows DFS and the native client's normal caching rules.
 
 Container mode can be selected explicitly:
 

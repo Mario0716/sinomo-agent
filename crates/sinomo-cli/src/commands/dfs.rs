@@ -1790,9 +1790,11 @@ fn run_dfs_nfs_server(
             operation_budget: options.operation_budget,
         };
         let read_only = server_options.read_only;
-        let server = sinomo_runtime::dfs_nfs::DfsNfsServer::bind(server_options)
-            .await
-            .map_err(|source| CliError::Parse {
+        use sinomo_runtime::dfs_nfs::DfsNfsServer;
+        let server = match native_mount_target.as_deref() {
+            Some(target) => DfsNfsServer::bind_native_mount(server_options, target, None).await,
+            None => DfsNfsServer::bind(server_options).await,
+        }.map_err(|source| CliError::Parse {
                 detail: source.to_string(),
             })?;
         println!(
@@ -1871,44 +1873,13 @@ async fn mount_native_nfs_target(
     drive: &str,
     address: std::net::SocketAddr,
     export_name: &str,
-    _read_only: bool,
+    read_only: bool,
 ) -> Result<(), CliError> {
-    let drive = drive.to_string();
-    let export = format!(r"\\{}\{}", address.ip(), export_name);
-    tokio::task::spawn_blocking(move || {
-        use std::os::windows::process::CommandExt;
-
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let output = std::process::Command::new("mount.exe")
-            .creation_flags(CREATE_NO_WINDOW)
-            .args([
-                "-o",
-                "anon,nolock,mtype=soft,fileaccess=764,casesensitive,rsize=32,wsize=32,timeout=1,retry=2",
-                &export,
-                &drive,
-            ])
-            .output()
-            .map_err(|source| CliError::Parse {
-                detail: format!(
-                    "start Windows Client for NFS mount utility (is Client for NFS installed?): {source}"
-                ),
-            })?;
-        if output.status.success() {
-            return Ok(());
-        }
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        Err(CliError::Parse {
-            detail: format!(
-                "Windows Client for NFS could not map {export} to {drive}: {}",
-                if stderr.is_empty() { stdout } else { stderr }
-            ),
+    sinomo_runtime::dfs_nfs::mount_native_nfs_target(drive, address, export_name, read_only)
+        .await
+        .map_err(|e| CliError::Parse {
+            detail: e.to_string(),
         })
-    })
-    .await
-    .map_err(|source| CliError::Parse {
-        detail: format!("Windows NFS mount worker failed: {source}"),
-    })?
 }
 
 #[cfg(target_os = "linux")]
@@ -2166,29 +2137,18 @@ fn run_dfs_nfs_unmount(target: &str) -> Result<(), CliError> {
     }
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let drive = normalize_windows_drive(target)?;
-        let output = std::process::Command::new("umount.exe")
-            .creation_flags(CREATE_NO_WINDOW)
-            .arg(&drive)
-            .output()
-            .map_err(|source| CliError::Parse {
-                detail: format!("start Windows Client for NFS unmount utility: {source}"),
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .map_err(|e| CliError::Parse {
+                detail: e.to_string(),
             })?;
-        if output.status.success() {
-            println!("unmapped SIFS NFS drive {drive}");
-            return Ok(());
-        }
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        Err(CliError::Parse {
-            detail: format!(
-                "Windows Client for NFS could not unmap {drive}: {}",
-                if stderr.is_empty() { stdout } else { stderr }
-            ),
-        })
+        runtime
+            .block_on(sinomo_runtime::dfs_nfs::unmount_native_nfs_target(target))
+            .map_err(|e| CliError::Parse {
+                detail: e.to_string(),
+            })?;
+        println!("unmapped SIFS NFS drive {target}");
+        Ok(())
     }
     #[cfg(target_os = "linux")]
     {

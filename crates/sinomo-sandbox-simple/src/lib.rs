@@ -95,6 +95,9 @@ pub struct SandboxSimpleNativeConfig {
     /// Host path where the live SIFS/FUSE namespace is mounted. Declared
     /// sandbox mounts are projected from this tree without copying.
     pub host_sifs_root: Option<PathBuf>,
+    /// The NFS export selected for the agent's Windows workspace.
+    #[cfg(windows)]
+    pub windows_nfs_mount: Option<sinomo_dfs_nfs::WindowsNfsMount>,
 }
 
 impl SandboxSimpleNativeConfig {
@@ -459,7 +462,12 @@ impl SandboxSimpleNativeCommandRunner {
                 }
                 .into());
             }
-            let projection = prepare_native_mount_projection(&manifest.mounts, &self.config)?;
+            let projection = prepare_native_mount_projection(
+                &manifest.mounts,
+                &self.config,
+                #[cfg(windows)]
+                store.runtime_root(),
+            )?;
             let fs = LocalSandboxFileSystem::new(layout.clone());
             let cwd = resolve_native_cwd(&fs, layout, &request.cwd, projection.as_ref())?;
             let before = fs.snapshot_with_checkpoints(|| {
@@ -534,7 +542,13 @@ impl SandboxSimpleNativeCommandRunner {
         };
         let output = execute_native_command(
             &request,
-            native_environment(&request, layout, &cwd, &self.launch_env),
+            native_environment(
+                &request,
+                layout,
+                &cwd,
+                &self.launch_env,
+                mount_projection.as_ref(),
+            ),
             &cwd,
             mount_projection.as_ref(),
             timeout_ms,
@@ -832,6 +846,7 @@ fn transition_after_native_return(
     }
 }
 
+#[cfg(not(windows))]
 #[derive(Clone, Debug)]
 struct NativeProjectedMount {
     source_host_path: PathBuf,
@@ -840,13 +855,17 @@ struct NativeProjectedMount {
     mode: SandboxMountMode,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct NativeMountProjection {
+    #[cfg(windows)]
+    work: sinomo_dfs_nfs::WindowsNfsDirectory,
     #[cfg(target_os = "linux")]
     bwrap_program: PathBuf,
+    #[cfg(not(windows))]
     mounts: Vec<NativeProjectedMount>,
 }
 
+#[cfg(not(windows))]
 impl NativeMountProjection {
     fn projected_source_for_guest_path(&self, guest_path: &Path) -> Option<PathBuf> {
         self.mounts
@@ -870,17 +889,55 @@ impl NativeMountProjection {
 fn prepare_native_mount_projection(
     mounts: &[SandboxMount],
     config: &SandboxSimpleNativeConfig,
+    #[cfg(windows)] runtime_root: &Path,
 ) -> Result<Option<NativeMountProjection>, SandboxWasiError> {
     if mounts.is_empty() {
         return Ok(None);
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        let failure = |detail: &str| SandboxWasiError::InvalidRequest {
+            detail: detail.into(),
+        };
+        let [work] = mounts else {
+            return Err(failure("Windows NFS supports a single /work mount"));
+        };
+        if work.mount_path.as_str() != "/work" {
+            return Err(failure("Windows NFS supports only the /work mount target"));
+        }
+        let mount = match &config.windows_nfs_mount {
+            Some(mount) => mount.clone(),
+            None => {
+                // Direct CLI runs use the DATA that owns this instance store.
+                // A custom store needs an explicit host-supplied mount capability.
+                let data = runtime_root
+                    .parent()
+                    .and_then(Path::parent)
+                    .map(sinomo_core::local::SinomoDataDir::new)
+                    .filter(|data| {
+                        sinomo_sandbox::sandbox_store_from_data_dir(data).runtime_root()
+                            == runtime_root
+                    })
+                    .ok_or_else(|| failure("no Windows NFS export bound to this sandbox store"))?;
+                sinomo_dfs_nfs::WindowsNfsMount::discover(&data)
+                    .map_err(|e| failure(&e.to_string()))?
+                    .ok_or_else(|| failure("no live Windows SIFS NFS drive for /work"))?
+            }
+        };
+        if mount.read_only() != (work.mode == sinomo_sandbox::SandboxMountMode::ReadOnly) {
+            return Err(failure("the NFS export mode must match the /work grant"));
+        }
+        let work = mount
+            .pin_directory(&work.source_sifs_path)
+            .map_err(|e| failure(&format!("verify Windows NFS /work: {e}")))?;
+        Ok(Some(NativeMountProjection { work }))
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         let _ = config;
         return Err(SandboxWasiError::Runtime {
-            detail: "simple-native declared mounts require Linux bubblewrap functional projection; copying mount contents is not supported"
-                .to_string(),
+            detail: "simple-native declared mounts are unsupported on this platform".to_string(),
         });
     }
 
@@ -1610,7 +1667,21 @@ fn resolve_native_cwd(
     cwd: &SandboxPath,
     mount_projection: Option<&NativeMountProjection>,
 ) -> Result<PathBuf, SandboxCommandExecutionError> {
+    #[cfg(windows)]
+    if let Some(projection) = mount_projection
+        && let Some(suffix) = match cwd.as_str() {
+            "/work" => Some(""),
+            path => path.strip_prefix("/work/"),
+        }
+    {
+        return projection
+            .work
+            .subdirectory(suffix)
+            .map_err(|e| invalid_request(e.to_string()));
+    }
+    #[cfg(not(windows))]
     let guest_cwd = PathBuf::from(cwd.as_str());
+    #[cfg(not(windows))]
     if let Some(source_cwd) = mount_projection
         .and_then(|projection| projection.projected_source_for_guest_path(&guest_cwd))
     {
@@ -1698,6 +1769,7 @@ fn native_environment(
     layout: &LocalSandboxInstanceLayout,
     cwd: &Path,
     launch_env: &BTreeMap<String, String>,
+    _projection: Option<&NativeMountProjection>,
 ) -> Vec<(String, String)> {
     let mut envs = Vec::new();
     #[cfg(not(windows))]
@@ -1721,9 +1793,25 @@ fn native_environment(
         request.sandbox_id.to_string(),
     ));
     // Platform adapters apply entries in order (case-insensitively on Windows).
-    for (name, value) in launch_env.iter().chain(&request.env) {
-        envs.push((name.clone(), value.clone()));
+    envs.extend(
+        launch_env
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone())),
+    );
+    #[cfg(windows)]
+    if let Some(projection) = _projection {
+        envs.push(("PWD".into(), cwd.display().to_string()));
+        envs.push((
+            "SINOMO_WORK".into(),
+            projection.work.path().display().to_string(),
+        ));
     }
+    envs.extend(
+        request
+            .env
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone())),
+    );
     envs
 }
 
@@ -3834,6 +3922,8 @@ printf done >> value"#,
                     host_sifs_root,
                     ..SandboxSimpleNativeConfig::default()
                 },
+                #[cfg(windows)]
+                dir.path(),
             )
             .expect("empty mounts keep the optional native path");
             assert!(projection.is_none());
@@ -4037,9 +4127,7 @@ printf done >> value"#,
             SandboxCancellationToken::new(),
         )
         .unwrap_err();
-        assert!(
-            matches!(error, SandboxCommandExecutionError::Wasi(SandboxWasiError::Runtime { ref detail }) if detail.contains("declared mounts require Linux"))
-        );
+        assert!(error.to_string().contains("only the /work mount target"));
         assert!(!layout.work.join("started").exists());
     }
 
@@ -4346,6 +4434,7 @@ printf done >> value"#,
             extra_write_paths: vec![allowed.clone()],
             extra_execute_paths: Vec::new(),
             host_sifs_root: None,
+            windows_nfs_mount: None,
         })
         .run_toolchain_command_with_stdin_policy_and_output_sink(
             &store,
