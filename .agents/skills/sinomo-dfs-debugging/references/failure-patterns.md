@@ -6,8 +6,11 @@ has the same cause. Use the linked
 
 ## Missing participant acknowledgement
 
-First record the configured participant IDs and the actual missing member.
-“Verified 2, required 3” is insufficient. For each member, collect request ID,
+First record the shard's configuration and write-set records (epoch, primary,
+write set, generation), the members this commit required and the actual missing
+member. “Verified 2, required 3” is insufficient: the count can also be of
+named content holders short of W after every member acknowledged. For each
+member, collect request ID,
 route/target, ingress, admission, durable journal prefix, materialized prefix,
 prepared digest, persisted acknowledgement floor, response dispatch and caller
 observation. Durable and materialized positions can legitimately differ.
@@ -22,6 +25,9 @@ Distinguishing observations:
 | ACK persisted, response missing | Follow response inbox/outbox, cancellation and advisory eligibility |
 | Replica prefix differs | Inspect exact journal/snapshot source and fingerprint; sequence height alone cannot prove common history |
 | Healthy physical store reopened after provider delta | Compare storage-generation identity against observation/configuration revision; test projection change without structural store change |
+| Missing member has no path, write set unchanged | Follow the primary's keeper: the demand the commit left, the network's settled verdict for that peer and the guarded shrink. At the W floor the member stays and writes wait for a recruit |
+| Member refuses the primary's epoch | Read its write-set member state and the shard record: it promised a takeover candidate or follows a newer record, which is not a stalled ACK |
+| Every member acknowledged, holders short of W | Each named holder's answer and content store; whether the content was sent again with the change, and whether a retry carried the bytes to a primary that holds none |
 
 The historical dependency cycle to look for is:
 
@@ -112,10 +118,17 @@ Separate these questions before patching:
 - Can the promised surviving-node configuration safely continue?
 - Did the measured deadline or resource objective pass?
 
-The reviewed all-participant implementation rejects partial metadata proof even
-with enough content receipts; cooperative handoff waits for retiring-primary
-evidence. Those restrictions conflict with the original outage requirement.
-Current docs/models recording the restriction do not make it accepted behavior.
+A shard on the write-set protocol continues without a lost member or a lost
+primary: its primary removes an unreachable member down to the W floor and
+recruits a replacement, and a write-set member takes over a lost primary.
+Establish which of these the failing case was entitled to. The restrictions
+that remain conflict with the original outage requirement wherever they stop a
+supported surviving configuration: a shard still on the all-member rule waits
+for every configured member and changes its primary only through the
+cooperative handoff, which needs the retiring primary; a prepared change whose
+named holders cannot reach W waits for one of them or for a retry that carries
+the bytes. Docs or models that record a restriction do not make it accepted
+behavior.
 Use the [mechanism review](mechanism-review.md) to identify where success was
 lost and how the algorithm can be corrected safely. Retries, weaker proof,
 local-writer fallback or resurrected KV records are not substitutes. Independent

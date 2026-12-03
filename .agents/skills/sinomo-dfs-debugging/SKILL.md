@@ -13,9 +13,13 @@ why these steps exist; it is not required reading on each invocation.
 
 ## Check the requirement and mechanism before adapting callers
 
-The user required outage tolerance and W/N separation from the beginning. Current
-all-participant metadata publication is a known implementation mismatch, not an
-accepted exception to that requirement. Keep W commit durability, N desired
+The user required outage tolerance and W/N separation from the beginning. A
+metadata change commits on its shard's write set: the in-sync members, which
+the primary shrinks on the network's no-path verdict, never below the W floor,
+and one of which takes over a lost primary without it. A path that makes every
+configured member or the missing primary mandatory again is a mismatch with
+that requirement, not an accepted exception to it; a shard still on the
+all-member rule is such a path. Keep W commit durability, N desired
 placement, and safe metadata authority distinct while preserving end-to-end
 availability. Removing an unsafe fallback does not authorize making every peer
 mandatory. A safety-only model or a rewritten architecture paragraph cannot
@@ -37,7 +41,8 @@ added before treating every new failure as an unrelated old bug.
 ## Select the missing boundary before selecting a fix
 
 Name the exact request/write/intent, filesystem, object/version, metadata shard,
-epoch, primary, assigned participants, content W/N, and observed terminal state.
+epoch, primary, write set and its generation, required members, named content
+holders, content W/N, and observed terminal state.
 Bind that to tested source, executable and retained DATA. Record unknown fields
 as unknown; they determine the next observation rather than a guessed diagnosis.
 
@@ -45,18 +50,35 @@ At the current V7 boundary, distinguish four facts:
 
 | Fact | Owner/evidence | It does not establish |
 |---|---|---|
-| Content is durable enough | Exact content receipts satisfying policy W | Metadata publication or delivery of the result |
-| Metadata is publishable | Original prepared body, full assigned participant proof, coherent configuration and held writer/fence | Client received a reply |
+| Content is durable enough | W named holders, each by its recorded receipt or its own statement that it holds the content; being named by a prepared change is not evidence | Metadata publication or delivery of the result |
+| Metadata is publishable | Original prepared body, an acknowledgement from every required member, a write set at or above the commit's floor, coherent configuration and held writer/fence | Client received a reply |
 | Outcome is known | Exact prepared/committed/terminal operation record | A new operation may replace an uncertain one |
 | Transport delivered or may have delivered | Request/response identity and `NetworkDeliveryState` | The semantic write committed or failed |
 
-`MetadataCommitOutcomeUnknown` with cause `acknowledgements-missing { required,
-acknowledged, missing }` names a missing proof for a durable prepare; it does
-not identify the subsystem that stalled. At the reviewed revision,
-publication requires every assigned metadata participant and has no ordinary
-Raft-permit fallback. This describes the existing rejection path, including its
-availability defect. Verify the working revision; do not turn this description
-into a reason to reject the user's required surviving-node behavior.
+The required members are the write set at its current generation plus the adds
+the primary has submitted. A shard that has not switched to the write-set
+protocol requires its primary and every configured replica instead. Neither
+content W, a metadata majority nor the KV voters substitute for them, and there
+is no per-operation Raft-permit fallback. Read the shard's configuration and
+write-set records, or `cluster.dfs.shard-layout`, before assuming which rule
+applies.
+
+`MetadataCommitOutcomeUnknown` reports a durable prepare that did not commit in
+this attempt. Its cause names the missing proof, not the subsystem that stalled:
+
+| Cause | Missing proof |
+|---|---|
+| `acknowledgements-missing { required, acknowledged, missing }` | Required members that did not acknowledge, or, once they all have, named content holders short of W. Compare `missing` with both sets. |
+| `below-write-set-floor` | The members hold the change, but the live write set is smaller than the commit needs. |
+| `replication-below-intent` | The change's content W is above what the shard record accepts; the shard's N must rise first. |
+| `record-changed` | The shard record moved to another epoch or primary. |
+| `deadline`, `cancelled` | Nothing about the change; only this caller's wait ended. |
+| `interrupted` | Another failure after the prepare was durable; its detail names it. |
+
+The change can still commit through a retry with the same operation id, through
+the primary's write-set keeper changing the record, or through a successor. It
+is never a failure. Verify the working revision; do not turn a restriction you
+find into a reason to reject the user's required surviving-node behavior.
 
 Locate the relevant path with the exact-symbol CodeGraph queries and links in
 [source map](references/source-map.md). Use the symptom-specific experiments in
@@ -65,10 +87,16 @@ Locate the relevant path with the exact-symbol CodeGraph queries and links in
 ## Reconstruct one operation end to end
 
 Follow: caller → route/target → native ingress → preflight → admission → physical
-writer → hidden prepare → participant dispatch/ingest/ACK → guarded commit →
-receipt/reply owner → caller observation. Mark the last evidenced boundary and
-the first missing one. For repair, include durable queue checkpoint, producer
-capture, detached worker, delivery update and queue acknowledgement.
+writer → hidden prepare → dispatch/ingest/ACK of the required members, and the
+answers of the named content holders → guarded commit → receipt/reply owner →
+caller observation. A write on the single-round exchange sends the content and
+the prepared change to its participants together, so one member's answer can
+be both an acknowledgement and a holder's statement. Mark the last evidenced
+boundary and the first missing one. For repair, include durable queue
+checkpoint, producer capture, detached worker, delivery update and queue
+acknowledgement. For a lost primary, follow the candidate instead: its verdict
+of the primary, the other members' corroboration, the promise, the guarded
+swap, activation and follower alignment.
 
 At every wait, record what the waiter still owns: global/shard admission,
 writer/root lock, source-generation custody, cached service lane, response inbox,

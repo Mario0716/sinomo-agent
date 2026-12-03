@@ -87,7 +87,7 @@ guard, helper or successful test.
 | Exact interoperability/persistence contract | Existing format/protocol reference or crate documentation | SOBJ encoding; native module ABI; storage conversion contract. |
 | Repeatable developer task | Existing developer guide or harness README | How to run a selected native test, preserve fixtures or implement an extension. |
 | Implementation-specific debugging knowledge | Relevant skill reference with source pointers | How to identify an admission cycle or distinguish a receipt query from transaction resubmission. |
-| Known gap or future work | Issue or scoped plan | The implemented all-participant path does not meet the original outage requirement. |
+| Known gap or future work | Issue or scoped plan | A shard still on the all-member commit rule does not meet the original outage requirement. |
 | One execution's evidence | Gitignored task artifact and concise handoff | Source SHA, failed operation IDs, test counts, profiles, retained DATA and rollout status. |
 | Lessons from an investigation | Standalone case explanation; raw history stays in task artifacts | Preconditions, failure mechanism, correction and verification without dates, commit citations or conversation references. |
 
@@ -114,7 +114,7 @@ Examples for choosing the right abstraction:
   response inbox is used and when the admission guard is released.
 - **Keep in architecture:** “Replicated-eventual writes commit at W and repair
   toward N under safe authority.” **Keep outside architecture:** a dated account
-  of the current all-participant defect, its commit IDs and the latest test result.
+  of a commit-availability defect, its commit IDs and the latest test result.
 
 Numbers are not inherently implementation detail: W/N is a user-visible policy
 distinction. A captured batch size, current schema number or measured test timing
