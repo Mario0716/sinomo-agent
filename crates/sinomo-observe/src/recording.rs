@@ -54,6 +54,17 @@ pub(crate) fn append_observation_event(
                 detail: "usage event kind does not match its typed payload".into(),
             });
         }
+        if record.attribution.shared_account_id.is_some() {
+            // The recording host owns node attribution. A provider placement
+            // refers to cluster member IDs, while standalone records use a
+            // data-directory identity.
+            let paths = sinomo_core::network::ClusterPaths::new(data);
+            let member = sinomo_core::cluster::read_cluster_state_without_kv_cached_shared(&paths)
+                .map_err(|e| ObserveError::Runtime {
+                    detail: format!("Cannot attribute shared account usage to this member: {e}"),
+                })?;
+            event.origin_node_id = member.local_node_id.clone();
+        }
         record.attribution.node = event.origin_node_id.to_string();
         if let sinomo_api::app::usage::UsageEvent::ToolCall {
             runtime,

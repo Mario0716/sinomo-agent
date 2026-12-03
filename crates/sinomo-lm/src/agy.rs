@@ -16,7 +16,7 @@ const TURN_TIMEOUT: Duration = Duration::from_secs(300);
 
 pub(super) struct AgyProvider {
     model: String,
-    profile: std::path::PathBuf,
+    pub(super) profile: std::path::PathBuf,
     account: String,
     #[cfg(test)]
     shell_fixture: Option<std::path::PathBuf>,
@@ -43,7 +43,7 @@ impl AgyProvider {
         }
     }
 
-    fn command(&self, operation: &str) -> Result<Command, LanguageModelError> {
+    pub(super) fn command(&self, operation: &str) -> Result<Command, LanguageModelError> {
         #[cfg(test)]
         if let Some(script) = &self.shell_fixture {
             let mut command = Command::new("sh");
@@ -648,6 +648,7 @@ int main(int argc, char **argv) {
         assert!(agy_account_signed_in(&data, "work"));
         assert!(!agy_account_signed_in(&data, "personal"));
         let account = crate::ProviderAccountConfig {
+            node_account: None,
             provider: AGY_PROVIDER_ID.into(),
             account: "work".into(),
             default_model: None,

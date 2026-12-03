@@ -81,6 +81,21 @@ impl LocalResponsesProvider {
         }
     }
 
+    pub(crate) fn for_linked_account(
+        config: LocalResponsesConfig,
+    ) -> Result<Self, LanguageModelError> {
+        let http = Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|e| LanguageModelError::ProviderInvocationFailed {
+                provider: config.runtime.provider_id().into(),
+                model: config.default_model.clone(),
+                detail: e.to_string(),
+            })?;
+        Ok(Self { config, http })
+    }
+
     pub fn runtime(&self) -> LocalResponsesRuntime {
         self.config.runtime
     }
@@ -97,6 +112,7 @@ impl LocalResponsesProvider {
         let response = self
             .http
             .get(url)
+            .timeout(std::time::Duration::from_secs(5))
             .send()
             .map_err(|source| self.error(source))?;
         if !response.status().is_success() {

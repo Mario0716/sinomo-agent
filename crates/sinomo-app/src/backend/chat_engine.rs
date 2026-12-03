@@ -35,6 +35,13 @@ pub enum ChatRole {
 
 #[derive(Clone, Debug)]
 pub enum ChatCommand {
+    SendWithProvider {
+        session_id: String,
+        provider: wire::ProviderSessionRequest,
+        new_session: bool,
+        text: String,
+        attachments: Vec<ChatAttachmentInput>,
+    },
     Send {
         session_id: String,
         text: String,
@@ -693,6 +700,19 @@ fn wire_command(
 ) {
     let mut handoff = None;
     let command = match command {
+        ChatCommand::SendWithProvider {
+            session_id,
+            provider,
+            new_session,
+            text,
+            attachments,
+        } => wire::ChatSessionCommand::SendWithProvider {
+            session_id,
+            provider,
+            new_session,
+            text,
+            attachments,
+        },
         ChatCommand::Send {
             session_id,
             text,
@@ -812,6 +832,12 @@ fn command_error_event(
     command: &wire::ChatSessionCommand,
     error: &sinomo_client::api::DaemonApiError,
 ) -> ChatEvent {
+    if let wire::ChatSessionCommand::SendWithProvider { session_id, .. } = command {
+        return ChatEvent::Error {
+            session_id: Some(session_id.clone()),
+            error: error.to_string(),
+        };
+    }
     if let wire::ChatSessionCommand::ControlState { session_id } = command {
         tracing::warn!(%session_id, %error, "chat runtime control refresh failed");
         // An observational control query must not interrupt the conversation or

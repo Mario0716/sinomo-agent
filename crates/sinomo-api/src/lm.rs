@@ -87,8 +87,27 @@ pub struct ModelConfig {
     pub accounts: Vec<ProviderAccountConfig>,
 }
 
+/// Public locations for an explicitly shared account. Profiles and authorization
+/// to execute for another node are held by each individual installation.
+#[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
+pub struct NodeProviderAccount {
+    pub id: sinomo_core::Id,
+    pub nodes: BTreeMap<sinomo_core::Id, ProviderLoginLocation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity_hint: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
+pub struct ProviderLoginLocation {
+    pub binding: sinomo_core::Id,
+    pub member_key: String,
+    pub identity_observed: bool,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
 pub struct ProviderAccountConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_account: Option<NodeProviderAccount>,
     pub provider: String,
     #[serde(default = "default_provider_account_name")]
     pub account: String,
@@ -384,7 +403,7 @@ pub fn configured_chat_default(
             .into_iter()
             .flatten()
             .flat_map(|c| &c.accounts)
-            .filter(|a| a.enabled)
+            .filter(|a| a.enabled && !(a.provider == AGY_PROVIDER_ID && a.node_account.is_some()))
     };
     let (provider, account, model) = if let Some(provider) = explicit {
         let account = normalize_provider_account_name(
@@ -394,6 +413,13 @@ pub fn configured_chat_default(
                 .find_map(|c| c.default_account.as_deref()),
         );
         let selected_key = provider_health_account_key(provider, &account);
+        if provider == AGY_PROVIDER_ID
+            && configs.iter().flatten().flat_map(|c| &c.accounts).any(|a| {
+                a.provider == AGY_PROVIDER_ID && a.account == account && a.node_account.is_some()
+            })
+        {
+            return None;
+        }
         let model = configs
             .iter()
             .flatten()

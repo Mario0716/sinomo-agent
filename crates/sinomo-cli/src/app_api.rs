@@ -7903,6 +7903,7 @@ fn skill_entry_is_active_for_app(
 pub fn provider_summaries() -> Vec<ProviderSummary> {
     vec![
         ProviderSummary {
+            shared_account_id: None,
             id: "anthropic".to_string(),
             account: sinomo_lm::DEFAULT_PROVIDER_ACCOUNT.to_string(),
             name: "Anthropic".to_string(),
@@ -7915,6 +7916,7 @@ pub fn provider_summaries() -> Vec<ProviderSummary> {
             capabilities: app_provider_capabilities("anthropic"),
         },
         ProviderSummary {
+            shared_account_id: None,
             id: "claude".to_string(),
             account: sinomo_lm::DEFAULT_PROVIDER_ACCOUNT.to_string(),
             name: "Claude".to_string(),
@@ -7927,6 +7929,7 @@ pub fn provider_summaries() -> Vec<ProviderSummary> {
             capabilities: app_provider_capabilities("claude"),
         },
         ProviderSummary {
+            shared_account_id: None,
             id: "openai".to_string(),
             account: sinomo_lm::DEFAULT_PROVIDER_ACCOUNT.to_string(),
             name: "OpenAI".to_string(),
@@ -7939,6 +7942,7 @@ pub fn provider_summaries() -> Vec<ProviderSummary> {
             capabilities: app_provider_capabilities("openai"),
         },
         ProviderSummary {
+            shared_account_id: None,
             id: "grok".into(),
             account: sinomo_lm::DEFAULT_PROVIDER_ACCOUNT.into(),
             name: "Grok (xAI)".into(),
@@ -7946,6 +7950,7 @@ pub fn provider_summaries() -> Vec<ProviderSummary> {
             capabilities: app_provider_capabilities("grok"),
         },
         ProviderSummary {
+            shared_account_id: None,
             id: "kimi".into(),
             account: sinomo_lm::DEFAULT_PROVIDER_ACCOUNT.into(),
             name: "Kimi (Moonshot)".into(),
@@ -7953,6 +7958,7 @@ pub fn provider_summaries() -> Vec<ProviderSummary> {
             capabilities: app_provider_capabilities("kimi"),
         },
         ProviderSummary {
+            shared_account_id: None,
             id: "gemini".to_string(),
             account: sinomo_lm::DEFAULT_PROVIDER_ACCOUNT.to_string(),
             name: "Google Gemini".to_string(),
@@ -7960,6 +7966,7 @@ pub fn provider_summaries() -> Vec<ProviderSummary> {
             capabilities: app_provider_capabilities("gemini"),
         },
         ProviderSummary {
+            shared_account_id: None,
             id: sinomo_lm::AGY_PROVIDER_ID.into(),
             account: sinomo_lm::DEFAULT_PROVIDER_ACCOUNT.into(),
             name: "Antigravity (isolated CLI)".into(),
@@ -7967,6 +7974,7 @@ pub fn provider_summaries() -> Vec<ProviderSummary> {
             capabilities: app_provider_capabilities(sinomo_lm::AGY_PROVIDER_ID),
         },
         ProviderSummary {
+            shared_account_id: None,
             id: sinomo_lm::CODEX_PROVIDER_ID.into(),
             account: sinomo_lm::DEFAULT_PROVIDER_ACCOUNT.into(),
             name: "Codex".into(),
@@ -7974,6 +7982,7 @@ pub fn provider_summaries() -> Vec<ProviderSummary> {
             capabilities: app_provider_capabilities(sinomo_lm::CODEX_PROVIDER_ID),
         },
         ProviderSummary {
+            shared_account_id: None,
             id: "github-copilot".to_string(),
             account: sinomo_lm::DEFAULT_PROVIDER_ACCOUNT.to_string(),
             name: "GitHub Copilot".to_string(),
@@ -7981,6 +7990,7 @@ pub fn provider_summaries() -> Vec<ProviderSummary> {
             capabilities: app_provider_capabilities("github-copilot"),
         },
         ProviderSummary {
+            shared_account_id: None,
             id: sinomo_lm::OLLAMA_PROVIDER_ID.to_string(),
             account: sinomo_lm::DEFAULT_PROVIDER_ACCOUNT.to_string(),
             name: "Ollama (local)".to_string(),
@@ -7988,6 +7998,7 @@ pub fn provider_summaries() -> Vec<ProviderSummary> {
             capabilities: app_provider_capabilities(sinomo_lm::OLLAMA_PROVIDER_ID),
         },
         ProviderSummary {
+            shared_account_id: None,
             id: sinomo_lm::LM_STUDIO_PROVIDER_ID.to_string(),
             account: sinomo_lm::DEFAULT_PROVIDER_ACCOUNT.to_string(),
             name: "LM Studio (local)".to_string(),

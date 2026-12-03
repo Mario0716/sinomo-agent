@@ -270,7 +270,11 @@ pub fn cluster_provider_summaries(client: &dyn ConfigClient) -> Vec<ProviderSumm
         let provider =
             normalize_model_provider(&account.provider).unwrap_or_else(|| account.provider.clone());
         let account_name = normalize_provider_account_name(Some(&account.account));
+        if provider == sinomo_lm::AGY_PROVIDER_ID && account.node_account.is_some() {
+            continue;
+        }
         summaries.push(ProviderSummary {
+            shared_account_id: account.node_account.as_ref().map(|s| s.id.clone()),
             id: provider.clone(),
             account: account_name.clone(),
             name: provider_account_display_name(
@@ -625,6 +629,34 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn linked_accounts_have_one_settings_card_and_only_inference_accounts_enter_chat() {
+        use sinomo_runtime::core::Id;
+        let (client, _root) = test_client("linked-provider-cards");
+        let model_account = Id::generate();
+        let provider = |provider: &str, id: Id| {
+            serde_json::json!({
+                "provider":provider,"account":"work","node_account":{
+                    "id":id,"nodes":{
+                        (Id::generate().to_string()):{"binding":Id::generate(),"member_key":"a","identity_observed":false},
+                        (Id::generate().to_string()):{"binding":Id::generate(),"member_key":"b","identity_observed":false}
+                    }
+                }
+            })
+        };
+        client.set(sinomo_lm::LM_PROVIDER_CONFIG_KEY,serde_json::json!({"accounts":[provider("ollama",model_account.clone()),provider("agy",Id::generate())]}),ConfigWriteTarget::Auto).unwrap();
+        let forms = provider_forms(&client);
+        assert_eq!(forms.len(), 2);
+        assert!(
+            forms
+                .iter()
+                .all(|f| f.node_account.as_ref().unwrap().nodes.len() == 2)
+        );
+        let picker = cluster_provider_summaries(&client);
+        assert_eq!(picker.len(), 1);
+        assert_eq!(picker[0].shared_account_id, Some(model_account));
     }
 
     #[test]
@@ -1012,6 +1044,7 @@ pub fn migrate_legacy_device_login_provider_accounts(
         upsert_provider_account_config(
             &mut config,
             ProviderAccountConfig {
+                node_account: None,
                 provider: provider.to_string(),
                 account: DEFAULT_PROVIDER_ACCOUNT.to_string(),
                 default_model: None,
@@ -1135,6 +1168,7 @@ pub fn provider_uses_device_login(provider: &str) -> bool {
 /// A provider's editable configuration, flattened for the Settings UI.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProviderForm {
+    pub node_account: Option<sinomo_runtime::api::lm::NodeProviderAccount>,
     /// Public binding. The private item label stays on a protected surface.
     pub credential_ref: Option<String>,
     pub chat_access: Option<sinomo_runtime::api::vault::provider::ChatAccess>,
@@ -1196,7 +1230,17 @@ pub fn provider_forms(client: &dyn ConfigClient) -> Vec<ProviderForm> {
             .as_deref()
             .is_some_and(|key| !key.trim().is_empty());
         let has_api_key = has_inline_api_key || account.credential_ref.is_some();
-        let signed_in = if provider == sinomo_lm::AGY_PROVIDER_ID {
+        let signed_in = if let Some(shared) = &account.node_account {
+            SinomoDataDir::from_env_or_home()
+                .ok()
+                .and_then(|data| {
+                    sinomo_runtime::cluster::read_cluster_state_without_kv_cached_shared(
+                        &sinomo_runtime::network::ClusterPaths::new(&data),
+                    )
+                    .ok()
+                })
+                .is_some_and(|state| shared.nodes.contains_key(&state.local_node_id))
+        } else if provider == sinomo_lm::AGY_PROVIDER_ID {
             SinomoDataDir::from_env_or_home()
                 .is_ok_and(|data| sinomo_lm::agy_account_signed_in(&data, &account_name))
         } else if uses_device_login || provider == "claude" {
@@ -1207,6 +1251,7 @@ pub fn provider_forms(client: &dyn ConfigClient) -> Vec<ProviderForm> {
             true
         };
         forms.push(ProviderForm {
+            node_account: account.node_account.clone(),
             credential_ref: account.credential_ref.clone(),
             binding_status: None,
             chat_access: None,
@@ -1333,6 +1378,25 @@ pub fn test_provider_connection(
         )
     })?;
 
+    if account_config.node_account.is_some() {
+        let models = sinomo_lm::node_accounts::inspect_local(data_dir, account_config)?;
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        // This check describes one installation. Publishing it as a shared
+        // account health result would overwrite the other nodes' observations.
+        return Ok(LanguageModelProviderHealthSnapshot {
+            provider,
+            account: account_name,
+            checked_at_unix: now,
+            last_verified_at_unix: Some(now),
+            healthy: true,
+            error: None,
+            models,
+            model_discovery_error: None,
+            usage: None,
+            usage_error: None,
+            stale: false,
+        });
+    }
     let key = provider_health_account_key(&provider, &account_name);
     let mut health = load_provider_health(client);
     let previous = health.accounts.get(&key).cloned();
@@ -1899,6 +1963,7 @@ pub fn add_provider_account(
         None
     };
     let account_config = ProviderAccountConfig {
+        node_account: None,
         provider: provider.clone(),
         account: account_name.clone(),
         default_model: optional_trimmed(model),
@@ -1932,6 +1997,7 @@ fn update_provider_account(
         })
         .cloned()
         .unwrap_or_else(|| ProviderAccountConfig {
+            node_account: None,
             provider: provider.clone(),
             account: account_name.clone(),
             default_model: None,

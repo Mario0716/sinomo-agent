@@ -2170,6 +2170,7 @@ skill_schema_options_for_test!(
 );
 
 struct ConfiguredInteractionModel {
+    placement: Option<sinomo_runtime::api::app::chat::ProviderPlacement>,
     data_dir: SinomoDataDir,
     provider: String,
     model: String,
@@ -2183,6 +2184,7 @@ impl InteractionModel for ConfiguredInteractionModel {
         &self,
         request: &LanguageModelRequest,
     ) -> Result<LanguageModelResponse, LanguageModelError> {
+        let _scope = sinomo_lm::node_accounts::PlacementScope::enter(self.placement.as_ref());
         if self.provider == MINICPM_PROVIDER_ID {
             let observation = sinomo_lm::usage::RequestObservation::new(
                 &self.data_dir,
@@ -2262,6 +2264,7 @@ impl InteractionModel for ConfiguredInteractionModel {
         cancellation_token: &AgentCancellationToken,
         on_event: &mut dyn FnMut(LanguageModelStreamEvent),
     ) -> Result<LanguageModelResponse, LanguageModelError> {
+        let _scope = sinomo_lm::node_accounts::PlacementScope::enter(self.placement.as_ref());
         if self.provider != MINICPM_PROVIDER_ID {
             let token = cancellation_token.clone();
             let cancellation = LanguageModelCancellation::new(move || token.is_cancelled());
@@ -2334,6 +2337,7 @@ impl ConfiguredInteractionModel {
         request: &LanguageModelRequest,
         on_event: &mut dyn FnMut(LanguageModelStreamEvent),
     ) -> Result<LanguageModelResponse, LanguageModelError> {
+        let _scope = sinomo_lm::node_accounts::PlacementScope::enter(self.placement.as_ref());
         if self.provider == MINICPM_PROVIDER_ID
             && let Some(endpoint) = self.runtime_config.pytorch_bridge.endpoint.clone()
         {
@@ -3992,6 +3996,27 @@ pub(crate) fn run_agent_once(options: AgentRunOptions) -> Result<(), CliError> {
     } else {
         None
     };
+    if let Some(session) = options.session_id.as_ref()
+        && ClusterPaths::new(&data_dir).state.exists()
+    {
+        let client = providers::placement_client(&data_dir)?;
+        if let Some((node, request)) =
+            client
+                .provider_session(session)
+                .map_err(|e| CliError::Parse {
+                    detail: e.to_string(),
+                })?
+        {
+            return providers::run_placed_agent(
+                &client,
+                &options,
+                &request,
+                node,
+                session.clone(),
+                true,
+            );
+        }
+    }
     let agent_name = match persisted_session
         .as_ref()
         .and_then(|session| session.agent_definition_key.as_deref())
@@ -4016,6 +4041,71 @@ pub(crate) fn run_agent_once(options: AgentRunOptions) -> Result<(), CliError> {
     };
     let definition = resolve_agent_definition_for_cli(&agent_name)?;
     let (provider, model) = resolve_agent_run_model_selection(&options, &definition);
+    let provider = normalize_model_provider(&provider).unwrap_or(provider);
+    if sinomo_lm::node_accounts::manages(&provider) && ClusterPaths::new(&data_dir).state.exists() {
+        let (config, _) = sinomo_lm::vault::provider_configuration(&data_dir)?;
+        let name = options.account.as_deref().or_else(|| {
+            (config.default_provider.as_deref() == Some(&provider))
+                .then_some(config.default_account.as_deref())
+                .flatten()
+        });
+        let name = normalize_provider_account_name(name);
+        if let Some(account) = config
+            .accounts
+            .iter()
+            .find(|a| a.provider == provider && a.account == name)
+            && let Some(shared) = &account.node_account
+        {
+            if options.session_id.is_some() {
+                return Err(CliError::Parse {
+                    detail: "Start a new session to use this shared provider account.".into(),
+                });
+            }
+            let model = if options.model_explicit {
+                model
+            } else {
+                definition
+                    .model_policy
+                    .model
+                    .clone()
+                    .or_else(|| account.default_model.clone())
+                    .unwrap_or_else(|| {
+                        sinomo_lm::effective_model_name(
+                            &provider,
+                            sinomo_lm::PROVIDER_DEFAULT_MODEL,
+                        )
+                    })
+            };
+            let request = sinomo_runtime::api::app::chat::ProviderSessionRequest {
+                nonce: NodeId::generate(),
+                account_id: shared.id.clone(),
+                provider,
+                account: name,
+                model,
+                agent: Some(agent_name.clone()),
+            };
+            let client = providers::placement_client(&data_dir)?;
+            if options.compact_after {
+                return Err(CliError::Parse {
+                    detail: "Hosted provider sessions do not support --compact-after.".into(),
+                });
+            }
+            let location =
+                client
+                    .place_provider_session(&request)
+                    .map_err(|e| CliError::Parse {
+                        detail: e.to_string(),
+                    })?;
+            return providers::run_placed_agent(
+                &client,
+                &options,
+                &request,
+                location.node,
+                location.session,
+                false,
+            );
+        }
+    }
     let current_root = std::env::current_dir().map_err(|source| CliError::Io {
         path: "current directory".to_string(),
         detail: source.to_string(),
@@ -4131,6 +4221,7 @@ pub(crate) fn run_agent_once(options: AgentRunOptions) -> Result<(), CliError> {
     let (skill_catalog, skill_catalog_texts, skill_catalog_resources) =
         runtime_skill_catalog(daemon.as_ref())?;
     let loop_model = ConfiguredInteractionModel {
+        placement: None,
         data_dir: data_dir.clone(),
         provider: provider.clone(),
         model: model.clone(),

@@ -157,6 +157,7 @@ fn retained_views_and_event_reads_do_not_claim_or_renew_execution() {
     let response = fixture
         .service
         .peer_events(wire::ChatPeerEventsRequest {
+            establish_cursor: false,
             chat_id: chat.clone(),
             after_sequence: 0,
             max_events: 64,
@@ -416,6 +417,7 @@ fn remote_event_waits_are_asynchronous_and_keep_publication_wakeups() {
             readers.push(tokio::spawn(async move {
                 fanout
                     .poll_peer_async(&wire::ChatPeerEventsRequest {
+                        establish_cursor: false,
                         chat_id: "chat".into(),
                         after_sequence: 1,
                         max_events: 8,
@@ -454,6 +456,7 @@ async fn an_empty_dormant_peer_stream_waits_instead_of_spinning_at_cursor_zero()
     let start = Instant::now();
     let response = fanout
         .poll_peer_async(&wire::ChatPeerEventsRequest {
+            establish_cursor: false,
             chat_id: "chat".into(),
             after_sequence: 0,
             max_events: 8,

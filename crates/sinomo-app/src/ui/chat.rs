@@ -1832,6 +1832,10 @@ pub struct ChatState {
     /// user's width when the responsive tree is rebuilt for theme scaling.
     sidebar_ratio: f32,
     pending_session_reset: Option<String>,
+    new_provider_session: Option<(
+        String,
+        sinomo_runtime::api::app::chat::ProviderSessionRequest,
+    )>,
     session_edit_id: Option<String>,
     session_edit_details_open: bool,
     session_title_draft: String,
@@ -2673,6 +2677,7 @@ impl ChatState {
             session_kind_filter: SessionKindFilter::All,
             sidebar_ratio: SIDEBAR_INITIAL_RATIO,
             pending_session_reset: None,
+            new_provider_session: None,
             session_edit_id: None,
             session_edit_details_open: false,
             session_title_draft: String::new(),
@@ -5306,6 +5311,12 @@ impl ChatState {
     }
 
     fn current_model_selection_command(&self) -> Option<ChatCommand> {
+        if self
+            .current_provider()
+            .is_some_and(|p| p.shared_account_id.is_some())
+        {
+            return None;
+        }
         self.current_model_selection()
             .map(|(provider, model, account)| ChatCommand::SetModel {
                 provider,
@@ -6389,6 +6400,28 @@ impl ChatState {
             self.notice = Some("choose a model before sending".to_string());
             return;
         };
+        let shared = self
+            .current_provider()
+            .and_then(|p| p.shared_account_id.clone());
+        if shared.is_some() && self.current_is_channel() {
+            self.notice = Some("Start a direct chat to use a node-local provider account.".into());
+            return;
+        }
+        let pinned = self
+            .new_provider_session
+            .as_ref()
+            .is_some_and(|(id, _)| id == &self.session_id)
+            || (self.visible_session_has_started()
+                && self.providers.iter().any(|p| {
+                    p.shared_account_id.is_some()
+                        && p.id == self.info.provider
+                        && self.info.account.as_deref() == Some(p.account.as_str())
+                }));
+        if pinned && shared.is_none() {
+            self.notice =
+                Some("Start a new chat to change this session’s provider account.".into());
+            return;
+        }
         let session_id = self.ensure_visible_session_id();
         // Sending a message resumes an interrupted session; the service
         // unpauses it before the message is delivered.
@@ -6429,7 +6462,73 @@ impl ChatState {
             self.persist();
             return;
         }
-        if !self.runtime_matches_selection(&provider, &model, &account) {
+        let retry = self
+            .new_provider_session
+            .as_ref()
+            .filter(|(id, r)| {
+                id == &session_id
+                    && shared.as_ref() == Some(&r.account_id)
+                    && r.provider == provider
+                    && r.model == model
+                    && r.account == account
+            })
+            .map(|(_, r)| r.clone());
+        let first = retry.is_some() || !self.visible_session_has_started();
+        let mut session_id = session_id;
+        let placement = if let Some(account_id) = shared {
+            if retry.is_none()
+                && first
+                && (self.tool_runtime.workspace_root.is_some()
+                    || self
+                        .tool_runtime
+                        .workspaces
+                        .as_ref()
+                        .is_some_and(|w| !w.is_empty())
+                    || self.tool_runtime.sandbox_node_id.is_some())
+            {
+                self.notice=Some("Start a chat without a device-specific workspace or sandbox to place this agent.".into());
+                return;
+            }
+            let request =
+                retry.unwrap_or_else(|| sinomo_runtime::api::app::chat::ProviderSessionRequest {
+                    nonce: SessionId::generate(),
+                    account_id,
+                    provider: provider.clone(),
+                    account: account.clone(),
+                    model: model.clone(),
+                    agent: self
+                        .active_agent_index()
+                        .map(|i| self.agents[i].key.clone()),
+                });
+            if first {
+                let identity = sinomo_runtime::local::SinomoDataDir::from_env_or_home()
+                    .map_err(|e| e.to_string())
+                    .and_then(|data| {
+                        sinomo_runtime::cluster::read_cluster_state_without_kv_cached_shared(
+                            &sinomo_runtime::network::ClusterPaths::new(&data),
+                        )
+                        .map_err(|e| e.to_string())
+                    });
+                match identity {
+                    Ok(state) => {
+                        session_id = request
+                            .session_id(&state.cluster_id, &state.local_node_id)
+                            .to_string();
+                        self.session_id = session_id.clone();
+                        self.pending_session_reset = None;
+                        self.new_provider_session = Some((session_id.clone(), request.clone()));
+                    }
+                    Err(error) => {
+                        self.notice = Some(error);
+                        return;
+                    }
+                }
+            }
+            Some(request)
+        } else {
+            None
+        };
+        if placement.is_none() && !self.runtime_matches_selection(&provider, &model, &account) {
             self.handle.send_command(ChatCommand::SetModel {
                 provider,
                 model,
@@ -6461,10 +6560,19 @@ impl ChatState {
         self.scroll = f32::MAX;
         self.notice = Some("thinking…".to_string());
         self.persist();
-        self.handle.send_command(ChatCommand::Send {
-            session_id,
-            text,
-            attachments,
+        self.handle.send_command(match placement {
+            Some(provider) => ChatCommand::SendWithProvider {
+                session_id,
+                provider,
+                new_session: first,
+                text,
+                attachments,
+            },
+            None => ChatCommand::Send {
+                session_id,
+                text,
+                attachments,
+            },
         });
     }
 
@@ -21026,6 +21134,7 @@ mod tests {
     fn seed_default_provider(state: &mut ChatState) {
         if state.providers.is_empty() {
             state.providers.push(ProviderSummary {
+                shared_account_id: None,
                 id: "openai".to_string(),
                 account: sinomo_runtime::api::lm::DEFAULT_PROVIDER_ACCOUNT.to_string(),
                 name: "OpenAI".to_string(),
@@ -32728,6 +32837,7 @@ mod tests {
         let backend = Backend::local_fallback();
         let mut state = ChatState::new(&backend);
         state.providers = vec![ProviderSummary {
+            shared_account_id: None,
             id: "deepseek".to_string(),
             account: sinomo_runtime::api::lm::DEFAULT_PROVIDER_ACCOUNT.to_string(),
             name: "DeepSeek".to_string(),
@@ -32762,6 +32872,7 @@ mod tests {
         );
         let mut state = ChatState::new(&backend);
         state.providers = vec![ProviderSummary {
+            shared_account_id: None,
             id: "deepseek".to_string(),
             account: sinomo_runtime::api::lm::DEFAULT_PROVIDER_ACCOUNT.to_string(),
             name: "DeepSeek".to_string(),
@@ -32803,6 +32914,7 @@ mod tests {
         );
         let mut state = ChatState::new(&backend);
         state.providers = vec![ProviderSummary {
+            shared_account_id: None,
             id: "deepseek".to_string(),
             account: sinomo_runtime::api::lm::DEFAULT_PROVIDER_ACCOUNT.to_string(),
             name: "DeepSeek".to_string(),
@@ -32843,6 +32955,7 @@ mod tests {
         let backend = Backend::local_fallback();
         let mut state = ChatState::new(&backend);
         state.providers = vec![ProviderSummary {
+            shared_account_id: None,
             id: "deepseek".to_string(),
             account: sinomo_runtime::api::lm::DEFAULT_PROVIDER_ACCOUNT.to_string(),
             name: "DeepSeek".to_string(),

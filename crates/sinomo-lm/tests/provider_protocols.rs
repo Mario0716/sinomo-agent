@@ -148,6 +148,7 @@ fn claude_code_selection_returns_tool_calls_to_sinomo_without_host_consent() {
         })
         .unwrap();
     let account = ProviderAccountConfig {
+        node_account: None,
         provider: "claude-code".into(),
         account: "default".into(),
         api_base_url: Some(url),
@@ -462,6 +463,7 @@ fn api_model_discovery_uses_account_endpoint_and_keeps_custom_default() {
         };
         let (url, worker) = server(body);
         let account = ProviderAccountConfig {
+            node_account: None,
             provider: provider.into(),
             account: "fixture".into(),
             default_model: Some("custom-default".into()),
@@ -1399,6 +1401,7 @@ fn grok_and_kimi_discovery_and_configured_accounts_use_the_selected_endpoint() {
             ),
         ]);
         let account = ProviderAccountConfig {
+            node_account: None,
             provider: provider.into(),
             account: "fixture".into(),
             default_model: Some(model.into()),

@@ -404,6 +404,7 @@ fn mutable_provider_account<'a>(
         return &mut config.accounts[index];
     }
     config.accounts.push(ProviderAccountConfig {
+        node_account: None,
         provider: provider.to_string(),
         account,
         default_model: None,

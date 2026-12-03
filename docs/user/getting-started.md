@@ -256,29 +256,71 @@ copy. Keep vault passphrases and upstream credentials out of SIFS and chat.
 For an installation with retained provider keys, follow the
 [provider credential cutover procedure](cluster-operations.md#provider-credential-cutover).
 
-The `agy` provider runs the official Antigravity CLI in a private Linux
-namespace. Install `agy` on the execution node and put it on the service user's
-PATH. The launcher uses the distribution's Python 3, bubblewrap, glibc
-`ldd`, shell, CA bundle and socat. Unprivileged user and network namespaces
-must be available. Sign in as the same operating-system user with the same
-Sinomo data directory used for inference:
+### Node-local provider accounts
+
+A shared provider account appears under **Settings → Providers** on every cluster
+member. Upgrade the members that read provider settings before linking the first
+account. Each linked node keeps its own login or local model service. Linking a
+node authorizes that node to run agents for itself. To let another device send
+work, approve its member ID on the execution node.
+
+For Antigravity, install the official `agy` CLI on each Linux node where you
+intend to sign in. The isolated launcher uses Python 3, bubblewrap, glibc
+`ldd`, a shell, a CA bundle and socat. Run the following as the service user
+with that node's Sinomo data directory.
 
 ```sh
 sinomo providers auth agy --account work
-sinomo models list --provider agy --account work
-sinomo providers test agy --account work
-sinomo models default --provider agy --account work --model provider-default
+sinomo providers locations agy --account work
 ```
 
-Complete Google's browser flow and paste the authorization code into the
-terminal. Sinomo keeps the CLI home, including its credentials and session data, under the node's
-`providers/agy/accounts` data directory. Sign in separately on each node
-that runs inference. Discovery and turns require that account's saved sign-in.
-The real workspace stays outside the CLI namespace. Each turn receives text
-context in a temporary workspace and returns proposed tool calls to Sinomo's
-configured runtime. Google restricts third-party headless wrappers under
-consumer plans. Check the terms for the account you intend to use.
-[Antigravity FAQ](https://antigravity.google/docs/faq).
+The first clustered sign-in creates the shared account. On another node, sign
+in independently, then confirm the account ID printed by the first node.
+
+```sh
+sinomo providers link agy --account work --account-id "$ACCOUNT_ID"
+```
+
+A local profile may have a different name. If the CLI reports the same identity,
+Sinomo suggests the existing shared account. Pass the local profile name to
+`link --account` and confirm the shared ID. Only the execution node retains
+that profile name.
+
+The CLI keeps its credentials and configuration in that node's isolated home.
+Sinomo checks the email reported by the CLI's status line when available.
+The catalog stores an account-specific digest and marks a login with unavailable
+identity evidence as unverified. A conflicting reported identity blocks the link.
+Shared Antigravity logins are visible in Settings. Delegated CLI execution is
+a separate capability.
+
+To place Sinomo agents on a node running Ollama or LM Studio, link the service
+there. The account's endpoint must be a loopback URL. Use `lmstudio` for LM Studio.
+
+```sh
+sinomo providers link ollama --account work --allow-from "$REQUESTING_NODE_ID"
+sinomo providers locations ollama --account work
+```
+
+Select the account and model in a new chat, or start a turn from the approved device.
+
+```sh
+sinomo agent run --provider ollama --account work --model "$MODEL" --prompt "Summarize this task"
+sinomo agent run --session "$SESSION_ID" --prompt "Continue"
+```
+
+Sinomo tries the local node first, then other linked nodes that authorize the
+requesting device and report the selected model. Each session stays on its
+original execution node. Hosted turns use that node's agent sandbox. A folder
+mounted on the requesting device must be shared explicitly before it can be
+used across devices. Usage records include the shared account and execution
+node. To change which devices can request work, relink with the account ID
+and the complete `--allow-from` list. To withdraw this node, run
+`sinomo providers unlink ollama --account work`. Other linked nodes retain
+their own access. Hosted one-shot runs return the session, host, account, model
+and response text with `--json`. The local one-shot runner also supports
+`--compact-after`.
+
+### Model selection
 
 Inspect available models and choose the default:
 

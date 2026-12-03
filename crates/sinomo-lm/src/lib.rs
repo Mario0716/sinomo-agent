@@ -16,6 +16,7 @@ mod deepseek;
 mod gemini;
 mod github_copilot;
 mod local_responses;
+pub mod node_accounts;
 mod nvidia;
 mod openai;
 mod realtime_audio;
@@ -1074,7 +1075,52 @@ fn provider_options_schema() -> ConfigSchemaValue {
 }
 
 fn provider_account_schema() -> ConfigSchemaValue {
+    let location = closed_config_object(vec![
+        ConfigSchemaField::new(
+            "binding",
+            "Binding",
+            "Registration issued by the execution node.",
+            ConfigSchemaValue::string(),
+        ),
+        ConfigSchemaField::new(
+            "member_key",
+            "Member key",
+            "Public identity of the linked cluster member.",
+            ConfigSchemaValue::string(),
+        ),
+        ConfigSchemaField::new(
+            "identity_observed",
+            "Identity observed",
+            "Whether the CLI reported its account identity during linking.",
+            ConfigSchemaValue::bool(),
+        ),
+    ]);
     closed_config_object(vec![
+        optional_config_field(
+            "node_account",
+            "Linked account",
+            "Shared identity and node-local login locations.",
+            closed_config_object(vec![
+                ConfigSchemaField::new(
+                    "id",
+                    "Account ID",
+                    "Stable cluster account identity.",
+                    ConfigSchemaValue::string(),
+                ),
+                ConfigSchemaField::new(
+                    "nodes",
+                    "Linked nodes",
+                    "Public account registrations by member ID.",
+                    ConfigSchemaValue::map(location),
+                ),
+                optional_config_field(
+                    "identity_hint",
+                    "Identity hint",
+                    "Account-specific digest for comparing CLI-reported identities.",
+                    ConfigSchemaValue::string(),
+                ),
+            ]),
+        ),
         ConfigSchemaField::new(
             "provider",
             "Provider",
@@ -1824,6 +1870,13 @@ fn decode_model_config_entry(entry: &KvEntry) -> Result<ModelConfig, LanguageMod
                 detail: source.to_string(),
             })
         }
+        Err(config_error)
+            if entry
+                .decode::<sinomo_runtime::config::ConfigDocument>()
+                .is_ok() =>
+        {
+            Err(map_lm_config_error(config_error))
+        }
         Err(config_error) => {
             decode_kv_value(&entry.value).map_err(|source| LanguageModelError::ConfigStore {
                 path: entry.key.clone(),
@@ -2332,6 +2385,15 @@ pub fn provider_available_model_ids_for_account(
     let selected = provider_data_dir(provider)?;
     let bound = vault::effective_binding(&selected, model_transport_id(provider), account)?;
     let account = bound.as_ref().or(account);
+    if let Some(account) = account.filter(|a| a.node_account.is_some()) {
+        return node_accounts::inspect_local(&selected, account).map_err(|detail| {
+            LanguageModelError::ProviderInvocationFailed {
+                provider: provider.to_owned(),
+                model: PROVIDER_DEFAULT_MODEL.into(),
+                detail,
+            }
+        });
+    }
     if let Some(account) = account
         && let Some(reference) = account.credential_ref.as_deref()
     {
@@ -2452,6 +2514,15 @@ pub fn provider_available_model_ids_for_account_in_data_dir(
 ) -> Result<Vec<String>, LanguageModelError> {
     let bound = vault::effective_binding(data_dir, model_transport_id(provider), account)?;
     let account = bound.as_ref().or(account);
+    if let Some(account) = account.filter(|a| a.node_account.is_some()) {
+        return node_accounts::inspect_local(data_dir, account).map_err(|detail| {
+            LanguageModelError::ProviderInvocationFailed {
+                provider: provider.to_owned(),
+                model: PROVIDER_DEFAULT_MODEL.into(),
+                detail,
+            }
+        });
+    }
     if let Some(account) = account
         && let Some(reference) = account.credential_ref.as_deref()
     {
@@ -2897,7 +2968,34 @@ fn configured_model_provider(
     account: Option<&ProviderAccountConfig>,
 ) -> Result<Box<dyn LanguageModelProvider>, LanguageModelError> {
     let transport = model_transport_id(provider);
+    if let Some(p) = node_accounts::PlacementScope::current()
+        && (p.request.provider != transport
+            || effective_model_name(transport, model)
+                != effective_model_name(transport, &p.request.model)
+            || account.is_some_and(|a| a.account != p.request.account))
+    {
+        return Err(LanguageModelError::AuthenticationRequired {
+            provider: provider.into(),
+            detail: "This turn differs from the reserved provider, account or model.".into(),
+        });
+    }
     let bound = vault::effective_binding(data_dir, transport, account)?;
+    if let Some(bound) = bound.as_ref().filter(|a| a.node_account.is_some()) {
+        let deny = |detail: String| LanguageModelError::AuthenticationRequired {
+            provider: provider.into(),
+            detail,
+        };
+        if transport == AGY_PROVIDER_ID {
+            return Err(deny(
+                "Shared Antigravity accounts are reserved for delegated CLI tasks.".into(),
+            ));
+        }
+        let placement = node_accounts::PlacementScope::current().ok_or_else(|| {
+            deny("Start a provider-placed agent session to use this account.".into())
+        })?;
+        node_accounts::verify_placement(data_dir, bound, &placement, model).map_err(deny)?;
+        return configured_protocol_provider(data_dir, provider, model, Some(bound));
+    }
     if let Some(account) = bound.as_ref()
         && let Some(reference) = account.credential_ref.as_deref()
     {
@@ -3025,6 +3123,11 @@ fn configured_protocol_provider(
             }
             config.default_model = model_or_default(model, config.default_model);
             config.options = provider_options.clone();
+            if account.is_some_and(|a| a.node_account.is_some()) {
+                return Ok(Box::new(LocalResponsesProvider::for_linked_account(
+                    config,
+                )?));
+            }
             Ok(Box::new(LocalResponsesProvider::new(config)))
         }
         DeepSeekProvider::PROVIDER_ID => {
@@ -3775,6 +3878,7 @@ pub fn bind_vault_provider_account(
     upsert_provider_account_config(
         config,
         ProviderAccountConfig {
+            node_account: None,
             provider: provider.clone(),
             account: account.clone(),
             default_model: Some(default_model),
@@ -4921,7 +5025,14 @@ data: third
             default_provider: Some("openai".to_string()),
             default_account: Some(DEFAULT_PROVIDER_ACCOUNT.to_string()),
             default_model: Some("gpt-5.5".to_string()),
-            accounts: Vec::new(),
+            accounts: vec![serde_json::from_value(serde_json::json!({
+                "provider":"ollama","account":"work","node_account":{
+                    "id":sinomo_runtime::core::Id::generate(),
+                    "nodes":{(sinomo_runtime::core::Id::generate().to_string()): {
+                        "binding":sinomo_runtime::core::Id::generate(),"member_key":"host","identity_observed":false
+                    }}
+                }
+            })).unwrap()],
         };
         let txn = model_config_cluster_kv_txn(&config).expect("model config txn");
         let Some(sinomo_runtime::kv::KvOp::Put { key, value, .. }) = txn.success.into_iter().next()
@@ -5066,6 +5177,7 @@ data: third
             default_account: Some("work".to_string()),
             default_model: Some("gpt-5.5".to_string()),
             accounts: vec![ProviderAccountConfig {
+                node_account: None,
                 provider: "openai".to_string(),
                 account: "work".to_string(),
                 default_model: Some("gpt-5.5".to_string()),
@@ -5277,6 +5389,7 @@ data: third
     fn model_config_serializes_xhigh_reasoning_effort_without_dash() {
         let config = ModelConfig {
             accounts: vec![ProviderAccountConfig {
+                node_account: None,
                 provider: OpenAiProvider::PROVIDER_ID.to_string(),
                 account: DEFAULT_PROVIDER_ACCOUNT.to_string(),
                 default_model: None,
@@ -5325,6 +5438,7 @@ data: third
             .vendor_options
             .insert("metadata.trace".to_string(), "true".to_string());
         let account = ProviderAccountConfig {
+            node_account: None,
             provider: OpenAiProvider::PROVIDER_ID.to_string(),
             account: DEFAULT_PROVIDER_ACCOUNT.to_string(),
             default_model: Some("gpt-5.5".to_string()),
@@ -5368,6 +5482,7 @@ data: third
         upsert_provider_account_config(
             &mut config,
             ProviderAccountConfig {
+                node_account: None,
                 provider: OpenAiProvider::PROVIDER_ID.to_string(),
                 account: DEFAULT_PROVIDER_ACCOUNT.to_string(),
                 default_model: Some("gpt-5.5".to_string()),
@@ -5739,6 +5854,7 @@ data: third
         let isolated = sinomo_testdir::TestDir::new("failed-provider-discovery");
         let data = SinomoDataDir::new(isolated.path());
         let account = ProviderAccountConfig {
+            node_account: None,
             provider: OpenAiProvider::PROVIDER_ID.to_string(),
             account: DEFAULT_PROVIDER_ACCOUNT.to_string(),
             default_model: Some("gpt-5.5-custom".to_string()),

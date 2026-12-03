@@ -26,8 +26,175 @@ pub(super) fn selected_model_account<'a>(
     Ok(account)
 }
 
+pub(super) fn placement_client(
+    data: &SinomoDataDir,
+) -> Result<sinomo_client::ChatDaemonClient, CliError> {
+    let daemon = sinomo_runtime::api::DaemonApiClient::connect_for_paths(
+        &sinomo_runtime::api::DaemonPaths::new(data),
+    )
+    .map_err(|e| CliError::Parse {
+        detail: e.to_string(),
+    })?;
+    Ok(sinomo_client::ChatDaemonClient::at_address(
+        daemon.address(),
+        NodeId::generate().to_string(),
+    )
+    .with_timeout(std::time::Duration::from_secs(60)))
+}
+
+pub(super) fn run_placed_agent(
+    client: &sinomo_client::ChatDaemonClient,
+    options: &AgentRunOptions,
+    provider: &sinomo_runtime::api::app::chat::ProviderSessionRequest,
+    node: NodeId,
+    session: SessionId,
+    resumed: bool,
+) -> Result<(), CliError> {
+    use sinomo_runtime::api::app::chat::{ChatEvent, ChatSessionCommand};
+    let fail = |detail: String| CliError::Parse { detail };
+    if options.compact_after
+        || (options.provider_explicit
+            && normalize_model_provider(&options.provider).as_deref() != Some(&provider.provider))
+        || options
+            .account
+            .as_ref()
+            .is_some_and(|a| a != &provider.account)
+        || (options.model_explicit && options.model != provider.model)
+        || (options.agent_explicit && provider.agent.as_ref() != Some(&options.agent))
+    {
+        return Err(fail("Hosted session settings must match its original agent, provider, account and model. Hosted sessions do not support --compact-after.".into()));
+    }
+    let open = client.open().map_err(|e| fail(e.to_string()))?;
+    let id = session.to_string();
+    eprintln!(
+        "Session {session} on node {node} using {}/{}.",
+        provider.provider, provider.account
+    );
+    let result = (|| {
+        let request_id = NodeId::generate().to_string();
+        let reply = client
+            .command_with_id(
+                // The hosted chat's request/reply turn also serves realtime
+                // handoffs. Its correlation ID distinguishes concurrent turns.
+                ChatSessionCommand::RealtimeHandoff {
+                    request_id: request_id.clone(),
+                    session_id: id.clone(),
+                    input: options.prompt.clone(),
+                },
+                Some(request_id.clone()),
+            )
+            .map_err(|e| fail(format!("Check session {id} before sending again: {e}")))?;
+        if !reply.accepted {
+            return Err(fail(format!("Session {id} did not accept the turn.")));
+        }
+        let mut cursor = open.next_event_sequence.saturating_sub(1);
+        loop {
+            let page = client
+                .events(cursor, 256, std::time::Duration::from_secs(3))
+                .map_err(|e| fail(format!("Could not follow session {id}: {e}")))?;
+            if !page.execution_available
+                || page.generation != open.generation
+                || page.first_available_sequence > cursor.saturating_add(1)
+            {
+                return Err(fail(format!(
+                    "Event stream interrupted. Inspect session {id} before sending again."
+                )));
+            }
+            cursor = page.next_sequence;
+            for event in page.events {
+                match event.event {
+                    ChatEvent::Reattached { replay_gap: true } => {
+                        return Err(fail(format!(
+                            "The host restarted during this turn. Inspect session {id} before sending again."
+                        )));
+                    }
+                    ChatEvent::Error { session_id, error }
+                        if session_id.as_ref().is_none_or(|s| s == &id) =>
+                    {
+                        return Err(fail(error));
+                    }
+                    ChatEvent::RealtimeHandoffResult {
+                        request_id: completed,
+                        result,
+                    } if completed == request_id => {
+                        let output = result.map_err(fail)?;
+                        if options.json {
+                            println!(
+                                "{}",
+                                serde_json::json!({"session":session,"node":node,"provider":provider.provider,"account":provider.account,"account_id":provider.account_id,"model":provider.model,"agent":provider.agent,"resumed":resumed,"text":output})
+                            );
+                        } else {
+                            println!("{output}");
+                        }
+                        return Ok(());
+                    }
+                    _ => {}
+                }
+            }
+        }
+    })();
+    let _ = client.close();
+    result
+}
+
 pub(super) fn run_provider_command(command: ProviderCliCommand) -> Result<(), CliError> {
     match command {
+        ProviderCliCommand::Link {
+            provider,
+            account,
+            account_id,
+            allow_from,
+        } => {
+            let data = SinomoDataDir::from_env_or_home()?;
+            let shared = sinomo_lm::node_accounts::link(
+                &data,
+                &provider,
+                &account,
+                account_id.as_ref(),
+                &allow_from,
+            )
+            .map_err(|detail| CliError::AuthProvider { detail })?;
+            println!(
+                "Linked {provider}/{account} on this node. Shared account ID {}",
+                shared.id
+            );
+            Ok(())
+        }
+        ProviderCliCommand::Unlink { provider, account } => {
+            sinomo_lm::node_accounts::unlink(
+                &SinomoDataDir::from_env_or_home()?,
+                &provider,
+                &account,
+            )
+            .map_err(|detail| CliError::AuthProvider { detail })?;
+            println!("Unlinked {provider}/{account} on this node.");
+            Ok(())
+        }
+        ProviderCliCommand::Locations { provider, account } => {
+            let row = sinomo_lm::node_accounts::account(
+                &SinomoDataDir::from_env_or_home()?,
+                &provider,
+                &account,
+            )
+            .map_err(|detail| CliError::AuthProvider { detail })?;
+            if let Some(shared) = row.node_account {
+                println!("{provider}/{account}  {}", shared.id);
+                for (node, login) in shared.nodes {
+                    println!(
+                        "{node}  {}{}",
+                        login.binding,
+                        if provider == "agy" && !login.identity_observed {
+                            " (identity unverified)"
+                        } else {
+                            ""
+                        }
+                    );
+                }
+            } else {
+                println!("{provider}/{account} has no linked execution nodes.");
+            }
+            Ok(())
+        }
         ProviderCliCommand::Auth(options) => match options.provider {
             ProviderName::GitHubCopilot => auth_github_copilot_account(&options.account),
             ProviderName::Codex => auth_codex_account(&options.account),
@@ -39,10 +206,42 @@ pub(super) fn run_provider_command(command: ProviderCliCommand) -> Result<(), Cl
             ProviderName::Agy => {
                 let data = SinomoDataDir::from_env_or_home()?;
                 sinomo_lm::authenticate_agy_account(&data, &options.account)?;
-                register_device_login_provider_account(
-                    sinomo_lm::AGY_PROVIDER_ID,
-                    &options.account,
-                )?;
+                if ClusterPaths::new(&data).state.try_exists().map_err(|e| {
+                    CliError::AuthProvider {
+                        detail: e.to_string(),
+                    }
+                })? {
+                    let (config, _) = sinomo_lm::vault::provider_configuration(&data)?;
+                    if let Some((account, shared)) =
+                        sinomo_lm::node_accounts::suggested_agy_account(
+                            &data,
+                            &config,
+                            &options.account,
+                        )
+                        .and_then(|a| a.node_account.as_ref().map(|shared| (&a.account, shared)))
+                    {
+                        let profile = options.account.replace('\'', "'\\''");
+                        println!(
+                            "To confirm this login belongs to shared account {account}, run sinomo providers link agy --account '{profile}' --account-id {}.",
+                            shared.id
+                        );
+                    } else {
+                        let shared = sinomo_lm::node_accounts::link(
+                            &data,
+                            sinomo_lm::AGY_PROVIDER_ID,
+                            &options.account,
+                            None,
+                            &[],
+                        )
+                        .map_err(|detail| CliError::AuthProvider { detail })?;
+                        println!("Shared account ID {}", shared.id);
+                    }
+                } else {
+                    register_device_login_provider_account(
+                        sinomo_lm::AGY_PROVIDER_ID,
+                        &options.account,
+                    )?;
+                }
                 println!(
                     "Antigravity sign-in saved for account {:?} on this node.",
                     options.account
@@ -100,6 +299,20 @@ pub(super) fn run_provider_command(command: ProviderCliCommand) -> Result<(), Cl
                         options.account
                     ),
                 })?;
+                if account.node_account.is_some() {
+                    let current = sinomo_lm::node_accounts::account(
+                        &data,
+                        sinomo_lm::AGY_PROVIDER_ID,
+                        &options.account,
+                    )
+                    .map_err(|detail| CliError::AuthProvider { detail })?;
+                    let (_, node, key) = sinomo_lm::node_accounts::local_member(&data)
+                        .map_err(|detail| CliError::AuthProvider { detail })?;
+                    sinomo_lm::node_accounts::authorize(&data, &current, &node, &key)
+                        .map_err(|detail| CliError::AuthProvider { detail })?;
+                    println!("This node is linked to the selected Antigravity profile.");
+                    return Ok(());
+                }
                 sinomo_lm::test_provider_account_credentials_in_data_dir(
                     &data,
                     sinomo_lm::AGY_PROVIDER_ID,
@@ -371,6 +584,7 @@ fn register_device_login_provider_account(
     upsert_provider_account_config(
         &mut config,
         ProviderAccountConfig {
+            node_account: None,
             provider: provider.to_string(),
             account: account.clone(),
             default_model: None,

@@ -533,7 +533,8 @@ pub fn matches_query(r: &UsageRecord, q: &UsageQuery) -> bool {
     let matches = |wanted: &Option<String>, actual: Option<&str>| {
         wanted.as_deref().is_none_or(|w| Some(w) == actual)
     };
-    if !matches(&f.agent, a.agent.as_deref())
+    if !matches(&f.shared_account_id, a.shared_account_id.as_deref())
+        || !matches(&f.agent, a.agent.as_deref())
         || !matches(&f.chat, a.chat.as_deref())
         || !matches(&f.session, a.session.as_deref())
         || !matches(&f.purpose, Some(&a.purpose))
@@ -666,6 +667,44 @@ mod tests {
             },
         }
     }
+    #[test]
+    fn shared_account_usage_combines_independent_logins_and_separates_replacements() {
+        let mut records = vec![sample(1000), sample(2000), sample(3000)];
+        for (record, (node, id)) in records.iter_mut().zip([
+            ("first", "shared"),
+            ("second", "shared"),
+            ("first", "new-account"),
+        ]) {
+            record.attribution.node = node.into();
+            record.attribution.shared_account_id = Some(id.into());
+        }
+        let mut query = UsageQuery {
+            group_by: UsageGrouping::Provider,
+            ..Default::default()
+        };
+        let totals = UsageTotals {
+            model_requests: 1,
+            ..Default::default()
+        };
+        let mut groups = Vec::new();
+        for record in &records {
+            assert!(add_group(
+                &mut groups,
+                record,
+                &totals,
+                &UsageCost::default(),
+                &query
+            ));
+        }
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].totals.model_requests, 2);
+        query.filter.shared_account_id = Some("shared".into());
+        assert_eq!(
+            records.iter().filter(|r| matches_query(r, &query)).count(),
+            2
+        );
+    }
+
     #[test]
     fn first_durable_append_recovers_a_segment_without_a_complete_record() {
         let dir = sinomo_testdir::TestDir::new("usage-no-complete-record");
@@ -993,6 +1032,7 @@ fn add_group(
     query: &UsageQuery,
 ) -> bool {
     let mut dimensions = UsageFilter {
+        shared_account_id: record.attribution.shared_account_id.clone(),
         agent: record.attribution.agent.clone(),
         chat: record.attribution.chat.clone(),
         purpose: Some(record.attribution.purpose.clone()),
@@ -1027,6 +1067,7 @@ fn add_group(
     dimensions = match query.group_by {
         UsageGrouping::All => dimensions,
         UsageGrouping::Provider => UsageFilter {
+            shared_account_id: dimensions.shared_account_id,
             provider: dimensions.provider,
             account: dimensions.account,
             model: dimensions.model,

@@ -173,6 +173,63 @@ def sandbox(agy, home, scratch, sock, args):
     return cmd
 
 
+def observed_identity(cmd, env, sock_path):
+    # The supported status line receives public session metadata. Return only the
+    # signed-in email; do not persist the payload, which also contains local paths.
+    import json
+    import pty
+    import select
+    import time
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+        listener.bind(str(sock_path))
+        listener.listen(1)
+        master, slave = pty.openpty()
+        try:
+            child = subprocess.Popen(cmd, env=env, stdin=slave, stdout=slave, stderr=slave)
+            try:
+                deadline = time.monotonic() + 10
+                while child.poll() is None and time.monotonic() < deadline:
+                    readable, _, _ = select.select([master, listener], [], [], 0.25)
+                    if listener in readable:
+                        conn, _ = listener.accept()
+                        with conn:
+                            raw = bytearray()
+                            while len(raw) <= 131072:
+                                remaining = deadline - time.monotonic()
+                                if remaining <= 0:
+                                    return 1
+                                conn.settimeout(min(2, remaining))
+                                chunk = conn.recv(8192)
+                                if not chunk:
+                                    break
+                                raw.extend(chunk)
+                            if len(raw) <= 131072:
+                                try:
+                                    payload = json.loads(raw)
+                                except (ValueError, UnicodeError):
+                                    return 1
+                                email = payload.get("email") if isinstance(payload, dict) else None
+                                if isinstance(email, str) and 0 < len(email) <= 320 and "@" in email and not any(c.isspace() or ord(c) < 32 for c in email):
+                                    print(email, flush=True)
+                                    return 0
+                    if master in readable:
+                        os.read(master, 8192)
+                return 1
+            finally:
+                child.kill()
+                child.wait()
+        finally:
+            os.close(master)
+            os.close(slave)
+
+
+def record_login(ready):
+    import uuid
+    pending = ready.with_suffix(".next")
+    pending.write_text(uuid.uuid4().hex)
+    os.replace(pending, ready)
+
+
 def main():
     account, agy, operation, *args = sys.argv[1:]
     account = Path(account)
@@ -187,6 +244,11 @@ def main():
         # agy owns its profile, including token rotation. Never run concurrent
         # writers against the same account home.
         fcntl.flock(lock, fcntl.LOCK_EX)
+        if operation == "link-generation":
+            # Older successful logins used an empty Sinomo-owned marker.
+            if ready.read_bytes() == b"":
+                record_login(ready)
+            return 0
         with tempfile.TemporaryDirectory(prefix="sinomo-agy-") as tmp, contextlib.ExitStack() as stack:
             scratch = Path(tmp)
             sock = scratch / "relay.sock"
@@ -196,9 +258,19 @@ def main():
                    "LANG": "C", "HTTPS_PROXY": "http://127.0.0.1:8123",
                    "https_proxy": "http://127.0.0.1:8123", "AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "1",
                    "ANTIGRAVITY_REMOTE_OOB_AUTH": "1", "DBUS_SESSION_BUS_ADDRESS": "disabled:"}
+            if operation == "identity":
+                import json
+                sink = scratch / "identity.sock"
+                settings = {"statusLine": {"type": "command", "command": "/bin/socat -u STDIN UNIX-CONNECT:/run/identity.sock"}}
+                cmd = sandbox(agy, home, scratch, sock, ["/bin/agy", "--settings", json.dumps(settings)])
+                idx = cmd.index("--remount-ro")
+                cmd[idx:idx] = ["--ro-bind", str(sink), "/run/identity.sock"]
+                return observed_identity(cmd, env, sink)
+            if operation == "login":
+                ready.unlink(missing_ok=True)
             code = subprocess.call(sandbox(agy, home, scratch, sock, ["/bin/agy", *args]), env=env)
             if code == 0 and operation == "login":
-                ready.touch(mode=0o600)
+                record_login(ready)
             return code
 
 

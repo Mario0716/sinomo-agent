@@ -37,6 +37,19 @@ pub(super) enum ChatOwner {
 pub(super) trait ChatOwnership: Send + Sync {
     /// Become the owner unless a live owner elsewhere holds the chat.
     fn claim(&self, chat_id: &str) -> Result<ChatOwner, String>;
+    fn placement(
+        &self,
+        _chat_id: &str,
+    ) -> Result<Option<(NodeId, wire::ProviderPlacement)>, String> {
+        Ok(None)
+    }
+    fn reserve_provider(
+        &self,
+        _chat_id: &str,
+        _placement: &wire::ProviderPlacement,
+    ) -> Result<(), String> {
+        Err("Provider placement requires cluster authority.".into())
+    }
     /// Extend this node's ownership. `Ok(false)` means another node owns it.
     fn renew(&self, chat_id: &str) -> Result<bool, String>;
     /// Give up ownership when the chat is no longer hosted here.
@@ -52,6 +65,13 @@ pub(super) trait ChatOwnership: Send + Sync {
 
 /// Reaches the chat service on another node.
 pub(super) trait ChatPeers: Send + Sync {
+    fn provider_candidate(
+        &self,
+        _node: &NodeId,
+        _request: wire::ProviderCandidateRequest,
+    ) -> Result<bool, String> {
+        Err("Peer does not support provider placement.".into())
+    }
     fn command(
         &self,
         node: &NodeId,
@@ -171,6 +191,38 @@ pub(super) struct ChatOwnerRecord {
     pub(super) renewed_at_unix_ms: u64,
 }
 
+// Old peers must reject a provider-pinned owner, including after its live
+// lease expires. They cannot silently recover it on a node with another login.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+enum OwnerDocument {
+    Pinned {
+        provider_owner_v1: ChatOwnerRecord,
+        placement: wire::ProviderPlacement,
+    },
+    Ordinary(ChatOwnerRecord),
+}
+impl std::ops::Deref for OwnerDocument {
+    type Target = ChatOwnerRecord;
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Ordinary(owner)
+            | Self::Pinned {
+                provider_owner_v1: owner,
+                ..
+            } => owner,
+        }
+    }
+}
+impl OwnerDocument {
+    fn placement(&self) -> Option<&wire::ProviderPlacement> {
+        match self {
+            Self::Ordinary(_) => None,
+            Self::Pinned { placement, .. } => Some(placement),
+        }
+    }
+}
+
 pub(super) fn chat_owner_key(chat_id: &str) -> String {
     format!("/agent/chat-hosts/{chat_id}")
 }
@@ -268,11 +320,11 @@ pub(super) struct KvChatOwnership<R> {
 }
 
 impl<R: KvRecords> KvChatOwnership<R> {
-    fn read(&self, chat_id: &str) -> Result<Option<(ChatOwnerRecord, KvEntry)>, String> {
+    fn read(&self, chat_id: &str) -> Result<Option<(OwnerDocument, KvEntry)>, String> {
         self.records
             .read(&chat_owner_key(chat_id))?
             .map(|entry| {
-                serde_json::from_slice::<ChatOwnerRecord>(&entry.value)
+                serde_json::from_slice::<OwnerDocument>(&entry.value)
                     .map(|record| (record, entry))
                     .map_err(|error| format!("invalid chat owner record: {error}"))
             })
@@ -280,11 +332,23 @@ impl<R: KvRecords> KvChatOwnership<R> {
     }
 
     /// Write this node's record if `compare` still holds.
-    fn write_if(&self, chat_id: &str, compare: KvCompare) -> Result<bool, String> {
+    fn write_if(
+        &self,
+        chat_id: &str,
+        compare: KvCompare,
+        placement: Option<wire::ProviderPlacement>,
+    ) -> Result<bool, String> {
         let record = ChatOwnerRecord {
             node_id: self.node_id.clone(),
             instance: self.instance.clone(),
             renewed_at_unix_ms: now_unix_ms(),
+        };
+        let record = match placement {
+            Some(placement) => OwnerDocument::Pinned {
+                provider_owner_v1: record,
+                placement,
+            },
+            None => OwnerDocument::Ordinary(record),
         };
         let value = serde_json::to_vec(&record).map_err(|error| error.to_string())?;
         self.commit(KvTxn {
@@ -316,7 +380,7 @@ impl<R: KvRecords> ChatOwnership for KvChatOwnership<R> {
         self.records
             .observe(&chat_owner_key(chat_id))?
             .map(|entry| {
-                let record: ChatOwnerRecord =
+                let record: OwnerDocument =
                     serde_json::from_slice(&entry.value).map_err(|e| e.to_string())?;
                 if record.node_id == self.node_id {
                     Ok(ChatOwner::Local)
@@ -331,38 +395,75 @@ impl<R: KvRecords> ChatOwnership for KvChatOwnership<R> {
             .transpose()
     }
 
+    fn placement(
+        &self,
+        chat_id: &str,
+    ) -> Result<Option<(NodeId, wire::ProviderPlacement)>, String> {
+        match self.read(chat_id)? {
+            Some((
+                OwnerDocument::Pinned {
+                    provider_owner_v1,
+                    placement,
+                },
+                _,
+            )) => Ok(Some((
+                NodeId::new(provider_owner_v1.node_id).map_err(|e| e.to_string())?,
+                placement,
+            ))),
+            _ => Ok(None),
+        }
+    }
+
+    fn reserve_provider(
+        &self,
+        chat_id: &str,
+        placement: &wire::ProviderPlacement,
+    ) -> Result<(), String> {
+        if self.write_if(
+            chat_id,
+            KvCompare::Missing {
+                key: chat_owner_key(chat_id),
+            },
+            Some(placement.clone()),
+        )? {
+            return Ok(());
+        }
+        if self
+            .placement(chat_id)?
+            .is_some_and(|(node, existing)| node.as_str() == self.node_id && existing == *placement)
+        {
+            return Ok(());
+        }
+        Err("Session already belongs to another placement.".into())
+    }
+
     fn claim(&self, chat_id: &str) -> Result<ChatOwner, String> {
         for _ in 0..3 {
-            let compare = match self.read(chat_id)? {
-                None => KvCompare::Missing {
-                    key: chat_owner_key(chat_id),
-                },
-                Some((record, entry)) if self.is_ours(&record) => {
-                    // A dormant or restarted runtime needs a newly confirmed
-                    // renewal before execution, including after uncertain release.
-                    KvCompare::ModifyRevisionEquals {
+            let (compare, placement) = match self.read(chat_id)? {
+                None => (
+                    KvCompare::Missing {
                         key: chat_owner_key(chat_id),
-                        revision: entry.modify_revision,
-                    }
-                }
+                    },
+                    None,
+                ),
                 Some((record, entry)) => {
-                    let fresh = Self::is_fresh(&record);
-                    // A live owner elsewhere keeps the chat. This node's own
-                    // earlier process does not: it has restarted.
-                    if fresh && record.node_id != self.node_id {
-                        let node = record
-                            .node_id
-                            .parse::<NodeId>()
-                            .map_err(|error| format!("invalid chat owner node: {error}"))?;
-                        return Ok(ChatOwner::Remote(node));
+                    if record.node_id != self.node_id
+                        && (record.placement().is_some() || Self::is_fresh(&record))
+                    {
+                        return Ok(ChatOwner::Remote(
+                            NodeId::new(record.node_id.clone()).map_err(|e| e.to_string())?,
+                        ));
                     }
-                    KvCompare::ModifyRevisionEquals {
-                        key: chat_owner_key(chat_id),
-                        revision: entry.modify_revision,
-                    }
+                    (
+                        KvCompare::ModifyRevisionEquals {
+                            key: chat_owner_key(chat_id),
+                            revision: entry.modify_revision,
+                        },
+                        record.placement().cloned(),
+                    )
                 }
             };
-            if self.write_if(chat_id, compare)? {
+            if self.write_if(chat_id, compare, placement)? {
                 return Ok(ChatOwner::Local);
             }
         }
@@ -377,6 +478,7 @@ impl<R: KvRecords> ChatOwnership for KvChatOwnership<R> {
                     key: chat_owner_key(chat_id),
                     revision: entry.modify_revision,
                 },
+                record.placement().cloned(),
             ),
             _ => Ok(false),
         }
@@ -386,6 +488,7 @@ impl<R: KvRecords> ChatOwnership for KvChatOwnership<R> {
         let result = (|| {
             if let Some((record, entry)) = self.read(chat_id)?
                 && self.is_ours(&record)
+                && record.placement().is_none()
             {
                 self.commit(KvTxn {
                     compares: vec![KvCompare::ModifyRevisionEquals {
@@ -407,8 +510,16 @@ impl<R: KvRecords> ChatOwnership for KvChatOwnership<R> {
 
     fn current_owner(&self, chat_id: &str) -> Result<Option<ChatOwner>, String> {
         Ok(match self.read(chat_id)? {
-            Some((record, _)) if self.is_ours(&record) => Some(ChatOwner::Local),
-            Some((record, _)) if Self::is_fresh(&record) && record.node_id != self.node_id => {
+            Some((record, _))
+                if self.is_ours(&record)
+                    || (record.placement().is_some() && record.node_id == self.node_id) =>
+            {
+                Some(ChatOwner::Local)
+            }
+            Some((record, _))
+                if (Self::is_fresh(&record) || record.placement().is_some())
+                    && record.node_id != self.node_id =>
+            {
                 Some(ChatOwner::Remote(
                     record
                         .node_id
@@ -453,6 +564,18 @@ impl DaemonChatPeers {
 }
 
 impl ChatPeers for DaemonChatPeers {
+    fn provider_candidate(
+        &self,
+        node: &NodeId,
+        request: wire::ProviderCandidateRequest,
+    ) -> Result<bool, String> {
+        self.call(
+            node,
+            wire::PEER_PROVIDER_SESSION,
+            &request,
+            PEER_COMMAND_TIMEOUT,
+        )
+    }
     fn command(
         &self,
         node: &NodeId,
@@ -626,6 +749,44 @@ pub(super) mod tests {
         );
         on_b.release("chat");
         assert_eq!(on_a.claim("chat").unwrap(), ChatOwner::Local);
+    }
+
+    #[test]
+    fn provider_reservation_survives_restart_and_cannot_be_taken_over() {
+        let kv = Arc::new(MemoryKv::default());
+        let a = node("node_a");
+        let b = node("node_b");
+        let request = wire::ProviderSessionRequest {
+            nonce: NodeId::generate(),
+            account_id: NodeId::generate(),
+            provider: "ollama".into(),
+            account: "work".into(),
+            model: "fixture".into(),
+            agent: None,
+        };
+        let placement = wire::ProviderPlacement {
+            request,
+            origin: b.clone(),
+            origin_key: "origin".into(),
+            host_key: "host".into(),
+            binding: NodeId::generate(),
+        };
+        let host = ownership(&kv, a.as_str(), "first");
+        host.reserve_provider("session", &placement).unwrap();
+        host.reserve_provider("session", &placement).unwrap();
+        let raw = kv.read(&chat_owner_key("session")).unwrap().unwrap();
+        assert!(serde_json::from_slice::<ChatOwnerRecord>(&raw.value).is_err());
+        host.release("session");
+        let restarted = ownership(&kv, a.as_str(), "second");
+        assert_eq!(restarted.claim("session").unwrap(), ChatOwner::Local);
+        assert!(restarted.renew("session").unwrap());
+        let other = ownership(&kv, b.as_str(), "other");
+        assert!(other.reserve_provider("session", &placement).is_err());
+        assert_eq!(
+            other.claim("session").unwrap(),
+            ChatOwner::Remote(a.clone())
+        );
+        assert_eq!(other.placement("session").unwrap(), Some((a, placement)));
     }
 
     #[test]

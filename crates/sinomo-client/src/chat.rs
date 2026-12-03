@@ -124,6 +124,20 @@ impl ChatDaemonClient {
         self
     }
 
+    pub fn provider_session(
+        &self,
+        id: &sinomo_runtime::core::Id,
+    ) -> Result<Option<(sinomo_runtime::core::Id, wire::ProviderSessionRequest)>, DaemonApiError>
+    {
+        self.call(wire::LOOKUP_PROVIDER_SESSION, id)
+    }
+    pub fn place_provider_session(
+        &self,
+        request: &wire::ProviderSessionRequest,
+    ) -> Result<wire::ProviderSessionLocation, DaemonApiError> {
+        self.call(wire::PLACE_PROVIDER_SESSION, request)
+    }
+
     pub fn client_id(&self) -> &str {
         &self.client_id
     }

@@ -124,6 +124,7 @@ fn background_work_wakes_the_host_to_continue_and_to_finish_draining() {
     let wake = HostWake::new(command_tx);
     let alive = Arc::new(AtomicBool::new(true));
     let context = ChatHostContext {
+        placement: None,
         service: super::tests::service_with_environment(&root, &runtime, registry.clone()),
         lifecycle: Arc::default(),
         completion: HostCompletion::default(),

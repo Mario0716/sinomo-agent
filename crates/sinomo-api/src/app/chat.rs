@@ -11,6 +11,53 @@ pub use trace::{ChatToolActivity, ChatToolCallRef, ChatWorkTrace, ChatWorkTraceE
 
 pub const CHAT_RPC_CATEGORY: &str = "chat";
 pub const CHAT_ROUTE_AUTH_SCOPE: &str = "local-command";
+pub const LOOKUP_PROVIDER_SESSION: &str = "/chat/v1/provider-session/lookup";
+pub const PLACE_PROVIDER_SESSION: &str = "/chat/v1/provider-session/place";
+pub const PEER_PROVIDER_SESSION: &str = "/chat/v1/provider-session/candidate";
+
+/// All offers for this request refer to the same new execution. The requester
+/// reuses its nonce when delivery of an admission response is uncertain.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderSessionRequest {
+    pub nonce: sinomo_core::Id,
+    pub account_id: sinomo_core::Id,
+    pub provider: String,
+    pub account: String,
+    pub model: String,
+    pub agent: Option<String>,
+}
+impl ProviderSessionRequest {
+    pub fn session_id(
+        &self,
+        cluster: &sinomo_core::Id,
+        origin: &sinomo_core::Id,
+    ) -> sinomo_core::Id {
+        sinomo_core::Id::derived(
+            "sinomo.provider-session.v1",
+            format!("{cluster}/{origin}/{}", self.nonce),
+        )
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderPlacement {
+    pub request: ProviderSessionRequest,
+    pub origin: sinomo_core::Id,
+    pub origin_key: String,
+    pub binding: sinomo_core::Id,
+    pub host_key: String,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderSessionLocation {
+    pub session: sinomo_core::Id,
+    pub node: sinomo_core::Id,
+}
+#[derive(Serialize, Deserialize)]
+pub struct ProviderCandidateRequest {
+    pub request: ProviderSessionRequest,
+    pub binding: sinomo_core::Id,
+    pub reserve: bool,
+}
+
 pub const CHAT_SESSION_OPEN_ROUTE: &str = "/chat/session/open";
 pub const CHAT_HANDOFF_PROTOCOL_VERSION: u32 = 1;
 pub const CHAT_SESSION_COMMAND_ROUTE: &str = "/chat/session/command";
@@ -26,6 +73,8 @@ pub const CHAT_HISTORY_DELETE_ROUTE: &str = "/chat/history/delete";
 pub const CHAT_HISTORY_PARTICIPANT_ROUTE: &str = "/chat/history/participant";
 pub const CHAT_HISTORY_APPEND_AGENT_ROUTE: &str = "/chat/history/append-agent";
 pub const CHAT_RPC_ROUTES: &[&str] = &[
+    LOOKUP_PROVIDER_SESSION,
+    PLACE_PROVIDER_SESSION,
     CHAT_SESSION_OPEN_ROUTE,
     CHAT_SESSION_COMMAND_ROUTE,
     CHAT_SESSION_EVENTS_ROUTE,
@@ -47,12 +96,16 @@ pub const CHAT_PEER_COMMAND_ROUTE: &str = "/chat/peer/command";
 pub const CHAT_PEER_EVENTS_ROUTE: &str = "/chat/peer/events";
 pub const CHAT_PEER_DELETE_ROUTE: &str = "/chat/peer/delete";
 pub const CHAT_PEER_RPC_ROUTES: &[&str] = &[
+    PEER_PROVIDER_SESSION,
     CHAT_PEER_COMMAND_ROUTE,
     CHAT_PEER_EVENTS_ROUTE,
     CHAT_PEER_DELETE_ROUTE,
 ];
 /// Every route the chat service serves.
 pub const CHAT_SERVICE_ROUTES: &[&str] = &[
+    LOOKUP_PROVIDER_SESSION,
+    PLACE_PROVIDER_SESSION,
+    PEER_PROVIDER_SESSION,
     CHAT_SESSION_OPEN_ROUTE,
     CHAT_SESSION_COMMAND_ROUTE,
     CHAT_SESSION_EVENTS_ROUTE,
@@ -129,6 +182,8 @@ pub struct ProviderCapabilities {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, Eq, PartialEq)]
 pub struct ProviderSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_account_id: Option<sinomo_core::Id>,
     pub id: String,
     pub account: String,
     pub name: String,
@@ -818,6 +873,9 @@ pub struct ChatPeerDeleteRequest {
 /// Follow a chat's events on its owner from `after_sequence` (exclusive).
 #[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
 pub struct ChatPeerEventsRequest {
+    /// Establish a cursor before the initiating view can submit its first turn.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub establish_cursor: bool,
     pub chat_id: String,
     pub after_sequence: u64,
     pub max_events: usize,
@@ -849,6 +907,14 @@ pub struct ChatPeerEventsResponse {
 
 #[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
 pub enum ChatSessionCommand {
+    /// Only the initiating local daemon may resolve placement and dispatch this turn.
+    SendWithProvider {
+        session_id: String,
+        provider: ProviderSessionRequest,
+        new_session: bool,
+        text: String,
+        attachments: Vec<ChatAttachmentInput>,
+    },
     Send {
         session_id: String,
         text: String,

@@ -26,6 +26,20 @@ pub enum ProviderName {
 pub enum ProviderCliCommand {
     Auth(ProviderCommandOptions),
     Test(ProviderCommandOptions),
+    Link {
+        provider: String,
+        account: String,
+        account_id: Option<sinomo_runtime::core::Id>,
+        allow_from: Vec<sinomo_runtime::core::Id>,
+    },
+    Unlink {
+        provider: String,
+        account: String,
+    },
+    Locations {
+        provider: String,
+        account: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,12 +87,78 @@ fn providers_cli_spec() -> CliCommandSpec {
         .with_children([
             action("auth", "store or refresh provider credentials"),
             action("test", "test configured provider credentials"),
+            node_account_action(
+                "link",
+                "enroll this installation in a shared provider account",
+            )
+            .with_options([
+                CliOptionSpec::value(
+                    "--account",
+                    "shared account name",
+                    CliValueSpec::new("account", "provider account"),
+                ),
+                CliOptionSpec::value(
+                    "--account-id",
+                    "confirm the existing shared account to link",
+                    CliValueSpec::new("id", "cluster account ID"),
+                ),
+                CliOptionSpec::value(
+                    "--allow-from",
+                    "allow agent placement from these comma-separated member IDs",
+                    CliValueSpec::new("nodes", "node IDs"),
+                ),
+            ]),
+            node_account_action("unlink", "withdraw this installation’s account binding"),
+            node_account_action("locations", "show the shared account ID and enrolled nodes"),
         ])
+}
+
+fn node_account_action(name: &'static str, about: &'static str) -> CliCommandSpec {
+    CliCommandSpec::new(name, about)
+        .with_options([CliOptionSpec::value(
+            "--account",
+            "shared account name",
+            CliValueSpec::new("account", "provider account"),
+        )])
+        .with_positionals([CliPositionalSpec::required(
+            CliValueSpec::new("provider", "node-local provider")
+                .with_choices(
+                    ["agy", "ollama", "lmstudio"]
+                        .into_iter()
+                        .map(|p| CliAutocompleteChoice::new(p, "node-local provider"))
+                        .collect::<Vec<_>>(),
+                )
+                .restricted(),
+        )])
 }
 
 fn parse_provider_matches(
     matches: &CliCommandMatches,
 ) -> Result<ProviderCliCommand, CliParseError> {
+    if matches!(matches.command_name(), "link" | "unlink" | "locations") {
+        let provider = matches.positionals()[0].clone();
+        let account = normalize_provider_account_name(matches.value("--account"));
+        let parse_id = |raw: &str| {
+            sinomo_runtime::core::Id::new(raw).map_err(|e| CliParseError::Parse {
+                detail: e.to_string(),
+            })
+        };
+        return Ok(match matches.command_name() {
+            "link" => ProviderCliCommand::Link {
+                provider,
+                account,
+                account_id: matches.value("--account-id").map(parse_id).transpose()?,
+                allow_from: matches
+                    .value("--allow-from")
+                    .into_iter()
+                    .flat_map(|s| s.split(','))
+                    .map(parse_id)
+                    .collect::<Result<_, _>>()?,
+            },
+            "unlink" => ProviderCliCommand::Unlink { provider, account },
+            _ => ProviderCliCommand::Locations { provider, account },
+        });
+    }
     let provider = match matches
         .positionals()
         .first()

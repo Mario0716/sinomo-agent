@@ -16426,6 +16426,7 @@ fn configured_managed_pytorch_denies_sync_and_streaming_before_custom_python_spa
     let root = sinomo_testdir::TestDir::new("sinomo-cli-managed-pytorch-permission-denied");
     let data_dir = SinomoDataDir::new(&root);
     let model = super::ConfiguredInteractionModel {
+        placement: None,
         data_dir: data_dir.clone(),
         provider: sinomo_pytorch::MINICPM_PROVIDER_ID.to_string(),
         model: sinomo_pytorch::MINICPM_DEFAULT_MODEL.to_string(),

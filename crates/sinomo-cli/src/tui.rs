@@ -8220,6 +8220,7 @@ impl DefaultMainAgentChatModel {
     ) -> Self {
         if runtime_config.pytorch_bridge.endpoint.is_some() {
             return Self::Configured(ConfiguredInteractionModel {
+                placement: sinomo_lm::node_accounts::PlacementScope::current(),
                 data_dir: data_dir.clone(),
                 provider: MINICPM_PROVIDER_ID.to_string(),
                 model: MINICPM_DEFAULT_MODEL.to_string(),
@@ -8240,6 +8241,7 @@ impl DefaultMainAgentChatModel {
         {
             let _ = thinking;
             Self::Configured(ConfiguredInteractionModel {
+                placement: sinomo_lm::node_accounts::PlacementScope::current(),
                 data_dir: data_dir.clone(),
                 provider: MINICPM_PROVIDER_ID.to_string(),
                 model: MINICPM_DEFAULT_MODEL.to_string(),
@@ -8281,6 +8283,7 @@ impl DefaultMainAgentChatModel {
         runtime_config: ModelRuntimeConfig,
     ) -> Self {
         Self::Configured(ConfiguredInteractionModel {
+            placement: sinomo_lm::node_accounts::PlacementScope::current(),
             data_dir: data_dir.clone(),
             provider,
             model,

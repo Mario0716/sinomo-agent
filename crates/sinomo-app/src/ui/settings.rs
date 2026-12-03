@@ -9899,6 +9899,14 @@ fn provider_card(
         )
         .selected_from(checking);
     let connection_help = text("settings provider connection help", |card| {
+        if card.form.node_account.is_some() {
+            return if card.form.signed_in {
+                "This device is linked. Test its local connection."
+            } else {
+                "This device has no local login or runtime linked to this account."
+            }
+            .into();
+        }
         format!(
             "{} · Last tested {}",
             provider_auth_summary(&card.form),
@@ -10070,7 +10078,21 @@ fn provider_card(
             provider_card_description(&card.form)
         }))
         .header_action(header_actions)
-        .row(provider_credentials::access_row(shared, reader, card.clone()))
+        .row(provider_credentials::access_row(
+            shared,
+            reader,
+            card.clone(),
+        ))
+        .row(revealed(
+            SettingRow::new("Link this device")
+                .help_from(text("settings provider link instruction", |card| {
+                    provider_link_instruction(&card.form)
+                }))
+                .build(shared),
+            watch("settings node-local account", |card| {
+                sinomo_lm::node_accounts::manages(&card.form.provider)
+            }),
+        ))
         .row(
             SettingRow::new("Connection")
                 .help_from(connection_help)
@@ -10083,12 +10105,15 @@ fn provider_card(
                 card.health.error.is_some()
             }),
         ))
-        .row(
+        .row(revealed(
             SettingRow::new("Chat routing")
                 .help("New chats use the default account unless you pick another.")
                 .control(chat_default_control)
                 .build(shared),
-        )
+            watch("settings inference routing", |card| {
+                card.form.provider != "agy" || card.form.node_account.is_none()
+            }),
+        ))
         .row(model_row)
         .row(revealed(
             SettingRow::new("Model discovery")
@@ -10547,12 +10572,53 @@ fn provider_advanced_settings(
 const PROVIDER_ADVANCED_SHOW_LABEL: &str = "Advanced settings";
 const PROVIDER_ADVANCED_HIDE_LABEL: &str = "Hide advanced settings";
 
+fn provider_link_instruction(form: &ProviderForm) -> String {
+    let quoted = form.account.replace('\'', "'\\''");
+    let signin = if form.provider == "agy" {
+        format!("Sign in here with sinomo providers auth agy --account '{quoted}'. ")
+    } else {
+        String::new()
+    };
+    let id = form
+        .node_account
+        .as_ref()
+        .map(|s| format!(" --account-id {}", s.id))
+        .unwrap_or_default();
+    format!(
+        "{signin}Run sinomo providers link {} --account '{quoted}'{id} on the execution node.",
+        form.provider
+    )
+}
+
 fn provider_card_description(form: &ProviderForm) -> String {
     let model = if form.default_model.trim().is_empty() {
         "Provider default model"
     } else {
         form.default_model.as_str()
     };
+    if let Some(shared) = &form.node_account {
+        let locations = shared
+            .nodes
+            .iter()
+            .map(|(node, login)| {
+                if form.provider == "agy" && !login.identity_observed {
+                    format!("{node} (identity unverified)")
+                } else {
+                    node.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let locations = if locations.is_empty() {
+            "none".to_owned()
+        } else {
+            locations
+        };
+        return format!(
+            "{} · Shared account {} · Linked nodes: {locations}",
+            form.account_label, shared.id
+        );
+    }
     format!("{} account - {model}", form.account_label)
 }
 
@@ -18309,6 +18375,7 @@ mod tests {
     fn provider_preload_exports_chat_snapshot_without_overwriting_newer_edits() {
         let backend = Backend::local_fallback();
         let provider = ProviderSummary {
+            shared_account_id: None,
             id: "codex".to_string(),
             account: sinomo_runtime::api::lm::DEFAULT_PROVIDER_ACCOUNT.to_string(),
             name: "Codex".to_string(),

@@ -29,6 +29,7 @@ use crate::app_api as local;
 pub(crate) mod activity;
 mod cluster;
 mod dormancy;
+mod provider_placement;
 mod recovery;
 use cluster::{CHAT_OWNER_TTL, ChatCluster, ChatOwner};
 use dormancy::{DormantChat, HostAdmission, HostCompletion, HostTime};
@@ -357,10 +358,28 @@ impl ChatFanout {
         self.changed.notify_waiters();
     }
 
+    fn establish_peer_cursor(
+        &self,
+        request: &wire::ChatPeerEventsRequest,
+    ) -> Option<wire::ChatPeerEventsResponse> {
+        if !request.establish_cursor || request.after_sequence != 0 {
+            return None;
+        }
+        let mut state = self.lock();
+        state.last_peer_poll = Some(Instant::now());
+        // A positive cursor distinguishes an empty, established subscription
+        // from an ordinary caller requesting a fresh snapshot at zero.
+        state.next_sequence = state.next_sequence.max(2);
+        Some(Self::peer_response(&state, request))
+    }
+
     /// Events after `after_sequence` for a window on another node. Following
     /// from the start includes the chat's current state.
     #[cfg(test)]
     fn poll_peer(&self, request: &wire::ChatPeerEventsRequest) -> wire::ChatPeerEventsResponse {
+        if let Some(response) = self.establish_peer_cursor(request) {
+            return response;
+        }
         let wait = Duration::from_millis(request.wait_ms.min(wire::CHAT_EVENT_WAIT_MAX_MS));
         let mut state = self.lock();
         state.last_peer_poll = Some(Instant::now());
@@ -382,6 +401,9 @@ impl ChatFanout {
         &self,
         request: &wire::ChatPeerEventsRequest,
     ) -> wire::ChatPeerEventsResponse {
+        if let Some(response) = self.establish_peer_cursor(request) {
+            return response;
+        }
         let changed = self.changed.notified();
         tokio::pin!(changed);
         changed.as_mut().enable();
@@ -1238,11 +1260,17 @@ impl HostedChatService {
             self.daemon_address.clone(),
             &environment.runtime,
         );
+        let placement = environment
+            .cluster
+            .ownership
+            .placement(chat_id)?
+            .map(|(_, p)| p);
         let context = ChatHostContext {
             service: self.clone(),
             lifecycle: retained.lifecycle.clone(),
             completion: completion.clone(),
             model: retained.model(),
+            placement,
             chat_id: chat_id.to_string(),
             history: history.to_vec(),
             data_dir: environment.data_dir.clone(),
@@ -1282,7 +1310,29 @@ impl HostedChatService {
     ) -> Result<RemoteChat, String> {
         let fanout = retained.fanout.clone();
         let alive = Arc::new(AtomicBool::new(true));
+        let initial = if environment.cluster.ownership.placement(chat_id)?.is_some() {
+            let peer = environment.cluster.peers.events(
+                &owner,
+                wire::ChatPeerEventsRequest {
+                    establish_cursor: true,
+                    chat_id: chat_id.into(),
+                    after_sequence: 0,
+                    max_events: wire::CHAT_EVENT_PAGE_MAX,
+                    wait_ms: 0,
+                },
+            )?;
+            if peer.not_owner || peer.next_sequence == 0 {
+                return Err("Provider session host is not ready for events.".into());
+            }
+            for event in peer.snapshot {
+                fanout.push(event);
+            }
+            Some((peer.next_sequence, peer.generation))
+        } else {
+            None
+        };
         let follower = RemoteFollower {
+            initial,
             chat_id: chat_id.to_string(),
             owner: owner.clone(),
             cluster: environment.cluster.clone(),
@@ -1420,7 +1470,7 @@ impl HostedChatService {
 
     fn command(
         &self,
-        request: wire::ChatSessionCommandRequest,
+        mut request: wire::ChatSessionCommandRequest,
     ) -> Result<wire::ChatSessionCommandResponse, String> {
         let accepted = Ok(wire::ChatSessionCommandResponse {
             accepted: true,
@@ -1481,6 +1531,21 @@ impl HostedChatService {
                 return accepted;
             }
             _ => {}
+        }
+        if let wire::ChatSessionCommand::SendWithProvider {
+            session_id,
+            provider,
+            new_session,
+            text,
+            attachments,
+        } = request.command
+        {
+            self.authorize_send(&session_id, &provider, new_session)?;
+            request.command = wire::ChatSessionCommand::Send {
+                session_id,
+                text,
+                attachments,
+            };
         }
         let id = request
             .request_id
@@ -1604,6 +1669,7 @@ impl HostedChatService {
         chat_id: &str,
     ) -> Result<(), String> {
         let environment = self.init_environment(&data_dir, &runtime);
+        let placement = environment.cluster.ownership.placement(chat_id)?;
         if let Ok(Some(ChatOwner::Remote(owner))) =
             environment.cluster.ownership.current_owner(chat_id)
         {
@@ -1614,6 +1680,7 @@ impl HostedChatService {
                 },
             ) {
                 Ok(()) => return Ok(()),
+                Err(error) if placement.is_some() => return Err(error),
                 Err(error) => tracing::warn!(
                     %chat_id,
                     %owner,
@@ -1815,7 +1882,31 @@ impl HostedChatService {
         &self,
         request: wire::ChatPeerEventsRequest,
     ) -> Result<wire::ChatPeerEventsResponse, String> {
-        Ok(match self.peer_fanout(request.clone())? {
+        let mut fanout = self.peer_fanout(request.clone())?;
+        if fanout.is_none() {
+            // Pinned ownership survives daemon restarts and dormant-view eviction.
+            // Recreate the local event log before acknowledging a follower.
+            let service = self.clone();
+            let id = request.chat_id.clone();
+            fanout = tokio::task::spawn_blocking(move || -> Result<_, String> {
+                let env = service.environment()?;
+                if env
+                    .cluster
+                    .ownership
+                    .placement(&id)?
+                    .is_some_and(|(node, _)| Some(&node) == env.cluster.node_id.as_ref())
+                {
+                    return Ok(service
+                        .observe_route(&id)?
+                        .get(&id)
+                        .map(|route| route.fanout().clone()));
+                }
+                Ok(None)
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+        }
+        Ok(match fanout {
             Some(fanout) => fanout.poll_peer_async(&request).await,
             None => dormant_peer_not_owner(),
         })
@@ -2204,6 +2295,7 @@ impl HostedChatService {
 
 /// Follows a remote chat's events into this node's fan-out.
 struct RemoteFollower {
+    initial: Option<(u64, String)>,
     chat_id: String,
     owner: NodeId,
     cluster: ChatCluster,
@@ -2214,13 +2306,16 @@ struct RemoteFollower {
 impl RemoteFollower {
     fn run(self) {
         const MAX_FAILURES: u32 = 3;
-        let mut after_sequence = 0;
-        let mut generation: Option<String> = None;
+        let (mut after_sequence, mut generation) = self
+            .initial
+            .map(|(cursor, generation)| (cursor, Some(generation)))
+            .unwrap_or_default();
         let mut failures = 0;
         while self.alive.load(Ordering::Acquire) {
             let response = self.cluster.peers.events(
                 &self.owner,
                 wire::ChatPeerEventsRequest {
+                    establish_cursor: false,
                     chat_id: self.chat_id.clone(),
                     after_sequence,
                     max_events: wire::CHAT_EVENT_PAGE_MAX,
@@ -2266,6 +2361,15 @@ impl RemoteFollower {
             }
             after_sequence = response.next_sequence;
         }
+        if self.alive.load(Ordering::Acquire)
+            && self
+                .cluster
+                .ownership
+                .placement(&self.chat_id)
+                .is_ok_and(|p| p.is_some())
+        {
+            self.fanout.push(wire::ChatEvent::Error{session_id:Some(self.chat_id.clone()),error:"Lost contact with the node hosting this provider session. Check the session before sending again.".into()});
+        }
         // Views of this chat move to its current host on the next sweep or
         // command.
         self.alive.store(false, Ordering::Release);
@@ -2295,6 +2399,7 @@ fn command_chat_id(command: &wire::ChatSessionCommand) -> Option<&str> {
         | Interrupt { session_id, .. }
         | Cancel { session_id, .. }
         | ControlState { session_id }
+        | SendWithProvider { session_id, .. }
         | NewSession { session_id }
         | Resume { session_id, .. }
         | SetAgent { session_id, .. }
@@ -2326,12 +2431,17 @@ impl Service for HostedChatService {
             } else {
                 wire::CHAT_WRITE_CAPABILITY
             };
-            ServiceRoute::from_route_metadata(
+            let metadata = ServiceRoute::from_route_metadata(
                 route,
                 wire::CHAT_RPC_CATEGORY,
                 wire::CHAT_PEER_ROUTE_AUTH_SCOPE,
                 [capability],
-            )
+            );
+            if route == wire::PEER_PROVIDER_SESSION {
+                metadata.require_exact_member_identity()
+            } else {
+                metadata
+            }
         });
         wire::CHAT_RPC_ROUTES
             .iter()
@@ -2339,7 +2449,8 @@ impl Service for HostedChatService {
             .map(|route| {
                 let capability = if matches!(
                     route,
-                    wire::CHAT_SESSION_EVENTS_ROUTE
+                    wire::LOOKUP_PROVIDER_SESSION
+                        | wire::CHAT_SESSION_EVENTS_ROUTE
                         | wire::CHAT_SESSION_ACTIVITY_ROUTE
                         | wire::CHAT_HISTORY_LIST_ROUTE
                         | wire::CHAT_HISTORY_LOAD_ROUTE
@@ -2379,15 +2490,118 @@ impl Service for HostedChatService {
                 ));
             }
             match request.route.as_str() {
+                wire::LOOKUP_PROVIDER_SESSION => {
+                    let id: NodeId = ctx.decode_request_body_bounded(&request, 1024).await?;
+                    let data = ctx.data_dir.as_ref().clone();
+                    let runtime = tokio::runtime::Handle::current();
+                    let admission = service.clone();
+                    let response = admission
+                        .owned_request(move || {
+                            let env = service.init_environment(&data, &runtime);
+                            let Some((node, placement)) =
+                                env.cluster.ownership.placement(id.as_str())?
+                            else {
+                                return Ok(None);
+                            };
+                            let (_, origin, key) = sinomo_lm::node_accounts::local_member(&data)?;
+                            if placement.origin != origin || placement.origin_key != key {
+                                return Err(
+                                    "Provider session belongs to another requesting device.".into(),
+                                );
+                            }
+                            Ok(Some((node, placement.request)))
+                        })
+                        .await?;
+                    ctx.respond_value(wire::LOOKUP_PROVIDER_SESSION, response)?;
+                }
+                wire::PLACE_PROVIDER_SESSION => {
+                    let payload = ctx.decode_request_body_bounded(&request, 16384).await?;
+                    let data = ctx.data_dir.as_ref().clone();
+                    let runtime = tokio::runtime::Handle::current();
+                    let admission = service.clone();
+                    let response = admission
+                        .owned_request(move || {
+                            service.init_environment(&data, &runtime);
+                            service.place_provider_session(payload)
+                        })
+                        .await?;
+                    ctx.respond_value(wire::PLACE_PROVIDER_SESSION, response)?;
+                }
+                wire::PEER_PROVIDER_SESSION => {
+                    let (origin, key) = ctx.signer.cluster_identity().ok_or_else(|| {
+                        ServiceError::Service(
+                            "Provider placement requires an authenticated member.".into(),
+                        )
+                    })?;
+                    let origin =
+                        NodeId::new(origin).map_err(|e| ServiceError::Service(e.to_string()))?;
+                    let key = key.to_owned();
+                    let payload = ctx.decode_request_body_bounded(&request, 16384).await?;
+                    let data = ctx.data_dir.as_ref().clone();
+                    let runtime = tokio::runtime::Handle::current();
+                    let admission = service.clone();
+                    let response = admission
+                        .owned_request(move || {
+                            service.init_environment(&data, &runtime);
+                            service.provider_candidate(
+                                &service.environment()?,
+                                &origin,
+                                &key,
+                                payload,
+                            )
+                        })
+                        .await?;
+                    ctx.respond_value(wire::PEER_PROVIDER_SESSION, response)?;
+                }
                 wire::CHAT_PEER_COMMAND_ROUTE => {
                     let payload: wire::ChatPeerCommandRequest =
                         ctx.decode_request_body(&request).await?;
+                    let signer = ctx
+                        .signer
+                        .cluster_identity()
+                        .map(|(n, k)| (n.to_owned(), k.to_owned()));
                     let data_dir = ctx.data_dir.as_ref().clone();
                     let runtime = tokio::runtime::Handle::current();
                     let admission = service.clone();
                     let response = admission
                         .owned_request(move || {
                             service.init_environment(&data_dir, &runtime);
+                            if matches!(
+                                payload.command,
+                                wire::ChatSessionCommand::SendWithProvider { .. }
+                            ) {
+                                return Err("Provider selection requires a local request.".into());
+                            }
+                            let env = service.environment()?;
+                            if let Some((_, p)) =
+                                env.cluster.ownership.placement(&payload.chat_id)?
+                            {
+                                if signer.as_ref().is_none_or(|(n, k)| {
+                                    n != p.origin.as_str() || *k != p.origin_key
+                                }) || !(payload.origin.starts_with(&format!("{}/", p.origin))
+                                    || (payload.origin.is_empty()
+                                        && matches!(
+                                            &payload.command,
+                                            wire::ChatSessionCommand::ControlState { .. }
+                                                | wire::ChatSessionCommand::FetchWorkspaces { .. }
+                                        )))
+                                {
+                                    return Err(
+                                        "This member does not own the provider placement request."
+                                            .into(),
+                                    );
+                                }
+                                provider_placement::validate_command(&p, &payload.command)?;
+                                if !matches!(
+                                    payload.command,
+                                    wire::ChatSessionCommand::Cancel { .. }
+                                        | wire::ChatSessionCommand::Interrupt { .. }
+                                        | wire::ChatSessionCommand::ControlState { .. }
+                                        | wire::ChatSessionCommand::FetchWorkspaces { .. }
+                                ) {
+                                    provider_placement::checked_account(&data_dir, &p)?;
+                                }
+                            }
                             service.peer_command(payload)
                         })
                         .await?;
@@ -2398,7 +2612,22 @@ impl Service for HostedChatService {
                         ctx.decode_request_body(&request).await?;
                     let data_dir = ctx.data_dir.as_ref().clone();
                     let runtime = tokio::runtime::Handle::current();
+                    let caller = ctx
+                        .signer
+                        .cluster_identity()
+                        .map(|(n, k)| (n.to_owned(), k.to_owned()));
                     tokio::task::spawn_blocking(move || {
+                        let env = service.init_environment(&data_dir, &runtime);
+                        if let Some((_, p)) = env.cluster.ownership.placement(&payload.chat_id)?
+                            && caller
+                                .as_ref()
+                                .is_none_or(|(n, k)| n != p.origin.as_str() || k != &p.origin_key)
+                        {
+                            return Err(
+                                "Only the requesting node can delete this placed session remotely."
+                                    .into(),
+                            );
+                        }
                         service.delete_local_chat(data_dir, runtime, &payload.chat_id)
                     })
                     .await
@@ -2412,6 +2641,16 @@ impl Service for HostedChatService {
                 wire::CHAT_PEER_EVENTS_ROUTE => {
                     let payload: wire::ChatPeerEventsRequest =
                         ctx.decode_request_body(&request).await?;
+                    if payload.establish_cursor && service.environment.get().is_none() {
+                        let data = ctx.data_dir.as_ref().clone();
+                        let runtime = tokio::runtime::Handle::current();
+                        let setup = service.clone();
+                        tokio::task::spawn_blocking(move || {
+                            setup.init_environment(&data, &runtime)
+                        })
+                        .await
+                        .map_err(|e| ServiceError::Service(e.to_string()))?;
+                    }
                     let response = service
                         .peer_events_async(payload)
                         .await
@@ -2612,6 +2851,7 @@ pub fn register_hosted_chat_service(
 }
 
 struct ChatHostContext {
+    placement: Option<wire::ProviderPlacement>,
     service: HostedChatService,
     lifecycle: Arc<Mutex<()>>,
     completion: HostCompletion,
@@ -2663,6 +2903,7 @@ fn chat_host_worker(
     open: impl FnOnce(&ChatHostOpening<'_>) -> Option<local::AgentChat>,
 ) {
     let ChatHostContext {
+        placement,
         service,
         lifecycle,
         completion,
@@ -2687,6 +2928,7 @@ fn chat_host_worker(
         }
     }
     let _life = WorkerLife(alive.clone(), completion);
+    let _placement_scope = sinomo_lm::node_accounts::PlacementScope::enter(placement.as_ref());
     let history = history
         .into_iter()
         .map(|message| local::ChatHistoryMessage {
@@ -2705,7 +2947,24 @@ fn chat_host_worker(
     }) else {
         return;
     };
-    if let Some(command) = model {
+    if let Some(p) = &placement {
+        let configured = (|| -> Result<(), String> {
+            provider_placement::checked_account(&data_dir, p)?;
+            if let Some(agent) = &p.request.agent {
+                chat.set_agent(agent).map_err(|e| e.to_string())?;
+            }
+            chat.set_model(&p.request.provider, &p.request.model, &p.request.account)
+                .map_err(|e| e.to_string())?;
+            Ok(())
+        })();
+        if let Err(error) = configured {
+            fanout.push(wire::ChatEvent::Error {
+                session_id: Some(chat_id.clone()),
+                error,
+            });
+            return;
+        }
+    } else if let Some(command) = model {
         run_worker_command(&mut chat, command, &fanout);
     }
     ready.store(true, Ordering::Release);
@@ -2895,6 +3154,11 @@ fn chat_host_worker(
         }
         let result = (|| {
             let _work = work?.expect("stopped admission handled before execution");
+            if let Some(p) = &placement {
+                provider_placement::validate_command(p, &command)?;
+                provider_placement::checked_account(&data_dir, p)?;
+            }
+
             if let Some(requested) = command_chat_id(&command)
                 && !requested.trim().is_empty()
                 && requested != chat_id
@@ -3106,6 +3370,12 @@ fn run_worker_command_cancellable(
     cancellation: Option<sinomo_agent::AgentCancellationToken>,
 ) {
     match command {
+        wire::ChatSessionCommand::SendWithProvider { session_id, .. } => {
+            events.push(wire::ChatEvent::Error {
+                session_id: Some(session_id),
+                error: "Unresolved provider placement.".into(),
+            });
+        }
         wire::ChatSessionCommand::Send {
             session_id,
             text,
@@ -4395,6 +4665,31 @@ fn validate_client_id(client_id: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_peer_subscription_keeps_the_first_remote_turn() {
+        let log = ChatFanout::default();
+        let mut request = wire::ChatPeerEventsRequest {
+            establish_cursor: true,
+            chat_id: "chat".into(),
+            after_sequence: 0,
+            max_events: 16,
+            wait_ms: 0,
+        };
+        request.after_sequence = log.poll_peer(&request).next_sequence;
+        assert_ne!(request.after_sequence, 0);
+        log.push(wire::ChatEvent::TurnDone {
+            session_id: "chat".into(),
+        });
+        let page = log.poll_peer(&request);
+        assert!(matches!(
+            &page.events[..],
+            [wire::ChatPeerEvent {
+                event: wire::ChatEvent::TurnDone { .. },
+                ..
+            }]
+        ));
+    }
 
     #[test]
     fn chat_host_readiness_waits_for_the_ready_edge_or_stop() {

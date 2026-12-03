@@ -48,6 +48,8 @@ impl LanguageModelUsage {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, Eq, PartialEq)]
 pub struct UsageAttribution {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_account_id: Option<String>,
     pub node: String,
     pub agent: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -141,6 +143,8 @@ pub const USAGE_RPC_CATEGORY: &str = "observe";
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, Eq, PartialEq)]
 pub struct UsageFilter {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_account_id: Option<String>,
     #[serde(default)]
     pub event_kind: Option<String>,
     pub agent: Option<String>,

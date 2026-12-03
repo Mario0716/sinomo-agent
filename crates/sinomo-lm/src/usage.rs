@@ -148,6 +148,9 @@ impl<'a> RequestObservation<'a> {
                 ..Default::default()
             });
         attribution.inherit_from(&current_attribution());
+        attribution.shared_account_id = account
+            .and_then(|a| a.node_account.as_ref())
+            .map(|s| s.id.to_string());
         if attribution.origin.is_empty() {
             attribution.origin = request
                 .metadata

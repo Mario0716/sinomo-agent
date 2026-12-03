@@ -471,6 +471,7 @@ mod tests {
             let id = provider.id();
             let model = crate::effective_model_name(id, crate::PROVIDER_DEFAULT_MODEL);
             let account = ProviderAccountConfig {
+                node_account: None,
                 provider: id.into(),
                 account: "work".into(),
                 default_model: None,
@@ -1073,6 +1074,33 @@ pub(crate) fn effective_binding(
             })?
     {
         return Ok(Some(account.clone()));
+    }
+    if crate::node_accounts::manages(provider) {
+        let (config, _) = provider_configuration(data)?;
+        let name = crate::normalize_provider_account_name(
+            requested.map(|a| a.account.as_str()).or_else(|| {
+                (config.default_provider.as_deref() == Some(provider))
+                    .then_some(config.default_account.as_deref())
+                    .flatten()
+            }),
+        );
+        let current = config
+            .accounts
+            .iter()
+            .find(|a| a.provider == provider && a.account == name && a.node_account.is_some());
+        if let Some(a) = current.filter(|a| a.enabled) {
+            return Ok(Some(a.clone()));
+        }
+        if current.is_some()
+            || requested.is_some_and(|a| a.node_account.is_some())
+            || crate::node_accounts::PlacementScope::current().is_some()
+        {
+            return Err(LanguageModelError::AuthenticationRequired {
+                provider: provider.into(),
+                detail: "The selected shared account is disabled or unavailable.".into(),
+            });
+        }
+        return Ok(None);
     }
     if ApiKeyProvider::from_id(provider).is_none()
         && RenewalProtocol::from_provider(provider).is_none()

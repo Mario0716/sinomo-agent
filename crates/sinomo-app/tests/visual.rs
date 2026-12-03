@@ -891,6 +891,7 @@ fn seed_chat_providers(shared: &sinomo_app::state::Shared) {
     let mut chat = shared.chat_mut();
     chat.providers = vec![
         ProviderSummary {
+            shared_account_id: None,
             id: "openai".to_string(),
             account: "default".to_string(),
             name: "OpenAI".to_string(),
@@ -898,6 +899,7 @@ fn seed_chat_providers(shared: &sinomo_app::state::Shared) {
             capabilities: sinomo_app::backend::config::provider_capabilities("openai"),
         },
         ProviderSummary {
+            shared_account_id: None,
             id: "anthropic".to_string(),
             account: "default".to_string(),
             name: "Anthropic".to_string(),
@@ -1832,6 +1834,7 @@ fn capture_chat_composed() {
         {
             let mut chat = shared.chat_mut();
             chat.providers = vec![ProviderSummary {
+                shared_account_id: None,
                 id: "anthropic".to_string(),
                 account: "default".to_string(),
                 name: "Anthropic".to_string(),
