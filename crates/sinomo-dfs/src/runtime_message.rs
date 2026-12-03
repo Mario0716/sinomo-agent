@@ -1751,8 +1751,10 @@ pub(crate) async fn receive_inline_stage(
     attachment: &mut Option<DfsInboundAttachment>,
 ) -> Result<Option<std::sync::Arc<tokio::sync::SemaphorePermit<'static>>>, crate::DfsError> {
     static STAGE_BYTES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4 * 1024 * 1024);
-    let DfsNetworkMessage::StageBlob(stage) = &mut command.routed_message.message else {
-        return Ok(None);
+    let (inline_bytes, expected_hash) = match &mut command.routed_message.message {
+        DfsNetworkMessage::StageBlob(stage) => (&mut stage.bytes, &stage.content_hash),
+        DfsNetworkMessage::RepairReplica(repair) => (&mut repair.bytes, &repair.content_hash),
+        _ => return Ok(None),
     };
     let Some(body) = attachment.as_ref() else {
         return Ok(None);
@@ -1760,12 +1762,12 @@ pub(crate) async fn receive_inline_stage(
     if body.descriptor.total_size_bytes > crate::content_store::INLINE_BLOB_SMALL_LIMIT_BYTES {
         return Ok(None);
     }
-    if !stage.bytes.is_empty()
+    if !inline_bytes.is_empty()
         || body
             .descriptor
             .content_hash
             .as_ref()
-            .is_some_and(|hash| hash != &stage.content_hash)
+            .is_some_and(|hash| hash != expected_hash)
     {
         return Err(crate::DfsError::Distributed {
             message: "invalid small stage attachment descriptor".into(),
@@ -1789,13 +1791,13 @@ pub(crate) async fn receive_inline_stage(
         });
     }
     let actual = crate::content_hash(&bytes);
-    if actual != stage.content_hash {
+    if &actual != expected_hash {
         return Err(crate::DfsError::ContentHashMismatch {
-            expected: stage.content_hash.clone(),
+            expected: expected_hash.clone(),
             actual,
         });
     }
-    stage.bytes = bytes;
+    *inline_bytes = bytes;
     Ok(Some(std::sync::Arc::new(permit)))
 }
 
@@ -1871,6 +1873,14 @@ pub(crate) async fn ingest_dfs_message_attachment_with_owner<G: Send + 'static>(
         DfsNetworkMessage::StageBlob(stage)
         | DfsNetworkMessage::StageRetainedBlob(stage)
         | DfsNetworkMessage::RepairRetainedBlob(stage) => (Some(stage.content_hash.clone()), true),
+        DfsNetworkMessage::RepairReplica(repair) => {
+            if !repair.bytes.is_empty() {
+                return Err(crate::DfsError::Distributed {
+                    message: "replica repair has both inline bytes and an attachment".into(),
+                });
+            }
+            (Some(repair.content_hash.clone()), true)
+        }
         DfsNetworkMessage::NamespaceRequest(ns)
             if matches!(&ns.operation,
             crate::DfsNamespaceOperation::WriteFile { bytes:crate::protocol::DfsOwnerWriteContent::Attachment {content_hash,size_bytes},.. }
@@ -1899,6 +1909,10 @@ pub(crate) async fn ingest_dfs_message_attachment_with_owner<G: Send + 'static>(
         });
     }
 
+    let ordinary_repair = matches!(
+        command.routed_message.message,
+        DfsNetworkMessage::RepairReplica(_)
+    );
     let total_size_bytes = attachment.descriptor.total_size_bytes;
     let mut body = attachment.body;
     let (chunk_sender, mut chunk_receiver) =
@@ -1910,6 +1924,9 @@ pub(crate) async fn ingest_dfs_message_attachment_with_owner<G: Send + 'static>(
         let _entered = ingest_span.enter();
         let result: Result<_, crate::DfsError> =
             crate::with_dfs_traceparent(traceparent.as_deref(), || {
+                if ordinary_repair {
+                    content.check_dense_staging_capacity(total_size_bytes)?;
+                }
                 let mut ingest = content
                     .begin_quarantined_blob_ingest(total_size_bytes, expected_hash.as_deref())?;
                 while let Some(chunk) = chunk_receiver.blocking_recv() {

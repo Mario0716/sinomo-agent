@@ -1486,6 +1486,7 @@ impl Service for DfsDataPlaneService {
                                 | crate::DfsNetworkMessage::MetadataSnapshotInstall(_)
                                 | crate::DfsNetworkMessage::StageRetainedBlob(_)
                                 | crate::DfsNetworkMessage::RepairRetainedBlob(_)
+                                | crate::DfsNetworkMessage::RepairReplica(_)
                                 | crate::DfsNetworkMessage::DistributedWriteRequest(_)
                                 | crate::DfsNetworkMessage::ExclusiveCreateRequest(_)
                                 | crate::DfsNetworkMessage::RetainedWriteRequest(_)

@@ -406,6 +406,15 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         requester_node_id: NodeId,
         command: DfsRepairReplicaCommand,
     ) -> Result<NetworkedDfsServiceEvent, DfsError> {
+        self.handle_repair_replica_content(requester_node_id, command, None)
+    }
+
+    pub(crate) fn handle_repair_replica_content(
+        &mut self,
+        requester_node_id: NodeId,
+        command: DfsRepairReplicaCommand,
+        blob: Option<ContentStoreQuarantinedBlob>,
+    ) -> Result<NetworkedDfsServiceEvent, DfsError> {
         let result = match self
             .ensure_current_replica_publication(&command.intent_id, &command.object_id)
             .and_then(|()| {
@@ -454,12 +463,14 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 )
             })
             .and_then(|()| {
-                self.store_command_bytes(
+                self.store_replica_content(
                     &command.object_id,
                     &command.version,
                     &command.content_hash,
                     &command.bytes,
+                    blob,
                 )
+                .map(|_| ())
             })
         {
             Ok(()) => {

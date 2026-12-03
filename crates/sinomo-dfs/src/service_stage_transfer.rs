@@ -276,27 +276,46 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         command: &DfsStageBlobCommand,
         blob: Option<ContentStoreQuarantinedBlob>,
     ) -> Result<ContentManifest, DfsError> {
+        self.store_replica_content(
+            &command.object_id,
+            &command.version,
+            &command.content_hash,
+            &command.bytes,
+            blob,
+        )
+    }
+
+    /// Bind the verified bytes after the stage or repair handler admits its
+    /// command. The reply carries the planned slot generation to the receipt owner.
+    pub(crate) fn store_replica_content(
+        &self,
+        object_id: &DfsObjectId,
+        version: &DfsVersion,
+        expected_hash: &str,
+        bytes: &[u8],
+        blob: Option<ContentStoreQuarantinedBlob>,
+    ) -> Result<ContentManifest, DfsError> {
         match blob {
             Some(blob) => {
-                if blob.content_hash != command.content_hash {
+                if blob.content_hash != expected_hash {
                     return Err(DfsError::ContentHashMismatch {
-                        expected: command.content_hash.clone(),
+                        expected: expected_hash.to_owned(),
                         actual: blob.content_hash.clone(),
                     });
                 }
                 Ok(self.content.bind_quarantined_blob(
-                    command.object_id.as_str(),
-                    command.version.as_str(),
+                    object_id.as_str(),
+                    version.as_str(),
                     blob,
                 )?)
             }
             None => self
                 .content
                 .put_object_version_with_expected_hash(
-                    command.object_id.as_str(),
-                    command.version.as_str(),
-                    &command.content_hash,
-                    &command.bytes,
+                    object_id.as_str(),
+                    version.as_str(),
+                    expected_hash,
+                    bytes,
                 )
                 .map_err(|error| match error {
                     ContentStoreError::BlobHashMismatch { expected, actual } => {
