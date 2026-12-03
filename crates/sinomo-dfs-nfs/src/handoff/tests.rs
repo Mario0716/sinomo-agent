@@ -171,7 +171,12 @@ async fn a_request_past_its_budget_ends_with_an_io_error_and_its_step_is_sent_un
         budgeted.lookup(&root, &filename("late")).await,
         Err(nfsstat3::NFS3ERR_NOENT)
     ));
-    assert!(budgeted.mkdir(&root, &filename("after")).await.is_ok());
+    // A new request uses the export's ordinary budget after the daemon recovers.
+    export
+        .fs
+        .mkdir(&root, &filename("after"))
+        .await
+        .expect("the same export admits a new mutation after the acknowledgment");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
