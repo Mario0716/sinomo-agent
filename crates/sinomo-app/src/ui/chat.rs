@@ -18456,9 +18456,15 @@ fn selectors(shared: &Shared, reader: &ThemeReader) -> WidgetPod {
             })
     };
 
-    let mut row = Stack::horizontal()
+    let row = Stack::horizontal()
         .gap(8.0)
-        .alignment(Alignment::Center)
+        .alignment(Alignment::Center);
+    let provider_id = shared.chat().current_provider().map(|p| p.id.clone());
+    let row = match provider_id.as_deref().and_then(|id| super::provider_icons::ProviderIcon::new(shared, id, 18.)) {
+        Some(icon) => row.with_child(icon),
+        None => row,
+    };
+    let mut row = row
         .with_child(SizedBox::new().height(SELECTOR_H).child(provider))
         .with_child(SizedBox::new().height(SELECTOR_H).child(model));
 

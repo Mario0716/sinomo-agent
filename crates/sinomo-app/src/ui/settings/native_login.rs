@@ -299,7 +299,7 @@ pub(super) fn view(shared: &Shared, reader: &ThemeReader) -> impl Widget + use<>
             .gap(10.)
             .fill_width(true)
             .max_width(700.)
-            .with_child(primary_label(&s, title));
+            .with_child(crate::ui::provider_icons::with_label(&s, p.kind.id(), primary_label(&s, title)));
         if p.status == Some(Reply::SavedLocal) {
             body = body.with_child(primary_label(
                 &s,
@@ -656,10 +656,7 @@ mod tests {
             if shared.settings().provider_add_provider_index.is_some() {
                 button("Choose provider").click()?;
             }
-            window
-                .get_by_role(sui::SemanticsRole::RadioButton)
-                .with_name(provider_display_name(kind.id()))
-                .click()?;
+            button(&provider_tile_labels(kind.id()).0).click()?;
             button("Set up CLI login").click()?;
             button("Sign in with the official CLI")
                 .expect()

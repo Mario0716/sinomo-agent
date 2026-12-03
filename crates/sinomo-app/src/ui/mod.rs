@@ -8,6 +8,7 @@ mod image_preview;
 pub(crate) mod kit;
 mod markdown_attachments;
 mod module_panels;
+mod provider_icons;
 mod module_widget;
 mod session_panels;
 pub(crate) mod status_strip;

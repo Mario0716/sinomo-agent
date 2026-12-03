@@ -9900,11 +9900,16 @@ fn provider_card(
             watch("settings provider enabled", |card| card.form.enabled),
         )
     };
+    let header = SectionCard::new(form.display_name.clone());
+    let header = match super::provider_icons::ProviderIcon::new(shared, &form.provider, 22.) {
+        Some(icon) => header.title_leading(icon),
+        None => header,
+    };
     if let Some(kind) = sinomo_lm::TaskDelegate::for_provider(&form.provider) {
         let state = shared.clone();
         let account = form.account.clone();
         return widgets::Boxed::new(
-            SectionCard::new(form.display_name.clone())
+            header
                 .description_from(text("delegate locations", |c| c.delegate_status.clone()))
                 .header_action(enable_switch)
                 .row(
@@ -10199,7 +10204,7 @@ fn provider_card(
     };
 
     widgets::Boxed::new(
-        SectionCard::new(form.display_name.clone())
+        header
             .description_from(text("settings provider description", |card| {
                 provider_card_description(&card.form)
             }))
@@ -11561,17 +11566,85 @@ fn onboarding_disclosure<W: Widget + 'static>(
         .with_child(revealed(content, open))
 }
 
-fn provider_setup_label(provider: &str) -> String {
-    let name = provider_display_name(provider);
-    if provider_uses_device_login(provider) {
-        format!("{name} (device sign-in)")
+fn provider_tile_labels(provider: &str) -> (String, &'static str) {
+    let title = match provider {
+        "agy" => "Antigravity".into(),
+        "claude-code-agent" => "Claude Code".into(),
+        "codex-agent" => "Codex CLI".into(),
+        "kimi" => "Kimi".into(),
+        "grok" => "Grok".into(),
+        _ => provider_display_name(provider),
+    };
+    let method = if sinomo_lm::TaskDelegate::for_provider(provider).is_some() {
+        "CLI sign-in"
+    } else if provider_uses_device_login(provider) {
+        "Device sign-in"
     } else if provider == "claude" {
-        "Claude (account sign-in)".into()
-    } else if sinomo_runtime::api::vault::ApiKeyProvider::from_id(provider).is_some() {
-        format!("{name} (API key)")
+        "Account sign-in"
+    } else if provider_requires_api_key(provider) {
+        "API key"
     } else {
-        name
-    }
+        "Local runtime"
+    };
+    (title, method)
+}
+
+fn provider_button_grid(
+    shared: &Shared,
+    reader: &ThemeReader,
+    open: Signal<bool>,
+) -> impl Widget + use<> {
+    const GAP: f32 = 8.;
+    let sizing = shared.clone();
+    let state = shared.clone();
+    let theme = reader.clone();
+    sui::RebuildOnConstraints::new(
+        (3, false),
+        move |constraints| {
+            let scale = sizing.borrow().text_scale.factor();
+            let min_width = super::provider_icons::ProviderTile::PREFERRED_WIDTH * scale;
+            let columns = ((constraints.max.width + GAP) / (min_width + GAP))
+                .floor()
+                .clamp(1., 3.) as usize;
+            let tile_width = (constraints.max.width - GAP * (columns - 1) as f32) / columns as f32;
+            (columns, tile_width < 178. * scale)
+        },
+        move |&(columns, stacked)| {
+            let grid = || {
+                sui::Grid::new(std::iter::repeat_n(sui::GridTrack::Fraction(1.), columns)).gap(GAP)
+            };
+            let mut chat = grid();
+            let mut delegates = grid();
+            for (index, &provider) in CONFIGURABLE_PROVIDERS.iter().enumerate() {
+                let (name, method) = provider_tile_labels(provider);
+                let s = state.clone();
+                let expanded = open.clone();
+                let button = sui::ActionCard::new(name, method).on_press(move || {
+                    if s.settings().provider_add_provider_index != Some(index) {
+                        s.settings_mut().set_provider_add_provider(index);
+                    }
+                    expanded.set(false);
+                });
+                let tile = super::provider_icons::ProviderTile::new(
+                    &state, &theme, provider, button, stacked,
+                );
+                if sinomo_lm::TaskDelegate::for_provider(provider).is_some() {
+                    delegates.push(tile);
+                } else {
+                    chat.push(tile);
+                }
+            }
+            WidgetPod::new(
+                FieldGroup::new()
+                    .fill_width(true)
+                    .gap(GAP)
+                    .with_child(primary_label(&state, "Chat and models"))
+                    .with_child(chat)
+                    .with_child(primary_label(&state, "Delegate a task"))
+                    .with_child(delegates),
+            )
+        },
+    )
 }
 
 fn setup_provider_picker(shared: &Shared, reader: &ThemeReader) -> impl Widget + use<> {
@@ -11587,44 +11660,24 @@ fn setup_provider_picker(shared: &Shared, reader: &ThemeReader) -> impl Widget +
         let selected = settings_projection(shared, "provider choice", |s| {
             s.providers.add_provider_index
         });
-        let mut chat = Flex::horizontal().wrap(FlexWrap::Wrap).gap(8.0);
-        let mut delegates = Flex::horizontal().wrap(FlexWrap::Wrap).gap(8.0);
-        for (index, provider) in CONFIGURABLE_PROVIDERS.iter().enumerate() {
-            let s = shared.clone();
-            let expanded = open.clone();
-            let choice = sui::RadioButton::new(provider_setup_label(provider))
-                .theme_when(clone_reader(reader))
-                .checked_from(derived(selected.clone(), "selected provider", move |i| {
-                    *i == Some(index)
-                }))
-                .on_change(move |_| {
-                    if s.settings().provider_add_provider_index != Some(index) {
-                        s.settings_mut().set_provider_add_provider(index);
-                    }
-                    expanded.set(false);
-                });
-            if sinomo_lm::TaskDelegate::for_provider(provider).is_some() {
-                delegates = delegates.with_child(choice);
-            } else {
-                chat = chat.with_child(choice);
-            }
-        }
-        let choices = FieldGroup::new()
-            .gap(6.)
-            .with_child(primary_label(shared, "Chat and models"))
-            .with_child(chat)
-            .with_child(primary_label(shared, "Delegate a task"))
-            .with_child(delegates);
-        let current = derived(selected, "selected provider name", |i| {
-            i.and_then(|i| CONFIGURABLE_PROVIDERS.get(i))
-                .map(|id| provider_setup_label(id))
-                .unwrap_or_default()
+        let choices = provider_button_grid(shared, reader, open.clone());
+        let state = shared.clone();
+        let current = RebuildOnChange::key_from(selected, move |index| {
+            let Some(id) = index.and_then(|i| CONFIGURABLE_PROVIDERS.get(i)) else {
+                return WidgetPod::new(SizedBox::new());
+            };
+            let (name, method) = provider_tile_labels(id);
+            WidgetPod::new(super::provider_icons::with_label(
+                &state,
+                id,
+                value_text(&state, format!("{name} · {method}")),
+            ))
         });
         let expanded = open.clone();
         let control = Flex::horizontal()
             .wrap(FlexWrap::Wrap)
             .gap(8.0)
-            .with_child(value_text_from(shared, current))
+            .with_child(current)
             .with_child(disclosure_toggle(
                 reader,
                 open.clone(),
@@ -11639,7 +11692,12 @@ fn setup_provider_picker(shared: &Shared, reader: &ThemeReader) -> impl Widget +
             group =
                 group.with_child(inline_row("Provider", control).theme_when(clone_reader(reader)));
         }
-        WidgetPod::new(group.with_child(revealed(choices, open)))
+        WidgetPod::new(group.with_child(
+            SwitchView::new()
+                .with_child(SizedBox::new())
+                .with_child(choices)
+                .selected_from(derived(open, "show provider grid", |open| usize::from(*open))),
+        ))
     })
 }
 
@@ -22264,6 +22322,82 @@ mod tests {
     }
 
     #[test]
+    fn provider_grid_reflows_and_opens_setup_from_the_keyboard() -> sui::Result<()> {
+        let shared = Shared::new(AppState::ready(Backend::local_fallback()));
+        shared.set_active_tab(Tab::Settings);
+        shared.settings_mut().open_provider_add();
+        let state = shared.clone();
+        let reader: ThemeReader =
+            Rc::new(move || settings_control_theme(&state, ControlSize::Small));
+        let app = sui_testing::TestApp::from_runtime(
+            sui::Application::new()
+                .window(
+                    sui::WindowBuilder::new()
+                        .initial_size(Size::new(640., 1100.))
+                        .root(section_providers(&shared, &reader)),
+                )
+                .build()?,
+        )?;
+        let window = app.main_window()?;
+        for (width, columns) in [(640., 3), (390., 2), (270., 1)] {
+            window
+                .root()
+                .dispatch_event(Event::Window(sui::WindowEvent::Resized(Size::new(
+                    width, 1100.,
+                ))))?;
+            app.run_until_idle()?;
+            let snapshot = window.snapshot()?;
+            let tile = |name: &str| {
+                snapshot
+                    .accessibility
+                    .nodes
+                    .iter()
+                    .find(|n| n.role == SemanticsRole::Button && n.name.as_deref() == Some(name))
+                    .unwrap_or_else(|| panic!("missing provider button {name}"))
+                    .bounds
+            };
+            let first = tile("Anthropic");
+            let next = [tile("OpenAI"), tile("Google Gemini"), tile("DeepSeek")];
+            assert_eq!(
+                1 + next.iter().filter(|r| r.y() == first.y()).count(),
+                columns
+            );
+            for rect in next {
+                assert!((rect.width() - first.width()).abs() < 1.);
+                assert_eq!(rect.height(), first.height());
+            }
+            assert!(tile("Antigravity").y() > tile("LM Studio").y());
+        }
+        let focused_provider = || -> sui::Result<Option<String>> {
+            Ok(window.snapshot()?.accessibility.nodes.into_iter()
+                .find(|n| n.state.focused).and_then(|n| n.name))
+        };
+        for _ in 0..CONFIGURABLE_PROVIDERS.len() + 2 {
+            if focused_provider()?.as_deref() == Some("OpenAI") {
+                break;
+            }
+            window.root().dispatch_event(Event::Keyboard(sui::KeyboardEvent::new(
+                "Tab", sui::KeyState::Pressed,
+            )))?;
+        }
+        assert_eq!(focused_provider()?.as_deref(), Some("OpenAI"));
+        window
+            .root()
+            .dispatch_event(Event::Keyboard(sui::KeyboardEvent::new(
+                "Enter",
+                sui::KeyState::Pressed,
+            )))?;
+        app.run_until_idle()?;
+        assert_eq!(shared.settings().provider_add_provider(), "openai");
+        window
+            .get_by_role(SemanticsRole::TextInput)
+            .with_name("provider-private-key")
+            .expect()
+            .to_be_visible()?;
+        Ok(())
+    }
+
+    #[test]
     fn provider_empty_state_explains_chat_setup_and_opens_add_form() -> sui::Result<()> {
         let backend = Backend::local_fallback();
         let shared = Shared::new(AppState::ready(backend));
@@ -22319,8 +22453,8 @@ mod tests {
 
         assert!(shared.settings().provider_add_open);
         window
-            .get_by_role(sui::SemanticsRole::RadioButton)
-            .with_name("Anthropic (API key)")
+            .get_by_role(sui::SemanticsRole::Button)
+            .with_name("Anthropic")
             .click()?;
         assert!(
             window.get_by_text("Add Anthropic").count()? >= 1,

@@ -160,6 +160,7 @@ impl CardText {
 pub(crate) struct SectionCard {
     title: String,
     title_text: Option<CardText>,
+    title_leading: Option<Boxed>,
     description: Option<CardText>,
     header_action: Option<Boxed>,
     rows: Vec<Boxed>,
@@ -170,10 +171,16 @@ impl SectionCard {
         Self {
             title: title.into(),
             title_text: None,
+            title_leading: None,
             description: None,
             header_action: None,
             rows: Vec::new(),
         }
+    }
+
+    pub(crate) fn title_leading(mut self, widget: impl Widget + 'static) -> Self {
+        self.title_leading = Some(Boxed::new(widget));
+        self
     }
 
     /// A title that follows `title`, such as a name being edited in the card.
@@ -226,8 +233,14 @@ impl SectionCard {
                 })
                 .color_when(move || palette(&color).text)
         };
-        let mut header = Column::new(reader, |theme| theme.metrics.form_section_description_gap)
-            .with_child(title);
+        let header = Column::new(reader, |theme| theme.metrics.form_section_description_gap);
+        let mut header = match self.title_leading {
+            Some(icon) => header.with_child(
+                Flex::horizontal().align_items(Alignment::Center).gap(8.)
+                    .with_item(icon, FlexItem::new().no_shrink()).with_child(title),
+            ),
+            None => header.with_child(title),
+        };
         if let Some(description) = self.description {
             let (label, _) = description.label();
             header = header.with_child(muted_text(shared, label, TextSize::Sm));

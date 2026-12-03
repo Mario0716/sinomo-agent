@@ -133,7 +133,7 @@ pub(crate) fn sync_android_system_bars(mode: theme::AppThemeMode) {
 /// tooling (visual tests) can build and render the same widget tree the app uses.
 pub fn build_application(shared: Shared) -> sui::Result<App> {
     App::new()
-        // The toolkit ships no icon art; every icon the app shows is Tabler's.
+        // Tabler supplies the interface glyphs; provider marks are bundled images.
         .icon_set(sui_tabler::TablerIconSet)
         .render_options(shared.render_options())
         .with_resources(|resources| {

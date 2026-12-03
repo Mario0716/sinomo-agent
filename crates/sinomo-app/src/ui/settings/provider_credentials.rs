@@ -389,7 +389,9 @@ pub(super) fn view(s: &Shared, r: &ThemeReader, adding: bool) -> impl Widget + u
             );
         }
         if !adding {
-            body = body.with_child(section_label(&s, format!("{name} · {}", e.target.account)));
+            body = body.with_child(crate::ui::provider_icons::with_label(
+                &s, &e.target.provider, section_label(&s, format!("{name} · {}", e.target.account)),
+            ));
         }
         if let Some(login) = settings
             .device_login
@@ -886,12 +888,12 @@ mod tests {
                 button("Choose provider").click()?;
             }
             window
-                .get_by_role(sui::SemanticsRole::RadioButton)
+                .get_by_role(sui::SemanticsRole::Button)
                 .with_name(name)
                 .click()
         };
 
-        choose("Codex (device sign-in)")?;
+        choose("Codex")?;
         button("Get Codex device code").expect().to_be_visible()?;
         assert_eq!(
             window
@@ -923,7 +925,7 @@ mod tests {
             .expect()
             .to_be_visible()?;
 
-        choose("Claude (account sign-in)")?;
+        choose("Claude")?;
         window
             .get_by_role(sui::SemanticsRole::Link)
             .with_name("Open Claude sign-in")
@@ -958,7 +960,7 @@ mod tests {
             st.open_provider_add();
         }
         app.run_until_idle()?;
-        choose("Claude (account sign-in)")?;
+        choose("Claude")?;
         button("Sign in to this account").click()?;
         window
             .get_by_role(sui::SemanticsRole::Link)
@@ -1005,8 +1007,8 @@ mod tests {
                 .with_name(name)
         };
         window
-            .get_by_role(sui::SemanticsRole::RadioButton)
-            .with_name("Anthropic (API key)")
+            .get_by_role(sui::SemanticsRole::Button)
+            .with_name("Anthropic")
             .click()?;
         button("Choose provider").expect().to_be_visible()?;
         window
