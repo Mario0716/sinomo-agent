@@ -6,6 +6,7 @@
 pub mod agents;
 pub mod app_status;
 pub mod chat;
+pub mod delegation;
 pub mod config;
 pub mod connection;
 pub mod daemon_process;

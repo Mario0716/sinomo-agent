@@ -486,9 +486,15 @@ mod tests {
                 *start_paused = true;
             }
             worker_request.payload_sobj = encode_sobj(&payload).unwrap();
-            access
-                .host_service(&worker_request)
-                .expect("bounded model transport admitted with workspace grant");
+            let result = access.host_service(&worker_request);
+            if provider == sinomo_lm::AGY_PROVIDER_ID {
+                assert!(
+                    result.is_err(),
+                    "delegation-only provider cannot power a model loop"
+                );
+            } else {
+                result.expect("bounded model transport admitted with workspace grant");
+            }
         }
         descriptor.component.requirements.clear();
         assert!(

@@ -139,6 +139,21 @@ pub(super) fn run_placed_agent(
 
 pub(super) fn run_provider_command(command: ProviderCliCommand) -> Result<(), CliError> {
     match command {
+        ProviderCliCommand::Delegate {
+            provider,
+            account,
+            task,
+            tools,
+        } => {
+            let data = SinomoDataDir::from_env_or_home()?;
+            let value = crate::delegated_tasks::run_cli(data, provider, &account, task, tools)
+                .map_err(|detail| CliError::AuthProvider { detail })?;
+            println!("{value}");
+            Ok(())
+        }
+        ProviderCliCommand::McpBridge => {
+            crate::delegated_tasks::mcp_stdio().map_err(|detail| CliError::Parse { detail })
+        }
         ProviderCliCommand::Link {
             provider,
             account,
@@ -183,7 +198,9 @@ pub(super) fn run_provider_command(command: ProviderCliCommand) -> Result<(), Cl
                     println!(
                         "{node}  {}{}",
                         login.binding,
-                        if provider == "agy" && !login.identity_observed {
+                        if sinomo_lm::TaskDelegate::for_provider(&provider).is_some()
+                            && !login.identity_observed
+                        {
                             " (identity unverified)"
                         } else {
                             ""
@@ -203,32 +220,34 @@ pub(super) fn run_provider_command(command: ProviderCliCommand) -> Result<(), Cl
                 &options.account,
                 print_device_prompt,
             ),
-            ProviderName::Agy => {
+            ProviderName::Delegate(native) => {
                 let data = SinomoDataDir::from_env_or_home()?;
-                sinomo_lm::authenticate_agy_account(&data, &options.account)?;
+                sinomo_lm::native_cli::interactive_login(&data, native, &options.account)
+                    .map_err(|detail| CliError::AuthProvider { detail })?;
                 if ClusterPaths::new(&data).state.try_exists().map_err(|e| {
                     CliError::AuthProvider {
                         detail: e.to_string(),
                     }
                 })? {
                     let (config, _) = sinomo_lm::vault::provider_configuration(&data)?;
-                    if let Some((account, shared)) =
-                        sinomo_lm::node_accounts::suggested_agy_account(
-                            &data,
-                            &config,
-                            &options.account,
-                        )
-                        .and_then(|a| a.node_account.as_ref().map(|shared| (&a.account, shared)))
+                    let identity =
+                        sinomo_lm::native_cli::reported_identity(&data, native, &options.account);
+                    if let Some(shared) = sinomo_lm::node_accounts::suggested_account(
+                        &config,
+                        native,
+                        &options.account,
+                        identity.as_deref(),
+                    )
+                    .and_then(|a| a.node_account.as_ref())
                     {
-                        let profile = options.account.replace('\'', "'\\''");
                         println!(
-                            "To confirm this login belongs to shared account {account}, run sinomo providers link agy --account '{profile}' --account-id {}.",
+                            "Sign-in complete. Confirm this profile in Settings or link it with --account-id {}.",
                             shared.id
                         );
                     } else {
                         let shared = sinomo_lm::node_accounts::link(
                             &data,
-                            sinomo_lm::AGY_PROVIDER_ID,
+                            native.id(),
                             &options.account,
                             None,
                             &[],
@@ -237,15 +256,8 @@ pub(super) fn run_provider_command(command: ProviderCliCommand) -> Result<(), Cl
                         println!("Shared account ID {}", shared.id);
                     }
                 } else {
-                    register_device_login_provider_account(
-                        sinomo_lm::AGY_PROVIDER_ID,
-                        &options.account,
-                    )?;
+                    register_device_login_provider_account(&data, native.id(), &options.account)?;
                 }
-                println!(
-                    "Antigravity sign-in saved for account {:?} on this node.",
-                    options.account
-                );
                 Ok(())
             }
             ProviderName::Anthropic => auth_api_key_provider(
@@ -285,40 +297,13 @@ pub(super) fn run_provider_command(command: ProviderCliCommand) -> Result<(), Cl
                 sinomo_runtime::api::vault::RenewalProtocol::Claude,
                 &options.account,
             ),
-            ProviderName::Agy => {
+            ProviderName::Delegate(native) => {
                 let data = SinomoDataDir::from_env_or_home()?;
-                let (config, _) = load_model_config_for_node(&data)?;
-                let account = provider_account_config(
-                    &config,
-                    sinomo_lm::AGY_PROVIDER_ID,
-                    Some(&options.account),
-                )
-                .ok_or_else(|| CliError::AuthProvider {
-                    detail: format!(
-                        "Antigravity account {:?} is not configured or enabled",
-                        options.account
-                    ),
-                })?;
-                if account.node_account.is_some() {
-                    let current = sinomo_lm::node_accounts::account(
-                        &data,
-                        sinomo_lm::AGY_PROVIDER_ID,
-                        &options.account,
-                    )
+                let row = sinomo_lm::node_accounts::account(&data, native.id(), &options.account)
                     .map_err(|detail| CliError::AuthProvider { detail })?;
-                    let (_, node, key) = sinomo_lm::node_accounts::local_member(&data)
-                        .map_err(|detail| CliError::AuthProvider { detail })?;
-                    sinomo_lm::node_accounts::authorize(&data, &current, &node, &key)
-                        .map_err(|detail| CliError::AuthProvider { detail })?;
-                    println!("This node is linked to the selected Antigravity profile.");
-                    return Ok(());
-                }
-                sinomo_lm::test_provider_account_credentials_in_data_dir(
-                    &data,
-                    sinomo_lm::AGY_PROVIDER_ID,
-                    Some(account),
-                )?;
-                println!("Isolated Antigravity turn succeeded.");
+                sinomo_lm::node_accounts::inspect_local(&data, &row)
+                    .map_err(|detail| CliError::AuthProvider { detail })?;
+                println!("This device is linked for task delegation.");
                 Ok(())
             }
             ProviderName::Anthropic => test_api_key_provider(
@@ -568,11 +553,11 @@ fn auth_codex_account(account: &str) -> Result<(), CliError> {
     )
 }
 
-fn register_device_login_provider_account(
+pub(crate) fn register_device_login_provider_account(
+    data_dir: &SinomoDataDir,
     provider: &str,
     account: &str,
 ) -> Result<PathBuf, CliError> {
-    let data_dir = SinomoDataDir::from_env_or_home()?;
     let account = normalize_provider_account_name(Some(account));
     let (mut config, config_path) = load_model_config_for_node(&data_dir)?;
     if config.accounts.iter().any(|candidate| {

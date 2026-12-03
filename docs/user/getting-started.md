@@ -264,34 +264,42 @@ account. Each linked node keeps its own login or local model service. Linking a
 node authorizes that node to run agents for itself. To let another device send
 work, approve its member ID on the execution node.
 
-For Antigravity, install the official `agy` CLI on each Linux node where you
-intend to sign in. The isolated launcher uses Python 3, bubblewrap, glibc
-`ldd`, a shell, a CA bundle and socat. Run the following as the service user
-with that node's Sinomo data directory.
+Install the official Codex, Claude Code or Antigravity CLI on each execution node.
+In **Settings → Providers**, choose its **(task delegation)** entry, then
+**Set up CLI login**. Pick the execution node and start sign-in. For Codex,
+open the sign-in link and enter the displayed device code in the browser.
+Settings updates when authorization completes. For Claude Code and Antigravity,
+enter the provider’s authorization response in Settings. Confirm the shared
+account and select the other devices that may delegate work to it. To link an existing Sinomo CLI profile, open
+**Manage CLI login** and choose **Link an existing Sinomo CLI login**.
+
+Remote sign-in requires remote management on the execution node. An operator
+enables it locally in that node's Settings. Running a delegated task uses the
+account's own device grant. Each CLI manages its credentials under its own
+Sinomo profile on the execution node. A shared account can have independent
+logins on several nodes. An available CLI-reported identity helps match them.
+Confirm the shared ID when linking another login. Codex matches the email and
+ChatGPT workspace reported by the CLI. Antigravity can report its
+identity through its status line on Linux with Python 3 and socat installed.
+Settings asks for explicit confirmation when the CLI cannot report an identity. **Unlink this node** withdraws
+its task grant and retains its local CLI profile.
+
+The `codex` and `claude` model providers use Sinomo-managed OAuth accounts.
+Choose `codex-agent`, `claude-code-agent` or `agy` to delegate a task to the
+corresponding official CLI. A Sinomo agent can list available accounts and call
+`delegate_provider_task` with a task, shared account ID and selected workspace
+tools. The CLI runs the task's agent loop. Codex uses app-server dynamic tools.
+Claude Code and Antigravity use MCP. Tool requests return to the
+calling Sinomo agent, where the session's tool plan and workspace grants apply.
+The CLI command accepts a task and an optional comma-separated list of Sinomo tools
+to expose from the current workspace. It returns the answer and reported usage.
+Profile and tool isolation depend on the execution host's OS permissions.
 
 ```sh
-sinomo providers auth agy --account work
-sinomo providers locations agy --account work
+sinomo providers delegate codex-agent --account work --tools read_file --task "Summarize README.md"
+sinomo providers delegate claude-code-agent --account work --task "Review this proposed design: …"
+sinomo providers delegate agy --account work --tools read_file --task "Read README.md and summarize the setup"
 ```
-
-The first clustered sign-in creates the shared account. On another node, sign
-in independently, then confirm the account ID printed by the first node.
-
-```sh
-sinomo providers link agy --account work --account-id "$ACCOUNT_ID"
-```
-
-A local profile may have a different name. If the CLI reports the same identity,
-Sinomo suggests the existing shared account. Pass the local profile name to
-`link --account` and confirm the shared ID. Only the execution node retains
-that profile name.
-
-The CLI keeps its credentials and configuration in that node's isolated home.
-Sinomo checks the email reported by the CLI's status line when available.
-The catalog stores an account-specific digest and marks a login with unavailable
-identity evidence as unverified. A conflicting reported identity blocks the link.
-Shared Antigravity logins are visible in Settings. Delegated CLI execution is
-a separate capability.
 
 To place Sinomo agents on a node running Ollama or LM Studio, link the service
 there. The account's endpoint must be a loopback URL. Use `lmstudio` for LM Studio.

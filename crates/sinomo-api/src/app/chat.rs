@@ -168,6 +168,8 @@ pub enum ChatWorkspaceChange {
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, Eq, PartialEq)]
 pub struct ProviderCapabilities {
+    #[serde(default)]
+    pub task_delegation: bool,
     pub responses_http: bool,
     pub responses_websocket: bool,
     pub realtime_websocket: bool,

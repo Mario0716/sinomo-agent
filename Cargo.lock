@@ -11311,6 +11311,7 @@ dependencies = [
  "sinomo-runtime",
  "sinomo-testdir",
  "sinomo-video",
+ "tempfile",
  "time",
  "tokenizers 0.23.1",
  "tokio",

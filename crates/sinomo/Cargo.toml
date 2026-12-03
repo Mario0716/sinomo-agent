@@ -5,7 +5,7 @@ description = "Sinomo"
 authors = ["Infinity_X <Infinity_X@sinomo.net>"]
 edition.workspace = true
 rust-version.workspace = true
-include = ["**/*.rs", "build.rs", "Cargo.toml"]
+include = ["**/*.rs", "tests/fixtures/delegated_cli.py", "build.rs", "Cargo.toml"]
 
 [package.metadata.sinomo]
 ring = "application"

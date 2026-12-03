@@ -11,6 +11,41 @@ pub const ANTHROPIC_DEFAULT_MODEL: &str = "claude-sonnet-5-5";
 pub const ANTHROPIC_PROVIDER_ID: &str = "anthropic";
 pub const CLAUDE_CODE_PROVIDER_ID: &str = "claude-code";
 pub const AGY_PROVIDER_ID: &str = "agy";
+pub const CODEX_DELEGATE_ID: &str = "codex-agent";
+pub const CLAUDE_DELEGATE_ID: &str = "claude-code-agent";
+
+/// CLI accounts run a complete delegated task with the vendor's own agent loop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TaskDelegate {
+    ClaudeCode,
+    Antigravity,
+    Codex,
+}
+impl TaskDelegate {
+    pub fn for_provider(id: &str) -> Option<Self> {
+        match id {
+            CODEX_DELEGATE_ID => Some(Self::Codex),
+            CLAUDE_DELEGATE_ID => Some(Self::ClaudeCode),
+            AGY_PROVIDER_ID | "antigravity" => Some(Self::Antigravity),
+            _ => None,
+        }
+    }
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Codex => CODEX_DELEGATE_ID,
+            Self::ClaudeCode => CLAUDE_DELEGATE_ID,
+            Self::Antigravity => AGY_PROVIDER_ID,
+        }
+    }
+    pub const fn program(self) -> &'static str {
+        match self {
+            Self::Codex => "codex",
+            Self::ClaudeCode => "claude",
+            Self::Antigravity => "agy",
+        }
+    }
+}
 pub const CODEX_CLI_PROVIDER_ID: &str = "codex-cli";
 pub const DEEPSEEK_PROVIDER_ID: &str = "deepseek";
 pub const GEMINI_DEFAULT_MODEL: &str = "gemini-3.8-flash";
@@ -403,7 +438,7 @@ pub fn configured_chat_default(
             .into_iter()
             .flatten()
             .flat_map(|c| &c.accounts)
-            .filter(|a| a.enabled && !(a.provider == AGY_PROVIDER_ID && a.node_account.is_some()))
+            .filter(|a| a.enabled && TaskDelegate::for_provider(&a.provider).is_none())
     };
     let (provider, account, model) = if let Some(provider) = explicit {
         let account = normalize_provider_account_name(
@@ -413,11 +448,7 @@ pub fn configured_chat_default(
                 .find_map(|c| c.default_account.as_deref()),
         );
         let selected_key = provider_health_account_key(provider, &account);
-        if provider == AGY_PROVIDER_ID
-            && configs.iter().flatten().flat_map(|c| &c.accounts).any(|a| {
-                a.provider == AGY_PROVIDER_ID && a.account == account && a.node_account.is_some()
-            })
-        {
+        if TaskDelegate::for_provider(provider).is_some() {
             return None;
         }
         let model = configs
@@ -568,6 +599,8 @@ pub fn normalize_model_provider(provider: &str) -> Option<String> {
     match model_transport_id(provider) {
         GITHUB_COPILOT_PROVIDER_ID => Some(GITHUB_COPILOT_PROVIDER_ID.to_string()),
         AGY_PROVIDER_ID => Some(AGY_PROVIDER_ID.to_string()),
+        CODEX_DELEGATE_ID => Some(CODEX_DELEGATE_ID.into()),
+        CLAUDE_DELEGATE_ID => Some(CLAUDE_DELEGATE_ID.into()),
         CODEX_PROVIDER_ID => Some(CODEX_PROVIDER_ID.to_string()),
         CLAUDE_PROVIDER_ID | "claude-subscription" | "anthropic-oauth" => {
             Some(CLAUDE_PROVIDER_ID.to_string())

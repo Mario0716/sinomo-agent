@@ -99,7 +99,7 @@ pub fn register_storage_paths(
         "sinomo-local",
         StorageRing::Application,
         "providers",
-        "legacy external provider credential and configuration files",
+        "node-local provider profiles, account bindings and delegated task receipts",
     )?;
     layout.register_escape_path(
         "sinomo-local",

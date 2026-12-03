@@ -104,8 +104,8 @@ impl HostedChatService {
         let env = self.environment()?;
         let (cluster, origin, key) = node_accounts::local_member(&env.data_dir)?;
         let session = req.session_id(&cluster, &origin);
-        if req.provider == sinomo_lm::AGY_PROVIDER_ID {
-            return Err("Antigravity logins are for delegated Antigravity tasks. Choose an inference provider for a Sinomo agent.".into());
+        if sinomo_lm::TaskDelegate::for_provider(&req.provider).is_some() {
+            return Err("CLI logins are for delegated tasks. Choose an inference provider for a Sinomo agent.".into());
         }
         let account = node_accounts::account(&env.data_dir, &req.provider, &req.account)?;
         let shared = account

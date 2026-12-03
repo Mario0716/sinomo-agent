@@ -331,6 +331,79 @@ impl<'a> AgentToolOrchestrator<'a> {
         )
     }
 
+    fn scope_delegate(
+        &self,
+        registry: &AgentToolRegistry,
+        session: &InteractionSession,
+        plan: &AgentToolPlan,
+        call: &AgentToolCall,
+        step: usize,
+        cancel: &AgentCancellationToken,
+        mut progress: AgentToolProgressSink,
+    ) -> AgentToolProgressSink {
+        if !plan
+            .descriptor(&call.tool)
+            .is_some_and(|d| d.spec.kind == crate::AgentToolKind::DelegateProviderTask)
+        {
+            return progress;
+        }
+        use crate::AgentToolKind as K;
+        let tools = plan
+            .model_visible_descriptors()
+            .into_iter()
+            .filter(|d| {
+                matches!(
+                    d.spec.kind,
+                    K::ReadFile
+                        | K::ReadSifs
+                        | K::WriteSifs
+                        | K::ListSifs
+                        | K::RunShellCommand
+                        | K::ListFiles
+                        | K::WriteFile
+                        | K::EditFile
+                        | K::ApplyPatch
+                        | K::SearchFiles
+                        | K::GitDiff
+                        | K::ChangedFiles
+                        | K::ClusterStatus
+                ) && plan.is_executable(&d.spec.name)
+                    && self.tool_surface.evaluate_descriptor(d).allowed
+            })
+            .collect::<Vec<_>>();
+        let registry = registry.clone();
+        let session = session.clone();
+        let plan = plan.clone();
+        let surface = self.tool_surface.clone();
+        let context = self.run_context.clone();
+        let cancel = cancel.clone();
+        let limit = self.max_tool_calls_per_step;
+        let sink = progress.clone();
+        let permitted = tools
+            .iter()
+            .map(|d| d.spec.name.clone())
+            .collect::<Vec<_>>();
+        progress.delegated_tools = Some(std::sync::Arc::new(crate::DelegatedToolAccess {
+            tools,
+            invoke: Box::new(move |call, index| {
+                if !permitted.contains(&call.tool) {
+                    return Err("Tool is outside this delegated task.".into());
+                }
+                Ok(AgentToolOrchestrator::new(&surface, limit, &context)
+                    .execute_with_cancellation_and_progress(
+                        &registry,
+                        &session,
+                        &plan,
+                        step,
+                        index,
+                        &call,
+                        cancel.clone(),
+                        sink.for_delegated_call(index, step, &call),
+                    ))
+            }),
+        }));
+        progress
+    }
     pub fn execute_with_cancellation_and_progress(
         &self,
         registry: &AgentToolRegistry,
@@ -511,8 +584,16 @@ impl<'a> AgentToolOrchestrator<'a> {
                     call_index,
                     call,
                     tool_plan.registry_generation,
-                    cancellation_token,
-                    progress_sink,
+                    cancellation_token.clone(),
+                    self.scope_delegate(
+                        registry,
+                        session,
+                        tool_plan,
+                        call,
+                        step_index,
+                        &cancellation_token,
+                        progress_sink,
+                    ),
                 ),
                 None,
             )
@@ -1310,8 +1391,16 @@ impl<'a> AgentToolOrchestrator<'a> {
             call_index,
             &target_call,
             tool_plan.registry_generation,
-            cancellation_token,
-            progress_sink,
+            cancellation_token.clone(),
+            self.scope_delegate(
+                registry,
+                session,
+                tool_plan,
+                &target_call,
+                step_index,
+                &cancellation_token,
+                progress_sink,
+            ),
         );
         let target_record = AgentToolOrchestrationRecord {
             surface_id: self.tool_surface.surface_id.clone(),

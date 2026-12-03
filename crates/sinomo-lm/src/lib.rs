@@ -1,6 +1,6 @@
 //! Language model provider contracts and integrations.
 
-mod agy;
+pub mod native_cli;
 mod anthropic;
 mod api_key;
 mod catalog;
@@ -32,8 +32,7 @@ pub mod vault;
 mod vendor_api;
 mod video_grounding;
 
-use agy::AgyProvider;
-pub use agy::{agy_account_signed_in, authenticate_agy_account};
+pub use sinomo_runtime::api::lm::{TaskDelegate, CLAUDE_DELEGATE_ID, CODEX_DELEGATE_ID};
 pub use sinomo_runtime::api::lm::AGY_PROVIDER_ID;
 use sinomo_runtime::api::lm::{model_transport_id, transport_model_id};
 
@@ -1999,7 +1998,7 @@ pub(crate) fn normalize_configurable_model_provider(provider: &str) -> Option<St
     if provider == SCRIPTED_PROVIDER_ID {
         return Some(SCRIPTED_PROVIDER_ID.to_string());
     }
-    normalize_model_provider(provider)
+    normalize_model_provider(provider).filter(|id| TaskDelegate::for_provider(id).is_none())
 }
 
 pub fn resolve_default_model(
@@ -2014,6 +2013,18 @@ pub fn resolve_default_model_with_health(
     fallback_config: Option<&ModelConfig>,
     health: Option<&LanguageModelProviderHealthConfig>,
 ) -> Result<ResolvedDefaultModel, LanguageModelError> {
+    if let Some(provider) = [model_config, fallback_config]
+        .into_iter()
+        .flatten()
+        .find_map(|c| c.default_provider.as_deref())
+        && TaskDelegate::for_provider(provider).is_some()
+    {
+        return Err(LanguageModelError::ProviderInvocationFailed {
+            provider: provider.into(),
+            model: PROVIDER_DEFAULT_MODEL.into(),
+            detail: "Select an inference provider for this model default.".into(),
+        });
+    }
     if let Some(resolved) = configured_chat_default(model_config, fallback_config, health) {
         if normalize_configurable_model_provider(&resolved.provider).is_none() {
             return Err(LanguageModelError::ProviderInvocationFailed {
@@ -2199,7 +2210,6 @@ pub use sinomo_runtime::api::lm::normalize_model_id_for_provider;
 pub fn default_model_provider_ids() -> &'static [&'static str] {
     &[
         GitHubCopilotProvider::PROVIDER_ID,
-        AGY_PROVIDER_ID,
         CODEX_PROVIDER_ID,
         ClaudeProvider::PROVIDER_ID,
         AnthropicProvider::PROVIDER_ID,
@@ -2217,6 +2227,12 @@ pub fn default_model_provider_ids() -> &'static [&'static str] {
 pub use sinomo_runtime::api::lm::normalize_model_provider;
 
 pub fn provider_capabilities(provider: &str) -> LanguageModelProviderCapabilities {
+    if TaskDelegate::for_provider(provider).is_some() {
+        return LanguageModelProviderCapabilities {
+            task_delegation: true,
+            ..Default::default()
+        };
+    }
     if let Some(provider) = RealtimeAudioProvider::from_id(provider) {
         return provider.capabilities();
     }
@@ -2323,10 +2339,6 @@ pub fn provider_known_model_ids(provider: &str) -> Vec<String> {
 pub fn provider_available_model_ids(provider: &str) -> Result<Vec<String>, LanguageModelError> {
     let provider = model_transport_id(provider);
     match provider {
-        AGY_PROVIDER_ID => {
-            AgyProvider::new(&provider_data_dir(provider)?, PROVIDER_DEFAULT_MODEL, None)
-                .available_models()
-        }
         GitHubCopilotProvider::PROVIDER_ID => {
             let (provider, _) = github_copilot_provider()?;
             provider.list_models()
@@ -2407,12 +2419,6 @@ pub fn provider_available_model_ids_for_account(
         .filter(|model| !model.trim().is_empty())
         .map(str::to_string);
     let mut models = match provider {
-        AGY_PROVIDER_ID => AgyProvider::new(
-            &provider_data_dir(provider)?,
-            PROVIDER_DEFAULT_MODEL,
-            account.map(|a| a.account.as_str()),
-        )
-        .available_models()?,
         AnthropicProvider::PROVIDER_ID => {
             let mut config = AnthropicConfig::default();
             apply_account_to_api_config(
@@ -2967,6 +2973,13 @@ fn configured_model_provider(
     model: &str,
     account: Option<&ProviderAccountConfig>,
 ) -> Result<Box<dyn LanguageModelProvider>, LanguageModelError> {
+    if TaskDelegate::for_provider(provider).is_some() {
+        return Err(LanguageModelError::ProviderInvocationFailed {
+            provider: provider.into(),
+            model: model.into(),
+            detail: "Use task delegation for this CLI account.".into(),
+        });
+    }
     let transport = model_transport_id(provider);
     if let Some(p) = node_accounts::PlacementScope::current()
         && (p.request.provider != transport
@@ -2985,11 +2998,6 @@ fn configured_model_provider(
             provider: provider.into(),
             detail,
         };
-        if transport == AGY_PROVIDER_ID {
-            return Err(deny(
-                "Shared Antigravity accounts are reserved for delegated CLI tasks.".into(),
-            ));
-        }
         let placement = node_accounts::PlacementScope::current().ok_or_else(|| {
             deny("Start a provider-placed agent session to use this account.".into())
         })?;
@@ -3043,11 +3051,6 @@ fn configured_protocol_provider(
             });
             Ok(Box::new(provider))
         }
-        AGY_PROVIDER_ID => Ok(Box::new(AgyProvider::new(
-            data_dir,
-            model,
-            account.map(|a| a.account.as_str()),
-        ))),
         CODEX_PROVIDER_ID => {
             let credentials_path = data_dir.provider_credentials_file(CODEX_PROVIDER_ID);
             Ok(Box::new(
@@ -4111,6 +4114,8 @@ pub struct LanguageModelProviderInfo {
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, Eq, PartialEq)]
 pub struct LanguageModelProviderCapabilities {
     #[serde(default)]
+    pub task_delegation: bool,
+    #[serde(default)]
     pub responses_http: bool,
     #[serde(default)]
     pub responses_websocket: bool,
@@ -4135,6 +4140,7 @@ pub struct LanguageModelProviderCapabilities {
 impl LanguageModelProviderCapabilities {
     pub const fn responses_http() -> Self {
         Self {
+            task_delegation: false,
             responses_http: true,
             responses_websocket: false,
             realtime_websocket: false,
@@ -4150,6 +4156,7 @@ impl LanguageModelProviderCapabilities {
 
     pub const fn openai() -> Self {
         Self {
+            task_delegation: false,
             responses_http: true,
             responses_websocket: false,
             realtime_websocket: true,
@@ -4170,6 +4177,7 @@ impl LanguageModelProviderCapabilities {
     /// realtime API directly, so both of its transports are available.
     pub const fn codex() -> Self {
         Self {
+            task_delegation: false,
             responses_http: true,
             responses_websocket: false,
             realtime_websocket: true,
@@ -4185,6 +4193,7 @@ impl LanguageModelProviderCapabilities {
 
     pub const fn local_responses() -> Self {
         Self {
+            task_delegation: false,
             responses_http: true,
             responses_websocket: false,
             realtime_websocket: false,
@@ -4200,6 +4209,7 @@ impl LanguageModelProviderCapabilities {
 
     pub const fn minicpm_realtime() -> Self {
         Self {
+            task_delegation: false,
             responses_http: false,
             responses_websocket: false,
             realtime_websocket: true,
@@ -5953,12 +5963,17 @@ data: third
     }
 
     #[test]
-    fn saved_agy_selection_requires_its_own_profile_without_host_consent() {
-        let root = sinomo_testdir::TestDir::new("agy-isolated-selection");
+    fn saved_agy_selection_is_delegation_only() {
+        let root = sinomo_testdir::TestDir::new("agy-delegate-only");
         let data = SinomoDataDir::new(&root);
-        let info = configured_model_provider_info(&data, "antigravity", "saved-model", None, None)
-            .unwrap();
-        assert_eq!(info.host_access, LanguageModelHostAccess::Bounded);
+        for id in ["antigravity", "agy", CLAUDE_DELEGATE_ID, CODEX_DELEGATE_ID] {
+            assert!(
+                configured_model_provider_info(&data, id, "saved-model", None, None)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("delegation")
+            );
+        }
         let mut events = Vec::new();
         let error = complete_configured_model_request_streaming_events_with_account(
             &data,

@@ -16,7 +16,7 @@ pub enum ProviderName {
     OpenAi,
     DeepSeek,
     Gemini,
-    Agy,
+    Delegate(crate::TaskDelegate),
     Nvidia,
     Grok,
     Kimi,
@@ -24,6 +24,13 @@ pub enum ProviderName {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProviderCliCommand {
+    McpBridge,
+    Delegate {
+        provider: crate::TaskDelegate,
+        account: String,
+        task: String,
+        tools: Vec<String>,
+    },
     Auth(ProviderCommandOptions),
     Test(ProviderCommandOptions),
     Link {
@@ -60,6 +67,8 @@ fn provider_value() -> CliValueSpec {
             CliAutocompleteChoice::new("anthropic", "Anthropic API provider"),
             CliAutocompleteChoice::new("openai", "OpenAI API provider"),
             CliAutocompleteChoice::new("deepseek", "DeepSeek API provider"),
+            CliAutocompleteChoice::new("codex-agent", "Codex task delegation"),
+            CliAutocompleteChoice::new("claude-code-agent", "Claude Code task delegation"),
             CliAutocompleteChoice::new("agy", "Isolated Antigravity CLI"),
             CliAutocompleteChoice::new("antigravity", "Isolated Antigravity CLI"),
             CliAutocompleteChoice::new("gemini", "Gemini API provider"),
@@ -85,6 +94,39 @@ fn providers_cli_spec() -> CliCommandSpec {
     CliCommandSpec::new("providers", "manage model provider credentials")
         .help_on_empty()
         .with_children([
+            CliCommandSpec::new("delegate", "run one task on a linked CLI account")
+                .with_positionals([CliPositionalSpec::required(
+                    CliValueSpec::new("provider", "task provider")
+                        .with_choices(
+                            ["claude-code-agent", "codex-agent", "agy"]
+                                .into_iter()
+                                .map(|s| CliAutocompleteChoice::new(s, "task delegate"))
+                                .collect::<Vec<_>>(),
+                        )
+                        .restricted(),
+                )])
+                .with_options([
+                    CliOptionSpec::value(
+                        "--task",
+                        "instructions for the delegate",
+                        CliValueSpec::new("text", "task"),
+                    ),
+                    CliOptionSpec::value(
+                        "--tools",
+                        "comma-separated Sinomo workspace tools to grant",
+                        CliValueSpec::new("tools", "tool names"),
+                    ),
+                    CliOptionSpec::value(
+                        "--account",
+                        "shared account name",
+                        CliValueSpec::new("name", "account"),
+                    ),
+                ]),
+            CliCommandSpec::new(
+                "mcp-bridge",
+                "serve the task-scoped Sinomo MCP tools over stdio",
+            )
+            .hidden(),
             action("auth", "store or refresh provider credentials"),
             action("test", "test configured provider credentials"),
             node_account_action(
@@ -123,7 +165,7 @@ fn node_account_action(name: &'static str, about: &'static str) -> CliCommandSpe
         .with_positionals([CliPositionalSpec::required(
             CliValueSpec::new("provider", "node-local provider")
                 .with_choices(
-                    ["agy", "ollama", "lmstudio"]
+                    ["agy", "claude-code-agent", "codex-agent", "ollama", "lmstudio"]
                         .into_iter()
                         .map(|p| CliAutocompleteChoice::new(p, "node-local provider"))
                         .collect::<Vec<_>>(),
@@ -135,6 +177,33 @@ fn node_account_action(name: &'static str, about: &'static str) -> CliCommandSpe
 fn parse_provider_matches(
     matches: &CliCommandMatches,
 ) -> Result<ProviderCliCommand, CliParseError> {
+    if matches.command_name() == "delegate" {
+        let invalid = || CliParseError::Parse {
+            detail: "Specify a CLI provider and --task.".into(),
+        };
+        return Ok(ProviderCliCommand::Delegate {
+            provider: matches
+                .positionals()
+                .first()
+                .and_then(|s| crate::TaskDelegate::for_provider(s))
+                .ok_or_else(invalid)?,
+            account: normalize_provider_account_name(matches.value("--account")),
+            tools: matches
+                .value("--tools")
+                .into_iter()
+                .flat_map(|v| v.split(','))
+                .map(|s| s.trim().into())
+                .collect(),
+            task: matches
+                .value("--task")
+                .filter(|t| !t.trim().is_empty())
+                .ok_or_else(invalid)?
+                .into(),
+        });
+    }
+    if matches.command_name() == "mcp-bridge" {
+        return Ok(ProviderCliCommand::McpBridge);
+    }
     if matches!(matches.command_name(), "link" | "unlink" | "locations") {
         let provider = matches.positionals()[0].clone();
         let account = normalize_provider_account_name(matches.value("--account"));
@@ -173,7 +242,7 @@ fn parse_provider_matches(
         "openai" => ProviderName::OpenAi,
         "deepseek" => ProviderName::DeepSeek,
         "gemini" => ProviderName::Gemini,
-        "agy" | "antigravity" => ProviderName::Agy,
+        id if let Some(kind) = crate::TaskDelegate::for_provider(id) => ProviderName::Delegate(kind),
         "nvidia" => ProviderName::Nvidia,
         "grok" | "xai" => ProviderName::Grok,
         "kimi" | "moonshot" => ProviderName::Kimi,

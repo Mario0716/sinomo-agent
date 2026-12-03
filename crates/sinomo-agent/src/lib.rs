@@ -490,6 +490,7 @@ impl AgentToolSpec {
 #[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentToolKind {
+    DelegateProviderTask,
     StartAsyncTask,
     InspectAsyncTask,
     CancelAsyncTask,

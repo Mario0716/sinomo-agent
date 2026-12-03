@@ -331,6 +331,8 @@ pub struct SettingsState {
     pub provider_add_account: String,
     credentials: credentials::CredentialForm,
     provider_editor: Option<provider_credentials::Editor>,
+    native_login: Option<native_login::Panel>,
+    native_login_epoch: u64,
     provider_status_checked: Option<Instant>,
     provider_editor_epoch: u64,
     pub provider_add_model: String,
@@ -607,7 +609,7 @@ enum ProviderAddAuth {
     #[default]
     DeviceLogin,
     None,
-    Agy,
+    NativeCli,
     Vault,
 }
 
@@ -725,6 +727,8 @@ struct SettingsStructureSnapshot {
     credential_reset: u64,
     provider_editor_epoch: u64,
     provider_editor_open: bool,
+    native_login_open: bool,
+    native_login_epoch: u64,
     credential_filter: u64,
     node_target: (Option<String>, bool, Option<String>),
     selected: Option<SettingsSection>,
@@ -800,8 +804,10 @@ pub(crate) fn settings_structure_key(shared: &Shared) -> SettingsStructureKey {
             .is_some()
             {
                 ProviderAddAuth::Vault
-            } else if settings.provider_add_provider() == sinomo_lm::AGY_PROVIDER_ID {
-                ProviderAddAuth::Agy
+            } else if sinomo_lm::TaskDelegate::for_provider(settings.provider_add_provider())
+                .is_some()
+            {
+                ProviderAddAuth::NativeCli
             } else {
                 ProviderAddAuth::None
             },
@@ -968,6 +974,8 @@ pub(crate) fn settings_structure_key(shared: &Shared) -> SettingsStructureKey {
             credential_reset: settings.credentials.reset,
             provider_editor_epoch: settings.provider_editor_epoch,
             provider_editor_open: settings.provider_editor.is_some(),
+            native_login_open: settings.native_login.is_some(),
+            native_login_epoch: settings.native_login_epoch,
             credential_filter: settings.credentials.filter_version,
             node_target: (
                 settings.module_selected_node_id.clone(),
@@ -1953,6 +1961,8 @@ impl SettingsState {
             provider_add_account: "default".to_string(),
             credentials: Default::default(),
             provider_editor: None,
+            native_login: None,
+            native_login_epoch: 0,
             provider_editor_epoch: 0,
             provider_status_checked: None,
             provider_add_model: provider_default_model(CONFIGURABLE_PROVIDERS[0]),
@@ -2081,6 +2091,8 @@ impl SettingsState {
             provider_add_account: "default".to_string(),
             credentials: Default::default(),
             provider_editor: None,
+            native_login: None,
+            native_login_epoch: 0,
             provider_editor_epoch: 0,
             provider_status_checked: None,
             provider_add_model: provider_default_model(CONFIGURABLE_PROVIDERS[0]),
@@ -6794,6 +6806,7 @@ fn queue_settings_operation(
 }
 
 pub(crate) fn pump_background_operations(shared: &Shared) -> bool {
+    let native_changed = native_login::pump(shared);
     if matches!(shared.active_tab(), Tab::Settings | Tab::Sinomo) {
         let in_chat = shared.active_tab() == Tab::Sinomo;
         let keys = {
@@ -6839,7 +6852,7 @@ pub(crate) fn pump_background_operations(shared: &Shared) -> bool {
         if refresh_providers {
             return true;
         }
-        return false;
+        return native_changed;
     }
     for scope in shared.workspace_scopes() {
         if scope.workspace_kind() != Some(crate::state::WorkspaceTabKind::Chat) {
@@ -9826,6 +9839,32 @@ fn provider_card(
             watch("settings provider enabled", |card| card.form.enabled),
         )
     };
+    if let Some(kind) = sinomo_lm::TaskDelegate::for_provider(&form.provider) {
+        let state = shared.clone();
+        let account = form.account.clone();
+        return widgets::Boxed::new(
+            SectionCard::new(form.display_name.clone())
+                .description_from(text("delegate locations", |c| {
+                    provider_card_description(&c.form)
+                }))
+                .header_action(enable_switch)
+                .row(
+                    SettingRow::new("Task delegation")
+                        .help("Sign in independently on each execution node.")
+                        .control(sui::Button::new("Manage CLI login").on_press(move || {
+                            let binding = state
+                                .settings()
+                                .provider_forms
+                                .iter()
+                                .find(|f| f.provider == kind.id() && f.account == account)
+                                .and_then(|f| f.node_account.clone());
+                            native_login::open(&state, kind, account.clone(), binding);
+                        }))
+                        .build(shared),
+                )
+                .build(shared, reader),
+        );
+    }
     let health = card.select_named("settings provider health", |card| {
         if card.form.binding_status
             == Some(sinomo_runtime::api::vault::provider::BindingStatus::Missing)
@@ -10073,77 +10112,79 @@ fn provider_card(
         )
     };
 
-    SectionCard::new(form.display_name.clone())
-        .description_from(text("settings provider description", |card| {
-            provider_card_description(&card.form)
-        }))
-        .header_action(header_actions)
-        .row(provider_credentials::access_row(
-            shared,
-            reader,
-            card.clone(),
-        ))
-        .row(revealed(
-            SettingRow::new("Link this device")
-                .help_from(text("settings provider link instruction", |card| {
-                    provider_link_instruction(&card.form)
-                }))
-                .build(shared),
-            watch("settings node-local account", |card| {
-                sinomo_lm::node_accounts::manages(&card.form.provider)
-            }),
-        ))
-        .row(
-            SettingRow::new("Connection")
-                .help_from(connection_help)
-                .control(test_control)
-                .build(shared),
-        )
-        .row(revealed(
-            error_row,
-            watch("settings provider has error", |card| {
-                card.health.error.is_some()
-            }),
-        ))
-        .row(revealed(
-            SettingRow::new("Chat routing")
-                .help("New chats use the default account unless you pick another.")
-                .control(chat_default_control)
-                .build(shared),
-            watch("settings inference routing", |card| {
-                card.form.provider != "agy" || card.form.node_account.is_none()
-            }),
-        ))
-        .row(model_row)
-        .row(revealed(
-            SettingRow::new("Model discovery")
-                .help_from(discovery_error)
-                .build(shared),
-            has_discovery_error,
-        ))
-        .row(usage_summary)
-        .row(revealed(
-            usage_details,
-            watch("settings provider usage shown", |card| {
-                card.usage && card.health.usage.is_some()
-            }),
-        ))
-        .row(revealed(
-            SettingRow::new("Status")
-                .value_from(shared, status)
-                .build(shared),
-            has_status,
-        ))
-        .row(Align::new(
-            Alignment::Start,
-            Alignment::Center,
-            detail_button,
-        ))
-        .row(revealed(
-            advanced,
-            watch("settings provider advanced shown", |card| card.advanced),
-        ))
-        .build(shared, reader)
+    widgets::Boxed::new(
+        SectionCard::new(form.display_name.clone())
+            .description_from(text("settings provider description", |card| {
+                provider_card_description(&card.form)
+            }))
+            .header_action(header_actions)
+            .row(provider_credentials::access_row(
+                shared,
+                reader,
+                card.clone(),
+            ))
+            .row(revealed(
+                SettingRow::new("Link this device")
+                    .help_from(text("settings provider link instruction", |card| {
+                        provider_link_instruction(&card.form)
+                    }))
+                    .build(shared),
+                watch("settings node-local account", |card| {
+                    sinomo_lm::node_accounts::manages(&card.form.provider)
+                }),
+            ))
+            .row(
+                SettingRow::new("Connection")
+                    .help_from(connection_help)
+                    .control(test_control)
+                    .build(shared),
+            )
+            .row(revealed(
+                error_row,
+                watch("settings provider has error", |card| {
+                    card.health.error.is_some()
+                }),
+            ))
+            .row(revealed(
+                SettingRow::new("Chat routing")
+                    .help("New chats use the default account unless you pick another.")
+                    .control(chat_default_control)
+                    .build(shared),
+                watch("settings inference routing", |card| {
+                    card.form.provider != "agy" || card.form.node_account.is_none()
+                }),
+            ))
+            .row(model_row)
+            .row(revealed(
+                SettingRow::new("Model discovery")
+                    .help_from(discovery_error)
+                    .build(shared),
+                has_discovery_error,
+            ))
+            .row(usage_summary)
+            .row(revealed(
+                usage_details,
+                watch("settings provider usage shown", |card| {
+                    card.usage && card.health.usage.is_some()
+                }),
+            ))
+            .row(revealed(
+                SettingRow::new("Status")
+                    .value_from(shared, status)
+                    .build(shared),
+                has_status,
+            ))
+            .row(Align::new(
+                Alignment::Start,
+                Alignment::Center,
+                detail_button,
+            ))
+            .row(revealed(
+                advanced,
+                watch("settings provider advanced shown", |card| card.advanced),
+            ))
+            .build(shared, reader),
+    )
 }
 
 /// The default model: a select over the known and discovered models, or a text field.
@@ -10601,7 +10642,9 @@ fn provider_card_description(form: &ProviderForm) -> String {
             .nodes
             .iter()
             .map(|(node, login)| {
-                if form.provider == "agy" && !login.identity_observed {
+                if sinomo_lm::TaskDelegate::for_provider(&form.provider).is_some()
+                    && !login.identity_observed
+                {
                     format!("{node} (identity unverified)")
                 } else {
                     node.to_string()
@@ -11220,7 +11263,11 @@ pub(super) fn chat_account_access(
 /// only switches between them, so neither loses its scroll, fields, or focus.
 fn section_providers(shared: &Shared, reader: &ThemeReader) -> impl Widget + use<> {
     let selection = settings_projection(shared, "provider settings page", |snapshot| {
-        if snapshot.providers.add_open { 1 } else if snapshot.provider_editor_open {
+        if snapshot.native_login_open {
+            3
+        } else if snapshot.providers.add_open {
+            1
+        } else if snapshot.provider_editor_open {
             2
         } else {
             usize::from(snapshot.providers.add_open)
@@ -11230,6 +11277,7 @@ fn section_providers(shared: &Shared, reader: &ThemeReader) -> impl Widget + use
         .with_child(provider_list_view(shared, reader))
         .with_child(provider_add_view(shared, reader))
         .with_child(provider_credentials::view(shared, reader, false))
+        .with_child(native_login::view(shared, reader))
         .selected_from(selection)
 }
 
@@ -11512,7 +11560,7 @@ fn provider_add_view(shared: &Shared, reader: &ThemeReader) -> impl Widget + use
     let private = settings_projection(shared, "provider uses protected setup", |s| {
         matches!(
             s.providers.add_auth,
-            ProviderAddAuth::DeviceLogin | ProviderAddAuth::Vault
+            ProviderAddAuth::DeviceLogin | ProviderAddAuth::Vault | ProviderAddAuth::NativeCli
         )
     });
     let advanced = FieldGroup::new()
@@ -11544,7 +11592,9 @@ fn provider_add_view(shared: &Shared, reader: &ThemeReader) -> impl Widget + use
                 .selected_from(settings_projection(
                     shared,
                     "settings provider add CLI endpoint",
-                    |snapshot| usize::from(snapshot.providers.add_auth == ProviderAddAuth::Agy),
+                    |snapshot| {
+                        usize::from(snapshot.providers.add_auth == ProviderAddAuth::NativeCli)
+                    },
                 )),
         );
     let body = FieldGroup::new()
@@ -11556,26 +11606,23 @@ fn provider_add_view(shared: &Shared, reader: &ThemeReader) -> impl Widget + use
         .with_child(revealed(
             {
                 let state = shared.clone();
-                SettingRow::new("Sign in on the Linux execution device")
-                    .control(
-                        sui::Button::new("Copy sign-in command")
-                            .theme_when(clone_reader(reader))
-                            .on_press_with_ctx(move |ctx| {
-                                let st = state.settings();
-                                let account =
-                                    sinomo_runtime::api::lm::normalize_provider_account_name(Some(
-                                        &st.provider_add_account,
-                                    ));
-                                let quoted = account.replace('\'', "'\\''");
-                                ctx.set_clipboard_text(&format!(
-                                    "sinomo providers auth agy --account '{quoted}'"
-                                ));
-                            }),
-                    )
-                    .build(shared)
+                sui::Button::new("Set up CLI login").on_press(move || {
+                    let (kind, label) = {
+                        let st = state.settings();
+                        (
+                            sinomo_lm::TaskDelegate::for_provider(st.provider_add_provider()),
+                            sinomo_runtime::api::lm::normalize_provider_account_name(Some(
+                                &st.provider_add_account,
+                            )),
+                        )
+                    };
+                    if let Some(kind) = kind {
+                        native_login::open(&state, kind, label, None);
+                    }
+                })
             },
             settings_projection(shared, "provider uses external CLI", |s| {
-                s.providers.add_auth == ProviderAddAuth::Agy
+                s.providers.add_auth == ProviderAddAuth::NativeCli
             }),
         ))
         .with_child(feedback_slot(shared, reader, |s| {
@@ -11642,7 +11689,9 @@ fn provider_add_view(shared: &Shared, reader: &ThemeReader) -> impl Widget + use
             settings_projection(shared, "protected entry unavailable", |s| {
                 matches!(
                     s.providers.add_auth,
-                    ProviderAddAuth::DeviceLogin | ProviderAddAuth::Vault
+                    ProviderAddAuth::DeviceLogin
+                        | ProviderAddAuth::Vault
+                        | ProviderAddAuth::NativeCli
                 ) && !s.provider_editor_open
             }),
         ));
@@ -23455,6 +23504,7 @@ mod tests {
 
 mod credentials;
 mod provider_credentials;
+mod native_login;
 mod usage_settings;
 pub(crate) fn open_usage_skill(shared: &Shared, id: &str, version: &str) {
     let selected = (id.to_string(), version.to_string());

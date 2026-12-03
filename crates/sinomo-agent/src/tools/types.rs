@@ -184,6 +184,7 @@ fn default_toolsets_for_kind(kind: &crate::AgentToolKind) -> Vec<&'static str> {
         AgentToolKind::StartAsyncTask
         | AgentToolKind::InspectAsyncTask
         | AgentToolKind::CancelAsyncTask => vec!["async_task"],
+        AgentToolKind::DelegateProviderTask => vec!["core", "delegation"],
         AgentToolKind::HandoffToBackground => vec!["delegation"],
         AgentToolKind::ObserveVision => vec!["perception"],
     }
@@ -1463,6 +1464,7 @@ pub trait AgentTool: Send + Sync {
 
 #[derive(Clone, Default)]
 pub struct AgentToolProgressSink {
+    pub(crate) delegated_tools: Option<Arc<DelegatedToolAccess>>,
     callback: Option<Arc<dyn Fn(AgentToolProgressEvent) + Send + Sync>>,
     call: Option<AgentToolCallScope>,
     /// Present when the host continues the session after detached work
@@ -1470,9 +1472,37 @@ pub struct AgentToolProgressSink {
     detached: Option<AgentCancellationToken>,
 }
 
+/// Authority borrowed from the caller's actual turn plan for a delegated task.
+pub struct DelegatedToolAccess {
+    pub tools: Vec<AgentToolDescriptor>,
+    pub invoke: Box<dyn Fn(AgentToolCall, usize) -> Result<AgentToolOutcome, String> + Send + Sync>,
+}
 impl AgentToolProgressSink {
+    pub(crate) fn for_delegated_call(
+        &self,
+        index: usize,
+        step: usize,
+        call: &AgentToolCall,
+    ) -> Self {
+        let mut child = self.clone();
+        child.delegated_tools = None;
+        let parent = child.call.take();
+        let id = parent
+            .map(|p| {
+                TaskId::derived(
+                    "sinomo.delegated-tool.v1",
+                    format!("{}/{index}", p.tool_call_id),
+                )
+            })
+            .unwrap_or_else(TaskId::generate);
+        child.for_tool_call(id, step, index, call)
+    }
+    pub fn delegated_tools(&self) -> Option<&DelegatedToolAccess> {
+        self.delegated_tools.as_deref()
+    }
     pub fn new(callback: impl Fn(AgentToolProgressEvent) + Send + Sync + 'static) -> Self {
         Self {
+            delegated_tools: None,
             callback: Some(Arc::new(callback)),
             call: None,
             detached: None,

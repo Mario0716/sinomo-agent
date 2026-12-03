@@ -5,6 +5,7 @@
 
 pub mod agent;
 pub mod chat;
+pub mod delegation;
 pub mod evolution;
 pub mod skill;
 pub mod update;

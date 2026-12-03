@@ -270,7 +270,7 @@ pub fn cluster_provider_summaries(client: &dyn ConfigClient) -> Vec<ProviderSumm
         let provider =
             normalize_model_provider(&account.provider).unwrap_or_else(|| account.provider.clone());
         let account_name = normalize_provider_account_name(Some(&account.account));
-        if provider == sinomo_lm::AGY_PROVIDER_ID && account.node_account.is_some() {
+        if sinomo_lm::TaskDelegate::for_provider(&provider).is_some() {
             continue;
         }
         summaries.push(ProviderSummary {
@@ -1076,7 +1076,9 @@ pub fn provider_display_name(id: &str) -> String {
         "nvidia" => "NVIDIA",
         "grok" => "Grok (xAI)",
         "kimi" => "Kimi (Moonshot)",
-        "agy" => "Antigravity (isolated CLI)",
+        "agy" => "Antigravity (task delegation)",
+        "codex-agent" => "Codex (task delegation)",
+        "claude-code-agent" => "Claude Code (task delegation)",
         "codex" => "Codex",
         "github-copilot" => "GitHub Copilot",
         OLLAMA_PROVIDER_ID => "Ollama",
@@ -1099,6 +1101,7 @@ pub fn build_config_store() -> Result<ConfigStore, String> {
 pub fn provider_capabilities(provider: &str) -> ProviderCapabilities {
     let capabilities = sinomo_lm::provider_capabilities(provider);
     ProviderCapabilities {
+        task_delegation: capabilities.task_delegation,
         responses_http: capabilities.responses_http,
         responses_websocket: capabilities.responses_websocket,
         realtime_websocket: capabilities.realtime_websocket,
@@ -1148,13 +1151,15 @@ pub const CONFIGURABLE_PROVIDERS: &[&str] = &[
     "claude",
     OLLAMA_PROVIDER_ID,
     LM_STUDIO_PROVIDER_ID,
+    sinomo_lm::CLAUDE_DELEGATE_ID,
+    sinomo_lm::CODEX_DELEGATE_ID,
 ];
 
 pub fn provider_requires_api_key(provider: &str) -> bool {
     let Some(provider) = normalize_model_provider(provider) else {
         return true;
     };
-    provider != sinomo_lm::AGY_PROVIDER_ID
+    sinomo_lm::TaskDelegate::for_provider(&provider).is_none()
         && provider != OLLAMA_PROVIDER_ID
         && provider != LM_STUDIO_PROVIDER_ID
         && provider != "claude"
@@ -1240,9 +1245,10 @@ pub fn provider_forms(client: &dyn ConfigClient) -> Vec<ProviderForm> {
                     .ok()
                 })
                 .is_some_and(|state| shared.nodes.contains_key(&state.local_node_id))
-        } else if provider == sinomo_lm::AGY_PROVIDER_ID {
-            SinomoDataDir::from_env_or_home()
-                .is_ok_and(|data| sinomo_lm::agy_account_signed_in(&data, &account_name))
+        } else if let Some(kind) = sinomo_lm::TaskDelegate::for_provider(&provider) {
+            SinomoDataDir::from_env_or_home().is_ok_and(|data| {
+                sinomo_lm::native_cli::generation(&data, kind, &account_name).is_ok()
+            })
         } else if uses_device_login || provider == "claude" {
             account.credential_ref.is_some()
         } else if requires_api_key {
@@ -1647,6 +1653,9 @@ pub fn set_provider_chat_default(
     account: &str,
 ) -> Result<(), String> {
     let provider = normalize_configurable_provider(provider)?;
+    if sinomo_lm::TaskDelegate::for_provider(&provider).is_some() {
+        return Err("Select an inference provider for chat.".into());
+    }
     let account_name = normalize_provider_account_name(Some(account));
     let mut config = editable_provider_config(client)?;
     let default_model = config

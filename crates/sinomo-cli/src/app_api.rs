@@ -7967,14 +7967,6 @@ pub fn provider_summaries() -> Vec<ProviderSummary> {
         },
         ProviderSummary {
             shared_account_id: None,
-            id: sinomo_lm::AGY_PROVIDER_ID.into(),
-            account: sinomo_lm::DEFAULT_PROVIDER_ACCOUNT.into(),
-            name: "Antigravity (isolated CLI)".into(),
-            models: vec![sinomo_lm::PROVIDER_DEFAULT_MODEL.into()],
-            capabilities: app_provider_capabilities(sinomo_lm::AGY_PROVIDER_ID),
-        },
-        ProviderSummary {
-            shared_account_id: None,
             id: sinomo_lm::CODEX_PROVIDER_ID.into(),
             account: sinomo_lm::DEFAULT_PROVIDER_ACCOUNT.into(),
             name: "Codex".into(),
@@ -8013,6 +8005,7 @@ fn app_provider_capabilities(
 ) -> sinomo_runtime::api::app::chat::ProviderCapabilities {
     let capabilities = sinomo_lm::provider_capabilities(provider);
     sinomo_runtime::api::app::chat::ProviderCapabilities {
+        task_delegation: capabilities.task_delegation,
         responses_http: capabilities.responses_http,
         responses_websocket: capabilities.responses_websocket,
         realtime_websocket: capabilities.realtime_websocket,

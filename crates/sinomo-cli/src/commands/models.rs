@@ -178,6 +178,11 @@ pub(crate) fn models_default_with_data_dir(
     options: ModelDefaultOptions,
     data_dir: &SinomoDataDir,
 ) -> Result<(), CliError> {
+    if sinomo_lm::TaskDelegate::for_provider(&options.provider).is_some() {
+        return Err(CliError::Parse {
+            detail: "This provider supports task delegation only.".into(),
+        });
+    }
     if !model_config_uses_cluster(data_dir) {
         let update =
             write_default_model_config(data_dir, options.provider.clone(), options.model.clone())

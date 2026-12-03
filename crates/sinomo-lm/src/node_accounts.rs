@@ -130,7 +130,7 @@ fn fence(row: &KvEntry) -> KvCompare {
     }
 }
 
-fn commit(data: &SinomoDataDir, txn: KvTxn) -> Result<(), String> {
+fn commit(data: &SinomoDataDir, txn: KvTxn) -> Result<bool, String> {
     let daemon =
         DaemonApiClient::connect_for_paths(&DaemonPaths::new(data)).map_err(|e| e.to_string())?;
     let body =
@@ -145,11 +145,10 @@ fn commit(data: &SinomoDataDir, txn: KvTxn) -> Result<(), String> {
             format!("Account update outcome is unknown. Check providers locations. {e}")
         })?;
     let commit = kv::decode_cluster_kv_txn_rpc_body(&reply.body).map_err(|e| e.to_string())?;
-    if commit.txn_response.is_some_and(|r| r.succeeded) {
-        Ok(())
-    } else {
-        Err("The account or membership changed. Review its locations and retry.".into())
-    }
+    commit
+        .txn_response
+        .map(|r| r.succeeded)
+        .ok_or_else(|| "Account update outcome is unknown. Check providers locations.".to_owned())
 }
 
 pub fn account(
@@ -168,80 +167,71 @@ pub fn account(
         .ok_or_else(|| format!("No configured {provider}/{name} account."))
 }
 
-fn generation(data: &SinomoDataDir, name: &str) -> Result<String, String> {
-    let profile =
-        crate::agy::AgyProvider::new(data, crate::PROVIDER_DEFAULT_MODEL, Some(name)).profile;
-    let value = fs::read_to_string(profile.join("signed-in"))
-        .map_err(|_| "Sign in to this Antigravity profile on this node first.")?;
-    if value.len() != 32 || !value.bytes().all(|c| c.is_ascii_hexdigit()) {
-        return Err("Sign in again to link this legacy Antigravity profile.".into());
-    }
-    Ok(value)
-}
-
-fn reported_email(data: &SinomoDataDir, name: &str) -> Option<String> {
-    // This command reads only the official CLI's status-line email. It does
-    // not inspect tokens, session caches or configuration files.
-    let result = crate::agy::AgyProvider::new(data, crate::PROVIDER_DEFAULT_MODEL, Some(name))
-        .command("identity")
-        .ok()?
-        .output()
-        .ok()?;
-    if !result.status.success() {
-        return None;
-    }
-    let email = std::str::from_utf8(&result.stdout)
-        .ok()?
-        .trim()
-        .to_ascii_lowercase();
-    if email.len() > 320
-        || !email.contains('@')
-        || email.chars().any(|c| c.is_control() || c.is_whitespace())
-    {
-        return None;
-    }
-    Some(email)
-}
-
-fn identity_hint(email: &str, id: &Id) -> String {
+fn identity_hint(provider: &str, identity: &str, id: &Id) -> String {
+    // Retain existing Antigravity account digests.
     let hint = ring::digest::digest(
         &ring::digest::SHA256,
-        format!("sinomo.agy.account.v1/{id}/{email}").as_bytes(),
+        format!("sinomo.{provider}.account.v1/{id}/{identity}").as_bytes(),
     );
     hint.as_ref().iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// A reported identity can suggest an existing account even when the local
-/// profile has a different label. Only the operator confirms the association.
-pub fn suggested_agy_account<'a>(
-    data: &SinomoDataDir,
+pub fn suggested_account<'a>(
     config: &'a crate::ModelConfig,
+    kind: crate::TaskDelegate,
     profile: &str,
+    identity: Option<&str>,
 ) -> Option<&'a ProviderAccountConfig> {
-    let shared = || {
+    let rows = || {
         config
             .accounts
             .iter()
-            .filter(|a| a.provider == AGY_PROVIDER_ID && a.node_account.is_some())
+            .filter(|a| a.provider == kind.id() && a.node_account.is_some())
     };
-    shared().next()?;
-    if let Some(email) = reported_email(data, profile)
-        && let Some(account) = shared().find(|a| {
-            a.node_account
-                .as_ref()
-                .is_some_and(|s| s.identity_hint.as_ref() == Some(&identity_hint(&email, &s.id)))
+    identity
+        .and_then(|e| {
+            rows().find(|a| {
+                a.node_account.as_ref().is_some_and(|s| {
+                    s.identity_hint.as_ref() == Some(&identity_hint(kind.id(), e, &s.id))
+                })
+            })
         })
-    {
-        return Some(account);
-    }
-    shared().find(|a| a.account == profile)
+        .or_else(|| rows().find(|a| a.account == profile))
 }
 
+/// Recheck vendor-reported identity while holding the same profile lock used
+/// for the task. A different live sign-in cannot spend the shared account.
+pub fn verify_delegate_identity(
+    data: &SinomoDataDir,
+    selection: &sinomo_runtime::api::app::delegation::Selection,
+    read_identity: impl FnOnce() -> Option<String>,
+) -> Result<(), String> {
+    let account = account(data, selection.provider.id(), &selection.account)?;
+    let (_, node, key) = local_member(data)?;
+    let shared = account
+        .node_account
+        .as_ref()
+        .filter(|s| s.id == selection.account_id)
+        .ok_or("Shared account was replaced.")?;
+    let location = shared
+        .nodes
+        .get(&node)
+        .filter(|l| l.binding == selection.binding && l.member_key == key)
+        .ok_or("The delegate binding changed.")?;
+    if location.identity_observed {
+        let identity = read_identity()
+            .ok_or("The CLI could not confirm the linked identity. Check sign-in in Settings.")?;
+        if shared.identity_hint.as_ref()
+            != Some(&identity_hint(selection.provider.id(), &identity, &shared.id))
+        {
+            return Err("The CLI is signed into a different account.".into());
+        }
+    }
+    Ok(())
+}
 pub fn manages(provider: &str) -> bool {
-    matches!(
-        provider,
-        AGY_PROVIDER_ID | OLLAMA_PROVIDER_ID | LM_STUDIO_PROVIDER_ID
-    )
+    crate::TaskDelegate::for_provider(provider).is_some()
+        || matches!(provider, OLLAMA_PROVIDER_ID | LM_STUDIO_PROVIDER_ID)
 }
 
 pub fn link(
@@ -251,22 +241,163 @@ pub fn link(
     confirmed_id: Option<&Id>,
     allowed: &[Id],
 ) -> Result<NodeProviderAccount, String> {
-    change(data, provider, name, confirmed_id, Some(allowed))
+    change(
+        data,
+        provider,
+        name,
+        confirmed_id,
+        Some(allowed),
+        None,
+        &|| Ok(()),
+    )
 }
 pub fn unlink(
     data: &SinomoDataDir,
     provider: &str,
     name: &str,
 ) -> Result<NodeProviderAccount, String> {
-    change(data, provider, name, None, None)
+    change(data, provider, name, None, None, None, &|| Ok(()))
 }
 
+/// Local snapshot reviewed by the operator. The binding and member keys fence
+/// subsequent edits, including relinking a re-enrolled device with the same ID.
+pub struct LoginReview {
+    pub generation: String,
+    identity: Option<String>,
+    binding: Option<Id>,
+    allowed: BTreeMap<Id, String>,
+}
+impl LoginReview {
+    pub fn allowed_nodes(&self) -> Vec<Id> {
+        self.allowed.keys().cloned().collect()
+    }
+}
+pub fn review_login(
+    data: &SinomoDataDir,
+    kind: crate::TaskDelegate,
+    label: &str,
+    generation: String,
+    identity: Option<String>,
+    shared: Option<(&str, &Id)>,
+) -> Result<LoginReview, String> {
+    let mut review = LoginReview {
+        generation,
+        identity,
+        binding: None,
+        allowed: BTreeMap::new(),
+    };
+    if let Some((name, id)) = shared
+        && let Some((binding, receipt)) = holder_binding(data, kind, name, id)?
+    {
+        review.binding = Some(binding);
+        // Removing a former member is always possible. A changed key needs a
+        // fresh explicit grant and must not appear as an already approved node.
+        let keys: Vec<_> = receipt.allow_from.keys().map(cluster_member_key).collect();
+        if !keys.is_empty() {
+            for ((node, key), row) in receipt.allow_from.iter().zip(entries(data, &keys)?) {
+                if let Some(member) = row.and_then(|e| e.decode::<ClusterMemberRecord>().ok())
+                    && member.state.is_authorized()
+                    && member.cluster_id == receipt.cluster
+                    && member.node_id == *node
+                    && member.node_public_key == *key
+                    && node != &receipt.node
+                {
+                    review.allowed.insert(node.clone(), key.clone());
+                }
+            }
+        }
+    }
+    if crate::native_cli::generation(data, kind, label)? != review.generation {
+        return Err("The CLI login changed. Review it again.".into());
+    }
+    Ok(review)
+}
+
+pub fn link_login(
+    data: &SinomoDataDir,
+    kind: crate::TaskDelegate,
+    label: &str,
+    id: Option<&Id>,
+    allowed: &[Id],
+    review: &LoginReview,
+    authorize: &dyn Fn() -> Result<(), String>,
+) -> Result<NodeProviderAccount, String> {
+    change(
+        data,
+        kind.id(),
+        label,
+        id,
+        Some(allowed),
+        Some(review),
+        authorize,
+    )
+}
+/// Resolve an existing binding on the holder even when sign-in has expired.
+pub fn holder_profile(
+    data: &SinomoDataDir,
+    kind: crate::TaskDelegate,
+    name: &str,
+    id: &Id,
+) -> Result<Option<String>, String> {
+    Ok(holder_binding(data, kind, name, id)?
+        .map(|(_, receipt)| receipt.profile.unwrap_or(receipt.account)))
+}
+fn holder_binding(
+    data: &SinomoDataDir,
+    kind: crate::TaskDelegate,
+    name: &str,
+    id: &Id,
+) -> Result<Option<(Id, LocalBinding)>, String> {
+    let account = account(data, kind.id(), name)?;
+    let shared = account.node_account.ok_or("Missing shared account.")?;
+    if &shared.id != id {
+        return Err("The shared account changed.".into());
+    }
+    let (cluster, node, key) = local_member(data)?;
+    let Some(location) = shared.nodes.get(&node) else {
+        return Ok(None);
+    };
+    let binding: LocalBinding = serde_json::from_slice(
+        &fs::read(local_path(data, &location.binding)).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
+    if location.member_key != key
+        || binding.member_key != key
+        || binding.cluster != cluster
+        || binding.node != node
+        || binding.account_id != *id
+        || binding.provider != kind.id()
+        || binding.account != account.account
+    {
+        return Err("Invalid local binding.".into());
+    }
+    Ok(Some((location.binding.clone(), binding)))
+}
+pub fn unlink_expected(
+    data: &SinomoDataDir,
+    provider: &str,
+    account: &str,
+    expected: &Id,
+    authorize: &dyn Fn() -> Result<(), String>,
+) -> Result<NodeProviderAccount, String> {
+    change(
+        data,
+        provider,
+        account,
+        Some(expected),
+        None,
+        None,
+        authorize,
+    )
+}
 fn change(
     data: &SinomoDataDir,
     provider: &str,
     name: &str,
     confirmed_id: Option<&Id>,
     allowed: Option<&[Id]>,
+    reviewed_login: Option<&LoginReview>,
+    authorize: &dyn Fn() -> Result<(), String>,
 ) -> Result<NodeProviderAccount, String> {
     if name.is_empty() || name.len() > 256 || name.chars().any(char::is_control) {
         return Err("Invalid shared account name.".into());
@@ -284,251 +415,292 @@ fn change(
         kv::VAULT_WRITER_FLOOR_KEY.to_owned(),
     ];
     keys.extend(members.iter().map(cluster_member_key));
-    let rows = entries(data, &keys)?;
-    let compares = keys
-        .iter()
-        .zip(&rows)
-        .map(|(key, row)| {
-            row.as_ref()
-                .map(fence)
-                .unwrap_or_else(|| KvCompare::Missing { key: key.clone() })
-        })
-        .collect::<Vec<_>>();
-    let mut permissions = BTreeMap::new();
-    for (member, row) in members.iter().zip(&rows[2..]) {
-        let m: ClusterMemberRecord = row
-            .as_ref()
-            .ok_or("Member is unavailable.")?
-            .decode()
-            .map_err(|_| "Invalid membership record.")?;
-        if !m.state.is_authorized()
-            || m.cluster_id != cluster
-            || m.node_id != *member
-            || (m.node_id == node && m.node_public_key != key)
-        {
-            return Err("Member identity is not authorized.".into());
-        }
-        permissions.insert(m.node_id, m.node_public_key);
-    }
-    let mut doc = if let Some(row) = &rows[0] {
-        row.decode::<serde_json::Value>()
-            .map_err(|_| "Invalid clustered provider configuration.")?
-    } else {
-        let (config, _) = crate::vault::provider_configuration(data).map_err(|e| e.to_string())?;
-        serde_json::json!({"key":"lm.providers","value":config})
-    };
-    if doc.get("key").is_none() && doc.get("accounts").is_some() {
-        // A retained raw ModelConfig predates the ConfigDocument envelope.
-        doc = serde_json::json!({"value":doc});
-    }
-    let body = doc
-        .get_mut("value")
-        .and_then(|v| v.as_object_mut())
-        .ok_or("Invalid provider configuration document.")?;
-    let accounts = body
-        .entry("accounts")
-        .or_insert_with(|| serde_json::json!([]))
-        .as_array_mut()
-        .ok_or("Invalid accounts.")?;
-    if accounts.iter().any(|r| !r["api_key"].is_null()) {
-        return Err(
-            "Complete provider credential cutover before publishing account locations.".into(),
-        );
-    }
-    let mut matches = accounts.iter().enumerate().filter(|(_, r)| {
-        r["provider"]
-            .as_str()
-            .and_then(crate::normalize_model_provider)
-            .as_deref()
-            == Some(provider)
-            && if let Some(id) = confirmed_id.filter(|_| provider == AGY_PROVIDER_ID) {
-                r["node_account"]["id"].as_str() == Some(id.as_str())
-            } else {
-                crate::normalize_provider_account_name(r["account"].as_str()) == name
-            }
-    });
-    let first = matches.next().map(|(i, _)| i);
-    if matches.next().is_some() {
-        return Err("Ambiguous provider account.".into());
-    }
-    let index = match first {
-        Some(i) => i,
-        None if allowed.is_some() && confirmed_id.is_none() => {
-            accounts.push(serde_json::json!({"provider":provider,"account":name,"enabled":true}));
-            accounts.len() - 1
-        }
-        None => return Err("Shared provider account was removed.".into()),
-    };
-    let account: ProviderAccountConfig =
-        serde_json::from_value(accounts[index].clone()).map_err(|_| "Invalid account.")?;
-    let mut shared = account
-        .node_account
-        .clone()
-        .unwrap_or_else(|| NodeProviderAccount {
-            id: Id::generate(),
-            nodes: BTreeMap::new(),
-            identity_hint: None,
-        });
-    if confirmed_id.is_some_and(|id| *id != shared.id) {
-        return Err("Shared account identity changed.".into());
-    }
-    let old_binding = shared.nodes.get(&node).map(|l| l.binding.clone());
-    if allowed.is_some() {
-        if !account.enabled {
-            return Err("Enable this provider account before linking it.".into());
-        }
-        if account.node_account.is_some() && confirmed_id != Some(&shared.id) {
-            return Err(format!(
-                "Confirm the shared account with --account-id {}.",
-                shared.id
-            ));
-        }
-        if account.credential_ref.is_some() || account.api_key.is_some() {
-            return Err("A node-local login cannot use a vault credential.".into());
-        }
-        if let Some(url) = &account.api_base_url {
-            let url = reqwest::Url::parse(url).map_err(|_| "Invalid local runtime endpoint.")?;
-            if !matches!(url.scheme(), "http" | "https")
-                || !url.username().is_empty()
-                || url.password().is_some()
-                || url.query().is_some()
-                || url.fragment().is_some()
-                || !url.host_str().is_some_and(|h| {
-                    h == "localhost"
-                        || h.trim_matches(['[', ']'])
-                            .parse::<std::net::IpAddr>()
-                            .is_ok_and(|ip| ip.is_loopback())
-                })
+    // Membership publication also updates these rows when harmless metadata
+    // changes. Retry only a definitely rejected compare, with the same keys
+    // and local binding the operator reviewed.
+    let mut first_scope = None;
+    for _ in 0..4 {
+        let rows = entries(data, &keys)?;
+        let compares = keys
+            .iter()
+            .zip(&rows)
+            .map(|(key, row)| {
+                row.as_ref()
+                    .map(fence)
+                    .unwrap_or_else(|| KvCompare::Missing { key: key.clone() })
+            })
+            .collect::<Vec<_>>();
+        let mut permissions = BTreeMap::new();
+        for (member, row) in members.iter().zip(&rows[2..]) {
+            let m: ClusterMemberRecord = row
+                .as_ref()
+                .ok_or("Member is unavailable.")?
+                .decode()
+                .map_err(|_| "Invalid membership record.")?;
+            if !m.state.is_authorized()
+                || m.cluster_id != cluster
+                || m.node_id != *member
+                || (m.node_id == node && m.node_public_key != key)
             {
-                return Err("Use a loopback URL for a node-local runtime.".into());
+                return Err("Member identity is not authorized.".into());
             }
+            permissions.insert(m.node_id, m.node_public_key);
         }
-        let mut login_generation = None;
-        let mut observed = false;
-        if provider == AGY_PROVIDER_ID {
-            let cli = crate::agy::AgyProvider::new(data, crate::PROVIDER_DEFAULT_MODEL, Some(name));
-            let status = cli
-                .command("link-generation")
-                .map_err(|e| e.to_string())?
-                .status()
-                .map_err(|e| e.to_string())?;
-            if !status.success() {
-                return Err("This node needs a successful local Antigravity sign-in.".into());
-            }
-            let before = generation(data, name)?;
-            if let Some(email) = reported_email(data, name) {
-                let hint = identity_hint(&email, &shared.id);
-                for row in accounts
-                    .iter()
-                    .filter(|row| row["provider"] == AGY_PROVIDER_ID)
+        let mut doc = if let Some(row) = &rows[0] {
+            row.decode::<serde_json::Value>()
+                .map_err(|_| "Invalid clustered provider configuration.")?
+        } else {
+            let (config, _) =
+                crate::vault::provider_configuration(data).map_err(|e| e.to_string())?;
+            serde_json::json!({"key":"lm.providers","value":config})
+        };
+        if doc.get("key").is_none() && doc.get("accounts").is_some() {
+            // A retained raw ModelConfig predates the ConfigDocument envelope.
+            doc = serde_json::json!({"value":doc});
+        }
+        let body = doc
+            .get_mut("value")
+            .and_then(|v| v.as_object_mut())
+            .ok_or("Invalid provider configuration document.")?;
+        let accounts = body
+            .entry("accounts")
+            .or_insert_with(|| serde_json::json!([]))
+            .as_array_mut()
+            .ok_or("Invalid accounts.")?;
+        if accounts.iter().any(|r| !r["api_key"].is_null()) {
+            return Err(
+                "Complete provider credential cutover before publishing account locations.".into(),
+            );
+        }
+        let mut matches = accounts.iter().enumerate().filter(|(_, r)| {
+            r["provider"]
+                .as_str()
+                .and_then(crate::normalize_model_provider)
+                .as_deref()
+                == Some(provider)
+                && if let Some(id) =
+                    confirmed_id.filter(|_| crate::TaskDelegate::for_provider(provider).is_some())
                 {
-                    if let Some(other) = row["node_account"]["id"]
-                        .as_str()
-                        .and_then(|s| Id::new(s).ok())
-                        && other != shared.id
-                        && row["node_account"]["identity_hint"].as_str()
-                            == Some(identity_hint(&email, &other).as_str())
-                    {
-                        return Err(format!(
-                            "This login matches shared account {}. Confirm it with --account-id {other}.",
-                            row["account"]
-                        ));
-                    }
+                    r["node_account"]["id"].as_str() == Some(id.as_str())
+                } else {
+                    crate::normalize_provider_account_name(r["account"].as_str()) == name
                 }
-                if shared
-                    .identity_hint
-                    .as_ref()
-                    .is_some_and(|current| current != &hint)
+        });
+        let first = matches.next().map(|(i, _)| i);
+        if matches.next().is_some() {
+            return Err("Ambiguous provider account.".into());
+        }
+        let index = match first {
+            Some(i) => i,
+            None if allowed.is_some() && confirmed_id.is_none() => {
+                accounts
+                    .push(serde_json::json!({"provider":provider,"account":name,"enabled":true}));
+                accounts.len() - 1
+            }
+            None => return Err("Shared provider account was removed.".into()),
+        };
+        let account: ProviderAccountConfig =
+            serde_json::from_value(accounts[index].clone()).map_err(|_| "Invalid account.")?;
+        let mut shared = account
+            .node_account
+            .clone()
+            .unwrap_or_else(|| NodeProviderAccount {
+                id: Id::generate(),
+                nodes: BTreeMap::new(),
+                identity_hint: None,
+            });
+        if confirmed_id.is_some_and(|id| *id != shared.id) {
+            return Err("Shared account identity changed.".into());
+        }
+        let old_binding = shared.nodes.get(&node).map(|l| l.binding.clone());
+        let scope = (permissions.clone(), old_binding.clone());
+        if first_scope.get_or_insert_with(|| scope.clone()) != &scope {
+            return Err(
+                "Device membership or local account access changed. Review it again.".into(),
+            );
+        }
+        if allowed.is_some() {
+            if !account.enabled {
+                return Err("Enable this provider account before linking it.".into());
+            }
+            if account.node_account.is_some() && confirmed_id != Some(&shared.id) {
+                return Err(format!(
+                    "Confirm the shared account with --account-id {}.",
+                    shared.id
+                ));
+            }
+            if account.credential_ref.is_some() || account.api_key.is_some() {
+                return Err("A node-local login cannot use a vault credential.".into());
+            }
+            if let Some(url) = &account.api_base_url {
+                let url =
+                    reqwest::Url::parse(url).map_err(|_| "Invalid local runtime endpoint.")?;
+                if !matches!(url.scheme(), "http" | "https")
+                    || !url.username().is_empty()
+                    || url.password().is_some()
+                    || url.query().is_some()
+                    || url.fragment().is_some()
+                    || !url.host_str().is_some_and(|h| {
+                        h == "localhost"
+                            || h.trim_matches(['[', ']'])
+                                .parse::<std::net::IpAddr>()
+                                .is_ok_and(|ip| ip.is_loopback())
+                    })
                 {
+                    return Err("Use a loopback URL for a node-local runtime.".into());
+                }
+            }
+            let mut login_generation = None;
+            let mut observed = false;
+            if let Some(kind) = crate::TaskDelegate::for_provider(provider) {
+                let before = crate::native_cli::generation(data, kind, name)?;
+                if reviewed_login.is_some_and(|r| r.generation != before) {
                     return Err(
+                        "This CLI profile signed in again. Review the current login.".into(),
+                    );
+                }
+                let reported = match reviewed_login {
+                    Some(review) => review.identity.clone(),
+                    None => crate::native_cli::reported_identity(data, kind, name),
+                };
+                if let Some(identity) = reported {
+                    let hint = identity_hint(provider, &identity, &shared.id);
+                    for row in accounts.iter().filter(|row| row["provider"] == provider) {
+                        if let Some(other) = row["node_account"]["id"]
+                            .as_str()
+                            .and_then(|s| Id::new(s).ok())
+                            && other != shared.id
+                            && row["node_account"]["identity_hint"].as_str()
+                                == Some(identity_hint(provider, &identity, &other).as_str())
+                        {
+                            return Err(format!(
+                                "This login matches shared account {}. Confirm it with --account-id {other}.",
+                                row["account"]
+                            ));
+                        }
+                    }
+                    if shared
+                        .identity_hint
+                        .as_ref()
+                        .is_some_and(|current| current != &hint)
+                    {
+                        return Err(
                         "The CLI reports a different account. Choose a different shared account."
                             .into(),
                     );
+                    }
+                    shared.identity_hint = Some(hint);
+                    observed = true;
                 }
-                shared.identity_hint = Some(hint);
-                observed = true;
+                if crate::native_cli::generation(data, kind, name)? != before {
+                    return Err("Sign-in changed while linking. Retry.".into());
+                }
+                login_generation = Some(before);
             }
-            if generation(data, name)? != before {
-                return Err("Sign-in changed while linking. Retry.".into());
+            let binding = Id::generate();
+            if let Some(review) = reviewed_login {
+                if review.binding != old_binding
+                    || permissions
+                        .iter()
+                        .any(|(node, key)| review.allowed.get(node).is_some_and(|old| old != key))
+                {
+                    return Err("Device access changed. Review the login again.".into());
+                }
             }
-            login_generation = Some(before);
+            let receipt = LocalBinding {
+                cluster: cluster.clone(),
+                node: node.clone(),
+                member_key: key.clone(),
+                account_id: shared.id.clone(),
+                provider: provider.into(),
+                account: account.account.clone(),
+                profile: (crate::TaskDelegate::for_provider(provider).is_some()
+                    && name != account.account)
+                    .then(|| name.to_owned()),
+                endpoint: account.api_base_url.clone(),
+                login_generation,
+                allow_from: permissions,
+            };
+            if let Some(previous) = shared.nodes.get(&node)
+                && previous.identity_observed == observed
+                && previous.member_key == key
+                && fs::read(local_path(data, &previous.binding))
+                    .ok()
+                    .and_then(|b| serde_json::from_slice::<LocalBinding>(&b).ok())
+                    .as_ref()
+                    == Some(&receipt)
+            {
+                return Ok(shared);
+            }
+            let path = local_path(data, &binding);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+                let directory = path.parent().ok_or("Missing binding directory.")?;
+                fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(directory)
+                    .map_err(|e| e.to_string())?;
+                fs::set_permissions(directory, fs::Permissions::from_mode(0o700))
+                    .map_err(|e| e.to_string())?;
+            }
+            write_file_create_new_atomic(
+                &path,
+                &serde_json::to_vec(&receipt).map_err(|e| e.to_string())?,
+                DurableAtomicFileOptions::new("provider-binding", "link"),
+            )
+            .map_err(|e| e.to_string())?;
+            shared.nodes.insert(
+                node.clone(),
+                ProviderLoginLocation {
+                    binding,
+                    member_key: key.clone(),
+                    identity_observed: observed,
+                },
+            );
+        } else {
+            if account.node_account.is_none() {
+                return Err("Account is not node-bound.".into());
+            }
+            shared.nodes.remove(&node);
         }
-        let binding = Id::generate();
-        let receipt = LocalBinding {
-            cluster,
-            node: node.clone(),
-            member_key: key.clone(),
-            account_id: shared.id.clone(),
-            provider: provider.into(),
-            account: account.account.clone(),
-            profile: (provider == AGY_PROVIDER_ID && name != account.account)
-                .then(|| name.to_owned()),
-            endpoint: account.api_base_url.clone(),
-            login_generation,
-            allow_from: permissions,
-        };
-        if let Some(previous) = shared.nodes.get(&node)
-            && previous.identity_observed == observed
-            && previous.member_key == key
-            && fs::read(local_path(data, &previous.binding))
-                .ok()
-                .and_then(|b| serde_json::from_slice::<LocalBinding>(&b).ok())
-                .as_ref()
-                == Some(&receipt)
-        {
-            return Ok(shared);
+        accounts[index]["node_account"] =
+            serde_json::to_value(&shared).map_err(|e| e.to_string())?;
+        let definition = crate::model_config_definition().map_err(|e| e.to_string())?;
+        let put = sinomo_runtime::config::cluster_config_put_op(&definition, doc["value"].take())
+            .map_err(|e| e.to_string())?;
+        let unpublished = shared
+            .nodes
+            .get(&node)
+            .map(|n| local_path(data, &n.binding));
+        if let Err(error) = authorize() {
+            if let Some(path) = unpublished {
+                let _ = remove_file_if_exists_and_sync_parent(&path);
+            }
+            return Err(error);
         }
-        let path = local_path(data, &binding);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-            let directory = path.parent().ok_or("Missing binding directory.")?;
-            fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(directory)
-                .map_err(|e| e.to_string())?;
-            fs::set_permissions(directory, fs::Permissions::from_mode(0o700))
-                .map_err(|e| e.to_string())?;
-        }
-        write_file_create_new_atomic(
-            &path,
-            &serde_json::to_vec(&receipt).map_err(|e| e.to_string())?,
-            DurableAtomicFileOptions::new("provider-binding", "link"),
-        )
-        .map_err(|e| e.to_string())?;
-        shared.nodes.insert(
-            node,
-            ProviderLoginLocation {
-                binding,
-                member_key: key,
-                identity_observed: observed,
+        if !commit(
+            data,
+            KvTxn {
+                compares,
+                success: vec![put],
+                failure: vec![],
             },
-        );
-    } else {
-        if account.node_account.is_none() {
-            return Err("Account is not node-bound.".into());
+        )? {
+            if let Some(path) = unpublished {
+                remove_file_if_exists_and_sync_parent(&path).map_err(|e| e.to_string())?;
+            }
+            continue;
         }
-        shared.nodes.remove(&node);
+        if let Some(old) = old_binding {
+            remove_file_if_exists_and_sync_parent(&local_path(data, &old)).map_err(|e| {
+                format!("The shared account was updated, but local binding cleanup failed: {e}")
+            })?;
+        }
+        return Ok(shared);
     }
-    accounts[index]["node_account"] = serde_json::to_value(&shared).map_err(|e| e.to_string())?;
-    let definition = crate::model_config_definition().map_err(|e| e.to_string())?;
-    let put = sinomo_runtime::config::cluster_config_put_op(&definition, doc["value"].take())
-        .map_err(|e| e.to_string())?;
-    commit(
-        data,
-        KvTxn {
-            compares,
-            success: vec![put],
-            failure: vec![],
-        },
-    )?;
-    if let Some(old) = old_binding {
-        remove_file_if_exists_and_sync_parent(&local_path(data, &old)).map_err(|e| {
-            format!("The shared account was updated, but local binding cleanup failed: {e}")
-        })?;
-    }
-    Ok(shared)
+    Err("Provider configuration is changing. Review the account and retry.".into())
 }
 
 pub fn authorize(
@@ -537,6 +709,14 @@ pub fn authorize(
     origin: &Id,
     origin_key: &str,
 ) -> Result<(), String> {
+    authorized_profile(data, account, origin, origin_key).map(|_| ())
+}
+pub fn authorized_profile(
+    data: &SinomoDataDir,
+    account: &ProviderAccountConfig,
+    origin: &Id,
+    origin_key: &str,
+) -> Result<String, String> {
     let shared = account
         .node_account
         .as_ref()
@@ -586,15 +766,14 @@ pub fn authorize(
     {
         return Err("This account binding does not authorize this request.".into());
     }
-    if account.provider == AGY_PROVIDER_ID
+    let profile = binding.profile.unwrap_or_else(|| account.account.clone());
+    if let Some(kind) = crate::TaskDelegate::for_provider(&account.provider)
         && binding.login_generation.as_deref()
-            != Some(
-                generation(data, binding.profile.as_deref().unwrap_or(&account.account))?.as_str(),
-            )
+            != Some(crate::native_cli::generation(data, kind, &profile)?.as_str())
     {
-        return Err("Antigravity sign-in changed. Link this login again.".into());
+        return Err("CLI sign-in changed. Link this login again.".into());
     }
-    Ok(())
+    Ok(profile)
 }
 
 /// Check the actual model catalog before placing an agent. The default model
@@ -641,7 +820,7 @@ pub fn inspect_local(
     }
     let (_, node, key) = local_member(data)?;
     authorize(data, &current, &node, &key)?;
-    if current.provider == AGY_PROVIDER_ID {
+    if crate::TaskDelegate::for_provider(&current.provider).is_some() {
         return Ok(Vec::new());
     }
     local_catalog(&current)

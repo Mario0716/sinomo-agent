@@ -756,6 +756,7 @@ fn cli_fetch_cluster_health_rows_from_member(
 
 mod agent_management_service;
 mod chat_service;
+mod delegated_tasks;
 mod commands;
 mod completion;
 mod dfs_mount_supervisor;
@@ -810,6 +811,17 @@ pub fn hosted_agent_chat_component_factory(
         sinomo_runtime::module::ComponentDescriptor::new("sinomo-agent", env!("CARGO_PKG_VERSION"))
             .with_offer(
                 sinomo_runtime::module_api::ServiceOffer::new(
+                    "provider-delegation",
+                    "sinomo.provider-delegation",
+                    "1.0.0",
+                )
+                .with_operation(
+                    sinomo_runtime::module_api::ServiceOperationOffer::new("request")
+                        .at_route(sinomo_runtime::api::app::delegation::LOCAL),
+                ),
+            )
+            .with_offer(
+                sinomo_runtime::module_api::ServiceOffer::new(
                     "sessions",
                     sinomo_runtime::module_api::sessions::SESSION_INTERFACE,
                     "1.0.0",
@@ -831,7 +843,14 @@ pub fn hosted_agent_chat_component_factory(
             );
             let chat_service =
                 chat_service::HostedChatService::new(daemon_address.clone(), runtime_control);
-            let services = services.register(chat_service.clone());
+            let delegates = delegated_tasks::NativeService::new(context.object_rpc_transport());
+            let services = services
+                .register(delegates.clone())
+                .register(chat_service.clone());
+            scope.on_task_drain("delegated CLI sessions", move |deadline| {
+                let host = delegates.clone();
+                async move { host.drain(deadline).await }
+            });
             let draining_chat = chat_service.clone();
             scope.on_task_drain("hosted chat workers and mounts", move |deadline| {
                 let service = draining_chat.clone();
@@ -4042,6 +4061,9 @@ pub(crate) fn run_agent_once(options: AgentRunOptions) -> Result<(), CliError> {
     let definition = resolve_agent_definition_for_cli(&agent_name)?;
     let (provider, model) = resolve_agent_run_model_selection(&options, &definition);
     let provider = normalize_model_provider(&provider).unwrap_or(provider);
+    if sinomo_lm::TaskDelegate::for_provider(&provider).is_some() {
+        return Err(CliError::Parse{detail:"Use providers delegate or the delegate_provider_task agent tool for this CLI account.".into()});
+    }
     if sinomo_lm::node_accounts::manages(&provider) && ClusterPaths::new(&data_dir).state.exists() {
         let (config, _) = sinomo_lm::vault::provider_configuration(&data_dir)?;
         let name = options.account.as_deref().or_else(|| {
@@ -5326,6 +5348,7 @@ fn configure_agent_tool_registry_for_workspace_projection_with_modules(
     );
     sinomo_agent::register_remote_management_agent_tools(registry, remote_transport);
     registry.register(CliClusterStatusAgentTool::new(data_dir.clone()));
+    registry.register(delegated_tasks::DelegateTool(data_dir.clone()));
     Ok(())
 }
 
