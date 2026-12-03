@@ -692,17 +692,18 @@ fn valid_preflight_content_store_open_failure_is_terminal_without_authority_repl
             .is_some()
     );
     let generation = f._authority.generation();
-    evict_daemon_dfs_message_service_cache(&f.data_dir).unwrap();
     let content_root = f.data_dir.dfs_dir().join("content");
-    fs::remove_dir_all(&content_root).unwrap();
+    // Damage the existing format marker before eviction. Background openers of
+    // this initialized store then encounter the same persistent error.
     fs::write(
-        &content_root,
-        b"file blocks the real content-store directory",
+        content_root.join("content-reservations/00/batch-format-v1.sobj"),
+        b"invalid content-store format marker",
     )
     .unwrap();
+    evict_daemon_dfs_message_service_cache(&f.data_dir).unwrap();
     let store_error = LocalContentStore::new(&content_root)
         .err()
-        .expect("the real store rejects the directory conflict");
+        .expect("the real store rejects the invalid marker");
     assert!(matches!(
         sinomo_dfs::DfsError::from(store_error),
         sinomo_dfs::DfsError::ContentStore { .. }

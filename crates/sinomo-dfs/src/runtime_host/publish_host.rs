@@ -220,6 +220,8 @@ pub(super) fn schedule_daemon_dfs_allocator_cleanup_on_runtime(
     runtime: &tokio::runtime::Handle,
     mutation_scheduler: Arc<DaemonDfsMutationScheduler>,
 ) {
+    #[cfg(test)]
+    record_daemon_dfs_allocator_cleanup_request(&data_dir);
     let cleanup_scheduler = match daemon_dfs_allocator_cleanup_scheduler(&data_dir) {
         Ok(scheduler) => scheduler,
         Err(error) => {

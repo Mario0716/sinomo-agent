@@ -3555,8 +3555,6 @@ impl Drop for DaemonDfsReplicaMaterializationLane {
         if !self.allocator_cleanup_needed.load(Ordering::Acquire) {
             return;
         }
-        #[cfg(test)]
-        record_daemon_dfs_allocator_cleanup_request(&self.data_dir);
         // This task begins with an async quiet period, so this Drop finishes and
         // releases the lane's data-owner capability before it can acquire
         // global mutation admission. The bounded materialization already
