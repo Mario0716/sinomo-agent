@@ -84,6 +84,8 @@ struct StoredSandboxInstanceManifest {
     toolchain_id: String,
     cwd: String,
     env: Vec<StoredEnvPair>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    configured_env_keys: BTreeSet<String>,
     mounts: Vec<StoredSandboxMount>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     command_history: Vec<String>,
@@ -337,6 +339,7 @@ impl TryFrom<&SandboxInstanceManifest> for StoredSandboxInstanceManifest {
             generation: manifest.generation,
             toolchain_id: manifest.toolchain_id.to_string(),
             cwd: manifest.cwd.to_string(),
+            configured_env_keys: manifest.configured_env_keys.clone(),
             env: manifest
                 .env
                 .iter()
@@ -394,6 +397,7 @@ impl TryFrom<StoredSandboxInstanceManifest> for SandboxInstanceManifest {
                 }
             })?,
             cwd: SandboxPath::new(stored.cwd)?,
+            configured_env_keys: stored.configured_env_keys,
             env: stored
                 .env
                 .into_iter()

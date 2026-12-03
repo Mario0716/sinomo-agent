@@ -1733,7 +1733,6 @@ fn local_workspace_registry_blocks_shell_commands_by_default() {
     );
 }
 
-#[cfg(not(windows))]
 #[test]
 fn local_workspace_run_command_uses_simple_sandbox_by_default() {
     use crate::local_workspace::{
@@ -1741,12 +1740,13 @@ fn local_workspace_run_command_uses_simple_sandbox_by_default() {
     };
     use sinomo_runtime::sandbox::{
         LocalSandboxFileSystem, LocalSandboxInstanceStore, SandboxLifecycleClient,
-        load_command_record,
+        SandboxUpdateInstanceRequest, load_command_record,
     };
 
     // Give just this subprocess a known inherited value without mutating the test runner.
     const KEY: &str = "SINOMO_TEST_NATIVE_INHERITED";
     const VALUE: &str = "ephemeral-native-test-value";
+    const CONFIGURED: &str = "explicit-native-test-value";
     if std::env::var(KEY).as_deref() != Ok(VALUE) {
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", std::thread::current().name().unwrap()])
@@ -1764,45 +1764,79 @@ fn local_workspace_run_command_uses_simple_sandbox_by_default() {
         .with_sandbox_runtime_root(&runtime_root)
         .with_sandbox_instance_id(id.clone())
         .allowing_shell_commands(true);
-    provision_default_agent_session_sandbox(
-        &SandboxLifecycleClient::in_process_at_runtime_root(&runtime_root),
-        &config,
-        Vec::new(),
-    )
-    .unwrap();
+    let lifecycle = SandboxLifecycleClient::in_process_at_runtime_root(&runtime_root);
+    provision_default_agent_session_sandbox(&lifecycle, &config, Vec::new()).unwrap();
     let registry =
         with_remote_management_for_test(AgentToolRegistry::local_workspace_with_config(config));
 
-    let outcome = registry.execute(
-        &input.session,
-        0,
-        0,
-        &AgentToolCall {
-            call_id: None,
-            tool: "run_command".to_string(),
-            input: serde_json::json!({ "command": "printf %s \"$SINOMO_TEST_NATIVE_INHERITED\" > inside.txt" }),
-            r#async: false,
-            summary: "run sandboxed command".to_string(),
-        },
-    );
+    #[cfg(windows)]
+    let command = "(echo %SINOMO_TEST_NATIVE_INHERITED%)>inside.txt";
+    #[cfg(not(windows))]
+    let command = r#"printf %s "$SINOMO_TEST_NATIVE_INHERITED" > inside.txt"#;
+    let run = || {
+        registry.execute(
+            &input.session,
+            0,
+            0,
+            &AgentToolCall {
+                call_id: None,
+                tool: "run_command".to_string(),
+                input: serde_json::json!({ "command": command, "cleanup_on_exit": true }),
+                r#async: false,
+                summary: "run sandboxed command".to_string(),
+            },
+        )
+    };
 
-    assert_eq!(outcome.status, AgentToolStatus::Succeeded);
-    assert_eq!(
-        fs::read_to_string(root.join("inside.txt")).expect("inside file"),
-        VALUE
-    );
-    let (manifest, layout) = LocalSandboxInstanceStore::new(runtime_root)
-        .load(&id)
+    let store = LocalSandboxInstanceStore::new(runtime_root);
+    let check_saved = |history_len, configured: Option<&str>| {
+        let (manifest, layout) = store.load(&id).unwrap();
+        assert_eq!(manifest.command_history.len(), history_len);
+        let record = load_command_record(
+            &mut LocalSandboxFileSystem::new(layout),
+            manifest.command_history.last().unwrap(),
+        )
         .unwrap();
-    assert!(!manifest.env.contains_key(KEY));
-    assert_eq!(manifest.command_history.len(), 1);
-    let record = load_command_record(
-        &mut LocalSandboxFileSystem::new(layout),
-        &manifest.command_history[0],
-    )
-    .unwrap();
-    assert!(!record.env.contains_key(KEY));
-    assert_eq!(record.env, manifest.env);
+        assert!(manifest.env.get(KEY).map(String::as_str) == configured);
+        assert!(record.env == manifest.env);
+        for decoded in [
+            serde_json::to_string(&manifest).unwrap(),
+            serde_json::to_string(&record).unwrap(),
+        ] {
+            assert!(
+                !decoded.contains(VALUE),
+                "inherited value in saved sandbox state"
+            );
+        }
+    };
+    let child_value = || fs::read_to_string(root.join("inside.txt")).unwrap();
+    let outcome = run();
+    assert_eq!(outcome.status, AgentToolStatus::Succeeded);
+    assert!(child_value().trim_end() == VALUE);
+    check_saved(1, None);
+
+    // A reused agent manifest may still carry an ambient value written by an
+    // older host. Only an explicit lifecycle update authorizes retaining a key.
+    let (mut legacy, _) = store.load(&id).unwrap();
+    legacy
+        .env
+        .insert("SINOMO_TEST_LEGACY_AMBIENT".into(), VALUE.into());
+    store.save_manifest(&legacy).unwrap();
+    lifecycle
+        .update(
+            None,
+            SandboxUpdateInstanceRequest {
+                sandbox_id: id.clone(),
+                cwd: None,
+                mounts: None,
+                env_set: [(KEY.to_owned(), CONFIGURED.to_owned())].into(),
+                env_unset: Vec::new(),
+            },
+        )
+        .unwrap();
+    assert_eq!(run().status, AgentToolStatus::Succeeded);
+    assert!(child_value().trim_end() == CONFIGURED);
+    check_saved(2, Some(CONFIGURED));
     assert_eq!(
         outcome
             .evidence

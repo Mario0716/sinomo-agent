@@ -171,6 +171,10 @@ pub struct SandboxInstanceManifest {
     pub cwd: SandboxPath,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
+    /// Keys explicitly set by sandbox configuration. Older agent manifests can
+    /// contain launch-time host values in `env` with no configuration origin.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub configured_env_keys: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mounts: Vec<SandboxMount>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -208,6 +212,7 @@ impl SandboxInstanceManifest {
             toolchain_id,
             cwd: SandboxPath::new("/work")?,
             env: BTreeMap::new(),
+            configured_env_keys: BTreeSet::new(),
             mounts: Vec::new(),
             command_history: Vec::new(),
             last_placement: None,
@@ -220,6 +225,15 @@ impl SandboxInstanceManifest {
             created_at: now,
             updated_at: now,
         })
+    }
+
+    pub(crate) fn update_environment(&mut self, set: BTreeMap<String, String>, unset: Vec<String>) {
+        for key in unset {
+            self.env.remove(&key);
+            self.configured_env_keys.remove(&key);
+        }
+        self.configured_env_keys.extend(set.keys().cloned());
+        self.env.extend(set);
     }
 
     /// Advance the authoritative sandbox generation while the caller holds the

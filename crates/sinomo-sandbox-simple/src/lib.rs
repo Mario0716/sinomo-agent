@@ -373,6 +373,8 @@ impl SandboxSimpleNativeCommandRunner {
                 .validate_manifest(&manifest, execution_node_id)
                 .map_err(SandboxCommandExecutionError::PolicyDenied)?;
             let mut env = manifest.env.clone();
+            #[cfg(windows)]
+            env.retain(|name, _| !step.env.keys().any(|key| key.eq_ignore_ascii_case(name)));
             env.extend(step.env.clone());
             let request = SandboxCommandRequest {
                 sandbox_id: sandbox_id.clone(),
@@ -1670,29 +1672,25 @@ fn resolve_native_program(
         .rev()
         .find_map(|(name, value)| (name == "PATH").then_some(value.as_str()))
         .unwrap_or("/usr/local/bin:/usr/bin:/bin");
-    for dir in env::split_paths(path) {
-        let candidate = if dir.is_absolute() {
-            dir.join(argv0)
-        } else {
-            // Relative PATH entries use the command's cwd, not the daemon's cwd.
-            let command_cwd = if cwd.is_absolute() {
-                cwd.to_path_buf()
-            } else {
-                env::current_dir()
-                    .map_err(|source| SandboxWasiError::Runtime {
-                        detail: format!("failed to resolve simple-native command cwd: {source}"),
-                    })?
-                    .join(cwd)
-            };
-            command_cwd.join(dir).join(argv0)
-        };
-        if candidate.is_file() {
-            return Ok(candidate);
-        }
-    }
-    Err(SandboxWasiError::Runtime {
-        detail: format!("failed to resolve simple-native command `{argv0}` on PATH"),
-    })
+    native_program_in_dirs(Path::new(argv0), env::split_paths(path), cwd)
+}
+
+fn native_program_in_dirs(
+    name: &Path,
+    dirs: impl Iterator<Item = PathBuf>,
+    cwd: &Path,
+) -> Result<PathBuf, SandboxWasiError> {
+    let cwd = std::path::absolute(cwd).map_err(|source| SandboxWasiError::Runtime {
+        detail: format!("failed to resolve simple-native command cwd: {source}"),
+    })?;
+    dirs.map(|dir| cwd.join(dir).join(name))
+        .find(|candidate| candidate.is_file())
+        .ok_or_else(|| SandboxWasiError::Runtime {
+            detail: format!(
+                "failed to resolve simple-native command `{}` on PATH",
+                name.display()
+            ),
+        })
 }
 
 fn native_environment(
@@ -1702,8 +1700,11 @@ fn native_environment(
     launch_env: &BTreeMap<String, String>,
 ) -> Vec<(String, String)> {
     let mut envs = Vec::new();
-    let path = env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".to_string());
-    envs.push(("PATH".to_string(), path));
+    #[cfg(not(windows))]
+    envs.push((
+        "PATH".to_string(),
+        env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".to_string()),
+    ));
     envs.push(("HOME".to_string(), layout.home.display().to_string()));
     envs.push(("USERPROFILE".to_string(), layout.home.display().to_string()));
     envs.push(("TMPDIR".to_string(), layout.tmp.display().to_string()));
@@ -1798,7 +1799,7 @@ mod windows {
     use std::collections::BTreeMap;
     use std::ffi::OsStr;
     use std::mem;
-    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::path::Path;
     use std::ptr;
     use std::sync::Arc;
@@ -1824,6 +1825,7 @@ mod windows {
         TerminateJobObject,
     };
     use windows_sys::Win32::System::Pipes::CreatePipe;
+    use windows_sys::Win32::System::SystemInformation::{GetSystemDirectoryW, GetWindowsDirectoryW};
     use windows_sys::Win32::System::SystemServices::{
         SE_GROUP_INTEGRITY, SE_GROUP_INTEGRITY_ENABLED,
     };
@@ -1874,7 +1876,7 @@ mod windows {
 
     fn execute_with_windows_process(
         request: &SandboxCommandRequest,
-        env: Vec<(String, String)>,
+        mut env: Vec<(String, String)>,
         cwd: &Path,
         timeout_ms: u64,
         limits: &SandboxResourceLimits,
@@ -1939,6 +1941,34 @@ mod windows {
         }
         let mut process_info: PROCESS_INFORMATION = unsafe { mem::zeroed() };
         let mut command_line = wide_command_line(&request.argv)?;
+        // CreateProcess searches the parent environment when no application name is
+        // supplied. Bind an explicit child PATH to this command's working directory.
+        let application = if let Some((_, path)) = env
+            .iter()
+            .rev()
+            .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
+        {
+            let mut name = Path::new(argv0).to_path_buf();
+            if !argv0.contains('.') {
+                name.set_extension("exe");
+            }
+            // System commands (including the agent's cmd.exe) remain available
+            // when an explicit PATH contains only guest tool directories.
+            let system_dirs = [GetSystemDirectoryW as _, GetWindowsDirectoryW as _]
+                .into_iter()
+                .filter_map(windows_directory);
+            let dirs = std::env::split_paths(path).chain(system_dirs);
+            let program = super::native_program_in_dirs(&name, dirs, cwd)?;
+            Some(wide_path(&program)?)
+        } else {
+            if let Ok(path) = std::env::var("PATH") {
+                env.push(("PATH".into(), path));
+            }
+            None
+        };
+        let image = application
+            .as_ref()
+            .map_or(ptr::null(), |path| path.as_ptr());
         let environment = wide_environment(env)?;
         let current_dir = wide_path(cwd)?;
         let creation_flags = CREATE_SUSPENDED
@@ -1950,7 +1980,7 @@ mod windows {
             match token {
                 Some(token) => CreateProcessAsUserW(
                     token.raw(),
-                    ptr::null(),
+                    image,
                     command_line.as_mut_ptr(),
                     ptr::null(),
                     ptr::null(),
@@ -1962,7 +1992,7 @@ mod windows {
                     &mut process_info,
                 ),
                 None => CreateProcessW(
-                    ptr::null(),
+                    image,
                     command_line.as_mut_ptr(),
                     ptr::null(),
                     ptr::null(),
@@ -1989,6 +2019,8 @@ mod windows {
             }
             return Err(last_error("failed to assign simple-native process to job"));
         }
+        #[cfg(test)]
+        launch_tests::job_assigned(command_id, &job);
         if cancellation_token.is_cancelled() {
             terminate_job_and_wait(&job).map_err(|e| SandboxWasiError::CancelledCleanupFailed {
                 detail: e.to_string(),
@@ -2064,6 +2096,16 @@ mod windows {
             stderr,
             terminal_error,
         })
+    }
+
+    fn windows_directory(
+        get: unsafe extern "system" fn(*mut u16, u32) -> u32,
+    ) -> Option<std::path::PathBuf> {
+        let size = unsafe { get(ptr::null_mut(), 0) };
+        let mut path = vec![0u16; size as usize];
+        let len = unsafe { get(path.as_mut_ptr(), size) };
+        (len > 0 && len < size)
+            .then(|| std::ffi::OsString::from_wide(&path[..len as usize]).into())
     }
 
     fn startup_info(stdin: HANDLE, stdout: HANDLE, stderr: HANDLE) -> STARTUPINFOW {
@@ -2495,6 +2537,97 @@ mod windows {
         }
     }
 
+    #[cfg(test)]
+    mod launch_tests {
+        use super::*;
+        use crate::tests::{create_store, runner};
+        use crate::{
+            LocalSandboxFileSystem, NodeId, SandboxCommandExecutionError,
+            SandboxCommandRecordStatus, SandboxPolicy, acquire_sandbox_native_launch_lease,
+        };
+        use std::os::windows::io::{BorrowedHandle, IntoRawHandle};
+        use std::sync::Mutex;
+
+        struct LaunchProbe {
+            command: SandboxCommandId,
+            cancel: SandboxCancellationToken,
+            job: Option<OwnedHandle>,
+        }
+        static PROBE: Mutex<Option<LaunchProbe>> = Mutex::new(None);
+
+        pub(super) fn job_assigned(command: &SandboxCommandId, job: &OwnedHandle) {
+            let mut probe = PROBE.lock().unwrap();
+            if let Some(probe) = probe.as_mut().filter(|p| p.command == *command) {
+                assert_eq!(job_active_processes(job).unwrap(), 1);
+                // Keep the job observable after launch returns. Closing the runner's
+                // handle alone cannot trigger kill-on-last-close in this test.
+                let retained = unsafe { BorrowedHandle::borrow_raw(job.raw()) }
+                    .try_clone_to_owned()
+                    .unwrap();
+                probe.job = Some(OwnedHandle(retained.into_raw_handle()));
+                assert!(probe.cancel.cancel());
+            }
+        }
+
+        #[test]
+        fn cancellation_in_the_suspended_job_prevents_guest_start() {
+            let (_root, store, id) = create_store();
+            let command = SandboxCommandId::generate();
+            let cancel = SandboxCancellationToken::new();
+            *PROBE.lock().unwrap() = Some(LaunchProbe {
+                command: command.clone(),
+                cancel: cancel.clone(),
+                job: None,
+            });
+            let gate = acquire_sandbox_native_launch_lease(&store, &id).unwrap();
+            let result = runner().start_toolchain_command(
+                &store,
+                &id,
+                "cmd.exe",
+                vec![
+                    "cmd.exe".into(),
+                    "/D".into(),
+                    "/C".into(),
+                    r#"(echo started)>"%SINOMO_WORK%\started""#.into(),
+                ],
+                None,
+                5000,
+                &NodeId::from_legacy_named("suspended-cancel").unwrap(),
+                &SandboxPolicy::default(),
+                None,
+                cancel,
+                gate,
+                command.clone(),
+                Default::default(),
+            );
+            let job = PROBE
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap()
+                .job
+                .expect("reached assigned job");
+            assert_eq!(job_active_processes(&job).unwrap(), 0);
+            assert!(matches!(
+                result,
+                Err(SandboxCommandExecutionError::Wasi(
+                    SandboxWasiError::Cancelled
+                ))
+            ));
+            let (manifest, layout) = store.load(&id).unwrap();
+            assert!(!layout.work.join("started").exists());
+            assert!(manifest.active_processes.is_empty());
+            assert_eq!(manifest.command_history, [command.clone()]);
+            let record = sinomo_sandbox::load_command_record(
+                &mut LocalSandboxFileSystem::new(layout),
+                &command,
+            )
+            .unwrap();
+            assert_eq!(record.command_id, command);
+            assert_eq!(record.status, SandboxCommandRecordStatus::Cancelled);
+            assert!(record.response.is_none());
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -2592,7 +2725,7 @@ mod tests {
     use sinomo_sandbox::SandboxFileSystem;
     use sinomo_sandbox::{SandboxId, SandboxToolchainId};
 
-    fn create_store() -> (
+    pub(super) fn create_store() -> (
         sinomo_testdir::TestDir,
         LocalSandboxInstanceStore,
         SandboxId,
@@ -2608,7 +2741,7 @@ mod tests {
         (dir, store, sandbox_id)
     }
 
-    fn runner() -> SandboxSimpleNativeCommandRunner {
+    pub(super) fn runner() -> SandboxSimpleNativeCommandRunner {
         SandboxSimpleNativeCommandRunner::new(SandboxSimpleNativeConfig::default())
     }
 
@@ -3882,6 +4015,32 @@ printf done >> value"#,
         let path = windows_host_path_from_sandbox_path(&cwd).expect("host path");
 
         assert_eq!(path, PathBuf::from(r"D:\Workspace\sinomo"));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn simple_native_windows_rejects_declared_mount_before_launch() {
+        let (_dir, store, id) = create_store();
+        let (mut manifest, layout) = store.load(&id).unwrap();
+        manifest.mounts.push(SandboxMount {
+            source_sifs_path: "/services/sandbox-shared/live".into(),
+            mount_path: SandboxPath::new("/mnt/live").unwrap(),
+            mode: sinomo_sandbox::SandboxMountMode::ReadOnly,
+        });
+        store.save_manifest(&manifest).unwrap();
+        let error = run_cmd(
+            &store,
+            &id,
+            r#"(echo started)>"%SINOMO_WORK%\started""#,
+            5000,
+            None,
+            SandboxCancellationToken::new(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, SandboxCommandExecutionError::Wasi(SandboxWasiError::Runtime { ref detail }) if detail.contains("declared mounts require Linux"))
+        );
+        assert!(!layout.work.join("started").exists());
     }
 
     #[test]

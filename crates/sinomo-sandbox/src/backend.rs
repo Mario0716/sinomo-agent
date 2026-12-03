@@ -424,10 +424,7 @@ impl SandboxBackend for LocalSandboxBackend {
         if let Some(cwd) = cwd {
             manifest.cwd = cwd;
         }
-        for key in env_unset {
-            manifest.env.remove(&key);
-        }
-        manifest.env.extend(env_set);
+        manifest.update_environment(env_set, env_unset);
         manifest
             .advance_generation()
             .map_err(SandboxStoreError::from)?;

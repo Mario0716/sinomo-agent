@@ -1447,6 +1447,12 @@ fn prepare_agent_sandbox_manifest(
             .map_err(sandbox_store_failure("recover tracked sandbox processes"))?;
     }
     validate_sandbox_runtime_binding(&manifest, node_id, config)?;
+    if manifest.runtime_binding.is_none() {
+        // Before its first agent attachment the manifest contains only sandbox configuration.
+        manifest
+            .configured_env_keys
+            .extend(manifest.env.keys().cloned());
+    }
     manifest.toolchain_id = toolchain_id.clone();
     manifest.cwd = sandbox_cwd;
     manifest.runtime_binding = Some(SandboxRuntimeBinding {
@@ -1470,7 +1476,19 @@ fn prepare_agent_sandbox_manifest(
             )
         })?;
     }
-    manifest.env = sandbox_environment(config, root, cwd, agent_home_host_path.as_deref());
+    manifest
+        .env
+        .retain(|k, _| manifest.configured_env_keys.contains(k));
+    let mut context = sandbox_environment(config, root, cwd, agent_home_host_path.as_deref());
+    #[cfg(windows)]
+    context.retain(|k, _| {
+        !manifest
+            .env
+            .keys()
+            .any(|configured| configured.eq_ignore_ascii_case(k))
+    });
+    context.append(&mut manifest.env);
+    manifest.env = context;
     // Mounts belong to the persistent sandbox and are configured by the
     // orchestration layer before tool execution. Never clear or rewrite them
     // from a tool call.
@@ -1650,7 +1668,11 @@ fn sandbox_launch_environment(path_prefixes: &[PathBuf]) -> BTreeMap<String, Str
             sandbox_env_name_is_valid(&name).then_some((name, value))
         })
         .collect::<BTreeMap<_, _>>();
-    if let Some(path) = sandbox_path_env(path_prefixes) {
+    if !path_prefixes.is_empty()
+        && let Some(path) = sandbox_path_env(path_prefixes)
+    {
+        #[cfg(windows)]
+        envs.retain(|name, _| !name.eq_ignore_ascii_case("PATH"));
         envs.insert("PATH".to_string(), path);
     }
     envs
@@ -2959,7 +2981,8 @@ mod tests {
             &AgentToolCall {
                 call_id: None,
                 tool: "run_command".to_string(),
-                input: serde_json::json!({ "command": "true" }),
+                // Reconciliation below requires exclusive access immediately after the run.
+                input: serde_json::json!({ "command": "echo ready", "cleanup_on_exit": true }),
                 r#async: false,
                 summary: "persist simple-native host cwd".to_string(),
             },
@@ -3553,15 +3576,18 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     fn run_command_reuses_live_shell_and_cancels_its_descendants_after_exit() {
+        const PAGE: u64 = 64 * 1024;
+        const TAIL_OFFSET: u64 = "hello agent".len() as u64 + PAGE;
         let root = sinomo_testdir::TestDir::new("sinomo-agent-native-interaction");
         let workspace = root.join("workspace");
         fs::create_dir_all(&workspace).unwrap();
-        let config = LocalWorkspaceAgentConfig::new(&workspace)
+        let mut config = LocalWorkspaceAgentConfig::new(&workspace)
             .with_sandbox_runtime_root(root.join("runtime"))
             .without_agent_home_sifs_path()
             .allowing_shell_commands(true);
+        config.max_command_output_bytes = 128 * 1024;
         let session = test_session("interactive");
         let other = test_session("other");
         let attached = provision_test_agent_sandbox(config.clone(), &session);
@@ -3589,9 +3615,20 @@ mod tests {
             )
         };
         let run = |input| invoke(&registry, &session, input);
-        let start = run(
-            serde_json::json!({"action":"start","command":"read -r name; printf 'hello %s' \"$name\"; read -r value; printf '%s' \"$value\" >&2; setsid sh -c 'echo $$ > child.pid; exec sleep 30' & exit 7","timeout_ms":15000}),
+        #[cfg(target_os = "linux")]
+        let (command, child_marker) = (
+            r#"read -r name; printf 'hello %s' "$name"; value=$(cat); printf 'é%s' "$value" >&2; printf '%065536dtail' 0; setsid sh -c 'echo $$ > child.pid; exec sleep 60' & exit 7"#,
+            workspace.join("child.pid"),
         );
+        #[cfg(windows)]
+        let (command, child_marker) = (
+            concat!(
+                r#"powershell.exe -NoProfile -NonInteractive -Command "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); [Console]::Out.Write('hello ' + [Console]::ReadLine()); [Console]::Error.Write('é' + [Console]::In.ReadToEnd().TrimEnd()); [Console]::Out.Write(('0' * 65536) + 'tail')""#,
+                r#" && start "" /B powershell.exe -NoProfile -NonInteractive -Command "$lock = [IO.File]::Open('child.lock', 'CreateNew', 'Write', 'None'); [Threading.Thread]::Sleep(60000)" & exit /B 7"#,
+            ),
+            workspace.join("child.lock"),
+        );
+        let start = run(serde_json::json!({"action":"start","command":command,"timeout_ms":45000}));
         assert_eq!(start.status, AgentToolStatus::Succeeded, "{start:?}");
         let lifecycle = SandboxLifecycleClient::in_process_at_runtime_root(store.runtime_root());
         assert_eq!(
@@ -3617,7 +3654,7 @@ mod tests {
         let wait = |check: &dyn Fn() -> bool| {
             let start = Instant::now();
             while !check() {
-                assert!(start.elapsed() < Duration::from_secs(5));
+                assert!(start.elapsed() < Duration::from_secs(15));
                 std::thread::sleep(Duration::from_millis(10));
             }
         };
@@ -3630,27 +3667,52 @@ mod tests {
         wait(&|| poll(0, 0).output["stdout"] == "hello agent");
         // A second foreground command can finish while the first awaits stdin.
         assert_eq!(
-            run(serde_json::json!({"command":"printf shared > peer.txt"})).status,
+            run(serde_json::json!({"command":"echo shared > peer.txt","cleanup_on_exit":true})).status,
             AgentToolStatus::Succeeded
         );
         assert_eq!(store.load(&sandbox_id).unwrap().0.active_processes.len(), 1);
         assert_eq!(write("again\n", true).status, AgentToolStatus::Succeeded);
-        wait(&|| poll(11, 0).output["exit_status"] == 7 && workspace.join("child.pid").is_file());
-        let view = poll(11, 0);
+        wait(&|| poll(TAIL_OFFSET, 0).output["exit_status"] == 7 && child_marker.is_file());
+        let view = poll(TAIL_OFFSET, "éag".len() as u64);
         assert_eq!(view.output["active"], true);
-        assert_eq!(view.output["stdout"], "");
-        assert_eq!(view.output["stderr"], "again");
-        let pid = fs::read_to_string(workspace.join("child.pid")).unwrap();
-        let child = PathBuf::from(format!("/proc/{}", pid.trim()));
+        assert_eq!(view.output["stdout"], "tail");
+        assert_eq!(view.output["stderr"], "ain");
+        #[cfg(target_os = "linux")]
+        let child = PathBuf::from(format!(
+            "/proc/{}",
+            fs::read_to_string(&child_marker).unwrap().trim()
+        ));
+        #[cfg(target_os = "linux")]
         assert!(child.is_dir());
+        #[cfg(windows)]
+        assert_eq!(
+            fs::File::open(&child_marker).unwrap_err().raw_os_error(),
+            Some(32)
+        ); // ERROR_SHARING_VIOLATION
         let cancel = run(serde_json::json!({"action":"cancel","execution_id":id}));
         assert_eq!(cancel.status, AgentToolStatus::Succeeded, "{cancel:?}");
         assert_eq!(cancel.output["active"], false);
+        #[cfg(target_os = "linux")]
         assert!(!child.exists());
-        let archived = poll(6, 2);
+        #[cfg(windows)]
+        fs::File::open(child_marker)
+            .expect("cancel released the descendant's exclusive file handle");
+        let first_page = poll(0, 0);
+        let next = first_page.output["stdout_offset"].as_u64().unwrap();
+        assert_eq!(next, PAGE);
+        assert_eq!(first_page.output["stderr"], "éagain");
+        let archived = poll(next, "éaga".len() as u64);
         assert_eq!(archived.output["active"], false, "{archived:?}");
-        assert_eq!(archived.output["stdout"], "agent");
-        assert_eq!(archived.output["stderr"], "ain");
+        assert_eq!(archived.output["stdout"], "00000000000tail");
+        assert_eq!(archived.output["stdout_offset"], TAIL_OFFSET + 4);
+        assert_eq!(archived.output["stderr"], "in");
+        assert_eq!(archived.output["stderr_offset"], "éagain".len());
+        let past_eof = poll(70000, 8);
+        assert_eq!(past_eof.status, AgentToolStatus::Succeeded);
+        assert_eq!(past_eof.output["stdout"], "");
+        assert_eq!(past_eof.output["stderr"], "");
+        assert_eq!(past_eof.output["stdout_offset"], 70000);
+        assert_eq!(past_eof.output["stderr_offset"], 8);
         let manifest = store.load(&sandbox_id).unwrap().0;
         assert!(manifest.active_processes.is_empty());
         assert_eq!(manifest.command_history.len(), 2);
@@ -3770,7 +3832,7 @@ mod tests {
         let config = provision_test_agent_sandbox(config, &session);
         let args = vec![
             "/C".to_string(),
-            "echo %SINOMO_AGENT_TOOL_RUNTIME% && echo %USERPROFILE% && echo roaming>%USERPROFILE%\\roaming.txt && type %USERPROFILE%\\roaming.txt".to_string(),
+            r#"echo %SINOMO_AGENT_TOOL_RUNTIME% && echo roaming>..\roaming.txt && type ..\roaming.txt"#.to_string(),
         ];
 
         let execution = execute_local_command(

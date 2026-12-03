@@ -732,10 +732,7 @@ where
         if let Some(cwd) = cwd {
             manifest.cwd = cwd;
         }
-        for key in env_unset {
-            manifest.env.remove(&key);
-        }
-        manifest.env.extend(env_set);
+        manifest.update_environment(env_set, env_unset);
         self.validate_manifest_policy(&config.policy, &node_id, &manifest, "sandbox-update")?;
         if mounts_reconciliation.replacement_requested {
             let mut dfs = store.into_inner();
