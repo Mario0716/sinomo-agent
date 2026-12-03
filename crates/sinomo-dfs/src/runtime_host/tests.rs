@@ -9345,10 +9345,11 @@ fn daemon_dfs_peer_membership_refresh_reuses_resident_lane() {
     let runtime = native.runtime_handle();
     let actual_peers = || {
         runtime
-            .block_on(read_daemon_dfs_message_peer_snapshot_before(
+            .block_on(message_host::read_daemon_dfs_ingress_peers(
                 &cluster_paths,
                 &runtime,
-                tokio::time::Instant::now() + sinomo_core::network::DEFAULT_NETWORK_TIMEOUT,
+                Some(tokio::time::Instant::now() + sinomo_core::network::DEFAULT_NETWORK_TIMEOUT),
+                true,
             ))
             .unwrap()
             .unwrap()
@@ -9357,6 +9358,9 @@ fn daemon_dfs_peer_membership_refresh_reuses_resident_lane() {
     let initial_peers = actual_peers();
     assert!(initial_peers.peer_node_ids.contains(&added));
     drop(initial);
+    // A delayed projection must not reinstall the withdrawn provider in the
+    // shared transport. Hold this receiver's publication across the real edit.
+    let held_projection = native.hold_configuration_projection(&local).unwrap();
     native
         .set_node_dfs_component_enabled(&added, false)
         .expect("normal component withdrawal and catalog removal");
@@ -9364,6 +9368,8 @@ fn daemon_dfs_peer_membership_refresh_reuses_resident_lane() {
     assert!(withdrawn.peer_node_ids.contains(&local));
     assert!(withdrawn.peer_node_ids.contains(&remote));
     assert!(!withdrawn.peer_node_ids.contains(&added));
+    held_projection.release_held_publication();
+    drop(held_projection);
     assert!(evict_daemon_dfs_message_service_cache(&data_dir).unwrap());
     let lookup =
         |native: &crate::test_runtime::DfsTestRuntime, request_id: &str, frame_id, path: &str| {
