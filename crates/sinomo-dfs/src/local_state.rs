@@ -213,9 +213,23 @@ impl DfsMetadataInspectionCache {
         slot
     }
 
-    fn evict(&mut self, metadata_root: &Path) {
-        self.slots.remove(metadata_root);
-        self.recency.retain(|existing| existing != metadata_root);
+    fn take_for_data_dir(
+        &mut self,
+        data_dir: &SinomoDataDir,
+    ) -> Vec<DfsMetadataInspectionCacheSlot> {
+        let node_root = data_dir.root();
+        let shards_root = default_dfs_metadata_shards_root(data_dir);
+        let retired = self
+            .slots
+            .extract_if(.., |key, _| {
+                key == &node_root
+                    || key == &shards_root
+                    || key.parent() == Some(shards_root.as_path())
+            })
+            .map(|(_, slot)| slot)
+            .collect();
+        self.recency.retain(|key| self.slots.contains_key(key));
+        retired
     }
 }
 
@@ -733,18 +747,15 @@ pub fn with_cached_cluster_aware_dfs_metadata_inspection_with_topology<T>(
     )
 }
 
-/// Release the retained inspection image for this node's metadata root.
-///
-/// Writable maintenance may call this before opening a full backend
-/// generation when bounding peak memory matters more than the next warm
-/// observation.
+/// Release this node's cluster-aware and exact-shard inspection images.
+/// An inspection already in progress keeps its slot until its caller returns.
 pub fn evict_cluster_aware_dfs_metadata_inspection_cache(data_dir: &SinomoDataDir) {
-    let Ok(mut cache) = dfs_metadata_inspection_cache().lock() else {
-        return;
-    };
-    cache.evict(&data_dir.root());
-    cache.evict(&default_dfs_metadata_root(data_dir));
-    cache.evict(&default_dfs_metadata_shards_root(data_dir));
+    let retired = dfs_metadata_inspection_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take_for_data_dir(data_dir);
+    // Destruction of a large image need not hold up other nodes' cache lookups.
+    drop(retired);
 }
 
 pub fn open_cluster_sharded_dfs_metadata_backend(
@@ -2211,6 +2222,27 @@ mod tests {
     }
 
     #[test]
+    fn inspection_eviction_releases_each_shard_of_only_the_retired_node() {
+        let root = sinomo_testdir::TestDir::new("inspection-eviction");
+        let node = SinomoDataDir::new(root.path().join("node"));
+        let other = SinomoDataDir::new(root.path().join("node-other"));
+        let mut cache = DfsMetadataInspectionCache::default();
+        let shards = default_dfs_metadata_shards_root(&node);
+        let idle = Arc::downgrade(&cache.slot(&shards.join("services")));
+        let reader = cache.slot(&shards.join("users"));
+        let pinned = Arc::downgrade(&reader);
+        let unrelated = Arc::downgrade(&cache.slot(&default_dfs_metadata_root(&other)));
+
+        drop(cache.take_for_data_dir(&node));
+        assert!(idle.upgrade().is_none(), "eviction kept an idle shard");
+        assert_eq!(Arc::strong_count(&reader), 1);
+        drop(reader);
+        assert!(pinned.upgrade().is_none());
+        assert!(unrelated.upgrade().is_some());
+        assert_eq!(cache.recency.len(), 1);
+    }
+
+    #[test]
     fn cached_inspection_reuses_one_open_and_observes_external_table_suffix() {
         let owner =
             crate::test_runtime::DfsTestRuntime::ordered_node_ids("native-cached-inspection", 1)
@@ -2254,9 +2286,16 @@ mod tests {
                 .unwrap();
             assert_eq!(actual, changed);
         }
-        evict_cluster_aware_dfs_metadata_inspection_cache(runtime.data_dir(&owner));
         drop(writer);
         runtime.close().unwrap();
+        assert!(
+            !dfs_metadata_inspection_cache()
+                .lock()
+                .unwrap()
+                .slots
+                .contains_key(identity.metadata_root()),
+            "closing the mounted DFS component must release its inspection image"
+        );
     }
 
     #[test]

@@ -803,6 +803,8 @@ fn component_factory_with_selected_layout(
                     }
                     host.shutdown();
                     crate::browser_service::release_browser_backends(&data_dir_for_drop);
+                    crate::local_state::evict_cluster_aware_dfs_metadata_inspection_cache(&data_dir_for_drop);
+                    crate::maintenance::stage_wakes::release_for_stopped_node(&data_dir_for_drop.root());
                     crate::runtime_host::release_idle_namespace_reconciliation_work(&data_dir_for_drop, &data_owner);
                     crate::runtime_host::unregister_dfs_runtime_host(&data_dir_for_drop);
                     drop(host);
@@ -1628,7 +1630,19 @@ async fn authoritative_metadata_replica_shard_context(
             shard_id.clone(),
         )
     }) {
-        let context = retained.await.map_err(service_error)?;
+        let lookup = tracing::trace_span!(target: "sinomo.perf",
+            "dfs.metadata.replica_context.lookup", stage = "dfs.metadata.replica_context.lookup",
+            shard = %shard_id.0, outcome = tracing::field::Empty);
+        let result = tracing::Instrument::instrument(retained, lookup.clone()).await;
+        lookup.record(
+            "outcome",
+            match &result {
+                Ok(Some(_)) => "ok",
+                Ok(None) => "unavailable",
+                Err(_) => "error",
+            },
+        );
+        let context = result.map_err(service_error)?;
         dfs_service_perf_trace(format_args!(
             "metadata-replica-authority-context shard={} mode=host-retained handoff={} total_ms={}",
             shard_id.0,
@@ -2134,14 +2148,32 @@ mod tests {
         assert_eq!(route, "/dfs/content/advertisement-live");
         let owner: Arc<dyn DfsDataPlaneHost> = host.clone();
         let registry = register_services_with_data_plane_host(ServiceRegistry::builder(), owner).build();
-        let before = host.live_content_advertisement(&data_dir).expect("accepted startup sample");
-        assert_eq!(before.node_id, node);
-        let (_, response) = runtime.runtime_handle().block_on(dispatch_local(
-            &registry, Arc::clone(&data_dir), route, &(),
-        ));
-        let actual: crate::DfsNodeAdvertisement = response.decode_body().unwrap();
-        assert_eq!(actual, before, "read must not renew timestamps or resample storage");
-        assert_eq!(host.live_content_advertisement(&data_dir).unwrap(), before);
+        let deadline = std::time::Instant::now() + sinomo_core::network::DEFAULT_NETWORK_TIMEOUT;
+        loop {
+            let before = host
+                .live_content_advertisement(&data_dir)
+                .expect("accepted startup sample");
+            assert_eq!(before.node_id, node);
+            let (_, response) = runtime.runtime_handle().block_on(dispatch_local(
+                &registry,
+                Arc::clone(&data_dir),
+                route,
+                &(),
+            ));
+            let actual: crate::DfsNodeAdvertisement = response.decode_body().unwrap();
+            if host.live_content_advertisement(&data_dir).unwrap() == before {
+                assert_eq!(
+                    actual, before,
+                    "read must not renew timestamps or resample storage"
+                );
+                break;
+            }
+            // A producer can publish the next accepted sample during the RPC.
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no stable advertisement across the read"
+            );
+        }
         assert!(!registry.owns("/dfs/content/advertisement-live-v1"));
         assert!(!register_services(ServiceRegistry::builder()).build().owns(route),
             "a hostless or passive shadow service cannot attest a content owner");

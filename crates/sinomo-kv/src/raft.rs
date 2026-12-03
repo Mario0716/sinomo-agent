@@ -1404,6 +1404,9 @@ fn with_idle_resident_raft_node_before<T, F>(
 where
     F: FnOnce(&ReplicatedKvNode) -> Result<T, KvError>,
 {
+    let admission = tracing::trace_span!(target: "sinomo.perf",
+        "kv.raft.read_projection.admit", stage = "kv.raft.read_projection.admit")
+    .entered();
     if process_local_raft_access_is_denied(&paths.root) {
         return None;
     }
@@ -1416,6 +1419,11 @@ where
         if !state.checked_out && !state.read_loading && state.checkout_waiters.is_empty() {
             break;
         }
+        let _wait = tracing::trace_span!(target: "sinomo.perf",
+            "kv.raft.read_projection.wait_idle", stage = "kv.raft.read_projection.wait_idle",
+            checked_out = state.checked_out, read_loading = state.read_loading,
+            queued_checkouts = state.checkout_waiters.len())
+        .entered();
         // Without a deadline the wait ends only on the slot's own event: the
         // mutation that owns the resident node returning it.
         let Some(deadline) = deadline else {
@@ -1443,6 +1451,7 @@ where
             return None;
         }
     }
+    drop(admission);
     let valid = state
         .cached
         .as_ref()

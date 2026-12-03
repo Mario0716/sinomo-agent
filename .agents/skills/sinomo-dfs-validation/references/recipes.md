@@ -151,6 +151,8 @@ Select controls by the behavior changed:
 | Are actual required replies parked? | `native_completed_response_progresses_while_advisory_maintenance_is_parked` |
 | Are required journal bytes parked? | `native_required_journal_suffix_is_not_parked_by_an_execution_hint`, stale-connectivity control |
 | Can the original prepare resume? | `native_explicit_retry_resumes_ready_intent_after_overlapping_prepare` |
+| Does a commit continue without an unreachable member? | `native_write_set_commit_at_the_floor`, `native_keeper_acts_on_a_commit_that_could_not_reach_a_member` |
+| Does a write-set member replace a stopped primary? | `native_takeover_after_the_primary_and_kv_leader_stops`, plus the slow-primary control `native_takeover_never_deposes_a_slow_primary` |
 
 Do not rerun this entire list automatically for every DFS edit. Preserve the
 original failing workload alongside the causal control and broaden according to
@@ -197,10 +199,21 @@ QUINT_CASE_FILTER=dfs-whole-shard QUINT_REQUIRE_WITNESSES=1 \
 QUINT_RUN_SEED=0x51a020261006 bash scripts/formal/check-quint.sh whole-shard
 ```
 
+The `dfs-whole-shard` model is the contract of the all-member rule and
+intentionally denies partial metadata participation. Write-set commit, keeping
+and takeover are the separate `dfs-metadata-write-set-takeover` case, a bounded
+safety model that no native test replays; see its
+[formal guide section](../../../../docs/formal/cluster-verification.md#shard-write-sets-and-automatic-takeover).
+
+```bash
+QUINT_CASE_FILTER=dfs-metadata-write-set-takeover QUINT_REQUIRE_WITNESSES=1 \
+  bash scripts/formal/check-quint.sh coverage
+```
+
 These execute tools and can consume resources; schedule only for relevant work.
-Record actual bounds, seed, witnesses and classification. The existing model
-intentionally denies partial metadata participation. Its pass cannot establish
-mobile-node-loss availability, OS scheduling fairness, arbitrary disk recovery,
-or Rust conformance without complete native captures. The original availability
-requirement needs its own positive oracle; revise the implementation/model to
-satisfy it rather than treating partial-participation rejection as acceptance.
+Record actual bounds, seed, witnesses and classification. A pass of either
+model cannot establish mobile-node-loss availability, OS scheduling fairness,
+arbitrary disk recovery, or Rust conformance without complete native captures.
+The original availability requirement needs its own positive oracle; revise the
+implementation/model to satisfy it rather than treating partial-participation
+rejection as acceptance.

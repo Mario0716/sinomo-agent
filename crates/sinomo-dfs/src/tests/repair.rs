@@ -1382,8 +1382,10 @@ pub(super) fn assert_native_remote_manifest_fetch_deferral(name: &str, foregroun
         assert_eq!(current.path, path);
         assert_eq!(current.scheduled_repair_count, 0);
         assert_eq!(current.pending_repair_count, 0);
-        assert!(current.last_error.is_none());
+        // An active page can retain a diagnostic from a retryable attempt.
+        // The completed setup must have cleared it before the measured write.
         if current.state == DfsPlacementReconciliationState::Completed {
+            assert!(current.last_error.is_none(), "{current:?}");
             break;
         }
         assert!(matches!(
@@ -1393,7 +1395,10 @@ pub(super) fn assert_native_remote_manifest_fetch_deferral(name: &str, foregroun
                 | DfsPlacementReconciliationState::Repairing
         ));
         let remaining = setup_deadline.saturating_duration_since(Instant::now());
-        assert!(!remaining.is_zero());
+        assert!(
+            !remaining.is_zero(),
+            "placement setup did not complete: {current:?}"
+        );
         runtime
             .maintenance_tick(&primary, remaining)
             .unwrap()

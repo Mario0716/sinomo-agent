@@ -87,14 +87,52 @@ fn checkpoint_copy(name: &str) -> (sinomo_testdir::TestDir, LocalSobjMetadataBac
 fn native_checkpoint_hands_its_exact_image_to_the_existing_resident_reader() {
     let (_root, mut backend) = checkpoint_copy("native-checkpoint-reader-image");
     let expected = backend.tables.clone();
+    let image = Arc::downgrade(
+        &backend
+            .read_snapshot_cache
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .tables,
+    );
     reset_metadata_durable_table_reloads();
     assert_eq!(backend.try_materialize_resident_journal().unwrap(), Some(0));
     assert_eq!(backend.tables, expected);
+    assert!(backend.read_snapshot_cache.lock().unwrap().is_none());
+    assert!(
+        image.upgrade().is_none(),
+        "adoption must consume the unpinned image"
+    );
     assert_eq!(
         metadata_durable_table_reloads(),
         0,
         "the installed checkpoint image was already decoded and validated by its actual producer"
     );
+}
+
+#[test]
+fn pinned_checkpoint_image_outlives_its_backend_until_the_last_reader_drops() {
+    let (_root, backend) = checkpoint_copy("native-checkpoint-last-reader");
+    let slot = Arc::downgrade(&backend.read_snapshot_cache);
+    let DfsMetadataTablesSnapshot::Shared {
+        tables,
+        prefix_proof,
+        ..
+    } = backend.current_tables_snapshot().unwrap()
+    else {
+        panic!("expected the worker's published cut");
+    };
+    let image = Arc::downgrade(&tables);
+    assert_eq!(prefix_proof, backend.prefix_proof);
+    drop(backend);
+    assert!(
+        slot.upgrade().is_none(),
+        "the finished worker must release the slot"
+    );
+    assert_eq!(Arc::strong_count(&tables), 1);
+    drop(tables);
+    assert!(image.upgrade().is_none());
 }
 
 #[test]

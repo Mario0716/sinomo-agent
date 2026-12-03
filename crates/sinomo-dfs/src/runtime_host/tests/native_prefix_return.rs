@@ -114,6 +114,45 @@ impl Fixture {
             .collect()
     }
 }
+#[test]
+fn warm_journal_ingress_verifies_its_prefix_while_local_raft_is_checked_out() -> TestResult<()> {
+    let fixture = Fixture::new("warm-journal-replica-owner")?;
+    let replica = fixture.peer();
+    let verify = |request_id: &str| -> TestResult<()> {
+        let mut command = fixture.command.clone();
+        command.request_id = request_id.to_owned();
+        let request = sinomo_core::network::ObjectRpcRequest::encode_body(
+            crate::DFS_METADATA_JOURNAL_BATCH_ROUTE,
+            crate::DFS_RPC_CATEGORY,
+            &command,
+        )?;
+        let response: crate::DfsMetadataJournalBatchResponse = fixture
+            .native
+            .rpc_request(&fixture.shard.primary_node_id, &replica, request, CAP)?
+            .decode_body()?;
+        assert_eq!(response.request_id, request_id);
+        assert_eq!(
+            response.result,
+            crate::DfsMetadataJournalBatchResult::Applied
+        );
+        assert!(response.verified_prefix_only);
+        assert_eq!(
+            response.next_after_sequence,
+            command.batch.next_after_sequence
+        );
+        Ok(())
+    };
+    verify("warm-journal-owner")?;
+    let wal = ClusterPaths::new(fixture.native.data_dir(&replica))
+        .kv_paths()
+        .raft_wal_paths(&replica);
+    let held = sinomo_core::kv::hold_resident_raft_checkout_for_test(&wal)?;
+    let verified = verify("verify-while-raft-busy");
+    drop(held);
+    fixture.native.close()?;
+    verified
+}
+
 fn projection(cap: &OwnedNativeMetadataPrefixReturn) -> serde_json::Value {
     let p = cap.local_physical_owner();
     serde_json::json!({"attempt":cap.attempt_id(),"peer":cap.peer(),"command":cap.command(),

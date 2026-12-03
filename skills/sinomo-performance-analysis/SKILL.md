@@ -27,6 +27,9 @@ thresholds, and selected gates. Resolve actual shard primaries from live state.
 Keep artifacts under `target/` or `benchmark-results/`, outside commits.
 Record active history-retention rules and whether they match the workload path;
 an unrelated filesystem rule can still affect the selected implementation path.
+Record how many writes the cluster has taken since formation: a shard retains
+state for every write until history collection, so a fresh cluster and a
+long-lived one are different experiments.
 
 For real native rollout quietness, use process-family scope without
 whole-host limits. Gate Sinomo main/shadow daemons and their attributable
@@ -99,6 +102,36 @@ Its Docker clients use `/usr/local/bin/sinomo`, independently of the host artifa
 path. For network latency captures, use the maintained probes' explicit main
 daemon affinity and capture the same participating processes.
 
+## Compare two builds
+
+A matrix from one cluster and a matrix from another run do not give a
+before/after verdict. Each formation chooses its own shard layout: which node
+is a shard's primary, and whether a content holder lies outside the shard's
+write set, decide the path a write takes. Host load during the run, such as
+another build or another cluster, moves every distribution as well.
+
+Run the two builds as two clusters on the same host at the same time, formed
+the same way on the same storage lane with the same Compose overrides. The
+second bring-up needs `SINOMO_TEST_ALLOW_OTHER_COMPOSE=1`. Both projects mount
+`docker/entrypoint.sh` from the checkout; a build that needs its own revision's
+entrypoint gets it through a Compose override. Then:
+
+1. Record `cluster.dfs.shard-layout` for both clusters before measuring.
+2. Alternate short `cluster.dfs.write-latency` probes between the clusters, so
+   both see the same host load. Let each probe create its own run-scoped
+   fixture: a prepared-fixture probe adds names to one directory on every run
+   and measures a growing directory.
+3. Keep every probe's JSON and exit status. A failed probe reports no
+   latencies; count it as a failure, never as a missing sample.
+4. Compare the ranges over origins and shards. Do not compare one origin/shard
+   row with the same row of the other cluster.
+5. Repeat on freshly formed clusters before claiming an effect. Report a
+   difference the two layouts can account for, or one that changes sign between
+   repetitions, as unresolved.
+
+The side-by-side result decides whether a change had an effect. Acceptance of
+the final build remains the full matrix at its unchanged thresholds.
+
 ## Capture and analyze
 
 Use the authenticated Observe routes through an explicit node list. Include
@@ -137,7 +170,31 @@ forms, resets or tears down a cluster. Run `--help` for exact arguments.
    CPU profile through Observe when CPU cost is the unresolved question.
 6. For a regression, compare identical workload/profile/storage settings and
    report both absolute and relative changes. Pool raw samples only within a
-   meaningful population; never average or sum node p95 values.
+   meaningful population; never average or sum node p95 values. For a verdict
+   between two builds, use [Compare two builds](#compare-two-builds).
+
+The stage tables come from `sinomo.perf` spans, which can leave most of one
+handler's time unattributed. The `sinomo.dfs.perf` target carries the finer
+record. Its `attachment-phase operation=... phase=... elapsed_us=...` events
+split a write (`posix-write`) and its publication (`publish`,
+`publish-prepare`, `publish-commit`, `authorize`) into consecutive phases in
+microseconds, beside the DFS timing lines for journal, replica and authority
+work. The Docker cluster enables the target at process start
+(`SINOMO_DFS_PERF_TRACE`); another daemon needs the same setting, or
+`sinomo.dfs.perf=trace` in the filter of a manual `observe control` capture.
+The reporter tabulates spans only, so read these events from
+the capture's raw `traces-*.json` snapshots and report their per-phase
+distributions as a separate source. Phases of one operation are consecutive and
+add up; never add them to the overlapping stage spans.
+
+Percentiles of a short run hide periodic work. Work that runs once in several
+hundred writes, such as a metadata table checkpoint, never reaches the p95 of
+100 samples. Read each distribution's maximum and the ordered raw samples in
+`write-latency.json`. An outlier that recurs at a regular count of writes is
+periodic work, not noise: reproduce it under a stage capture in a run long
+enough to cross that period. When a long-lived cluster slows down or a
+daemon disappears, check the container's cgroup `memory.events` for a limit
+kill before reading the latencies as protocol cost.
 
 For network latency timelines, pass the benchmark JSON (or the collector's
 `workload.stdout`) together with the participating daemons' raw timeline files

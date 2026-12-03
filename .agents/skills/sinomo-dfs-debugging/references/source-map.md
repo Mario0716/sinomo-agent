@@ -5,7 +5,8 @@ for tests and literals. These paths describe the
 implementation, not current deployed behavior.
 
 They also do not override the original W/N and outage requirement. In particular,
-the all-participant restriction below is a known implementation mismatch. Use
+the all-member rule of a shard that has not switched to the write-set protocol
+is a known implementation mismatch. Use
 [mechanism review](mechanism-review.md) before turning existing checks into new
 requirements, copying managed state or designing compatibility paths.
 
@@ -21,13 +22,21 @@ codegraph explore 'replayed_routed_write_outcome_if_known recover_prepared_write
 | Routed write/retry | [service_routed_write.rs](../../../../crates/sinomo-dfs/src/service_routed_write.rs) | `replayed_routed_write_outcome_if_known`, original requester/request/body and exact outcome; no new write identity on ambiguity |
 | Write completion/recovery | [service_commit.rs](../../../../crates/sinomo-dfs/src/service_commit.rs) | `recover_prepared_write_for_retry`, recorded base/target, receipt policy, unchanged payload |
 | Sealed payload and capability | [publication_guard.rs](../../../../crates/sinomo-dfs/src/publication_guard.rs) | `authorize_prepared_publication_from_record`, `DfsPublicationGuard`; actual writer, original predicates, source generation and freeze |
-| Participant collection | [service_replica.rs](../../../../crates/sinomo-dfs/src/service_replica.rs) | `authorize_metadata_shard_operation`; required set is primary union configured replicas, not W or KV voters |
+| Required members | [service_replica.rs](../../../../crates/sinomo-dfs/src/service_replica.rs) | `metadata_commit_requirement`, `authorize_metadata_shard_operation`; the write set plus submitted adds, or primary union configured replicas on an unswitched shard; never W, a majority or KV voters. The commit also needs W confirmed named holders and a write set at its floor |
+| Single-round exchange | [single_round.rs](../../../../crates/sinomo-dfs/src/single_round.rs), [service_single_round.rs](../../../../crates/sinomo-dfs/src/service_single_round.rs), [plan](../../../../docs/plans/dfs-single-round-write-commit.md) | Which writes use it; named holders and each holder's own statement; content carried with the journal frames; the holders a commit leaves unconfirmed |
 | Durable kernel | [prepared_operation.rs](../../../../crates/sinomo-dfs/src/metadata_backend/prepared_operation.rs) | `commit_prepared_operation_owned`; consumes guard, validates sealed effects, persists exact commit |
 | Configuration coherence | [metadata_authority_runtime.rs](../../../../crates/sinomo-dfs/src/metadata_authority_runtime.rs), [write_configuration_projection.rs](../../../../crates/sinomo-dfs/src/write_configuration_projection.rs) | Filesystem/shard proof versus full writer configuration; physical storage generation versus observation generation |
 | Physical writer | [metadata_lock.rs](../../../../crates/sinomo-dfs/src/metadata_lock.rs) | Lock acquisition/release, source fence and observational try-lock; an Arc/backend clone alone is not held authority |
 
-V7 prepares retain complete bodies and original comparisons. Commit is digest
-bound. Prepares are hidden but can reserve paths/objects; “overlaps active
+A V7 prepare holds its complete body and original comparisons until it commits.
+Commit is digest bound. A committed content write then leaves only its compact
+outcome in the shard tables, and its body stays in the journal's prepare frame.
+Read a recorded operation through `prepared_operation_record`, and in tests
+through `test_support::with_recorded_writes` or `recorded_prepared_operations`,
+never from the table rows: a committed write without a row body is not a lost
+write. Once the journal has pruned that frame the outcome is all that remains.
+Other operation families keep their bodies until history collection.
+Prepares are hidden but can reserve paths/objects; “overlaps active
 prepare” can therefore be an unresolved previous operation. Inspect current-epoch
 recovery before overlapping publication. Use the native control
 `native_explicit_retry_resumes_ready_intent_after_overlapping_prepare` in
@@ -80,8 +89,23 @@ for selecting affected targets or a claim that their old passes cover new code.
 | Bounded preparation | [source_adoption/preparation.rs](../../../../crates/sinomo-dfs/src/source_adoption/preparation.rs), [source_adoption.rs](../../../../crates/sinomo-dfs/src/source_adoption.rs) | Pending with zero progress on contention versus lost slot/cursor; 256 is a batch boundary, not proof that startup is corrupt |
 | Repair production/execution | [repair_executor.rs](../../../../crates/sinomo-dfs/src/repair_executor.rs), [repair_index.rs](../../../../crates/sinomo-dfs/src/metadata_tables/repair_index.rs), [service_repair.rs](../../../../crates/sinomo-dfs/src/service_repair.rs) | Committed intent is source; the shard tables' repair index is scheduling state; only the shard primary's executor dispatches, from in-memory attempt state |
 | Maintenance resume | [maintenance_runtime.rs](../../../../crates/sinomo-dfs/src/runtime_host/maintenance_runtime.rs), [maintenance progress](../../../../docs/developer/dfs-maintenance-progress.md) | Cancellation retains bounded progress; returned phase error may need dependency phases again; incomplete never means reconciliation ready |
-| Metadata handoff | [service_sync.rs](../../../../crates/sinomo-dfs/src/service_sync.rs), [DFS architecture](../../../../docs/dfs-architecture.md) | Proposed configuration, retiring freeze, exact prefix, activation and successor binding are distinct |
+| Write set and its keeper | [write_set.rs](../../../../crates/sinomo-dfs/src/control_plane/write_set.rs), [write_set_keeping.rs](../../../../crates/sinomo-dfs/src/runtime_host/write_set_keeping.rs), [protocol](../../../../docs/plans/dfs-abrupt-loss-availability.md#design) | The configuration and write-set keys change as one compared record; switch, shrink, add, recruit, raise N and retire are guarded transactions; the keeper acts on verdicts, publications and commit demands, never on a timer or scan |
+| Lost-primary takeover | [write_set_takeover.rs](../../../../crates/sinomo-dfs/src/runtime_host/write_set_takeover.rs), [takeover_corroboration.rs](../../../../crates/sinomo-dfs/src/takeover_corroboration.rs), [write_set_member_state.rs](../../../../crates/sinomo-dfs/src/metadata_backend/write_set_member_state.rs) | The candidate's verdict of the primary, the members' corroboration or veto, the durable promise and its fence epoch, the guarded swap settled from its own outcome, activation and follower alignment are distinct; nothing comes from the lost primary |
+| Planned metadata handoff | [service_sync.rs](../../../../crates/sinomo-dfs/src/service_sync.rs), [DFS architecture](../../../../docs/dfs-architecture.md) | Transfer from a live primary: proposed configuration, retiring freeze, exact prefix, activation and successor binding are distinct |
 | Historical formats | [sinomo-dfs-migration](../../../../crates/sinomo-dfs-migration/src/lib.rs), [storage migrations](../../../../docs/developer/storage-migrations.md) | Current core is strict; migration refuses a copy in a storage format that has no conversion and converts a shard that has no storage record |
+
+The keeper and the takeover candidate trace under `sinomo.dfs.write_set` and
+publish `dfs.metadata.write_set.*` and `dfs.metadata.takeover.*` events; read
+them before changing a wait. Native controls for these boundaries are in the
+[write-set tests](../../../../crates/sinomo-dfs/src/control_plane/write_set):
+
+- commit: `native_write_set_commit_at_the_floor`,
+  `native_write_set_unknown_outcome_resolved_by_retry`,
+  `native_unswitched_shard_commits_under_a_full_shard_certificate`;
+- keeping: `native_keeper_acts_on_a_commit_that_could_not_reach_a_member`,
+  `native_keeper_holds_the_floor_and_does_nothing_without_a_settled_verdict`;
+- takeover: `native_takeover_after_the_primary_and_kv_leader_stops`,
+  `native_takeover_never_deposes_a_slow_primary`.
 
 An authority transfer carries no repair state: a successor primary derives its
 pending transfers from its own replicated repair index.

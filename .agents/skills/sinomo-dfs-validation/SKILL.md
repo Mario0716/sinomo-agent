@@ -16,8 +16,9 @@ Record the already-stated successful and rejected behaviors before changing
 implementation-facing tests. Current code, generated traces and models derived
 from it are not independent evidence that the user requirement is satisfied.
 For DFS, W must remain the required content durability and N the repair target;
-the supported outage case must retain a safe metadata path. Mandatory participation
-in current code is an implementation gap, not permission to rewrite the oracle.
+the supported outage case must retain a safe metadata path. Wherever code still
+makes every configured member or the lost primary mandatory, that is an
+implementation gap, not permission to rewrite the oracle.
 
 A partial-participation lock test that is changed to expect rejection until all
 members return can retain useful exact-recovery checks while losing availability
@@ -82,6 +83,7 @@ Select rows affected by the change; do not run every row for a spelling fix.
 | Configuration | Coherent retained writer view; exact replica scope | Delta loss/rebuild; provider-only change; physical generation rollover |
 | Maintenance | Bounded turns eventually drain required work | Repeated reads/preemption, phase error, cancelled producer and restart preserve cursor/custody |
 | Replication | W=1/N=2 and W=2/N=3 with actual effective policies | Missing target, delayed ACK, stale hint; original queue and receipt identity retained |
+| Write set and takeover | Commit at the floor; shrink, re-add and recruit; a write-set member takes over an abruptly stopped primary | Slow but reachable primary keeps its role; concurrent candidates and one swap; a partitioned old primary cannot commit; an unswitched shard as the all-member control |
 | Handoff | Exact prefix, successor binding and pending repair ownership | Reply loss, old owner returns, stale generation, partial transfer; abrupt-loss success remains a required distinct scenario |
 | Retained DATA | Open/copy/convert representative existing stores | Multiple batches, old configuration encoding, current-format ledger, interruption/restart |
 | Components | Core namespace/content with History/Attachments disabled | Existing grants/pins remain honored; routes/workers withdraw; dependencies pending |
@@ -95,8 +97,11 @@ causal control complements the original workload and cannot replace it.
 
 For abrupt-loss requirements, compare the existing implementation with the
 original requirement. Preserve a positive surviving-node case, old-primary
-rejoin and accepted-but-unanswered writes. Current all-participant publication
-and cooperative handoff do not satisfy it. Neither enough content copies nor a
+rejoin and accepted-but-unanswered writes. Write-set commit and automatic
+takeover are the paths meant to satisfy it: stop the primary or a member
+abruptly and require the surviving write set to commit, shrink or take over.
+A shard on the all-member rule and the cooperative handoff do not satisfy it.
+Neither enough content copies nor a
 graceful restart test alone proves the required complete behavior.
 
 ## Reuse build and evidence machinery

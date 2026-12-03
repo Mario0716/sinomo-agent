@@ -1088,6 +1088,32 @@ impl DfsMetadataAuthorityRuntime {
             })
     }
 
+    fn read_configuration_floor(
+        &self,
+        host: &dyn DfsMetadataAuthorityHost,
+    ) -> Result<KvLocalRead<Option<KvEntry>>, DfsError> {
+        #[cfg(any(test, feature = "test-support"))]
+        if crate::test_runtime::native_configuration_floor_is_denied(self) {
+            return Err(DfsError::Network {
+                message: "native configuration floor is unavailable at the injected read boundary"
+                    .into(),
+            });
+        }
+        host.write_configuration_floor()
+    }
+
+    /// Routing can reuse the published scopes only when they cover the
+    /// resident node's completed revision. A delayed service removal must
+    /// cause the ordinary bounded peer read even within the same Raft term.
+    pub(crate) fn routing_configuration_at_resident_revision(
+        &self,
+    ) -> Option<Arc<DfsConfigurationSnapshot>> {
+        let snapshot = self.configuration_snapshot();
+        let write = snapshot.write_configuration()?;
+        let floor = self.read_configuration_floor(self.host()?.as_ref()).ok()?;
+        (write.revision() == floor.revision && write.matches_floor(&floor)).then_some(snapshot)
+    }
+
     /// The current publication after its native floor check. `None` means a
     /// coherent configuration is still pending; waiters subscribe instead.
     pub fn checked_configuration_snapshot(
@@ -1132,15 +1158,7 @@ impl DfsMetadataAuthorityRuntime {
                 configuration_pending(),
             ));
         };
-        #[cfg(any(test, feature = "test-support"))]
-        if crate::test_runtime::native_configuration_floor_is_denied(self.as_ref()) {
-            return Err(DfsError::Network {
-                message: "native configuration floor is unavailable at the injected read boundary"
-                    .into(),
-            }
-            .into());
-        }
-        let floor = host.write_configuration_floor()?;
+        let floor = self.read_configuration_floor(host.as_ref())?;
         if !view.matches_floor(&floor) {
             let invalidated = {
                 let mut writer = self.writer().ok_or_else(writer_poisoned)?;

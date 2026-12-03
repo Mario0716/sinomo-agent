@@ -705,6 +705,14 @@ fn native_two_current_owners_resume_the_exact_adaptive_job_after_interrupted_bir
     let shard_id = crate::DfsMetadataShardId::new(shard.shard_id);
     let objects = BTreeSet::from([object.object_id.clone()]);
     let finish_job = |job_id: &str, intent_id: &str, deadline: Instant| {
+        // The scan and its detached receipt can legitimately contend for the
+        // placement permit. Allow the executor one real scheduled retry while
+        // keeping each individual maintenance call within its network budget.
+        let first_backoff = crate::transfer::repair_retry_delay_ticks(1);
+        let deadline = deadline
+            + Duration::from_nanos(crate::transfer::repair_retry_delay_nanos_for_ticks(
+                first_backoff,
+            ));
         loop {
             let current = control.with_client(|kv| {
                 DfsControlPlaneStore::new(kv.as_mut())
@@ -761,7 +769,12 @@ fn native_two_current_owners_resume_the_exact_adaptive_job_after_interrupted_bir
                     !remaining.is_zero(),
                     "adaptive job budget exhausted: {current:?}"
                 );
-                let tick = runtime.maintenance_tick(owner, remaining).unwrap();
+                let tick = runtime
+                    .maintenance_tick(
+                        owner,
+                        remaining.min(sinomo_core::network::DEFAULT_NETWORK_TIMEOUT),
+                    )
+                    .unwrap();
                 assert!(
                     tick.outcome.is_ok(),
                     "adaptive continuation failed on {owner}: {:?}, repair={:?}",

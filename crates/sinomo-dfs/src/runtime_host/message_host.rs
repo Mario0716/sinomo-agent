@@ -1706,6 +1706,9 @@ pub(super) fn read_native_dfs_peer_configuration(
     state: &sinomo_core::ClusterBootstrapState,
     deadline: impl Into<Option<Instant>>,
 ) -> Result<(Vec<sinomo_core::kv::KvEntry>, Vec<sinomo_core::kv::KvEntry>), sinomo_dfs::DfsError> {
+    let _configuration = tracing::trace_span!(target: "sinomo.perf",
+        "dfs.peer_snapshot.configuration", stage = "dfs.peer_snapshot.configuration")
+    .entered();
     let wal_paths = cluster_paths
         .kv_paths()
         .raft_wal_paths(&state.local_node_id);
@@ -1714,6 +1717,9 @@ pub(super) fn read_native_dfs_peer_configuration(
         &state.local_node_id,
         deadline.into(),
         |projection| {
+            let _entries = tracing::trace_span!(target: "sinomo.perf",
+                "dfs.peer_snapshot.read_entries", stage = "dfs.peer_snapshot.read_entries")
+            .entered();
             let members = projection.read_index_prefix_limited_by_payload_bytes(
                 "/cluster/members/",
                 sinomo_core::kv::CLUSTER_KV_RANGE_PREFIX_MAX_ENTRIES,
@@ -1750,6 +1756,24 @@ fn derived_peer_snapshots() -> &'static std::sync::Mutex<std::collections::VecDe
     DERIVED.get_or_init(Default::default)
 }
 
+fn cached_peer_snapshot(
+    state: &sinomo_core::ClusterBootstrapState,
+    members: &[sinomo_core::kv::KvEntry],
+    services: &[sinomo_core::kv::KvEntry],
+) -> Option<DaemonDfsMessagePeerSnapshot> {
+    derived_peer_snapshots()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .find(|entry| {
+            entry.snapshot.cluster_id == state.cluster_id
+                && entry.snapshot.local_node_id == state.local_node_id
+                && entry.members == members
+                && entry.services == services
+        })
+        .map(|entry| entry.snapshot.clone())
+}
+
 /// The peer set is a pure function of the node identity and these entries, so
 /// every message that reads unchanged membership and discovery entries reuses
 /// the set derived from them instead of decoding each record again. The
@@ -1760,25 +1784,20 @@ pub(super) fn peer_snapshot_from_configuration_entries(
     members: Vec<sinomo_core::kv::KvEntry>,
     services: Vec<sinomo_core::kv::KvEntry>,
 ) -> Result<DaemonDfsMessagePeerSnapshot, sinomo_dfs::DfsError> {
-    let same_identity = |derived: &DerivedPeerSnapshot| {
-        derived.snapshot.cluster_id == state.cluster_id
-            && derived.snapshot.local_node_id == state.local_node_id
-    };
-    {
-        let derived = derived_peer_snapshots()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(derived) = derived.iter().find(|derived| {
-            same_identity(derived) && derived.members == members && derived.services == services
-        }) {
-            return Ok(derived.snapshot.clone());
-        }
+    let _derive = tracing::trace_span!(target: "sinomo.perf",
+        "dfs.peer_snapshot.derive", stage = "dfs.peer_snapshot.derive")
+    .entered();
+    if let Some(snapshot) = cached_peer_snapshot(state, &members, &services) {
+        return Ok(snapshot);
     }
     let snapshot = derive_peer_snapshot_from_configuration_entries(state, &members, &services)?;
     let mut derived = derived_peer_snapshots()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    derived.retain(|derived| !same_identity(derived));
+    derived.retain(|entry| {
+        entry.snapshot.cluster_id != state.cluster_id
+            || entry.snapshot.local_node_id != state.local_node_id
+    });
     if derived.len() >= DERIVED_PEER_SNAPSHOT_IDENTITIES {
         derived.pop_front();
     }
@@ -1865,9 +1884,17 @@ pub(crate) async fn read_daemon_dfs_message_peer_snapshot_before(
     runtime: &tokio::runtime::Handle,
     deadline: impl Into<Option<tokio::time::Instant>>,
 ) -> Result<Option<DaemonDfsMessagePeerSnapshot>, sinomo_dfs::DfsError> {
+    read_daemon_dfs_ingress_peers(cluster_paths, runtime, deadline.into(), false).await
+}
+
+pub(super) async fn read_daemon_dfs_ingress_peers(
+    cluster_paths: &ClusterPaths,
+    runtime: &tokio::runtime::Handle,
+    deadline: Option<tokio::time::Instant>,
+    stage: bool,
+) -> Result<Option<DaemonDfsMessagePeerSnapshot>, sinomo_dfs::DfsError> {
     // No deadline means the read waits for the resident Raft node to be idle:
     // the caller's budget or departure is the only other end of this wait.
-    let deadline: Option<tokio::time::Instant> = deadline.into();
     let state =
         match sinomo_core::cluster::read_cluster_state_without_kv_cached_shared(cluster_paths) {
             Ok(state) => state,
@@ -1902,13 +1929,24 @@ pub(crate) async fn read_daemon_dfs_message_peer_snapshot_before(
     let task_owner = Arc::clone(&host);
     // Register the SAME blocking task before awaiting. A canceled caller must
     // not detach native/data-owner custody from the component's ordinary drain.
-    let task = runtime.spawn_blocking(move || {
+    let lookup = sinomo_core::service::observed_blocking_task("dfs.peer_snapshot", move || {
         let result = (|| -> Result<Option<DaemonDfsMessagePeerSnapshot>, sinomo_dfs::DfsError> {
-            let (members, services) = read_native_dfs_peer_configuration(
-                &peer_paths,
-                &state,
-                deadline.map(tokio::time::Instant::into_std),
-            )?;
+            let published = if stage {
+                stage_answer::published_peers(&data_dir, &state)?
+            } else {
+                None
+            };
+            let snapshot = match published {
+                Some(snapshot) => snapshot,
+                None => {
+                    let (members, services) = read_native_dfs_peer_configuration(
+                        &peer_paths,
+                        &state,
+                        deadline.map(tokio::time::Instant::into_std),
+                    )?;
+                    peer_snapshot_from_configuration_entries(&state, members, services)?
+                }
+            };
             if host.shutting_down.is_cancelled()
                 || !registered_dfs_runtime_host(&data_dir)
                     .map_err(|error| sinomo_dfs::DfsError::Network {
@@ -1929,12 +1967,13 @@ pub(crate) async fn read_daemon_dfs_message_peer_snapshot_before(
                 }
                 .into());
             }
-            peer_snapshot_from_configuration_entries(&state, members, services).map(Some)
+            Ok(Some(snapshot))
         })();
         drop(owner);
         drop(host);
         let _ = result_tx.send(result);
     });
+    let task = runtime.spawn_blocking(lookup);
     task_owner.own_task(task);
     result_rx
         .await
@@ -5587,9 +5626,12 @@ async fn handle_served_daemon_dfs_message(
     // Only the requester's budget bounds the authority reads before
     // admission. Without one they wait for the projection's own event.
     let peer_deadline = served.tokio_deadline();
+    let stage = matches!(
+        &command.routed_message.message,
+        crate::DfsNetworkMessage::StageBlob(_)
+    );
     let Some(peer_snapshot) =
-        read_daemon_dfs_message_peer_snapshot_before(&cluster_paths, runtime, peer_deadline)
-            .await?
+        read_daemon_dfs_ingress_peers(&cluster_paths, runtime, peer_deadline, stage).await?
     else {
         return Err(DaemonError::ClusterOrphan);
     };

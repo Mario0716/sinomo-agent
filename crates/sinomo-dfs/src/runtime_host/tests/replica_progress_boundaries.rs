@@ -634,6 +634,147 @@ fn native_content_stage_answers_while_an_unrelated_shard_publishes() {
 }
 
 #[test]
+fn warm_content_only_holder_answers_while_local_raft_is_checked_out() {
+    let name = "warm-content-only-holder";
+    let path = "/services/content-only-stage.bin";
+    let (native, mut writer, original) =
+        crate::test_support::current_native_metadata_service(name, 4, path).unwrap();
+    let primary = &original.primary_node_id;
+    let stat = writer
+        .posix_write_file(
+            path,
+            b"content held outside the write set",
+            DfsWriteOptions {
+                policy: DfsReplicationPolicy::new(2, 3).unwrap(),
+                replica_candidates: std::iter::once(primary.clone())
+                    .chain(original.replica_node_ids.iter().cloned())
+                    .collect(),
+                wait_for_commit: true,
+                foreground_replica_repair: false,
+            },
+        )
+        .unwrap();
+    writer
+        .posix_sync_file(path, DfsPosixSyncKind::File)
+        .unwrap();
+    drop(writer);
+    let owner = native.metadata_primary_service(path).unwrap();
+    let backend = owner.metadata_backend().unwrap();
+    let intent = backend
+        .intents_for_object(&stat.object_id)
+        .unwrap()
+        .into_iter()
+        .find(|intent| {
+            intent.target_version == stat.version
+                && intent.status == crate::DfsWriteIntentStatus::Committed
+        })
+        .unwrap();
+    let holder = intent
+        .desired_replica_node_ids
+        .iter()
+        .find(|node| *node != primary)
+        .unwrap()
+        .clone();
+    let object_metadata = backend.get_object(&stat.object_id).unwrap();
+    drop(owner);
+    // Change only metadata membership. The original content stays on its holder.
+    let replicas = original
+        .replica_node_ids
+        .iter()
+        .filter(|node| *node != &holder)
+        .cloned()
+        .collect();
+    let shard = native
+        .reassign_metadata_shard(
+            &original.file_system_id,
+            &original.shard_id,
+            primary.clone(),
+            replicas,
+        )
+        .unwrap();
+    assert!(!shard.replica_node_ids.contains(&holder));
+    native
+        .wait_published_configuration_current(&holder)
+        .unwrap();
+    let mut stage = crate::DfsStageBlobCommand {
+        request_id: "warm-stage".into(),
+        intent_id: intent.intent_id,
+        file_system_id: stat.file_system_id,
+        object_id: stat.object_id.clone(),
+        expected_base_version: intent.base_version,
+        version: stat.version,
+        content_hash: stat.content_hash.unwrap(),
+        bytes: Vec::new(),
+        object_metadata,
+        authority_shard: Some(shard.clone()),
+        receipt_generation: 0,
+        confirm_holding: true,
+    };
+    let send = |stage: &crate::DfsStageBlobCommand, frame| {
+        let command = crate::DfsMessageCommand {
+            request_id: stage.request_id.clone(),
+            routed_message: crate::routes::build_dfs_routed_message(
+                primary,
+                &holder,
+                frame,
+                frame,
+                DfsNetworkMessage::StageBlob(stage.clone()),
+            ),
+        };
+        let response = native
+            .rpc_request(
+                primary,
+                &holder,
+                crate::dfs_message_rpc_request(&command).unwrap(),
+                sinomo_core::network::DEFAULT_NETWORK_TIMEOUT,
+            )
+            .unwrap();
+        let response: crate::DfsMessageResponse = response.decode_body().unwrap();
+        assert_eq!(response.request_id, stage.request_id);
+        let [returned] = response.outbound_messages.as_slice() else {
+            panic!("one stage reply expected")
+        };
+        assert_eq!(&returned.target_node_id, primary);
+        let DfsNetworkMessage::StageBlobResponse(answer) = &returned.message else {
+            panic!("stage reply expected")
+        };
+        assert_eq!(answer.request_id, stage.request_id);
+        assert_eq!(answer.replica_node_id, holder);
+        answer.result.clone()
+    };
+    let durable = crate::DfsBlobTransferResult::Durable {
+        content_hash: stage.content_hash.clone(),
+    };
+    assert_eq!(send(&stage, 1), durable);
+    let wal = ClusterPaths::new(native.data_dir(&holder))
+        .kv_paths()
+        .raft_wal_paths(&holder);
+    let held = sinomo_core::kv::hold_resident_raft_checkout_for_test(&wal).unwrap();
+    // The canonical routing reader really is blocked by this checkout.
+    let paths = ClusterPaths::new(native.data_dir(&holder));
+    let clock = native.runtime_handle();
+    assert!(
+        clock
+            .block_on(read_daemon_dfs_message_peer_snapshot_before(
+                &paths,
+                &clock,
+                tokio::time::Instant::now() + Duration::from_millis(50),
+            ))
+            .is_err()
+    );
+    stage.request_id = "stage-while-checked-out".into();
+    assert_eq!(send(&stage, 2), durable);
+    stage.content_hash = crate::content_hash(b"wrong content");
+    stage.request_id = "reject-while-checked-out".into();
+    assert!(matches!(
+        send(&stage, 3),
+        crate::DfsBlobTransferResult::Rejected { .. }
+    ));
+    drop(held);
+    native.close().unwrap();
+}
+
+#[test]
 fn native_first_write_stages_during_unrelated_publication() {
     let path = "/services/native-first-stage-progress";
     let (native, mut client, shard) = crate::test_support::current_native_metadata_service(

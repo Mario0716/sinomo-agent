@@ -11,14 +11,16 @@ struct Evidence {
     content_hash: Option<String>,
 }
 
-fn inspect(
+/// An unavailable shard view and an inspected view with no operation row
+/// are distinct outcomes of this nonblocking probe.
+fn try_inspect(
     runtime: &DfsTestRuntime,
     node: &NodeId,
     shard: &DfsMetadataShardId,
     operation: &str,
     object: &DfsObjectId,
     intent: &str,
-) -> Option<Evidence> {
+) -> Option<Option<Evidence>> {
     let physical_root = crate::local_dfs_metadata_shard_path(runtime.data_dir(node), shard);
     crate::local_state::with_current_owned_dfs_shard_inspection(
         runtime.data_dir(node),
@@ -96,8 +98,7 @@ fn inspect(
             }))
         },
     )
-    .unwrap()
-    .flatten()
+    .expect("inspect the certified shard")
 }
 
 struct ReleaseCommitGates {
@@ -205,6 +206,27 @@ fn native_local_commit_reply_loss_and_delayed_peer_commit_replay_same_operation(
         action: FaultAction::CaptureWriteReplyAndLoseAfterDispatch(Arc::clone(&replies)),
     });
     let deadline = Instant::now() + DEFAULT_DFS_POSIX_SYNC_TIMEOUT;
+    let inspect = |runtime: &DfsTestRuntime, node: &NodeId| {
+        while Instant::now() < deadline {
+            if let Some(row) = try_inspect(
+                runtime,
+                node,
+                &shard,
+                &metadata_operation,
+                &seed.object_id,
+                &intent,
+            ) {
+                return row;
+            }
+            std::thread::sleep(
+                Duration::from_millis(5).min(deadline.saturating_duration_since(Instant::now())),
+            );
+        }
+        panic!(
+            "no certified inspection of shard {} on {node} before the deadline for {metadata_operation}",
+            shard.0
+        );
+    };
     let previous = caller.set_transport_operation_deadline(Some(deadline));
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         // Every retry supplies the SAME explicit original object/base, body,
@@ -219,15 +241,8 @@ fn native_local_commit_reply_loss_and_delayed_peer_commit_replay_same_operation(
         );
         eprintln!("COMMIT_DELIVERY_FIRST_CALL {first:?}");
         let local = loop {
-            if let Some(actual) = inspect(
-                &runtime,
-                &owner,
-                &shard,
-                &metadata_operation,
-                &seed.object_id,
-                &intent,
-            )
-            .filter(|actual| actual.record.status == DfsPreparedOperationStatus::Committed)
+            if let Some(actual) = inspect(&runtime, &owner)
+                .filter(|actual| actual.record.status == DfsPreparedOperationStatus::Committed)
             {
                 break actual;
             }
@@ -366,14 +381,7 @@ fn native_local_commit_reply_loss_and_delayed_peer_commit_replay_same_operation(
                 if operation_id==&metadata_operation&&digest==&local.record.digest))
             );
             let actual = loop {
-                if let Some(actual) = inspect(
-                    &runtime,
-                    peer,
-                    &shard,
-                    &metadata_operation,
-                    &seed.object_id,
-                    &intent,
-                ) {
+                if let Some(actual) = inspect(&runtime, peer) {
                     break actual;
                 }
                 assert!(Instant::now() < deadline);
@@ -405,29 +413,15 @@ fn native_local_commit_reply_loss_and_delayed_peer_commit_replay_same_operation(
         if let Ok(first) = first {
             assert_eq!(replay, first);
         }
-        let after = inspect(
-            &runtime,
-            &owner,
-            &shard,
-            &metadata_operation,
-            &seed.object_id,
-            &intent,
-        )
-        .unwrap();
+        let after = inspect(&runtime, &owner)
+            .expect("the primary still holds the committed operation after replay");
         assert_eq!(
             after, local,
             "retry cannot make a second target prepare/commit, timestamp, body or digest"
         );
         for peer in &config.replica_node_ids {
             loop {
-                let actual = inspect(
-                    &runtime,
-                    peer,
-                    &shard,
-                    &metadata_operation,
-                    &seed.object_id,
-                    &intent,
-                );
+                let actual = inspect(&runtime, peer);
                 if actual.as_ref().is_some_and(|actual| actual == &local) {
                     break;
                 }
@@ -442,14 +436,7 @@ fn native_local_commit_reply_loss_and_delayed_peer_commit_replay_same_operation(
         runtime.stop_node(&restarted).unwrap();
         runtime.reopen_node(restarted.clone()).unwrap();
         loop {
-            let actual = inspect(
-                &runtime,
-                &restarted,
-                &shard,
-                &metadata_operation,
-                &seed.object_id,
-                &intent,
-            );
+            let actual = inspect(&runtime, &restarted);
             if actual.as_ref().is_some_and(|actual| actual == &local) {
                 break;
             }
@@ -460,15 +447,8 @@ fn native_local_commit_reply_loss_and_delayed_peer_commit_replay_same_operation(
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(
-            inspect(
-                &runtime,
-                &owner,
-                &shard,
-                &metadata_operation,
-                &seed.object_id,
-                &intent
-            )
-            .unwrap(),
+            inspect(&runtime, &owner)
+                .expect("the primary still holds the committed operation after the peer reopens"),
             local
         );
         assert_eq!(caller.posix_read_file_distributed(path).unwrap(), body);
