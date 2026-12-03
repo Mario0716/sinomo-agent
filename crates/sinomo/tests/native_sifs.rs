@@ -317,16 +317,21 @@ fn undeleted_chat_shutdown(fixture_unwind: bool) {
     let opened = client
         .open()
         .expect("open resident chat without a model turn");
+    // Selecting a folder publishes the chat to history. An untouched default
+    // draft stays local until its first message.
+    let workspace = root.join("workspace");
+    fs::create_dir(&workspace).expect("private chat workspace");
     client
         .command(
             sinomo_client::chat_contract::ChatSessionCommand::SetWorkspace {
                 session_id: String::new(),
-                workspace_root: None,
+                workspace_root: Some(workspace.clone()),
             },
         )
         .expect("activate the hosted workspace without submitting a model turn");
     let mut cursor = opened.next_event_sequence;
     let deadline = Instant::now() + Duration::from_secs(30);
+    let mut ready_session = None;
     let session = 'ready: loop {
         let batch = client
             .events(cursor, 128, Duration::from_millis(200))
@@ -334,7 +339,22 @@ fn undeleted_chat_shutdown(fixture_unwind: bool) {
         cursor = batch.next_sequence;
         for event in batch.events {
             match event.event {
-                ChatEvent::Ready { session_id, .. } => break 'ready session_id,
+                ChatEvent::Ready { session_id, .. } => ready_session = Some(session_id),
+                ChatEvent::ToolRuntime(selection)
+                    if selection
+                        .workspaces
+                        .iter()
+                        .flatten()
+                        .any(|grant| Path::new(&grant.path) == workspace) =>
+                {
+                    let session =
+                        ready_session.expect("resident chat ready before workspace grant");
+                    assert_eq!(
+                        selection.workspace_session_id.as_deref(),
+                        Some(session.as_str())
+                    );
+                    break 'ready session;
+                }
                 ChatEvent::Error { error, .. } => panic!("chat initialization: {error}"),
                 _ => {}
             }
