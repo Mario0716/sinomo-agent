@@ -8636,6 +8636,7 @@ mod tests {
             message: dfs::DfsNetworkMessage::StageBlob(dfs::DfsStageBlobCommand {
                 request_id: "cloud-files-daemon-peer-stage".to_string(),
                 receipt_generation: 0,
+                confirm_holding: false,
                 intent_id: "cloud-files-daemon-peer-intent".to_string(),
                 file_system_id: dfs::sifs_file_system_id(),
                 object_id: dfs::DfsObjectId::from_legacy_named(
@@ -8767,6 +8768,7 @@ mod tests {
             message: dfs::DfsNetworkMessage::StageBlob(dfs::DfsStageBlobCommand {
                 request_id: "cloud-files-loopback-stage".to_string(),
                 receipt_generation: 0,
+                confirm_holding: false,
                 intent_id: "cloud-files-loopback-intent".to_string(),
                 file_system_id: dfs::sifs_file_system_id(),
                 object_id: dfs::DfsObjectId::from_legacy_named(
