@@ -109,8 +109,6 @@ pub enum Error {
     MissingRevision,
     #[error("credential vault authority is unavailable or stale")]
     Stale,
-    #[error("credential custody requires a node without administrator-equivalent agent access")]
-    UnsafeHost,
     #[error("credential vault access denied")]
     Denied,
     #[error("no ready credential replica")]

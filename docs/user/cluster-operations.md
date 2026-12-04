@@ -224,8 +224,7 @@ at the upstream provider.
 Open **Settings → Credentials → Open library** or run `sinomo vault list`
 on a cluster member. Every member sees the same item references, approved
 holders and linked provider accounts. An approved holder can also show
-private names, fields and grants. A node with remote management enabled can
-browse the cluster directory. Use a trusted holder to enter a secret.
+private names, fields and grants. Use a trusted holder to enter a secret.
 
 To save a provider account, enter its API key or complete sign-in in
 **Settings → Providers**. The vault initializes the holder when needed and
@@ -320,8 +319,7 @@ sinomo vault revoke-reveal "$ITEM" "$HOLDER"      # on the owner
 For a private note or plain secret, omit `--field`. Each cluster reveal
 checks current membership, approval, and the local item revision. A holder
 without quorum access must reconnect before revealing. The private view
-closes after 30 seconds, or you can hide it earlier. Close the protected
-surface before enabling remote management.
+closes after 30 seconds, or you can hide it earlier.
 
 ### Check a submission after a lost reply
 

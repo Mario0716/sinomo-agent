@@ -363,6 +363,9 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let data = sinomo_core::local::SinomoDataDir::new(root.path());
         sinomo_core::node::load_or_create_main_node_identity(&data.root()).unwrap();
+        sinomo_core::node::LocalNodePermissionStore::new(data.root())
+            .mutate(|permissions| Ok(permissions.set_remote_management_enabled(true)))
+            .unwrap();
         let mut store = ReplicaStore::new(&data);
         assert!(!store.requires_passphrase().unwrap());
         assert!(

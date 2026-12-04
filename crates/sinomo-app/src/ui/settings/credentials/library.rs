@@ -33,9 +33,6 @@ impl Library {
         let reply = sinomo_client::vault::manage(data, pass, OperatorCommand::Library)?;
         Self::from_reply(data, reply)
     }
-    pub(super) fn directory(data: &SinomoDataDir) -> Result<Self, String> {
-        Self::from_reply(data, sinomo_client::vault::catalog(data)?)
-    }
     fn from_reply(data: &SinomoDataDir, reply: OperatorReply) -> Result<Self, String> {
         let local = reply
             .node

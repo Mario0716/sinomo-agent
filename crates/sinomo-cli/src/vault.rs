@@ -464,16 +464,6 @@ pub(super) fn operator_passphrase(data: &SinomoDataDir) -> Result<SecretValue, C
 fn run(command: Command) -> Result<(), CliCommandError> {
     let data =
         SinomoDataDir::from_env_or_home().map_err(|e| CliCommandError::new(e.to_string()))?;
-    if matches!(command, Command::List) && !sinomo_client::vault::private_entry_available(&data) {
-        let reply = sinomo_client::vault::catalog(&data).map_err(CliCommandError::new)?;
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&reply.items)
-                .map_err(|_| CliCommandError::new("Invalid vault catalog."))?
-        );
-        return Ok(());
-    }
-    let _private = sinomo_client::vault::private_entry(&data).map_err(CliCommandError::new)?;
     if let Command::RecoveryKey(path) = &command {
         let public = sinomo_client::vault::recovery::create_recovery_identity(&data, path)
             .map_err(CliCommandError::new)?;

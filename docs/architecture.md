@@ -161,7 +161,7 @@ re-checked at the final host-effect boundary; device-facing work additionally
 requires an exposure grant for the specific resource and operation. There is no
 remote permission-management RPC. After remote management is granted, its shell
 is intentionally equivalent to local administrator access, including the
-ability to change ordinary node configuration.
+ability to change ordinary node configuration and run vault commands.
 
 Ordinary node and cluster configuration uses authenticated configuration
 authority without requiring remote-management consent. Reading
@@ -172,8 +172,7 @@ owner approves each replica and grants a workload a specific operation and
 destination. An approved executor can perform that operation for a caller on
 another node and return the result while keeping the credential private.
 Human reveal on another holder requires separate approval and local
-reauthentication. Use a separately trusted holder when an agent has
-administrator-equivalent access to a host. See [credential vault storage and authority](storage-architecture.md#credential-vault).
+reauthentication. The operator chooses which hosts to trust with custody. See [credential vault storage and authority](storage-architecture.md#credential-vault).
 
 ### Network Boundary
 

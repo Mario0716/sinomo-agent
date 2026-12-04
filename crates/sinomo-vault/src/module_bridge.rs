@@ -113,7 +113,6 @@ impl BoundInvocation {
             return Err(Error::Denied);
         }
         let live = service.live.lock().map_err(|_| Error::Storage)?;
-        live.store.check_host()?;
         let permit = live.store.module_permit(&self.module)?;
         if permit.module != self.module || permit.artifact != self.digest {
             return Err(Error::Denied);

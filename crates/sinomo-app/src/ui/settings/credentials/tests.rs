@@ -387,8 +387,7 @@ fn credential_library_wide_list_and_detail() -> sui::Result<()> {
 }
 
 #[test]
-fn credential_library_leaving_settings_releases_private_entry_and_discards_labels()
--> sui::Result<()> {
+fn credentials_allow_remote_management_changes_and_clear_on_exit() -> sui::Result<()> {
     use sinomo_runtime::node::LocalNodePermissionStore;
     let backend = Backend::local_fallback();
     let store = LocalNodePermissionStore::new(backend.data_dir.root());
@@ -404,16 +403,20 @@ fn credential_library_leaving_settings_releases_private_entry_and_discards_label
     app.run_until_idle()?;
     let mut policy = store.load().unwrap();
     policy.set_remote_management_enabled(true);
-    assert!(store.save(&policy).is_err());
+    store
+        .save(&policy)
+        .expect("enable remote management with Credentials open");
     shared.settings_mut().open(SettingsSection::Appearance);
     app.run_until_idle()?;
     assert!(shared.settings().credentials.library.is_none());
-    store
-        .save(&policy)
-        .expect("private entry released after leaving Credentials");
     shared.settings_mut().open(SettingsSection::Credentials);
     app.run_until_idle()?;
-    assert!(shared.settings().credentials.private_entry.is_none());
+    assert!(store.remote_management_enabled());
+    assert!(shared.settings().credentials.library.is_none());
+    assert!(matches!(
+        management(&mut shared.settings_mut().credentials, Action::List),
+        Ok(Management::Browse)
+    ));
     Ok(())
 }
 

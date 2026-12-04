@@ -351,6 +351,9 @@ async fn saved_provider_review_observes_withdrawals_and_reapproval_issues_a_fres
     let db = Arc::new(Authority::default());
     let cluster = Id::generate();
     let owner = node(db.clone(), &cluster);
+    sinomo_core::node::LocalNodePermissionStore::new(owner.service.data.root())
+        .mutate(|permissions| Ok(permissions.set_remote_management_enabled(true)))
+        .unwrap();
     let account = |name: &str| ProviderAccountTarget {
         provider: "deepseek".into(),
         account: name.into(),

@@ -23,7 +23,6 @@ pub fn configure(
     file: Option<&Path>,
     unattended: bool,
 ) -> Result<OperatorReply, String> {
-    let _entry = private_entry(data)?;
     manage(
         data,
         SecretValue::new(passphrase.expose_secret().to_owned()),
@@ -69,7 +68,6 @@ pub fn configure(
     Ok(reply)
 }
 pub fn unlock(data: &SinomoDataDir) -> Result<OperatorReply, String> {
-    let _entry = private_entry(data)?;
     let policy = info(data)?.ok_or("Configure an unlock method first.")?;
     let key = read_key(data, &policy)?;
     manage(data, key, OperatorCommand::UnlockExternal { id: policy.id })

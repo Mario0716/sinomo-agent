@@ -587,22 +587,21 @@ pub fn stop_video(store: &LocalNodePermissionStore, target: &DesktopTarget) -> D
 }
 
 #[cfg(test)]
-mod credential_surface_tests {
+mod tests {
     use super::*;
     #[test]
-    fn protected_entry_excludes_capture_input_and_accessibility_even_during_a_consent_change() {
+    fn capture_input_and_accessibility_require_resource_exposure() {
         let root = std::env::temp_dir().join(format!(
-            "sinomo-private-entry-{}",
+            "sinomo-app-use-exposure-{}",
             sinomo_core::Id::generate()
         ));
         let store = LocalNodePermissionStore::new(&root);
         let target = DesktopTarget::Monitor {
             device_name: "private fixture".into(),
         };
-        let lease = store.acquire_private_entry().unwrap();
         let mut policy = store.load().unwrap();
         policy.set_remote_management_enabled(true);
-        assert!(store.save(&policy).is_err());
+        store.save(&policy).unwrap();
         let config = DesktopCaptureConfig {
             target: target.clone(),
             resolution: None,
@@ -623,9 +622,6 @@ mod credential_surface_tests {
             authorize(&store, &target, "input"),
             Err(DesktopError::PermissionDenied(_))
         ));
-        drop(lease);
-        store.save(&policy).unwrap();
-        assert!(store.acquire_private_entry().is_err());
         std::fs::remove_dir_all(root).unwrap();
     }
 }

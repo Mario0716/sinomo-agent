@@ -19,17 +19,6 @@ use sinomo_runtime::{
 use std::time::Duration;
 use zeroize::Zeroizing;
 
-pub fn private_entry(data: &SinomoDataDir) -> Result<std::fs::File, String> {
-    sinomo_runtime::node::LocalNodePermissionStore::new(data.root())
-        .acquire_private_entry()
-        .map_err(|e| e.to_string())
-}
-pub fn private_entry_available(data: &SinomoDataDir) -> bool {
-    sinomo_runtime::node::LocalNodePermissionStore::new(data.root())
-        .load()
-        .is_ok_and(|permissions| !permissions.remote_management_enabled())
-}
-
 /// The signed cluster directory contains no private item fields.
 pub fn catalog(data: &SinomoDataDir) -> Result<OperatorReply, String> {
     let daemon = api::DaemonApiClient::connect_for_paths(&api::DaemonPaths::new(data))
@@ -47,7 +36,14 @@ pub fn manage(
     passphrase: SecretValue,
     command: OperatorCommand,
 ) -> Result<OperatorReply, String> {
-    let _lease = private_entry(data)?;
+    // A node can browse the public catalog before it has a local replica.
+    if matches!(command, OperatorCommand::List | OperatorCommand::Library)
+        && !sinomo_runtime::vault::ReplicaStore::new(data)
+            .initialized()
+            .map_err(|e| e.to_string())?
+    {
+        return catalog(data);
+    }
     let client = api::DaemonApiClient::connect_for_paths(&api::DaemonPaths::new(data))
         .map_err(|e| e.to_string())?;
     let timeout = if matches!(
@@ -222,9 +218,6 @@ pub fn use_foreground(
     reference: vault::ItemRef,
     action: vault::VaultAction,
 ) -> Result<serde_json::Value, String> {
-    if !private_entry_available(data) {
-        return Err("Foreground authorization is unavailable on this node.".into());
-    }
     ensure_foreground(data)?;
     let channel = cache()
         .lock()

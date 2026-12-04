@@ -177,9 +177,7 @@ fn password(
     )
 }
 fn pass(s: &Shared, r: &ThemeReader) -> impl Widget + use<> {
-    if !s.settings().credentials.requires_passphrase
-        || s.settings().credentials.private_entry.is_none()
-    {
+    if !s.settings().credentials.requires_passphrase {
         return Flex::vertical();
     }
     Flex::vertical().with_child(password(
@@ -258,11 +256,6 @@ fn page(s: &Shared, r: &ThemeReader) -> impl Widget + use<> {
         return body.with_child(settings(s, r, f));
     }
     let Some(lib) = &f.library else {
-        if f.private_entry.is_none() {
-            return body
-                .with_child(heading(s, "Cluster credential vault"))
-                .with_child(action(s, r, "Open library", Action::List));
-        }
         let intro = identity_row(
             icon_tile(s, r, IconGlyph::Lock),
             column()
@@ -372,14 +365,6 @@ fn library_toolbar(s: &Shared, r: &ThemeReader, lib: &Library) -> impl Widget + 
             TextSize::Lg,
         ))
         .with_child(execution_status(s, r, lib, false));
-    if s.settings().credentials.private_entry.is_none() {
-        return Flex::horizontal().with_child(holder).with_child(action(
-            s,
-            r,
-            "Refresh library",
-            Action::List,
-        ));
-    }
     Flex::horizontal()
         .wrap(FlexWrap::Wrap)
         .gap(12.0)

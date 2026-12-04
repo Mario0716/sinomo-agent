@@ -66,7 +66,6 @@ impl VaultService {
         if checked != (head, revision) {
             return Err(Error::ReviewChanged);
         }
-        store.check_host()?;
         Ok(value)
     }
 

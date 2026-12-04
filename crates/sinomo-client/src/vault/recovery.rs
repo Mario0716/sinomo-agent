@@ -7,7 +7,6 @@ use std::{io::Read, path::Path};
 use zeroize::Zeroizing;
 const MAX: usize = 8 * 1024 * 1024;
 pub fn create_recovery_identity(data: &SinomoDataDir, path: &Path) -> Result<String, String> {
-    let _lease = private_entry(data)?;
     let path = platform::external_path(data, path)?;
     let identity = age::x25519::Identity::generate();
     let encoded = identity.to_string();
@@ -59,7 +58,6 @@ pub fn backup(
     recipient: String,
     refs: Vec<vault::ItemRef>,
 ) -> Result<OperatorReply, String> {
-    let _lease = private_entry(data)?;
     let mut reply = manage(
         data,
         passphrase,
@@ -85,7 +83,6 @@ pub fn backup_local(
     recipient: String,
     refs: Vec<vault::ItemRef>,
 ) -> Result<OperatorReply, String> {
-    let _lease = private_entry(data)?;
     let archive = unlock_local_store(data, &passphrase)?
         .export_local_archive(refs, &recipient)
         .map_err(|e| e.to_string())?;
@@ -188,7 +185,6 @@ fn restore_command(
     path: &Path,
     command: impl FnOnce(String) -> OperatorCommand,
 ) -> Result<OperatorReply, String> {
-    let _lease = private_entry(data)?;
     let archive = read_regular(path, MAX)?;
     manage(data, passphrase, command(STANDARD.encode(&archive)))
 }

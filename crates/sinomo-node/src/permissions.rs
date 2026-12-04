@@ -252,53 +252,8 @@ impl LocalNodePermissionStore {
         Ok(permissions)
     }
 
-    fn privacy_lock(&self) -> Result<std::fs::File, LocalNodePermissionError> {
-        let path = self.path.with_extension("private-entry.lock");
-        let error = |e: std::io::Error| LocalNodePermissionError::InvalidState {
-            detail: format!("Cannot protect local credential entry: {e}"),
-        };
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).map_err(error)?;
-        }
-        std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(path)
-            .map_err(error)
-    }
-    /// Hold while a protected surface can display or accept user input. Enabling
-    /// remote host control and admitting private entry are mutually exclusive.
-    pub fn acquire_private_entry(&self) -> Result<std::fs::File, LocalNodePermissionError> {
-        let lease = self.privacy_lock()?;
-        fs2::FileExt::try_lock_shared(&lease).map_err(|_| {
-            LocalNodePermissionError::InvalidState {
-                detail: "Host consent is changing.".into(),
-            }
-        })?;
-        if self.load()?.remote_management_enabled() {
-            return Err(LocalNodePermissionError::InvalidState {
-                detail: "Private entry requires a node without remote management.".into(),
-            });
-        }
-        Ok(lease)
-    }
     pub fn save(&self, permissions: &LocalNodePermissions) -> Result<(), LocalNodePermissionError> {
         permissions.validate()?;
-        let _grant = if permissions.remote_management_enabled() {
-            let file = self.privacy_lock()?;
-            fs2::FileExt::try_lock_exclusive(&file).map_err(|_| {
-                LocalNodePermissionError::InvalidState {
-                    detail:
-                        "Close the protected credential surface before enabling remote management."
-                            .into(),
-                }
-            })?;
-            Some(file)
-        } else {
-            None
-        };
         let bytes = serde_ext::to_bytes(
             permissions,
             LOCAL_NODE_PERMISSIONS_OBJECT_VERSION,
@@ -667,13 +622,7 @@ mod tests {
             .expect("list permission parent")
             .map(|entry| entry.expect("permission entry").file_name())
             .collect::<Vec<_>>();
-        let expected = [
-            store.path().file_name().unwrap().to_os_string(),
-            store.path().with_extension("private-entry.lock").file_name().unwrap().to_os_string(),
-        ];
-        assert_eq!(entries.len(), expected.len());
-        assert!(expected.iter().all(|name| entries.contains(name)));
-
+        assert_eq!(entries, [store.path().file_name().unwrap()]);
     }
 
     #[test]

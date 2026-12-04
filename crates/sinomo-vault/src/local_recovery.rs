@@ -40,7 +40,6 @@ impl ReplicaStore {
         references: Vec<ItemRef>,
         recipient: &str,
     ) -> Result<Vec<u8>> {
-        self.check_host()?;
         let recipient = recipient.parse().map_err(|_| Error::InvalidRecipient)?;
         let signer = self.signer()?;
         let owner = signer
@@ -125,7 +124,6 @@ impl ReplicaStore {
         cluster: &Id,
         node: &Id,
     ) -> Result<OperatorReply> {
-        self.check_host()?;
         let archive: Archive =
             recovery_archive::open(DOMAIN, ciphertext, key, |a: &Archive| a.owner)?;
         if archive.records.is_empty() {

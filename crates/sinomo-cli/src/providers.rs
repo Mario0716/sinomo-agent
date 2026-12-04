@@ -407,9 +407,6 @@ fn auth_oauth_account(
     use sinomo_runtime::api::vault::{RenewalProtocol, OperatorCommand, SecretValue};
     let err = |detail: String| CliError::AuthProvider { detail };
     let data = SinomoDataDir::from_env_or_home()?;
-    if !sinomo_client::vault::private_entry_available(&data) {
-        return Err(err("Use a trusted cluster member for sign-in.".into()));
-    }
     let (config, _) = load_model_config_for_node(&data)?;
     if config.accounts.iter().any(|a| a.api_key.is_some()) {
         return Err(err(
@@ -677,9 +674,6 @@ fn connect_api_key(
     ApiKeyProvider::from_id(provider_id)
         .ok_or_else(|| error("This provider does not use an API key.".into()))?;
     let data = SinomoDataDir::from_env_or_home()?;
-    if !sinomo_client::vault::private_entry_available(&data) {
-        return Err(error("Use a trusted node for provider setup.".into()));
-    }
     let (config, _) = load_model_config_for_node(&data)?;
     if config.accounts.iter().any(|a| a.api_key.is_some()) {
         return Err(error(

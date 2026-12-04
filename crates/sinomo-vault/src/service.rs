@@ -163,7 +163,6 @@ pub fn component_factory(
                                 Ok(_) | Err(Error::NotInitialized) => return Ok(None),
                                 Err(e) => return Err(e),
                             };
-                            store.check_host()?;
                             let key = load_external(&data, &policy).map_err(|_| Error::Locked)?;
                             store.unlock_external(&policy.id, &key)?;
                             Ok(Some(store))
@@ -235,12 +234,17 @@ pub fn component_factory(
             let expiry_effects = executor.clone();
             scope.own_task("vault idle lock", runtime.spawn(async move {
                 loop {
-                    let active = live.lock().is_ok_and(|replica| replica.store.is_unlocked());
+                    let idle_lock_enabled = live.lock().is_ok_and(|replica| {
+                        replica.store.is_unlocked() && !replica.store.managed
+                    });
                     tokio::select! {
                         _ = stop.changed() => break,
-                        _ = unlocked.notified(), if !active => {},
-                        _ = tokio::time::sleep(Duration::from_secs(30)), if active => {
-                            if let Ok(mut replica) = live.lock() && ((!replica.store.managed && replica.last_use.elapsed() >= IDLE_LOCK) || replica.store.check_host().is_err()) {
+                        _ = unlocked.notified(), if !idle_lock_enabled => {},
+                        _ = tokio::time::sleep(Duration::from_secs(30)), if idle_lock_enabled => {
+                            if let Ok(mut replica) = live.lock()
+                                && !replica.store.managed
+                                && replica.last_use.elapsed() >= IDLE_LOCK
+                            {
                                 replica.store.lock();
                                 if let Ok(mut tickets)=idle_tickets.lock(){tickets.clear();}
                                 expiry_effects.invalidate(None,None);
@@ -309,7 +313,6 @@ impl VaultService {
         }
         let candidate = {
             let live = self.live.lock().map_err(|_| Error::Storage)?;
-            live.store.check_host()?;
             let c = self.signed_recipient(&live.store, &id, &node)?;
             live.store.check_enrollment(&id, &node, &c.member_key)?;
             c
@@ -1678,11 +1681,6 @@ impl VaultService {
             session.record(call.sequence)?;
             (input, session.key.clone())
         };
-        self.live
-            .lock()
-            .map_err(|_| Error::Storage)?
-            .store
-            .check_host()?;
         let result = self
             .use_local(cluster, vault::FOREGROUND_HOST, request)
             .await;

@@ -12,7 +12,6 @@ use zeroize::Zeroizing;
 
 impl ReplicaStore {
     pub fn initialized(&self) -> Result<bool> {
-        self.check_host()?;
         match self.connect(false) {
             Err(Error::NotInitialized) => Ok(false),
             Ok(db) => Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='node_keys')", [], |r|r.get(0))?),
@@ -116,7 +115,6 @@ impl ReplicaStore {
     /// This entry point has no cluster data source or path to the replica table.
     #[cfg(test)]
     pub(crate) fn manage_local(&self, command: OperatorCommand) -> Result<OperatorReply> {
-        self.check_host()?;
         let owner_key = self
             .signer()?
             .public_key()

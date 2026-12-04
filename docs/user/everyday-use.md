@@ -282,7 +282,7 @@ sinomo models runtime
 sinomo models help
 ```
 
-On a cluster member with remote management disabled, open **Settings →
+On a cluster member, open **Settings →
 Providers → Add provider → Choose provider**. From the CLI, run
 `sinomo providers auth "$PROVIDER" --account "$ACCOUNT"`.
 

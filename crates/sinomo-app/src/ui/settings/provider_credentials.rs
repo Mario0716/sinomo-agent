@@ -12,7 +12,6 @@ pub(super) enum Mode {
     SignIn,
 }
 pub(super) struct Editor {
-    _private: std::fs::File,
     target: ProviderAccountTarget,
     mode: Mode,
     key: Zeroizing<String>,
@@ -59,7 +58,6 @@ impl Request {
             let credential = match input {
                 Input::Credential(credential) => credential,
                 Input::Authorization { login, code } => {
-                    let _private = sinomo_client::vault::private_entry(&backend.data_dir)?;
                     sinomo_client::vault::manage(
                         &backend.data_dir,
                         SecretValue::new(passphrase.expose_secret().into()),
@@ -117,9 +115,8 @@ impl SettingsState {
     fn start_provider_editor(&mut self, target: ProviderAccountTarget, mode: Mode) {
         let result: Result<Editor, String> = (|| {
             if !self.selected_settings_node_is_local() {
-                return Err("Connect credentials on a trusted cluster member.".into());
+                return Err("Connect credentials on the selected node.".into());
             }
-            let private = sinomo_client::vault::private_entry(&self.data_dir)?;
             let scopes = sinomo_lm::vault::provider_connection_scopes(&target).unwrap_or_default();
             let login = if mode == Mode::SignIn && target.provider == "claude" {
                 Some(
@@ -131,7 +128,6 @@ impl SettingsState {
                 None
             };
             Ok(Editor {
-                _private: private,
                 target,
                 mode,
                 login,
@@ -1041,11 +1037,13 @@ mod tests {
     }
 
     #[test]
-    fn fresh_provider_setup_accepts_a_key_without_vault_configuration() -> sui::Result<()> {
+    fn fresh_provider_setup_accepts_a_key_with_remote_management_enabled() -> sui::Result<()> {
         let temp = tempfile::tempdir().unwrap();
-        let shared = Shared::new(AppState::ready(Backend::local_fallback_for_data_dir(
-            SinomoDataDir::new(temp.path()),
-        )));
+        let backend = Backend::local_fallback_for_data_dir(SinomoDataDir::new(temp.path()));
+        backend
+            .set_local_remote_management_permission(true)
+            .unwrap();
+        let shared = Shared::new(AppState::ready(backend));
         shared.borrow_mut().active_tab = Tab::Settings;
         shared.settings_mut().open_provider_add();
         let reader: ThemeReader = {

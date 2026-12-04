@@ -1572,7 +1572,6 @@ pub fn run_provider_device_login(
     on_prompt: impl FnOnce(String, String),
 ) -> Result<(), String> {
     use sinomo_runtime::api::vault::{RenewalProtocol, SecretValue, OperatorCommand};
-    let _private = sinomo_client::vault::private_entry(data)?;
     let protocol =
         RenewalProtocol::from_provider(&target.provider).ok_or("Unsupported provider sign-in.")?;
     sinomo_client::vault::manage(

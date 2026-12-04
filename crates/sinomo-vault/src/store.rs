@@ -36,22 +36,6 @@ impl ReplicaStore {
         }
     }
 
-    pub(crate) fn check_host(&self) -> Result<()> {
-        let root = self
-            .path
-            .parent()
-            .and_then(|vault| vault.parent())
-            .ok_or(Error::Storage)?;
-        let policy = sinomo_core::node::LocalNodePermissionStore::new(root)
-            .load()
-            .map_err(|_| Error::UnsafeHost)?;
-        if policy.remote_management_enabled() {
-            Err(Error::UnsafeHost)
-        } else {
-            Ok(())
-        }
-    }
-
     pub(crate) fn connect(&self, create: bool) -> Result<Connection> {
         let parent = self.path.parent().ok_or(Error::Storage)?;
         if create {
@@ -102,7 +86,6 @@ impl ReplicaStore {
 
     pub fn node_credential(data: &SinomoDataDir) -> Result<crate::SecretValue> {
         use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-        Self::new(data).check_host()?;
         let identity =
             sinomo_core::node::load_main_node_identity(&data.root()).map_err(|_| Error::Crypto)?;
         let signer = identity.key_pair().map_err(|_| Error::Crypto)?;
@@ -138,7 +121,6 @@ impl ReplicaStore {
     }
 
     fn initialize_with_format(&mut self, passphrase: &[u8], format: u32) -> Result<String> {
-        self.check_host()?;
         let keys = crypto::Keys::generate()?;
         let protected = keys.protect(passphrase)?;
         let mut db = self.connect(true)?;
@@ -167,7 +149,6 @@ impl ReplicaStore {
     }
 
     pub fn unlock(&mut self, passphrase: &[u8]) -> Result<String> {
-        self.check_host()?;
         let db = self.connect(false)?;
         let (format, protected): (u32, Vec<u8>) = db.query_row(
             "SELECT format,protected FROM node_keys WHERE id=1 AND format IN (1,2) AND length(protected)<=1024",
@@ -202,7 +183,6 @@ impl ReplicaStore {
 
     #[cfg(feature = "service")]
     pub(crate) fn check_enrollment(&self, cluster: &Id, node: &Id, member_key: &str) -> Result<()> {
-        self.check_host()?;
         let keys = self.keys.as_ref().ok_or(Error::Locked)?;
         let sealed: Vec<u8> = self
             .connect(false)?

@@ -46,7 +46,6 @@ use zeroize::Zeroizing;
 
 #[derive(Default)]
 pub(super) struct CredentialForm {
-    private_entry: Option<std::fs::File>,
     directories: Vec<sinomo_runtime::api::vault::withdrawal::Directory>,
     cleanup: Vec<sinomo_runtime::api::vault::withdrawal::CleanupStatus>,
     rekey_pending: bool,
@@ -328,7 +327,6 @@ impl CredentialForm {
 pub(super) enum Management {
     Command(OperatorCommand),
     Browse,
-    Catalog,
     BrowseRequest(ChatGrantRequest),
     Conversations,
     Participants(String),
@@ -375,7 +373,6 @@ impl Management {
                 )?;
                 return Ok(Output::RequestedLibrary(lib, subject));
             }
-            Self::Catalog => return Library::directory(data).map(Output::Library),
             Self::Browse => return Library::load(data, pass).map(Output::Library),
             Self::Conversations => {
                 return history()?
@@ -429,8 +426,7 @@ impl Management {
     fn run(self, data: &SinomoDataDir, passphrase: SecretValue) -> Result<OperatorReply, String> {
         use sinomo_client::vault::{self, platform, recovery};
         match self {
-            Self::Catalog
-            | Self::Browse
+            Self::Browse
             | Self::BrowseRequest(_)
             | Self::Conversations
             | Self::Participants(_)
@@ -456,7 +452,6 @@ impl Management {
                 destination,
                 review,
             } => {
-                let _private = vault::private_entry(data)?;
                 let key = recovery::read_identity(data, &identity)?;
                 match review {
                     Some(review) => {
@@ -479,7 +474,6 @@ impl Management {
 }
 fn management(form: &mut CredentialForm, action: Action) -> Result<Management, String> {
     Ok(match action {
-        Action::List if form.private_entry.is_none() => Management::Catalog,
         Action::List => form
             .chat_request
             .clone()
@@ -626,24 +620,14 @@ impl CredentialForm {
         }
         false
     }
-    pub(super) fn protect(&mut self, data: &SinomoDataDir) {
-        if self.private_entry.is_none() {
-            self.private_entry = sinomo_client::vault::private_entry(data).ok();
-            self.requires_passphrase =
-                sinomo_client::vault::requires_passphrase(data).unwrap_or(true);
-            self.touch();
-        }
-    }
-    pub(super) fn leave(&mut self) {
-        self.close();
-        self.private_entry = None;
+    pub(super) fn open(&mut self, data: &SinomoDataDir) {
+        self.requires_passphrase = sinomo_client::vault::requires_passphrase(data).unwrap_or(true);
+        self.touch();
     }
     pub(super) fn close(&mut self) {
         let reset = self.reset.wrapping_add(1);
-        let private_entry = self.private_entry.take();
         *self = Self {
             reset,
-            private_entry,
             requires_passphrase: self.requires_passphrase,
             ..Default::default()
         };
@@ -899,21 +883,19 @@ impl CredentialForm {
 fn submit(shared: &Shared, action: Action) {
     let operation = {
         let mut settings = shared.settings_mut();
-        if settings.operation_pending(&SettingsOperationScope::Vault) {
+        if settings.selected != Some(SettingsSection::Credentials)
+            || settings.operation_pending(&SettingsOperationScope::Vault)
+        {
             return;
         }
         let form = &mut settings.credentials;
-        if form.private_entry.is_none() && !matches!(action, Action::List) {
-            return;
-        }
         form.revealed = None;
         form.reveal_until = None;
         if matches!(action, Action::Hide) {
             form.touch();
             return;
         }
-        if form.private_entry.is_some()
-            && form.requires_passphrase
+        if form.requires_passphrase
             && form.passphrase.is_empty()
             && !matches!(
                 action,

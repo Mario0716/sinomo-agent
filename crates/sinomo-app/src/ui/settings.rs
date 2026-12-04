@@ -3348,8 +3348,8 @@ impl SettingsState {
         if section != SettingsSection::Providers && self.provider_editor.is_some() {
             self.close_provider_add();
         }
-        if section == SettingsSection::Credentials {
-            self.credentials.protect(&self.data_dir);
+        if section == SettingsSection::Credentials && self.selected != Some(section) {
+            self.credentials.open(&self.data_dir);
         }
         if self.selected == Some(SettingsSection::Credentials)
             && section != SettingsSection::Credentials
@@ -3919,7 +3919,7 @@ impl SettingsState {
     /// Release private state and invalidate outstanding replies for this visit.
     pub(crate) fn leave_credentials(&mut self) {
         self.selected = None;
-        self.credentials.leave();
+        self.credentials.close();
         self.pending_operations
             .remove(&SettingsOperationScope::Vault);
     }
@@ -4381,10 +4381,8 @@ impl SettingsState {
         }
         let provider = target.provider.clone();
         let account = target.account.clone();
-        if !self.selected_settings_node_is_local()
-            || !sinomo_client::vault::private_entry_available(&self.data_dir)
-        {
-            self.provider_action_error = Some("Sign in on a trusted cluster member.".into());
+        if !self.selected_settings_node_is_local() {
+            self.provider_action_error = Some("Sign in on the selected node.".into());
             return;
         }
         let data = self.data_dir.clone();

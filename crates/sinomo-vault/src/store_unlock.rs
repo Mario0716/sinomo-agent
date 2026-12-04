@@ -42,7 +42,6 @@ impl ReplicaStore {
         expected: Option<&Id>,
         key: &SecretValue,
     ) -> Result<()> {
-        self.check_host()?;
         let keys = self.keys.as_ref().ok_or(Error::Locked)?;
         let data = serde_json::to_vec(policy).map_err(|_| Error::Invalid)?;
         if data.len() >= 16384 {
@@ -83,7 +82,6 @@ impl ReplicaStore {
         Ok(())
     }
     pub(crate) fn unlock_external(&mut self, id: &Id, key: &SecretValue) -> Result<()> {
-        self.check_host()?;
         let (raw,wrapped):(Vec<u8>,Vec<u8>)=self.unlock_config()?.query_row("SELECT locator,protected FROM unlock_policy WHERE id=1 AND length(locator)<16384 AND length(protected)<=1024",[],|r|Ok((r.get(0)?,r.get(1)?))).optional()?.ok_or(Error::NotInitialized)?;
         let policy: UnlockPolicy = serde_json::from_slice(&raw).map_err(|_| Error::Crypto)?;
         if &policy.id != id {
