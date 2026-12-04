@@ -1514,10 +1514,24 @@ mod tests {
         let authority = super::super::message_host::daemon_dfs_metadata_authority_generation_for_identity(
             &paths, &state.cluster_id, &local, Some(&runtime),
         ).unwrap();
-        let configuration = fixture.runtime_handle().block_on(authority.ready_write_configuration_projection_async()).unwrap().unwrap();
-        fixture.runtime_handle().block_on(refresh_live_content_owner_observations(
-            &data, &owner, &configuration, &authority, tokio::time::Instant::now() + Duration::from_secs(3), None,
-        ));
+        fixture.runtime_handle().block_on(authority.ready_write_configuration_projection_async()).unwrap().unwrap();
+        let preview: sinomo_api::DaemonDfsBrowserPlacementPreviewResponse = fixture
+            .rpc_request(
+                &local,
+                &local,
+                sinomo_core::network::ObjectRpcRequest::encode_body(
+                    sinomo_api::DAEMON_DFS_BROWSER_PLACEMENT_PREVIEW_ROUTE,
+                    sinomo_api::DAEMON_RPC_CATEGORY,
+                    &sinomo_api::DaemonDfsBrowserPlacementPreviewRequest {
+                        path: "/".into(),
+                        policy: None,
+                        scope: crate::DfsPlacementScope::SelfOnly,
+                    },
+                ).unwrap(),
+                Duration::from_secs(10),
+            ).unwrap().decode_body().unwrap();
+        assert!(preview.preview.nodes.iter().any(|node| node.node_id == remote
+            && node.storage_freshness == Some(crate::DfsObservationFreshness::Fresh)));
         assert!(with_placement_environment(&data, &local, |environment| environment.live_advertisements.contains_key(&remote)),
             "the actual target's accepted memory sample must supplement its expired canonical baseline");
         let key = crate::content_service_key(&remote);

@@ -158,6 +158,16 @@ pub trait DfsBrowserServiceHost: Send + Sync + 'static {
     {
         Box::pin(async { Ok(()) })
     }
+
+    /// Refresh advisory storage observations before freezing a reviewed placement plan.
+    fn refresh_placement_observations<'a>(
+        &'a self,
+        _data_dir: &'a SinomoDataDir,
+        _deadline: Option<tokio::time::Instant>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        Box::pin(async {})
+    }
+
     fn operation_guard(&self) -> Result<Option<Arc<dyn Send + Sync>>, ServiceError> {
         Ok(None)
     }
@@ -3337,7 +3347,10 @@ impl Service for HostedDfsBrowserService {
                     )?;
                 }
                 DAEMON_DFS_BROWSER_PLACEMENT_PREVIEW_ROUTE => {
+                    let deadline = crate::routes::dfs_request_budget(&request)
+                        .and_then(|budget| tokio::time::Instant::now().checked_add(budget));
                     let payload = ctx.decode_request_body(&request).await?;
+                    backend_host.refresh_placement_observations(&data_dir, deadline).await;
                     let result = run_blocking_browser_task(
                         Arc::clone(&data_dir),
                         route.clone(),
@@ -3365,6 +3378,7 @@ impl Service for HostedDfsBrowserService {
                         .timeout_millis
                         .map(Duration::from_millis)
                         .and_then(|budget| received_at.checked_add(budget));
+                    backend_host.refresh_placement_observations(&data_dir, deadline).await;
                     let changed_path = payload.path.clone();
                     let result = run_blocking_browser_task(
                         Arc::clone(&data_dir),

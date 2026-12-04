@@ -108,6 +108,33 @@ impl crate::DfsBrowserServiceHost for RuntimeDfsBrowserServiceHost {
             Ok(())
         })
     }
+    fn refresh_placement_observations<'a>(
+        &'a self,
+        data_dir: &'a SinomoDataDir,
+        deadline: Option<tokio::time::Instant>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {
+            let Some(authority) = self.metadata_authority.as_ref() else {
+                return;
+            };
+            let Ok(Some(configuration)) = authority.write_configuration_projection() else {
+                return;
+            };
+            let limit = tokio::time::Instant::now() + sinomo_core::network::DEFAULT_NETWORK_TIMEOUT;
+            let deadline = deadline.unwrap_or(limit).min(limit);
+            super::placement_environment::refresh_live_content_owner_observations(
+                data_dir,
+                &self.task_owner,
+                &configuration,
+                authority,
+                deadline,
+                #[cfg(test)]
+                None,
+            )
+            .await;
+        })
+    }
+
     fn placement_configuration_published<'a>(
         &'a self,
         revision: sinomo_core::kv::KvRevision,
