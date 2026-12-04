@@ -10591,6 +10591,70 @@ fn daemon_dfs_clients_do_not_serve_stale_scopes_without_authority_refresh() {
 }
 
 #[test]
+fn lagging_shard_routing_accepts_the_first_read_that_covers_its_floor() {
+    let root = temp_root("shard-routing-revision-race");
+    let runtime = daemon_test_runtime("shard-routing-revision-race");
+    let paths = ClusterPaths::new(&SinomoDataDir::new(root.join("data")));
+    let mut client = DaemonDfsControlPlaneKvClient::new_on_runtime(&paths, runtime.handle());
+    let authority = Arc::new(DaemonDfsMetadataAuthorityGeneration::new());
+    client.retained_metadata_authority = Some(Arc::clone(&authority));
+    let prefix = format!(
+        "{}/",
+        crate::metadata_shards_prefix(&crate::sifs_file_system_id())
+    );
+    let key = format!("{prefix}root");
+    let publish = |revision| {
+        authority.install_authoritative_projection(test_dfs_authoritative_prefix_projection(
+            &default_dfs_reactor_test_snapshot(revision, vec![(key.clone(), vec![revision as u8])]),
+        ));
+    };
+    publish(1);
+    client.observed_revision.store(3, Ordering::Release);
+    runtime.block_on(async {
+        let (send, receive) = tokio::sync::oneshot::channel();
+        let lookup = client.shard_entries_at_least(&authority, &prefix, KvRevision(3), async {
+            receive.await.expect("read index sender")
+        });
+        tokio::pin!(lookup);
+        for revision in [1, 2] {
+            if revision == 2 {
+                publish(2);
+            }
+            tokio::select! {
+                biased;
+                _ = &mut lookup => panic!("shard lookup used revision {revision} below its floor"),
+                () = std::future::ready(()) => {}
+            }
+        }
+        publish(3);
+        let entries = lookup.await.unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].value, vec![3]);
+        assert!(send.is_closed());
+
+        client.observed_revision.store(4, Ordering::Release);
+        let canonical = client
+            .shard_entries_at_least(&authority, &prefix, KvRevision(4), async { Ok(Vec::new()) })
+            .await
+            .unwrap();
+        assert!(
+            canonical.is_empty(),
+            "a stalled publication must not delay ReadIndex"
+        );
+
+        // A clone raised the floor beyond the one the waiter initially requested.
+        let result = client
+            .shard_entries_at_least(&authority, &prefix, KvRevision(3), async {
+                Err(KvError::AuthorityUnavailable {
+                    detail: "read index unavailable".into(),
+                })
+            })
+            .await;
+        assert!(matches!(result, Err(KvError::AuthorityUnavailable { .. })));
+    });
+}
+
+#[test]
 fn daemon_dfs_decoded_shards_follow_proofs_without_repeated_materialization() {
     let root = temp_root("daemon-dfs-decoded-shards");
     let runtime = daemon_test_runtime("daemon-dfs-decoded-shards");

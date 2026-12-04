@@ -238,6 +238,10 @@ impl DfsControlPlaneKvClient for CountingDfsControlPlaneKvClient {
         self.inner
             .get_authoritative_consistent_before(keys, deadline)
     }
+    fn metadata_shard_entries(&self, fs: &DfsFileSystemId) -> Result<Vec<KvEntry>, KvError> {
+        self.range_prefix_calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.metadata_shard_entries(fs)
+    }
     fn cached_metadata_shards(
         &self,
         fs: &DfsFileSystemId,
