@@ -329,7 +329,13 @@ impl Shared {
         self.signals.active_layout.set(layout);
     }
 
-    pub(crate) fn sync_chat_tab_visibility(&self) {
+    pub(crate) fn sync_media_visibility(&self) {
+        if self.is_ready()
+            && self.settings().invitation_qr_active()
+            && !self.tab_visible(Tab::Settings)
+        {
+            self.settings_mut().cancel_invitation_qr();
+        }
         for shared in self.chat_scopes() {
             let Some(id) = shared.workspace_id() else {
                 continue;
@@ -370,7 +376,7 @@ impl Shared {
             scope.publish_chat_signals();
         }
         self.remember_layout_selection();
-        self.sync_chat_tab_visibility();
+        self.sync_media_visibility();
         self.publish_shell_signals();
         true
     }
@@ -587,7 +593,7 @@ impl Shared {
         if self.state.borrow().chats.is_empty() {
             self.ensure_chat_layout();
         }
-        self.sync_chat_tab_visibility();
+        self.sync_media_visibility();
         self.publish_shell_signals();
         true
     }

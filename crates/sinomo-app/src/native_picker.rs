@@ -10,6 +10,7 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum NativePickerKind {
     OneFile,
+    OneImage,
     MultipleFiles,
     OneFolder,
 }
@@ -128,9 +129,13 @@ impl NativePickerLane {
 }
 
 #[cfg(feature = "desktop")]
-fn run_picker(kind: NativePickerKind, title: &str) -> NativePickerOutcome {
+pub(crate) fn run_picker(kind: NativePickerKind, title: &str) -> NativePickerOutcome {
     let dialog = rfd::FileDialog::new().set_title(title);
     let selected = match kind {
+        NativePickerKind::OneImage => dialog
+            .add_filter("Images", &["png", "jpg", "jpeg", "webp"])
+            .pick_file()
+            .map(|path| vec![path]),
         NativePickerKind::OneFile => dialog.pick_file().map(|path| vec![path]),
         NativePickerKind::MultipleFiles => dialog.pick_files(),
         NativePickerKind::OneFolder => dialog.pick_folder().map(|path| vec![path]),
@@ -142,7 +147,7 @@ fn run_picker(kind: NativePickerKind, title: &str) -> NativePickerOutcome {
 }
 
 #[cfg(all(not(feature = "desktop"), not(target_os = "android")))]
-fn run_picker(_kind: NativePickerKind, _title: &str) -> NativePickerOutcome {
+pub(crate) fn run_picker(_kind: NativePickerKind, _title: &str) -> NativePickerOutcome {
     NativePickerOutcome::Failed("native file pickers are unavailable on this platform".to_string())
 }
 
@@ -177,8 +182,9 @@ mod tests {
 }
 
 #[cfg(all(target_os = "android", not(feature = "desktop")))]
-fn run_picker(kind: NativePickerKind, _title: &str) -> NativePickerOutcome {
+pub(crate) fn run_picker(kind: NativePickerKind, _title: &str) -> NativePickerOutcome {
     let operation = match kind {
+        NativePickerKind::OneImage => "image",
         NativePickerKind::OneFile => "file",
         NativePickerKind::MultipleFiles => "files",
         NativePickerKind::OneFolder => {

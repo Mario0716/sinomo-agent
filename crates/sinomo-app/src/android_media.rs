@@ -19,18 +19,23 @@ pub(crate) fn install(vm: jni::JavaVM, callback: Global<JObject<'static>>) {
 
 /// Runs on a media/picker worker while Android owns the permission dialog.
 pub(crate) fn request(operation: &str) -> Result<String, String> {
+    request_with_bytes(operation, &[])
+}
+
+pub(crate) fn request_with_bytes(operation: &str, bytes: &[u8]) -> Result<String, String> {
     let (vm, callback) = BRIDGE
         .get()
         .ok_or("Android media UI is not ready; retry shortly")?;
     let result = vm
         .attach_current_thread(|env| -> jni::errors::Result<String> {
             let operation = env.new_string(operation)?;
+            let bytes = env.byte_array_from_slice(bytes)?;
             let value = env
                 .call_method(
                     callback,
                     jni_str!("mediaRequest"),
-                    jni_sig!("(Ljava/lang/String;)Ljava/lang/String;"),
-                    &[(&operation).into()],
+                    jni_sig!("(Ljava/lang/String;[B)Ljava/lang/String;"),
+                    &[(&operation).into(), (&bytes).into()],
                 )?
                 .l()?;
             JString::cast_local(env, value)?.try_to_string(env)

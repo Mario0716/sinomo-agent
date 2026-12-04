@@ -396,13 +396,16 @@ public final class SinomoLifecycleCallbacks implements
                 android.hardware.camera2.CameraManager manager = context.getSystemService(android.hardware.camera2.CameraManager.class);
                 String[] ids = manager.getCameraIdList();
                 if (ids.length == 0) throw new IllegalStateException("No Android camera available");
+                boolean rear = "android:camera:back".equals(selector);
+                if (!rear && selector != null && !selector.isEmpty() && !selector.equals("android:camera:default"))
+                    throw new IllegalArgumentException("Unknown Android camera selector");
+                int preferredFacing = rear ? android.hardware.camera2.CameraCharacteristics.LENS_FACING_BACK
+                        : android.hardware.camera2.CameraCharacteristics.LENS_FACING_FRONT;
                 String id = ids[0];
                 for (String candidate : ids) {
                     Integer facing = manager.getCameraCharacteristics(candidate).get(android.hardware.camera2.CameraCharacteristics.LENS_FACING);
-                    if (facing != null && facing == android.hardware.camera2.CameraCharacteristics.LENS_FACING_FRONT) { id = candidate; break; }
+                    if (facing != null && facing == preferredFacing) { id = candidate; break; }
                 }
-                if (selector != null && !selector.isEmpty() && !selector.equals("android:camera:default"))
-                    throw new IllegalArgumentException("Unknown Android camera selector");
                 android.hardware.camera2.CameraCharacteristics info = manager.getCameraCharacteristics(id);
                 Integer orientation = info.get(android.hardware.camera2.CameraCharacteristics.SENSOR_ORIENTATION);
                 sensorOrientation = orientation == null ? 0 : orientation;
@@ -511,12 +514,13 @@ public final class SinomoLifecycleCallbacks implements
     }
 
     /** Called only by a native worker, never by the UI thread. */
-    public synchronized String mediaRequest(String operation) throws Exception {
+    public synchronized String mediaRequest(String operation, byte[] contents) throws Exception {
         if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
             throw new IllegalStateException("Media request must run on a worker");
         }
         MediaRequest request = new MediaRequest();
         request.operation = operation;
+        request.contents = contents;
         activity.runOnUiThread(() -> {
             try {
                 if (activity.isFinishing() || activity.isDestroyed()) {
@@ -541,6 +545,7 @@ public final class SinomoLifecycleCallbacks implements
     public static final class MediaRequest extends android.app.Fragment {
         final java.util.concurrent.CountDownLatch done = new java.util.concurrent.CountDownLatch(1);
         String operation;
+        byte[] contents;
         volatile String result = "error:Media request cancelled";
         boolean started;
 
@@ -555,12 +560,20 @@ public final class SinomoLifecycleCallbacks implements
             started = true;
             if (operation == null) { complete("error:Media request interrupted"); return; }
             try {
-                if (operation.equals("files") || operation.equals("file")) {
+                if (operation.equals("files") || operation.equals("file") || operation.equals("image")) {
                     Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
                     intent.addCategory(Intent.CATEGORY_OPENABLE);
-                    intent.setType("*/*");
+                    intent.setType(operation.equals("image") ? "image/*" : "*/*");
+                    if (operation.equals("image"))
+                        intent.putExtra(Intent.EXTRA_MIME_TYPES, new String[] {"image/png", "image/jpeg", "image/webp"});
                     intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, operation.equals("files"));
                     intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                    startActivityForResult(intent, 1);
+                } else if (operation.equals("save-invitation-png")) {
+                    Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                    intent.addCategory(Intent.CATEGORY_OPENABLE);
+                    intent.setType("image/png");
+                    intent.putExtra(Intent.EXTRA_TITLE, "sinomo-invitation.png");
                     startActivityForResult(intent, 1);
                 } else if (operation.equals("app-use")) {
                     Intent intent = new Intent();
@@ -590,12 +603,20 @@ public final class SinomoLifecycleCallbacks implements
         }
 
         @Override public void onActivityResult(int code, int status, Intent data) {
-            if (code != 1) return;
+            if (code != 1 || done.getCount() == 0) return;
             if (status != Activity.RESULT_OK || data == null) { complete("cancelled"); return; }
             final Context context = getActivity().getApplicationContext();
             new Thread(() -> {
                 java.util.ArrayList<java.io.File> copied = new java.util.ArrayList<>();
                 try {
+                    if ("save-invitation-png".equals(operation)) {
+                        try (java.io.OutputStream output = context.getContentResolver().openOutputStream(data.getData(), "wt")) {
+                            if (output == null) throw new java.io.IOException("Cannot open the selected destination");
+                            output.write(contents);
+                        }
+                        new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> complete("ok"));
+                        return;
+                    }
                     java.util.LinkedHashSet<android.net.Uri> uris = new java.util.LinkedHashSet<>();
                     if (data.getClipData() != null) {
                         if (data.getClipData().getItemCount() > 32) throw new java.io.IOException("Select at most 32 files");

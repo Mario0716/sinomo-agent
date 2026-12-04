@@ -13,7 +13,7 @@ ring = "application"
 
 [features]
 default = ["desktop", "native-devices"]
-gui = ["dep:sui", "dep:sui-tabler"]
+gui = ["dep:sui", "dep:sui-tabler", "dep:qrcodegen", "dep:quircs"]
 desktop = [
     "gui",
     "dep:rfd",
@@ -59,6 +59,8 @@ two-face.workspace = true
 syntect = { workspace = true }
 similar.workspace = true
 image = { workspace = true, features = ["jpeg", "png", "webp", "gif", "bmp", "ico", "tiff"] }
+qrcodegen = { workspace = true, optional = true }
+quircs = { workspace = true, optional = true }
 pulldown-cmark = { workspace = true, features = ["html"] }
 percent-encoding.workspace = true
 

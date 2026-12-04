@@ -161,6 +161,7 @@ struct SettingsGroup {
     sections: &'static [SettingsSection],
 }
 
+mod invitation_qr;
 mod kit;
 mod node;
 use crate::ui::kit::*;
@@ -311,6 +312,7 @@ pub struct SettingsState {
     pub cluster_summary: Option<String>,
     pub join_invite: String,
     pub invite_result: Option<AppClusterInvite>,
+    qr_task: Option<invitation_qr::Task>,
     pub cluster_action_error: Option<String>,
     pub cluster_action_status: Option<String>,
     pub leave_confirming: bool,
@@ -557,6 +559,7 @@ struct SettingsClusterStructure {
     cluster_summary: Option<String>,
     cluster_id: Option<String>,
     invite: Option<(String, String, String, String)>,
+    qr_scanning: bool,
     leave_confirming: bool,
     join_confirming: bool,
     join_invite: String,
@@ -1053,11 +1056,16 @@ pub(crate) fn settings_structure_key(shared: &Shared) -> SettingsStructureKey {
                 cluster_summary: settings.cluster_summary.clone(),
                 cluster_id: settings.cluster_id.clone(),
                 invite,
+                qr_scanning: settings
+                    .qr_task
+                    .as_ref()
+                    .is_some_and(invitation_qr::Task::scanning),
                 leave_confirming: settings.leave_confirming,
                 join_confirming: settings.join_confirming,
                 invitation_onboarding: settings.invitation_onboarding,
                 join_invite: settings.join_invite.clone(),
-                pending: settings.domain_pending(SettingsOperationDomain::Cluster),
+                pending: settings.domain_pending(SettingsOperationDomain::Cluster)
+                    || settings.invitation_qr_active(),
             },
             configuration,
             providers,
@@ -1977,6 +1985,7 @@ impl SettingsState {
             cluster_summary,
             join_invite: String::new(),
             invite_result: None,
+            qr_task: None,
             cluster_action_error: cluster_status.error,
             cluster_action_status: None,
             leave_confirming: false,
@@ -2109,6 +2118,7 @@ impl SettingsState {
             cluster_summary,
             join_invite: String::new(),
             invite_result: None,
+            qr_task: None,
             cluster_action_error: cluster_status.error,
             cluster_action_status: None,
             leave_confirming: false,
@@ -3339,6 +3349,9 @@ impl SettingsState {
     }
     pub fn open(&mut self, section: SettingsSection) {
         self.invitation_onboarding = false;
+        if section != SettingsSection::Cluster {
+            self.cancel_invitation_qr();
+        }
         if section == SettingsSection::Providers && self.selected != Some(section) {
             self.provider_refresh_needed = true;
         }
@@ -3925,6 +3938,7 @@ impl SettingsState {
     }
     /// Return to the menu level (narrow layout).
     fn back_to_menu(&mut self) {
+        self.cancel_invitation_qr();
         if self.provider_editor.is_some() {
             self.close_provider_editor();
         }
@@ -3963,7 +3977,18 @@ impl SettingsState {
         false
     }
 
+    pub(crate) fn invitation_qr_active(&self) -> bool {
+        self.qr_task.is_some()
+    }
+
+    pub(crate) fn cancel_invitation_qr(&mut self) {
+        if self.qr_task.take().is_some() {
+            self.cluster_action_status = None;
+        }
+    }
+
     fn set_join_invite(&mut self, value: String) {
+        self.cancel_invitation_qr();
         self.join_invite = value;
         self.join_confirming = false;
         self.mark_draft_changed(SettingsOperationDomain::Cluster);
@@ -6880,7 +6905,9 @@ fn queue_settings_operation(
 }
 
 pub(crate) fn pump_background_operations(shared: &Shared) -> bool {
-    let native_changed = native_login::pump(shared) | provider_availability::pump(shared);
+    let native_changed = native_login::pump(shared)
+        | provider_availability::pump(shared)
+        | invitation_qr::pump(shared);
     if matches!(shared.active_tab(), Tab::Settings | Tab::Sinomo) {
         let in_chat = shared.active_tab() == Tab::Sinomo;
         let keys = {
@@ -9375,15 +9402,28 @@ fn cluster_join_preview(raw: &str) -> Result<ClusterJoinPreview, String> {
     let invite = sinomo_runtime::cluster::decode_cluster_join_invite(invite)
         .map_err(|error| format!("invalid invitation: {error}"))?;
     let cluster_id = invite.cluster_id.to_string();
-    let target = invite
-        .cluster_name
-        .filter(|name| !name.trim().is_empty())
-        .map(|name| format!("{} · {}", name, short(&cluster_id, 18)))
-        .unwrap_or_else(|| short(&cluster_id, 30));
+    let embedded = sinomo_runtime::cluster::invite_has_embedded_cluster_identity(&invite);
+    let target = if embedded {
+        invite
+            .cluster_name
+            .filter(|name| !name.trim().is_empty())
+            .map(|name| format!("{} · {}", name, short(&cluster_id, 18)))
+            .unwrap_or_else(|| short(&cluster_id, 30))
+    } else {
+        "Resolved when joining".into()
+    };
     Ok(ClusterJoinPreview {
         target,
-        expires_at: invite.expires_at.to_string(),
-        issuer: short(&invite.issuer_node_id.to_string(), 24),
+        expires_at: if invite.expires_at == time::OffsetDateTime::UNIX_EPOCH {
+            "Checked when joining".into()
+        } else {
+            invite.expires_at.to_string()
+        },
+        issuer: if embedded {
+            short(&invite.issuer_node_id.to_string(), 24)
+        } else {
+            format!("Public key {}", short(&invite.cluster_public_key, 32))
+        },
     })
 }
 
@@ -9574,6 +9614,7 @@ fn cluster_invite_rows(
     reader: &ThemeReader,
     (uri, join_command, expires_at, persisted_key): (String, String, String, String),
 ) -> impl Widget + use<> {
+    let qr = invitation_qr::generated(shared, reader, &uri);
     Column::new(reader, |theme| theme.metrics.form_section_body_gap)
         .with_child(
             SettingRow::new("Join link")
@@ -9586,6 +9627,7 @@ fn cluster_invite_rows(
                 ))
                 .build(shared),
         )
+        .with_child(qr)
         .with_child(
             SettingRow::new("Join command")
                 .help("Or run it in a terminal there.")
@@ -9636,7 +9678,7 @@ fn cluster_join_card(
         let s = shared.clone();
         let field = TextInput::new("cluster-join-link")
             .value(join_value)
-            .placeholder("sinomo://cluster/join/…")
+            .placeholder("sinomo-join://v1/…")
             .theme_when(clone_reader(reader))
             .on_change(move |value| s.settings_mut().set_join_invite(value));
         let s = shared.clone();
@@ -9671,7 +9713,7 @@ fn cluster_join_card(
     .description(if clustered {
         "Move this device to another cluster without leaving first. You review the target and impact before anything changes."
     } else {
-        "Paste an invitation from a device in the cluster. You review the target and impact before joining."
+        "Paste a join link or scan an invitation QR code. You can review the invitation before joining."
     })
     .row(
         SettingRow::new("Invitation link")
@@ -9690,6 +9732,8 @@ fn cluster_join_card(
             )
             .build(shared),
     );
+
+    let card = card.row(invitation_qr::scan_controls(shared, reader));
 
     let preview = settings_projection(shared, "settings cluster join preview", |snapshot| {
         cluster_join_preview(&snapshot.cluster.join_invite)
@@ -23670,6 +23714,13 @@ mod tests {
             .with_name("Review migration")
             .expect()
             .to_be_visible()?;
+        for name in ["Scan with camera", "Choose QR image"] {
+            window
+                .get_by_role(sui::SemanticsRole::Button)
+                .with_name(name)
+                .expect()
+                .to_be_visible()?;
+        }
         Ok(())
     }
 

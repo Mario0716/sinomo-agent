@@ -204,6 +204,18 @@ pub(super) fn decode_raster_preview(
     bytes: &[u8],
     target_side: u32,
 ) -> Result<Arc<ThumbnailBitmap>, String> {
+    let decoded = decode_raster_image(bytes)?;
+    let thumbnail = decoded.thumbnail(target_side, target_side);
+    let rgba = thumbnail.to_rgba8();
+    let (width, height) = rgba.dimensions();
+    Ok(Arc::new(ThumbnailBitmap {
+        width,
+        height,
+        rgba: Arc::from(rgba.into_raw()),
+    }))
+}
+
+pub(super) fn decode_raster_image(bytes: &[u8]) -> Result<DynamicImage, String> {
     if bytes.is_empty() {
         return Err("image is empty".to_string());
     }
@@ -233,21 +245,14 @@ pub(super) fn decode_raster_preview(
         .ok_or_else(|| "image dimensions overflow".to_string())?;
     if pixels > THUMBNAIL_MAX_PIXELS {
         return Err(format!(
-            "image has {pixels} pixels; thumbnail limit is {THUMBNAIL_MAX_PIXELS}"
+            "image has {pixels} pixels and exceeds the {THUMBNAIL_MAX_PIXELS} pixel limit"
         ));
     }
     let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
     let mut decoded = DynamicImage::from_decoder(decoder)
         .map_err(|error| format!("cannot decode image: {error}"))?;
     decoded.apply_orientation(orientation);
-    let thumbnail = decoded.thumbnail(target_side, target_side);
-    let rgba = thumbnail.to_rgba8();
-    let (width, height) = rgba.dimensions();
-    Ok(Arc::new(ThumbnailBitmap {
-        width,
-        height,
-        rgba: Arc::from(rgba.into_raw()),
-    }))
+    Ok(decoded)
 }
 
 #[cfg(test)]

@@ -117,20 +117,22 @@ impl Backend {
     }
 
     pub fn create_cluster_invite(&self) -> Result<AppClusterInvite, String> {
-        let uri = self
+        let response = self
             .cluster_control_client()?
             .cluster_invite()
-            .map_err(|error| error.to_string())?
-            .invite;
+            .map_err(|error| error.to_string())?;
+        let uri = response.invite;
         let invite =
             cluster::decode_cluster_join_invite(&uri).map_err(|error| error.to_string())?;
+        let expires_at = response.expires_at.unwrap_or(invite.expires_at);
         Ok(AppClusterInvite {
             join_command: cluster::cluster_join_command(&uri),
             uri,
-            expires_at: invite
-                .expires_at
-                .format(&Rfc3339)
-                .unwrap_or_else(|_| "unknown".to_string()),
+            expires_at: if expires_at == time::OffsetDateTime::UNIX_EPOCH {
+                "Unknown".into()
+            } else {
+                expires_at.format(&Rfc3339).map_err(|e| e.to_string())?
+            },
             persisted_key: cluster_invitation_key(&invite.invite_id),
         })
     }

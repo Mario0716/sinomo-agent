@@ -556,7 +556,7 @@ impl Shared {
             self.ensure_chat_layout();
         }
         if !self.focus_layout_surface(next) {
-            self.sync_chat_tab_visibility();
+            self.sync_media_visibility();
         }
     }
 

@@ -1107,7 +1107,7 @@ impl Shared {
         }
 
         if self.is_ready() {
-            self.sync_chat_tab_visibility();
+            self.sync_media_visibility();
             if tab == Tab::Cluster {
                 crate::ui::cluster::request_refresh(self);
                 crate::ui::cluster::request_observation(self);
@@ -1778,7 +1778,7 @@ impl Shared {
             self.signals.workspace_visibility.set(revision);
         }
         if changed && self.is_ready() {
-            self.sync_chat_tab_visibility();
+            self.sync_media_visibility();
             crate::ui::cluster::request_observation(self);
         }
     }
