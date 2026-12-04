@@ -1,11 +1,153 @@
 {
-  "source_revision": "2e5fea64e",
   "models": [
+    {
+      "slug": "gpt-6.2-sol",
+      "display_name": "GPT-6.2-Sol",
+      "visibility": "list",
+      "priority": 1,
+      "context_window": 500000,
+      "max_context_window": 872000,
+      "default_reasoning_level": "low",
+      "supported_reasoning_levels": [
+        {
+          "effort": "low",
+          "description": "Fast responses with lighter reasoning"
+        },
+        {
+          "effort": "medium",
+          "description": "Balances speed and reasoning depth for everyday tasks"
+        },
+        {
+          "effort": "high",
+          "description": "Greater reasoning depth for complex problems"
+        },
+        {
+          "effort": "xhigh",
+          "description": "Extra high reasoning depth for complex problems"
+        },
+        {
+          "effort": "max",
+          "description": "Maximum reasoning depth for the hardest problems"
+        },
+        {
+          "effort": "ultra",
+          "description": "Maximum reasoning with automatic task delegation"
+        }
+      ],
+      "service_tiers": [
+        {
+          "id": "priority",
+          "name": "Fast",
+          "description": "2x speed, increased usage"
+        },
+        {
+          "id": "ultrafast",
+          "name": "Ultrafast",
+          "description": "The fastest available responses for latency-sensitive work."
+        }
+      ],
+      "support_verbosity": true,
+      "default_verbosity": "low",
+      "use_responses_lite": true,
+      "multi_agent_reasoning_effort": "xhigh"
+    },
+    {
+      "slug": "gpt-6.2-astra",
+      "display_name": "GPT-6.2-Astra",
+      "visibility": "list",
+      "priority": 2,
+      "context_window": 272000,
+      "max_context_window": 872000,
+      "default_reasoning_level": "low",
+      "supported_reasoning_levels": [
+        {
+          "effort": "low",
+          "description": "Fast responses with lighter reasoning"
+        },
+        {
+          "effort": "medium",
+          "description": "Balances speed and reasoning depth for everyday tasks"
+        },
+        {
+          "effort": "high",
+          "description": "Greater reasoning depth for complex problems"
+        },
+        {
+          "effort": "xhigh",
+          "description": "Extra high reasoning depth for complex problems"
+        },
+        {
+          "effort": "max",
+          "description": "Maximum reasoning depth for the hardest problems"
+        },
+        {
+          "effort": "ultra",
+          "description": "Maximum reasoning with automatic task delegation"
+        }
+      ],
+      "service_tiers": [
+        {
+          "id": "priority",
+          "name": "Fast",
+          "description": "2x speed, increased usage"
+        }
+      ],
+      "support_verbosity": true,
+      "default_verbosity": "low",
+      "use_responses_lite": true,
+      "multi_agent_reasoning_effort": "xhigh"
+    },
+    {
+      "slug": "gpt-6.1-terra",
+      "display_name": "GPT-6.1 Terra",
+      "visibility": "list",
+      "priority": 3,
+      "context_window": 500000,
+      "max_context_window": 872000,
+      "default_reasoning_level": "low",
+      "supported_reasoning_levels": [
+        {
+          "effort": "low",
+          "description": "Fast responses with lighter reasoning"
+        },
+        {
+          "effort": "medium",
+          "description": "Balances speed and reasoning depth for everyday tasks"
+        },
+        {
+          "effort": "high",
+          "description": "Greater reasoning depth for complex problems"
+        },
+        {
+          "effort": "xhigh",
+          "description": "Extra high reasoning depth for complex problems"
+        },
+        {
+          "effort": "max",
+          "description": "Maximum reasoning depth for the hardest problems"
+        },
+        {
+          "effort": "ultra",
+          "description": "Maximum reasoning with automatic task delegation"
+        }
+      ],
+      "service_tiers": [
+        {
+          "id": "priority",
+          "name": "Fast",
+          "description": "1.5x speed"
+        }
+      ],
+      "support_verbosity": true,
+      "default_verbosity": "low",
+      "use_responses_lite": true,
+      "multi_agent_reasoning_effort": "xhigh"
+    },
     {
       "slug": "gpt-6.1-sol",
       "display_name": "GPT-6.1-Sol",
       "visibility": "list",
-      "priority": 1,
+      "priority": 4,
       "minimal_client_version": "0.153.0",
       "context_window": 272000,
       "max_context_window": 872000,
@@ -54,7 +196,7 @@
       "slug": "gpt-6-astra",
       "display_name": "GPT-6-Astra",
       "visibility": "list",
-      "priority": 2,
+      "priority": 5,
       "minimal_client_version": "0.153.0",
       "context_window": 272000,
       "max_context_window": 872000,
@@ -103,7 +245,7 @@
       "slug": "gpt-6-sol",
       "display_name": "GPT-6-Sol",
       "visibility": "list",
-      "priority": 3,
+      "priority": 6,
       "minimal_client_version": "0.155.0",
       "context_window": 272000,
       "max_context_window": 872000,
@@ -152,7 +294,7 @@
       "slug": "gpt-6-luna",
       "display_name": "GPT-6-Luna",
       "visibility": "list",
-      "priority": 4,
+      "priority": 7,
       "minimal_client_version": "0.155.0",
       "context_window": 272000,
       "max_context_window": 872000,
@@ -197,7 +339,7 @@
       "slug": "gpt-5.6-sol",
       "display_name": "GPT-5.6-Sol",
       "visibility": "list",
-      "priority": 5,
+      "priority": 8,
       "minimal_client_version": "0.144.0",
       "context_window": 272000,
       "max_context_window": 872000,
@@ -246,7 +388,7 @@
       "slug": "gpt-5.6-terra",
       "display_name": "GPT-5.6-Terra",
       "visibility": "list",
-      "priority": 8,
+      "priority": 11,
       "minimal_client_version": "0.144.0",
       "context_window": 272000,
       "max_context_window": 872000,
@@ -295,7 +437,7 @@
       "slug": "gpt-5.6-luna",
       "display_name": "GPT-5.6-Luna",
       "visibility": "list",
-      "priority": 9,
+      "priority": 12,
       "minimal_client_version": "0.144.0",
       "context_window": 272000,
       "max_context_window": 872000,
@@ -340,7 +482,7 @@
       "slug": "gpt-daybreak-blue-latest",
       "display_name": "Daybreak Blue",
       "visibility": "hide",
-      "priority": 11,
+      "priority": 14,
       "minimal_client_version": "0.142.2",
       "context_window": 272000,
       "max_context_window": 872000,
@@ -383,7 +525,7 @@
       "slug": "gpt-daybreak-red-latest",
       "display_name": "Daybreak Red",
       "visibility": "hide",
-      "priority": 12,
+      "priority": 15,
       "minimal_client_version": "0.142.2",
       "context_window": 372000,
       "max_context_window": 372000,
@@ -426,7 +568,7 @@
       "slug": "gpt-5.5",
       "display_name": "GPT-5.5",
       "visibility": "list",
-      "priority": 13,
+      "priority": 16,
       "minimal_client_version": "0.124.0",
       "context_window": 272000,
       "max_context_window": 272000,
@@ -467,7 +609,7 @@
       "slug": "gpt-5.4",
       "display_name": "GPT-5.4",
       "visibility": "hide",
-      "priority": 16,
+      "priority": 19,
       "minimal_client_version": "0.98.0",
       "context_window": 272000,
       "max_context_window": 1000000,
@@ -508,7 +650,7 @@
       "slug": "codex-auto-review",
       "display_name": "Codex Auto Review",
       "visibility": "hide",
-      "priority": 43,
+      "priority": 46,
       "minimal_client_version": "0.98.0",
       "context_window": 272000,
       "max_context_window": 872000,

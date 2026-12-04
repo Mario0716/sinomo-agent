@@ -110,6 +110,7 @@ pub enum ChatCommand {
     },
     FetchModels {
         provider: String,
+        account: String,
     },
     FetchAgents,
     RealtimeHandoff {
@@ -805,7 +806,10 @@ fn wire_command(
         ChatCommand::SetToolRuntimeNode { sandbox_node_id } => {
             wire::ChatSessionCommand::SetToolRuntimeNode { sandbox_node_id }
         }
-        ChatCommand::FetchModels { provider } => wire::ChatSessionCommand::FetchModels { provider },
+        ChatCommand::FetchModels { provider, account } => wire::ChatSessionCommand::FetchModels {
+            provider,
+            account: Some(account),
+        },
         ChatCommand::FetchAgents => wire::ChatSessionCommand::FetchAgents,
         ChatCommand::RealtimeHandoff {
             session_id,
@@ -832,6 +836,14 @@ fn command_error_event(
     command: &wire::ChatSessionCommand,
     error: &sinomo_client::api::DaemonApiError,
 ) -> ChatEvent {
+    if let wire::ChatSessionCommand::FetchModels { provider, account } = command {
+        tracing::warn!(%provider, %error, "account model discovery failed");
+        return ChatEvent::Models {
+            provider: provider.clone(),
+            account: account.clone(),
+            models: Vec::new(),
+        };
+    }
     if let wire::ChatSessionCommand::SendWithProvider { session_id, .. } = command {
         return ChatEvent::Error {
             session_id: Some(session_id.clone()),

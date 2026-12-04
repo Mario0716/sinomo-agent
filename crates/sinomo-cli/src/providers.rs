@@ -585,6 +585,7 @@ pub(crate) fn register_device_login_provider_account(
     upsert_provider_account_config(
         &mut config,
         ProviderAccountConfig {
+            login_identity: None,
             node_account: None,
             provider: provider.to_string(),
             account: account.clone(),

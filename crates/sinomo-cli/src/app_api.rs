@@ -3976,6 +3976,10 @@ pub struct AgentChat {
 }
 
 impl AgentChat {
+    pub(super) fn data_dir(&self) -> &SinomoDataDir {
+        &self.data_dir
+    }
+
     /// Build a fresh conversation. `daemon_connected` selects cluster vs. local
     /// config resolution for model switching.
     pub fn new(data_dir: SinomoDataDir, daemon_connected: bool) -> Result<Self, CliError> {

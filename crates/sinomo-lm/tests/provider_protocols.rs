@@ -141,6 +141,7 @@ fn claude_code_selection_returns_tool_calls_to_sinomo_without_host_consent() {
     });
     credentials
         .save_oauth_tokens(ClaudeOAuthTokens {
+            account: None,
             access_token: "fixture-token".into(),
             refresh_token: String::new(),
             expires_at_ms: None,
@@ -148,6 +149,7 @@ fn claude_code_selection_returns_tool_calls_to_sinomo_without_host_consent() {
         })
         .unwrap();
     let account = ProviderAccountConfig {
+        login_identity: None,
         node_account: None,
         provider: "claude-code".into(),
         account: "default".into(),
@@ -277,6 +279,7 @@ fn invoke_result(
             });
             provider
                 .save_oauth_tokens(ClaudeOAuthTokens {
+                    account: None,
                     access_token: "fixture-token".into(),
                     refresh_token: String::new(),
                     expires_at_ms: None,
@@ -463,6 +466,7 @@ fn api_model_discovery_uses_account_endpoint_and_keeps_custom_default() {
         };
         let (url, worker) = server(body);
         let account = ProviderAccountConfig {
+            login_identity: None,
             node_account: None,
             provider: provider.into(),
             account: "fixture".into(),
@@ -515,6 +519,7 @@ fn claude_oauth_catalog_keeps_authentication_across_pages() {
     });
     provider
         .save_oauth_tokens(ClaudeOAuthTokens {
+            account: None,
             access_token: "fixture-oauth".into(),
             refresh_token: String::new(),
             expires_at_ms: None,
@@ -1401,6 +1406,7 @@ fn grok_and_kimi_discovery_and_configured_accounts_use_the_selected_endpoint() {
             ),
         ]);
         let account = ProviderAccountConfig {
+            login_identity: None,
             node_account: None,
             provider: provider.into(),
             account: "fixture".into(),

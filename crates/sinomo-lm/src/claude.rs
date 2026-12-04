@@ -95,12 +95,21 @@ fn claude_invocation_error(model: &str, detail: impl Into<String>) -> LanguageMo
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ClaudeOAuthTokens {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<ClaudeOAuthAccount>,
     pub access_token: String,
     pub refresh_token: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scopes: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ClaudeOAuthAccount {
+    pub uuid: String,
+    #[serde(default)]
+    pub email_address: Option<String>,
 }
 
 impl ClaudeOAuthTokens {
@@ -418,7 +427,7 @@ impl ClaudeProvider {
             let value = serde_json::from_str::<serde_json::Value>(&body).map_err(|source| {
                 claude_invocation_error(PROVIDER_DEFAULT_MODEL, source.to_string())
             })?;
-            let tokens = tokens_from_oauth_response(&value, Some(current.refresh_token.clone()))?;
+            let tokens = tokens_from_oauth_response(&value, Some(&current))?;
             self.save_oauth_tokens(tokens.clone())?;
             return Ok(tokens);
         }
@@ -704,7 +713,7 @@ fn split_authorization_code(input: &str) -> (String, Option<String>) {
 
 pub(crate) fn tokens_from_oauth_response(
     value: &serde_json::Value,
-    previous_refresh_token: Option<String>,
+    previous: Option<&ClaudeOAuthTokens>,
 ) -> Result<ClaudeOAuthTokens, LanguageModelError> {
     let access_token = value
         .get("access_token")
@@ -722,7 +731,7 @@ pub(crate) fn tokens_from_oauth_response(
         .and_then(serde_json::Value::as_str)
         .map(str::to_string)
         .filter(|token| !token.trim().is_empty())
-        .or(previous_refresh_token)
+        .or_else(|| previous.map(|tokens| tokens.refresh_token.clone()))
         .unwrap_or_default();
     let expires_at_ms = value
         .get("expires_at_ms")
@@ -751,6 +760,10 @@ pub(crate) fn tokens_from_oauth_response(
         })
         .unwrap_or_default();
     Ok(ClaudeOAuthTokens {
+        account: value
+            .get("account")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .or_else(|| previous.and_then(|tokens| tokens.account.clone())),
         access_token,
         refresh_token,
         expires_at_ms,
@@ -808,6 +821,7 @@ fn parse_claude_code_oauth_value(value: &serde_json::Value) -> Option<ClaudeOAut
         })
         .unwrap_or_default();
     Some(ClaudeOAuthTokens {
+        account: None,
         access_token,
         refresh_token,
         expires_at_ms,

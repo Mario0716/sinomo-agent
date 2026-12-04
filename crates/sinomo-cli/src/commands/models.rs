@@ -409,6 +409,7 @@ fn mutable_provider_account<'a>(
         return &mut config.accounts[index];
     }
     config.accounts.push(ProviderAccountConfig {
+        login_identity: None,
         node_account: None,
         provider: provider.to_string(),
         account,

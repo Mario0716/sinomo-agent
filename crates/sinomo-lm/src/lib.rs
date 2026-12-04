@@ -39,7 +39,7 @@ use sinomo_runtime::api::lm::{model_transport_id, transport_model_id};
 pub use anthropic::{ANTHROPIC_DEFAULT_MODEL, AnthropicConfig, AnthropicProvider};
 pub use claude::{
     CLAUDE_DEFAULT_MODEL, CLAUDE_OAUTH_AUTHORIZE_URL, CLAUDE_OAUTH_CLIENT_ID,
-    CLAUDE_OAUTH_REDIRECT_URI, CLAUDE_PROVIDER_ID, ClaudeConfig, ClaudeOAuthTokens,
+    CLAUDE_OAUTH_REDIRECT_URI, CLAUDE_PROVIDER_ID, ClaudeConfig, ClaudeOAuthAccount, ClaudeOAuthTokens,
     ClaudePkceLogin, ClaudeProvider, SINOMO_CLAUDE_CREDENTIALS_FILE_ENV_VAR,
 };
 pub use claude_code::{
@@ -1150,6 +1150,12 @@ fn provider_account_schema() -> ConfigSchemaValue {
             "api_base_url",
             "API base URL",
             "Optional provider API endpoint override.",
+            ConfigSchemaValue::string(),
+        ),
+        optional_config_field(
+            "login_identity",
+            "Provider login identity",
+            "Provider-scoped account and workspace identity for repeat sign-in.",
             ConfigSchemaValue::string(),
         ),
         optional_config_field(
@@ -2298,6 +2304,9 @@ pub fn provider_known_model_ids(provider: &str) -> Vec<String> {
             .map(|info| info.slug.clone())
             .collect(),
         OpenAiProvider::PROVIDER_ID => [
+            "gpt-6.2-sol",
+            "gpt-6.2-astra",
+            "gpt-6.1-terra",
             "gpt-6.1-sol",
             "gpt-6-astra",
             "gpt-6-sol",
@@ -2547,6 +2556,22 @@ pub fn provider_available_model_ids_for_account(
     models.sort();
     models.dedup();
     Ok(models)
+}
+
+/// Discover the configured account's catalog through its current credential binding.
+pub fn provider_model_ids_for_named_account(
+    data: &SinomoDataDir,
+    provider: &str,
+    name: Option<&str>,
+) -> Result<Vec<String>, LanguageModelError> {
+    let (config, _) = vault::provider_configuration(data)?;
+    let account = provider_account_config(&config, provider, name).ok_or_else(|| {
+        LanguageModelError::AuthenticationRequired {
+            provider: provider.into(),
+            detail: "The selected provider account is not configured or enabled.".into(),
+        }
+    })?;
+    provider_available_model_ids_for_account_in_data_dir(data, provider, Some(account))
 }
 
 pub fn provider_available_model_ids_for_account_in_data_dir(
@@ -3927,6 +3952,7 @@ pub fn bind_vault_provider_account(
     upsert_provider_account_config(
         config,
         ProviderAccountConfig {
+            login_identity: None,
             node_account: None,
             provider: provider.clone(),
             account: account.clone(),
@@ -5233,6 +5259,7 @@ data: third
             default_account: Some("work".to_string()),
             default_model: Some("gpt-5.5".to_string()),
             accounts: vec![ProviderAccountConfig {
+                login_identity: None,
                 node_account: None,
                 provider: "openai".to_string(),
                 account: "work".to_string(),
@@ -5445,6 +5472,7 @@ data: third
     fn model_config_serializes_xhigh_reasoning_effort_without_dash() {
         let config = ModelConfig {
             accounts: vec![ProviderAccountConfig {
+                login_identity: None,
                 node_account: None,
                 provider: OpenAiProvider::PROVIDER_ID.to_string(),
                 account: DEFAULT_PROVIDER_ACCOUNT.to_string(),
@@ -5494,6 +5522,7 @@ data: third
             .vendor_options
             .insert("metadata.trace".to_string(), "true".to_string());
         let account = ProviderAccountConfig {
+            login_identity: None,
             node_account: None,
             provider: OpenAiProvider::PROVIDER_ID.to_string(),
             account: DEFAULT_PROVIDER_ACCOUNT.to_string(),
@@ -5538,6 +5567,7 @@ data: third
         upsert_provider_account_config(
             &mut config,
             ProviderAccountConfig {
+                login_identity: None,
                 node_account: None,
                 provider: OpenAiProvider::PROVIDER_ID.to_string(),
                 account: DEFAULT_PROVIDER_ACCOUNT.to_string(),
@@ -5910,6 +5940,7 @@ data: third
         let isolated = sinomo_testdir::TestDir::new("failed-provider-discovery");
         let data = SinomoDataDir::new(isolated.path());
         let account = ProviderAccountConfig {
+            login_identity: None,
             node_account: None,
             provider: OpenAiProvider::PROVIDER_ID.to_string(),
             account: DEFAULT_PROVIDER_ACCOUNT.to_string(),

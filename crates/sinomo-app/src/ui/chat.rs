@@ -1824,6 +1824,8 @@ pub struct ChatState {
     pub effort_idx: usize,
     /// True while a provider's model list is being fetched from sinomo-lm.
     pub models_loading: bool,
+    pending_model_catalogs: BTreeSet<(String, String)>,
+    loaded_model_catalogs: BTreeSet<(String, String)>,
     pub sessions: Vec<SessionRef>,
     session_filter: String,
     session_kind_filter: SessionKindFilter,
@@ -2672,6 +2674,8 @@ impl ChatState {
             model_idx: 0,
             effort_idx,
             models_loading: false,
+            pending_model_catalogs: BTreeSet::new(),
+            loaded_model_catalogs: BTreeSet::new(),
             sessions,
             session_filter: String::new(),
             session_kind_filter: SessionKindFilter::All,
@@ -2790,6 +2794,8 @@ impl ChatState {
         self.pause_requested = false;
         self.control = ChatControlOverview::default();
         self.models_loading = false;
+        self.pending_model_catalogs.clear();
+        self.loaded_model_catalogs.clear();
         self.delete_rx = None;
         self.channel_create_rx = None;
         self.transcript_load_rx = None;
@@ -6248,26 +6254,36 @@ impl ChatState {
                 self.control = ChatControlOverview::default();
                 self.scroll = 0.0;
             }
-            ChatEvent::Models { provider, models } => {
-                let mut updated_current = false;
-                for (idx, summary) in self.providers.iter_mut().enumerate() {
-                    if summary.id == provider {
-                        let merged = merge_model_lists(&summary.models, &models);
-                        if !merged.is_empty() {
-                            summary.models = merged;
-                        }
-                        updated_current |= idx == self.provider_idx;
+            ChatEvent::Models {
+                provider,
+                account,
+                models,
+            } => {
+                let provider_only_reply = account.is_none();
+                if provider_only_reply {
+                    // Older daemons omit the account. Only the default account may use their catalog.
+                    self.pending_model_catalogs.retain(|(id, _)| id != &provider);
+                }
+                let account =
+                    sinomo_runtime::api::lm::normalize_provider_account_name(account.as_deref());
+                let key = (provider, account);
+                self.pending_model_catalogs.remove(&key);
+                if let Some(summary) = self
+                    .providers
+                    .iter_mut()
+                    .find(|p| p.id == key.0 && p.account == key.1)
+                {
+                    summary.models = merge_model_lists(&summary.models, &models);
+                    if !models.is_empty() {
+                        self.loaded_model_catalogs.insert(key.clone());
                     }
                 }
-                // Re-align the model index to the current model if it's in the list.
-                if updated_current {
-                    self.model_idx = self.providers[self.provider_idx]
-                        .models
-                        .iter()
-                        .position(|m| *m == self.info.model)
-                        .unwrap_or(0);
+                if self
+                    .current_provider()
+                    .is_some_and(|p| p.id == key.0 && (provider_only_reply || p.account == key.1))
+                {
+                    self.models_loading = false;
                 }
-                self.models_loading = false;
             }
             ChatEvent::Agents { agents, warning } => {
                 self.agents_loading = false;
@@ -6349,6 +6365,11 @@ impl ChatState {
                     .is_none_or(|account| p.account == account)
         }) {
             self.provider_idx = idx;
+            if !self.info.model.trim().is_empty()
+                && !self.providers[idx].models.contains(&self.info.model)
+            {
+                self.providers[idx].models.push(self.info.model.clone());
+            }
             if let Some(midx) = self.providers[idx]
                 .models
                 .iter()
@@ -6707,8 +6728,30 @@ impl ChatState {
         self.draft_revision = self.draft_revision.wrapping_add(1);
     }
 
+    pub(super) fn update_provider_default(&mut self, provider: &str, account: &str, model: &str) {
+        let selected = self.current_model();
+        if let Some((idx, summary)) = self
+            .providers
+            .iter_mut()
+            .enumerate()
+            .find(|(_, p)| p.id == provider && p.account == account)
+        {
+            summary.models.retain(|m| m != model);
+            summary.models.insert(0, model.into());
+            if idx == self.provider_idx {
+                self.model_idx = summary
+                    .models
+                    .iter()
+                    .position(|m| m == &selected)
+                    .unwrap_or(0);
+            }
+        }
+    }
+
     /// Replace the configured provider-account list after Settings changes it.
     pub fn refresh_providers(&mut self, providers: Vec<ProviderSummary>) {
+        let previous_model = self.current_model();
+        self.loaded_model_catalogs.clear();
         let previous = self
             .current_provider()
             .map(|provider| (provider.id.clone(), provider.account.clone()));
@@ -6721,17 +6764,21 @@ impl ChatState {
             self.media_call.model_idx = 0;
             return;
         }
-        self.provider_idx = previous
-            .and_then(|(provider, account)| {
-                self.providers
-                    .iter()
-                    .position(|candidate| candidate.id == provider && candidate.account == account)
+        let retained = previous.and_then(|(provider, account)| {
+            self.providers
+                .iter()
+                .position(|candidate| candidate.id == provider && candidate.account == account)
+        });
+        self.provider_idx = retained.unwrap_or(0);
+        self.model_idx = retained
+            .and_then(|idx| {
+                let summary = &mut self.providers[idx];
+                if !previous_model.is_empty() && !summary.models.contains(&previous_model) {
+                    summary.models.push(previous_model.clone());
+                }
+                summary.models.iter().position(|m| m == &previous_model)
             })
             .unwrap_or(0);
-        let model_len = self.current_provider().map(|p| p.models.len()).unwrap_or(0);
-        if self.model_idx >= model_len {
-            self.model_idx = 0;
-        }
         if self.media_call.model_idx >= self.current_realtime_models().len() {
             self.media_call.model_idx = 0;
         }
@@ -8111,20 +8158,19 @@ impl ChatState {
     /// Ask the worker to fetch the current provider's models from sinomo-lm, unless they are already
     /// loaded or a fetch is in flight. Results arrive via [`ChatEvent::Models`].
     fn maybe_fetch_models(&mut self) {
-        if self.models_loading {
-            return;
-        }
-        let needs_fetch = self
+        let Some(key) = self
             .current_provider()
-            .map(|p| p.models.len() <= 1)
-            .unwrap_or(false);
-        if !needs_fetch {
+            .map(|p| (p.id.clone(), p.account.clone()))
+        else {
+            self.models_loading = false;
             return;
-        }
-        if let Some(provider) = self.current_provider().map(|p| p.id.clone()) {
-            self.models_loading = true;
-            self.handle
-                .send_command(ChatCommand::FetchModels { provider });
+        };
+        self.models_loading = !self.loaded_model_catalogs.contains(&key);
+        if self.models_loading && self.pending_model_catalogs.insert(key.clone()) {
+            self.handle.send_command(ChatCommand::FetchModels {
+                provider: key.0,
+                account: key.1,
+            });
         }
     }
 }
@@ -9410,8 +9456,9 @@ fn set_channel_participant_tool_runtime(
 
 fn merge_model_lists(existing: &[String], fetched: &[String]) -> Vec<String> {
     let mut models = Vec::with_capacity(existing.len() + fetched.len());
+    let mut seen = std::collections::HashSet::new();
     for model in existing.iter().chain(fetched.iter()) {
-        if model.trim().is_empty() || models.iter().any(|candidate| candidate == model) {
+        if model.trim().is_empty() || !seen.insert(model) {
             continue;
         }
         models.push(model.clone());
@@ -32839,6 +32886,45 @@ mod tests {
     }
 
     #[test]
+    fn discovery_updates_only_the_requested_account_and_preserves_selection() {
+        let backend = Backend::local_fallback();
+        let mut state = ChatState::new(&backend);
+        state.providers = ["personal", "work"]
+            .map(|account| ProviderSummary {
+                shared_account_id: None,
+                id: "codex".into(),
+                account: account.into(),
+                name: account.into(),
+                models: vec!["gpt-6.1-sol".into(), "gpt-6.2-sol".into()],
+                capabilities: crate::backend::config::provider_capabilities("codex"),
+            })
+            .to_vec();
+        state.provider_idx = 1;
+        state.model_idx = 1;
+        state.maybe_fetch_models();
+        state.apply_event(ChatEvent::Models {
+            provider: "codex".into(),
+            account: Some("personal".into()),
+            models: vec!["personal-only".into()],
+        });
+        assert!(state.models_loading);
+        assert!(!state.current_models().contains(&"personal-only".to_owned()));
+        state.apply_event(ChatEvent::Models {
+            provider: "codex".into(),
+            account: Some("work".into()),
+            models: vec!["work-only".into(), "gpt-6.2-sol".into()],
+        });
+        assert!(!state.models_loading);
+        assert_eq!(
+            state.current_models(),
+            ["gpt-6.1-sol", "gpt-6.2-sol", "work-only"]
+        );
+        state.update_provider_default("codex", "work", "work-only");
+        assert_eq!(state.current_models()[0], "work-only");
+        assert_eq!(state.current_model(), "gpt-6.2-sol");
+    }
+
+    #[test]
     fn empty_model_fetch_preserves_seeded_provider_model() {
         let backend = Backend::local_fallback();
         let mut state = ChatState::new(&backend);
@@ -32856,6 +32942,7 @@ mod tests {
 
         state.apply_event(ChatEvent::Models {
             provider: "deepseek".to_string(),
+            account: None,
             models: Vec::new(),
         });
 

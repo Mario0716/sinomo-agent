@@ -38,6 +38,7 @@ pub enum AccountExpectation {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderAccountTarget {
     pub provider: String,
+    /// An empty name on a new connection lets the vault name the authenticated account.
     pub account: String,
     pub base: Option<String>,
     pub model: Option<String>,

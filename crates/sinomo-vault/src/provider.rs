@@ -18,6 +18,8 @@ use sinomo_core::{
 };
 use serde_json::{Value, json};
 
+mod login;
+
 fn optional_text(value: Option<&str>) -> Option<&str> {
     value.map(str::trim).filter(|s| !s.is_empty())
 }
@@ -25,6 +27,7 @@ fn bind_document(
     doc: &mut Value,
     target: &ProviderAccountTarget,
     reference: &ItemRef,
+    login_identity: Option<&str>,
 ) -> Result<()> {
     let body = doc
         .get_mut("value")
@@ -52,7 +55,7 @@ fn bind_document(
             return Err(Error::Invalid);
         }
     }
-    match (&target.expected, existing) {
+    let bound = match (&target.expected, existing) {
         (AccountExpectation::New, None) => {
             let mut row = json!({"provider":target.provider,"account":target.account,"enabled":true,"credential_ref":reference.encode()});
             if let Some(model) = &target.model {
@@ -74,6 +77,7 @@ fn bind_document(
                 }
             }
             rows.push(row);
+            rows.last_mut().expect("just inserted account")
         }
         (AccountExpectation::Existing { reference: prior }, Some(i)) => {
             let row = &mut rows[i];
@@ -86,8 +90,14 @@ fn bind_document(
                 return Err(Error::BindingChanged);
             }
             row["credential_ref"] = reference.encode().into();
+            row
         }
         _ => return Err(Error::BindingChanged),
+    };
+    if let Some(digest) = login_identity {
+        bound["login_identity"] = digest.into();
+    } else if let Some(row) = bound.as_object_mut() {
+        row.remove("login_identity");
     }
     doc["updated_at"] = sinomo_config::config_timestamp_now().into();
     Ok(())
@@ -235,13 +245,13 @@ impl VaultService {
         cluster: &dyn ClusterAccess,
         store: &ReplicaStore,
         local: &Recipient,
-        target: ProviderAccountTarget,
+        mut target: ProviderAccountTarget,
         credential: ProviderCredential,
         scopes: Vec<(String, String)>,
-    ) -> Result<ItemRef> {
+    ) -> Result<(ItemRef, String)> {
         let (cluster_id, node) = self.local_ids()?;
         let renewal = RenewalProtocol::from_provider(&target.provider);
-        if target.account.is_empty()
+        if (target.account.is_empty() && !matches!(target.expected, AccountExpectation::New))
             || target.account.trim() != target.account
             || (renewal.is_none() && vault::ApiKeyProvider::from_id(&target.provider).is_none())
             || scopes.is_empty()
@@ -311,72 +321,103 @@ impl VaultService {
                 }
             }
         }
-        let grants = vault::provider_use_grants(&node, &local.member_key, scopes);
-        let (r, head, mut placement, mut item, prior_token, changed, previous) = match credential {
-            ProviderCredential::New(value) => {
-                if value.expose_secret().trim().is_empty() {
-                    return Err(Error::Invalid);
-                }
-                let r = ItemRef::new(store)?;
-                bind_document(&mut doc, &target, &r)?;
-                let head = authority::reserve(cluster, &r).await?;
-                let placement = Placement {
-                    cluster: cluster_id.clone(),
-                    item: r.item.clone(),
-                    owner_key: r.owner_key,
-                    revision: 2,
-                    recipients: [(node.clone(), local.clone())].into(),
-                };
-                let item = Item {
-                    record: None,
-                    module_owner: None,
-                    renewal,
-                    label: format!("{} · {}", target.provider, target.account),
-                    value,
-                    grants: Default::default(),
-                };
-                (r, head, placement, item, None, true, None)
-            }
-            ProviderCredential::Saved {
-                reference: r,
-                revision,
-            } => {
-                let (head, current) =
-                    authority::resolve(cluster, &cluster_id, &r, &node, None).await?;
-                if crate::withdrawal::effect_epoch(&head, &current) != revision {
-                    return Err(Error::ReviewChanged);
-                }
-                let mut item = store.item(&node, &current)?;
-                if !vault::provider::compatible(
-                    &target.provider,
-                    &crate::records::library_kind(&item)?,
-                ) || item.grants.iter().any(|g| {
-                    g.operation.starts_with("provider.") && !g.operation.starts_with(&prefix)
-                }) {
-                    return Err(Error::Denied);
-                }
-                bind_document(&mut doc, &target, &r)?;
-                let changed = !grants.is_subset(&item.grants);
-                let prior_token = if changed && renewal.is_some() {
-                    let (slot, value) = self
-                        .effective_token(cluster, &r, &node, &head, &current, Some(store))
-                        .await?;
-                    item.value = value;
-                    Some(slot)
-                } else {
-                    None
-                };
-                (
-                    r,
-                    head,
-                    current.placement.clone(),
-                    item,
-                    prior_token,
-                    changed,
-                    Some(current),
-                )
-            }
+        let identity = match &credential {
+            ProviderCredential::New(value) => login::identity(&target.provider, value),
+            ProviderCredential::Saved { .. } => None,
         };
+        let matching_item = self
+            .resolve_provider_login(cluster, store, &doc, &mut target, identity.as_ref())
+            .await?;
+        let digest = identity.as_ref().and_then(|i| i.digest.as_deref());
+        let grants = vault::provider_use_grants(&node, &local.member_key, scopes);
+        let (r, head, mut placement, mut item, prior_token, changed, previous) =
+            match (credential, matching_item) {
+                (ProviderCredential::New(value), Some((r, head, current, mut item))) => {
+                    bind_document(&mut doc, &target, &r, digest)?;
+                    item.value = value;
+                    (
+                        r,
+                        head,
+                        current.placement.clone(),
+                        item,
+                        None,
+                        true,
+                        Some(current),
+                    )
+                }
+                (ProviderCredential::New(value), None) => {
+                    if value.expose_secret().trim().is_empty() {
+                        return Err(Error::Invalid);
+                    }
+                    let r = ItemRef::new(store)?;
+                    bind_document(&mut doc, &target, &r, digest)?;
+                    let head = authority::reserve(cluster, &r).await?;
+                    let placement = Placement {
+                        cluster: cluster_id.clone(),
+                        item: r.item.clone(),
+                        owner_key: r.owner_key,
+                        revision: 2,
+                        recipients: [(node.clone(), local.clone())].into(),
+                    };
+                    let item = Item {
+                        record: None,
+                        module_owner: None,
+                        renewal,
+                        label: format!("{} · {}", target.provider, target.account),
+                        value,
+                        grants: Default::default(),
+                    };
+                    (r, head, placement, item, None, true, None)
+                }
+                (
+                    ProviderCredential::Saved {
+                        reference: r,
+                        revision,
+                    },
+                    _,
+                ) => {
+                    let (head, current) =
+                        authority::resolve(cluster, &cluster_id, &r, &node, None).await?;
+                    if crate::withdrawal::effect_epoch(&head, &current) != revision {
+                        return Err(Error::ReviewChanged);
+                    }
+                    let mut item = store.item(&node, &current)?;
+                    if !vault::provider::compatible(
+                        &target.provider,
+                        &crate::records::library_kind(&item)?,
+                    ) || item.grants.iter().any(|g| {
+                        g.operation.starts_with("provider.") && !g.operation.starts_with(&prefix)
+                    }) {
+                        return Err(Error::Denied);
+                    }
+                    let saved_identity = login::identity(&target.provider, &item.value);
+                    bind_document(
+                        &mut doc,
+                        &target,
+                        &r,
+                        saved_identity.as_ref().and_then(|i| i.digest.as_deref()),
+                    )?;
+                    let changed = !grants.is_subset(&item.grants);
+                    let prior_token = if changed && renewal.is_some() {
+                        let (slot, value) = self
+                            .effective_token(cluster, &r, &node, &head, &current, Some(store))
+                            .await?;
+                        item.value = value;
+                        Some(slot)
+                    } else {
+                        None
+                    };
+                    (
+                        r,
+                        head,
+                        current.placement.clone(),
+                        item,
+                        prior_token,
+                        changed,
+                        Some(current),
+                    )
+                }
+            };
         let mut staged = None;
         let mut tx = if changed {
             use ring::signature::KeyPair;
@@ -457,7 +498,7 @@ impl VaultService {
             None => return Err(Error::UnknownOutcome),
         }
         self.wake.notify_one();
-        Ok(r)
+        Ok((r, target.account))
     }
 }
 
@@ -480,7 +521,7 @@ mod tests {
         );
         target.openrouter_upstreams = "anthropic, google-vertex/us-east5, anthropic".into();
         let key = reference();
-        bind_document(&mut doc, &target, &key).unwrap();
+        bind_document(&mut doc, &target, &key, None).unwrap();
         let config: sinomo_api::lm::ModelConfig =
             serde_json::from_value(doc["value"].clone()).unwrap();
         assert_eq!(
@@ -492,7 +533,7 @@ mod tests {
             ["anthropic", "google-vertex/us-east5"]
         );
         let reconnect = ProviderAccountTarget::for_config(&config, "openrouter", "work");
-        bind_document(&mut doc, &reconnect, &reference()).unwrap();
+        bind_document(&mut doc, &reconnect, &reference(), None).unwrap();
         assert_eq!(
             doc["value"]["accounts"][0]["options"],
             serde_json::to_value(&config.accounts[0].options).unwrap()
@@ -518,12 +559,12 @@ mod tests {
             },
         };
         let before = document.clone();
-        bind_document(&mut document, &target, &fresh).unwrap();
+        bind_document(&mut document, &target, &fresh, None).unwrap();
         let mut expected = before["value"].clone();
         expected["accounts"][0]["credential_ref"] = fresh.encode().into();
         assert_eq!(document["value"], expected);
         assert!(matches!(
-            bind_document(&mut document, &target, &reference()),
+            bind_document(&mut document, &target, &reference(), None),
             Err(Error::BindingChanged)
         ));
         target.expected = AccountExpectation::Existing {
@@ -531,13 +572,13 @@ mod tests {
         };
         target.base = Some("https://changed.example".into());
         assert!(matches!(
-            bind_document(&mut document, &target, &reference()),
+            bind_document(&mut document, &target, &reference(), None),
             Err(Error::BindingChanged)
         ));
         target.provider = "deepseek".into();
         target.expected = AccountExpectation::New;
         assert!(matches!(
-            bind_document(&mut document, &target, &old),
+            bind_document(&mut document, &target, &old, None),
             Err(Error::Denied)
         ));
         assert_eq!(document["value"], expected);

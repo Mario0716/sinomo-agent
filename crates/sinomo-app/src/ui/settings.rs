@@ -344,6 +344,7 @@ pub struct SettingsState {
     native_login: Option<native_login::Panel>,
     native_login_epoch: u64,
     delegate_availability: provider_availability::Availability,
+    model_discovery: provider_availability::ModelDiscovery,
     provider_status_checked: Option<Instant>,
     provider_editor_epoch: u64,
     pub provider_add_model: String,
@@ -823,16 +824,7 @@ pub(crate) fn settings_structure_key(shared: &Shared) -> SettingsStructureKey {
             new_provider_id: settings
                 .provider_add_provider_index
                 .and_then(|i| CONFIGURABLE_PROVIDERS.get(i).copied())
-                .filter(|id| {
-                    let name = sinomo_runtime::api::lm::normalize_provider_account_name(Some(
-                        &settings.provider_add_account,
-                    ));
-                    settings.provider_add_open
-                        && !settings
-                            .provider_forms
-                            .iter()
-                            .any(|f| f.provider == *id && f.account == name)
-                }),
+                .filter(|_| settings.provider_add_open),
             add_auth: if settings.provider_add_provider_index.is_none() {
                 ProviderAddAuth::Unselected
             } else if settings.provider_add_uses_device_login()
@@ -861,10 +853,11 @@ pub(crate) fn settings_structure_key(shared: &Shared) -> SettingsStructureKey {
                 .provider_forms
                 .iter()
                 .map(|form| {
-                    (
-                        form.clone(),
-                        settings.provider_health(&form.provider, &form.account),
-                    )
+                    let mut health = settings.provider_health(&form.provider, &form.account);
+                    health
+                        .models
+                        .extend_from_slice(settings.model_discovery.models(form));
+                    (form.clone(), health)
                 })
                 .collect(),
             pending: settings.domain_pending(SettingsOperationDomain::Providers),
@@ -1389,6 +1382,13 @@ struct SettingsOperationResult {
 
 enum SettingsOperationPayload {
     ProviderBindings(crate::backend::config::ProviderAccessResults),
+    ProviderModel {
+        provider: String,
+        account: String,
+        draft_key: String,
+        raw: String,
+        result: Result<sinomo_runtime::config::ConfigWriteResult, String>,
+    },
     Vault(Result<credentials::Output, String>),
     Config(Result<ConfigOperationSuccess, String>),
     Providers(Result<ProviderOperationSuccess, String>),
@@ -1551,6 +1551,7 @@ enum ClusterOperationEffect {
 
 #[derive(Default)]
 struct SettingsOperationEffects {
+    chat_model_default: Option<(String, String, String)>,
     changed: bool,
     chat_providers: Option<Vec<ProviderSummary>>,
     chat_agents: Option<Vec<AgentSummary>>,
@@ -1730,7 +1731,7 @@ enum DeviceLoginEvent {
         verification_uri: String,
         user_code: String,
     },
-    Done,
+    Done(String),
     Failed(String),
 }
 
@@ -2013,15 +2014,16 @@ impl SettingsState {
             device_login: None,
             provider_add_open: false,
             provider_add_provider_index: None,
-            provider_add_account: "default".to_string(),
+            provider_add_account: String::new(),
             credentials: Default::default(),
             provider_editor: None,
             native_login: None,
             native_login_epoch: 0,
             provider_editor_epoch: 0,
             delegate_availability: Default::default(),
+            model_discovery: Default::default(),
             provider_status_checked: None,
-            provider_add_model: provider_default_model(CONFIGURABLE_PROVIDERS[0]),
+            provider_add_model: String::new(),
             provider_add_base_url: String::new(),
             provider_add_upstreams: String::new(),
             provider_add_error: None,
@@ -2147,15 +2149,16 @@ impl SettingsState {
             device_login: None,
             provider_add_open: false,
             provider_add_provider_index: None,
-            provider_add_account: "default".to_string(),
+            provider_add_account: String::new(),
             credentials: Default::default(),
             provider_editor: None,
             native_login: None,
             native_login_epoch: 0,
             provider_editor_epoch: 0,
             delegate_availability: Default::default(),
+            model_discovery: Default::default(),
             provider_status_checked: None,
-            provider_add_model: provider_default_model(CONFIGURABLE_PROVIDERS[0]),
+            provider_add_model: String::new(),
             provider_add_base_url: String::new(),
             provider_add_upstreams: String::new(),
             provider_add_error: None,
@@ -2964,6 +2967,80 @@ impl SettingsState {
             effects.changed = true;
             let domain = result.scope.domain();
             match result.payload {
+                SettingsOperationPayload::ProviderModel {
+                    provider,
+                    account,
+                    draft_key,
+                    raw,
+                    result,
+                } => {
+                    let write = match result {
+                        Ok(write) => write,
+                        Err(error) => {
+                            self.apply_operation_queue_error(
+                                &SettingsOperationScope::Providers,
+                                error,
+                            );
+                            continue;
+                        }
+                    };
+                    self.server_generations
+                        .bump(SettingsOperationDomain::Providers);
+                    self.server_generations
+                        .bump(SettingsOperationDomain::Config);
+                    let model = sinomo_runtime::api::lm::normalize_model_id_for_provider(
+                        &provider,
+                        raw.trim(),
+                    );
+                    let effective = if model.is_empty() {
+                        provider_default_model(&provider)
+                    } else {
+                        model.clone()
+                    };
+                    if let Some(form) = self
+                        .provider_forms
+                        .iter_mut()
+                        .find(|f| f.provider == provider && f.account == account)
+                    {
+                        let previous_scope = crate::backend::config::chat_scope(form);
+                        form.default_model = model;
+                        if previous_scope != crate::backend::config::chat_scope(form) {
+                            form.chat_access = None;
+                            form.signed_in = false;
+                            self.provider_status_checked = None;
+                        }
+                        form.supports_reasoning =
+                            sinomo_runtime::api::lm::model_supports_reasoning_effort(
+                                &provider, &effective,
+                            );
+                        if form.chat_default_model.is_some() {
+                            form.chat_default_model = Some(
+                                write.value["default_model"]
+                                    .as_str()
+                                    .unwrap_or(&effective)
+                                    .into(),
+                            );
+                        }
+                    }
+                    if let Some(item) = self
+                        .config_items
+                        .iter_mut()
+                        .find(|i| i.key == write.key.as_str())
+                    {
+                        item.apply_write(write);
+                    }
+                    if self.field_drafts.get(&draft_key) == Some(&raw) {
+                        self.field_drafts.remove(&draft_key);
+                    }
+                    self.field_errors.remove(&draft_key);
+                    effects.chat_model_default =
+                        Some((provider.clone(), account.clone(), effective));
+                    self.set_provider_status(
+                        provider,
+                        account,
+                        provider_field_saved_message(ProviderField::Model),
+                    );
+                }
                 SettingsOperationPayload::ProviderBindings(statuses) => {
                     crate::backend::config::apply_provider_access(
                         &mut self.provider_forms,
@@ -3016,6 +3093,7 @@ impl SettingsState {
                 }
                 SettingsOperationPayload::Providers(Ok(success)) => {
                     if result.scope == SettingsOperationScope::ProviderCredentials {
+                        self.model_discovery = Default::default();
                         self.close_provider_editor();
                     }
                     self.server_generations
@@ -3042,15 +3120,14 @@ impl SettingsState {
                         } => {
                             if self.draft_generations.providers == result.draft_generation {
                                 self.close_provider_add();
-                                self.provider_add_account = "default".to_string();
+                                self.provider_add_account.clear();
                                 self.provider_add_base_url.clear();
-                                self.provider_add_model =
-                                    provider_default_model(self.provider_add_provider());
+                                self.provider_add_model.clear();
                             }
                             self.set_provider_status(
                                 provider.clone(),
                                 account.clone(),
-                                "Account added to lm.providers",
+                                "Account saved to lm.providers",
                             );
                             if uses_device_login {
                                 effects.provider_device_login = Some((provider, account));
@@ -3390,6 +3467,7 @@ impl SettingsState {
             self.cancel_invitation_qr();
         }
         if section == SettingsSection::Providers && self.selected != Some(section) {
+            self.model_discovery = Default::default();
             self.provider_refresh_needed = true;
         }
         if section != SettingsSection::Providers && self.native_login.is_some() {
@@ -3908,6 +3986,22 @@ impl SettingsState {
             .unwrap_or("")
     }
 
+    fn provider_setup_name(&self) -> String {
+        let label = self.provider_add_account.trim();
+        if !label.is_empty() {
+            return label.into();
+        }
+        let provider = self.provider_add_provider();
+        sinomo_runtime::api::lm::unused_provider_account_name(
+            &provider_display_name(provider),
+            |name| {
+                self.provider_forms
+                    .iter()
+                    .any(|f| f.provider == provider && f.account == name)
+            },
+        )
+    }
+
     fn provider_add_uses_device_login(&self) -> bool {
         provider_uses_device_login(self.provider_add_provider())
     }
@@ -3923,7 +4017,7 @@ impl SettingsState {
             String::new()
         };
         self.provider_add_upstreams.clear();
-        self.provider_add_model = provider_default_model(self.provider_add_provider());
+        self.provider_add_model.clear();
         self.provider_add_error = None;
         self.mark_draft_changed(SettingsOperationDomain::Providers);
         if self.provider_add_open {
@@ -4467,7 +4561,7 @@ impl SettingsState {
                         }
                     });
                 let _ = tx.send(match result {
-                    Ok(()) => DeviceLoginEvent::Done,
+                    Ok(account) => DeviceLoginEvent::Done(account),
                     Err(error) => DeviceLoginEvent::Failed(error),
                 });
                 if let Some(waker) = &waker {
@@ -4496,7 +4590,7 @@ impl SettingsState {
             return false;
         }
 
-        let mut done = false;
+        let mut saved_name = None;
         let mut next_status = None;
         for event in events {
             next_status = Some(match event {
@@ -4507,8 +4601,8 @@ impl SettingsState {
                     verification_uri,
                     user_code,
                 },
-                DeviceLoginEvent::Done => {
-                    done = true;
+                DeviceLoginEvent::Done(account) => {
+                    saved_name = Some(account);
                     DeviceLoginStatus::Done
                 }
                 DeviceLoginEvent::Failed(error) => DeviceLoginStatus::Failed(error),
@@ -4517,7 +4611,7 @@ impl SettingsState {
         if let (Some(login), Some(status)) = (self.device_login.as_mut(), next_status) {
             login.status = status;
         }
-        let done_account = if done {
+        let requested_account = if saved_name.is_some() {
             self.device_login
                 .as_ref()
                 .map(|login| (login.provider.clone(), login.account.clone()))
@@ -4525,10 +4619,16 @@ impl SettingsState {
             None
         };
         self.provider_editor_epoch = self.provider_editor_epoch.wrapping_add(1);
-        if done {
-            if self.provider_editor.as_ref().is_some_and(|e| e.matches_login(done_account.as_ref())) {
+        if let Some(account) = saved_name {
+            self.model_discovery = Default::default();
+            if self
+                .provider_editor
+                .as_ref()
+                .is_some_and(|e| e.matches_login(requested_account.as_ref()))
+            {
                 self.close_provider_add();
             }
+            let done_account = requested_account.map(|(provider, _)| (provider, account));
             if let Some((provider, account)) = done_account.clone() {
                 self.invalidate_provider_health(&provider, &account);
                 self.set_provider_status(provider, account, "Sign-in saved to lm.providers");
@@ -4776,14 +4876,28 @@ fn execute_settings_operation(
         SettingsOperation::SetProviderField {
             provider,
             account,
+            field: ProviderField::Model,
+            raw,
+            draft_key,
+        } => {
+            let result = set_provider_model(backend.config.as_ref(), &provider, &account, &raw);
+            SettingsOperationPayload::ProviderModel {
+                provider,
+                account,
+                raw,
+                draft_key,
+                result,
+            }
+        }
+        SettingsOperation::SetProviderField {
+            provider,
+            account,
             field,
             raw,
             draft_key,
         } => SettingsOperationPayload::Providers((|| {
             match field {
-                ProviderField::Model => {
-                    set_provider_model(backend.config.as_ref(), &provider, &account, &raw)
-                }
+                ProviderField::Model => unreachable!("handled by the model save arm"),
                 ProviderField::BaseUrl => {
                     set_provider_base_url(backend.config.as_ref(), &provider, &account, &raw)
                 }
@@ -6950,6 +7064,7 @@ fn queue_settings_operation(
 pub(crate) fn pump_background_operations(shared: &Shared) -> bool {
     let native_changed = native_login::pump(shared)
         | provider_availability::pump(shared)
+        | provider_availability::pump_model_discovery(shared)
         | invitation_qr::pump(shared);
     if matches!(shared.active_tab(), Tab::Settings | Tab::Sinomo) {
         let in_chat = shared.active_tab() == Tab::Sinomo;
@@ -6999,12 +7114,14 @@ pub(crate) fn pump_background_operations(shared: &Shared) -> bool {
         }
         return native_changed || invitations_changed;
     }
-    for scope in shared.workspace_scopes() {
-        if scope.workspace_kind() != Some(crate::state::WorkspaceTabKind::Chat) {
-            continue;
-        }
+    for scope in shared.chat_scopes() {
         if let Some(providers) = &effects.chat_providers {
             scope.chat_mut().refresh_providers(providers.clone());
+        }
+        if let Some((provider, account, model)) = &effects.chat_model_default {
+            scope
+                .chat_mut()
+                .update_provider_default(provider, account, model);
         }
         if let Some(agents) = &effects.chat_agents {
             scope.chat_mut().refresh_agents(agents.clone());
@@ -9928,6 +10045,15 @@ struct ProviderCardStructure {
 }
 
 impl ProviderCardStructure {
+    fn custom_model(&self) -> Option<&str> {
+        let model = &self.form.default_model;
+        (!model.is_empty()
+            && !self.form.known_models.contains(model)
+            && !self.health.models.contains(model)
+            && *model != provider_default_model(&self.form.provider))
+        .then_some(model.as_str())
+    }
+
     /// Model choices: built-in and discovered models, plus the configured one.
     fn model_options(&self) -> Vec<String> {
         let mut options = self.form.known_models.clone();
@@ -9937,6 +10063,9 @@ impl ProviderCardStructure {
             && !options.contains(&self.form.default_model)
         {
             options.push(self.form.default_model.clone());
+        }
+        if !options.is_empty() {
+            options.push(provider_default_model(&self.form.provider));
         }
         options.sort();
         options.dedup();
@@ -10325,7 +10454,10 @@ fn provider_card(
             card.select_named("settings provider advanced shape", |card| {
                 (
                     card.form.default_model.clone(),
-                    !card.model_options().is_empty(),
+                    (
+                        !card.model_options().is_empty(),
+                        card.custom_model().is_some(),
+                    ),
                     card.form.uses_device_login,
                     card.form.credential_ref.clone(),
                     card.form.chat_access.clone(),
@@ -10429,10 +10561,16 @@ fn provider_model_row(
     index: usize,
     options: Vec<String>,
 ) -> widgets::Boxed {
-    if options.is_empty() {
-        return widgets::Boxed::new(provider_model_text_row(shared, reader, index, "Model"));
-    }
     let form = shared.settings().provider_forms[index].clone();
+    if options.is_empty() {
+        return widgets::Boxed::new(provider_model_text_row(
+            shared,
+            reader,
+            index,
+            "Model",
+            &form.default_model,
+        ));
+    }
     let model_select = {
         let s = shared.clone();
         let selected = shared.clone();
@@ -10446,7 +10584,13 @@ fn provider_model_row(
                     .settings()
                     .provider_forms
                     .get(index)
-                    .map(|form| form.default_model.clone())
+                    .map(|form| {
+                        if form.default_model.is_empty() {
+                            provider_default_model(&form.provider)
+                        } else {
+                            form.default_model.clone()
+                        }
+                    })
                     .unwrap_or_default();
                 choices
                     .iter()
@@ -10523,6 +10667,7 @@ fn provider_advanced_settings(
             reader,
             index,
             "Model ID override",
+            card.get().custom_model().unwrap_or_default(),
         ));
     }
 
@@ -11056,12 +11201,13 @@ fn provider_model_text_row(
     reader: &ThemeReader,
     index: usize,
     label: &str,
+    configured: &str,
 ) -> FormRow {
     let form = shared.settings().provider_forms[index].clone();
     let model_key = provider_field_key(&form.provider, &form.account, ProviderField::Model);
     let model_value = shared
         .settings()
-        .field_draft_or(&model_key, || form.default_model.clone());
+        .field_draft_or(&model_key, || configured.to_owned());
     text_save_inline_row(
         shared,
         reader,
@@ -11885,8 +12031,8 @@ fn provider_add_view(shared: &Shared, reader: &ThemeReader) -> impl Widget + use
         .gap(8.)
         .with_child(field(
             "provider-add-account",
-            "Account",
-            "default",
+            "Account name",
+            "Automatic",
             |settings| settings.provider_add_account.clone(),
             |settings, value| settings.set_provider_add_account(value),
         ))
@@ -11967,9 +12113,7 @@ fn provider_add_view(shared: &Shared, reader: &ThemeReader) -> impl Widget + use
                             let st = state.settings();
                             (
                                 sinomo_lm::TaskDelegate::for_provider(st.provider_add_provider()),
-                                sinomo_runtime::api::lm::normalize_provider_account_name(Some(
-                                    &st.provider_add_account,
-                                )),
+                                st.provider_setup_name(),
                             )
                         };
                         if let Some(kind) = kind {
@@ -12023,7 +12167,7 @@ fn provider_add_view(shared: &Shared, reader: &ThemeReader) -> impl Widget + use
                     let settings = s.settings();
                     SettingsOperation::AddProvider {
                         provider: settings.provider_add_provider().to_string(),
-                        account: settings.provider_add_account.trim().to_string(),
+                        account: settings.provider_setup_name(),
                         model: settings.provider_add_model.clone(),
                         base_url: settings.provider_add_base_url.clone(),
                         uses_device_login: settings.provider_add_uses_device_login(),
@@ -21403,6 +21547,12 @@ mod tests {
 
         {
             let mut settings = shared.settings_mut();
+            authorize_fixture_accounts(&mut settings);
+            settings
+                .provider_health
+                .entry(provider_account_key("openai", "work"))
+                .or_default()
+                .models = vec!["work-only".into()];
             settings.set_provider_field_draft(0, ProviderField::Model, "gpt-5.1".to_string());
             let operation = settings
                 .provider_field_operation(0, ProviderField::Model)
@@ -21422,6 +21572,14 @@ mod tests {
                 account: "work".to_string(),
                 message: "Default model saved to lm.providers".to_string(),
             })
+        );
+        assert_eq!(
+            shared.settings().provider_forms[0].chat_access,
+            Some(sinomo_runtime::api::vault::provider::ChatAccess::Authorized)
+        );
+        assert_eq!(
+            shared.settings().provider_health("openai", "work").models,
+            ["work-only"]
         );
         let config_client = shared.settings().config.clone();
         let config = crate::backend::config::load_provider_config(config_client.as_ref())
@@ -22113,6 +22271,66 @@ mod tests {
             .expect()
             .to_be_hidden()?;
 
+        Ok(())
+    }
+
+    #[test]
+    fn codex_model_picker_saves_and_reselects_without_remounting() -> sui::Result<()> {
+        use sui::{SemanticsActionRequest, SemanticsEvent, SemanticsValue};
+        let fixture = sinomo_testdir::TestDir::new("codex-retained-model-picker");
+        let backend = Backend::local_fallback_for_data_dir(SinomoDataDir::new(fixture.path()));
+        let shared = Shared::new(AppState::ready(backend));
+        {
+            let mut settings = shared.settings_mut();
+            add_provider_account(settings.config.as_ref(), "codex", "work", "", "", "").unwrap();
+            reload_config_state(&mut settings);
+            settings.open(SettingsSection::Providers);
+            settings.toggle_provider_detail("codex", "work");
+            settings.provider_refresh_needed = false;
+        }
+        shared.set_active_tab(Tab::Settings);
+        let runtime = sui::Application::new()
+            .window(
+                sui::WindowBuilder::new()
+                    .initial_size(Size::new(1280., 2400.))
+                    .root(view(shared.clone())),
+            )
+            .build()?;
+        let app = sui_testing::TestApp::from_runtime(runtime)?;
+        let window = app.main_window()?;
+        let select = window
+            .get_by_role(sui::SemanticsRole::ComboBox)
+            .with_name("provider-0-model-select");
+        select.expect().to_have_value("gpt-6.1-sol")?;
+        let id = window
+            .snapshot()?
+            .accessibility
+            .nodes
+            .iter()
+            .find(|n| n.name.as_deref() == Some("provider-0-model-select"))
+            .unwrap()
+            .id;
+        for model in ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-sol"] {
+            select.dispatch_event(Event::Semantics(SemanticsEvent::new(
+                id,
+                SemanticsActionRequest::SetValue(SemanticsValue::Text(model.into())),
+            )))?;
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while shared.settings().provider_forms[0].default_model != model
+                && Instant::now() < deadline
+            {
+                pump_background_operations(&shared);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            app.run_until_idle()?;
+            select.expect().to_have_value(model)?;
+            window
+                .get_by_role(sui::SemanticsRole::TextInput)
+                .with_name("provider-0-model")
+                .expect()
+                .to_have_value("")?;
+            assert_eq!(shared.settings().provider_forms[0].default_model, model);
+        }
         Ok(())
     }
 
@@ -23951,7 +24169,7 @@ mod tests {
             _ => panic!("expected the prompt status"),
         }
 
-        tx.send(DeviceLoginEvent::Done).unwrap();
+        tx.send(DeviceLoginEvent::Done("work".into())).unwrap();
         assert!(state.pump_device_login());
         assert!(
             state.device_login.is_none(),

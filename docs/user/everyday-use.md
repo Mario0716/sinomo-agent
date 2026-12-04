@@ -247,7 +247,7 @@ sinomo models options show --provider "$PROVIDER"
 sinomo models options set --provider "$PROVIDER" --reasoning-effort high
 ```
 
-Codex model discovery includes GPT-6.1 Sol, GPT-6 Astra/Sol/Luna, and
+Codex model discovery includes GPT-6.2 Sol and Astra, GPT-6.1 Sol and Terra, GPT-6 Astra/Sol/Luna, and
 GPT-5.6 Sol, Terra, and Luna when
 available to your signed-in account. Astra, Sol, and Terra accept `max` and
 `ultra` reasoning; Luna accepts up to `max`. Set options per model:
@@ -293,7 +293,10 @@ Providers → Add provider → Choose provider**. From the CLI, run
   credential**.
 - For an API-key provider, enter the key for the selected account.
 
-Use **Advanced** to change the account name, model or endpoint. Review the
+Leave the account name empty to use the identity returned at sign-in. For an
+API key, Sinomo assigns a provider name with a suffix when needed. Signing in
+again updates the matching account. For Codex, each user and workspace pair
+can have its own credential. Use **Advanced** for a custom name, model or endpoint. Review the
 capabilities and expand **Exact destinations** to inspect the addresses before
 connecting. Sinomo stores the credential in the vault and connects it to the
 account. **Manage in Credentials** opens the linked item. Its **Used by provider

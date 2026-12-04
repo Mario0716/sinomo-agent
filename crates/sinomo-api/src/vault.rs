@@ -355,6 +355,8 @@ pub enum OperatorCommand {
 #[derive(Default, Serialize, Deserialize)]
 pub struct OperatorReply {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_account: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub publication: Option<PublicationReview>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub record_receipt: Option<records::RecordReceipt>,

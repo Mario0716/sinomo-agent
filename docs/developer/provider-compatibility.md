@@ -22,7 +22,7 @@ existing APIs.
 | Provider | Discovery and defaults | Request and response handling |
 | --- | --- | --- |
 | Codex | Authenticated `/models` with bundled capability defaults; default `gpt-6.1-sol` | [Responses Lite, native tools, and model controls](#codex). Sinomo owns tool execution and delegation. |
-| OpenAI | Authenticated `/models`; suggestions include GPT-6.1 Sol, GPT-6 Astra/Sol/Luna and GPT-5.6; default `gpt-6.1-sol`; hosted web search defaults to `gpt-6-luna` | Responses preserves message roles, custom tool input, encrypted reasoning and native calls. GPT-6 uses the documented effort values and omits unsupported sampling controls. |
+| OpenAI | Authenticated `/models`; suggestions include GPT-6.2 Sol/Astra, GPT-6.1 Sol/Terra, GPT-6 Astra/Sol/Luna and GPT-5.6; default `gpt-6.1-sol`; hosted web search defaults to `gpt-6-luna` | Responses preserves message roles, custom tool input, encrypted reasoning and native calls. GPT-6 uses the documented effort values and omits unsupported sampling controls. |
 | Anthropic / Claude subscription | Paginated Models API; default `claude-sonnet-5-5`; suggestions include Opus 5.5; current Claude 5 families use a 1M context limit | Native tool declarations, tool results, streamed JSON arguments and signed thinking blocks. Both credential modes share the Messages codec and Claude 5.5 validation. |
 | Gemini | Paginated Models API, filtered to `generateContent` models; default `gemini-3.8-flash` | Native function calls/results, thought signatures, function IDs and thinking controls. Thought text stays separate from answer text; output usage includes thought tokens. |
 | Grok | Authenticated Models API; default `grok-4.7` | Responses, encrypted reasoning replay, native function calls, and model-specific reasoning effort. |
@@ -111,9 +111,8 @@ The direct `codex` provider uses these upstream source contracts:
 
 ### Model discovery and configuration
 
-Sinomo sends catalog compatibility version `0.155.0`, the minimum required by
-GPT-6 Sol/Luna in that checkout. The development workspace version `0.0.0` is not
-a suitable capability version for the backend catalog.
+Sinomo requests the Codex catalog with `client_version=0.173.0` and the
+selected account’s credential.
 
 The bundled metadata in `crates/sinomo-lm/src/codex/models.json` contains only
 model capabilities, without Codex's agent instructions. It supplies request
@@ -126,6 +125,9 @@ bundled defaults, and future reasoning/tier names remain strings.
 
 | Model | Reasoning levels | Additional service tiers | Default / maximum context |
 | --- | --- | --- | --- |
+| `gpt-6.2-sol` | low, medium, high, xhigh, max, ultra | priority, ultrafast | 500,000 / 872,000 |
+| `gpt-6.2-astra` | low, medium, high, xhigh, max, ultra | priority | 272,000 / 872,000 |
+| `gpt-6.1-terra` | low, medium, high, xhigh, max, ultra | priority | 500,000 / 872,000 |
 | `gpt-6.1-sol` | low, medium, high, xhigh, max, ultra | priority | 272,000 / 872,000 |
 | `gpt-6-astra` | low, medium, high, xhigh, max, ultra | priority | 272,000 / 872,000 |
 | `gpt-6-sol` | low, medium, high, xhigh, max, ultra | priority | 272,000 / 872,000 |
