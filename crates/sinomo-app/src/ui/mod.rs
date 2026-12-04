@@ -21,6 +21,8 @@ pub mod cluster;
 mod commands;
 pub(crate) mod dock;
 pub mod evolution;
+#[cfg(any(windows, target_os = "linux"))]
+pub(crate) mod environment_setup;
 pub mod files;
 pub mod media_setup;
 mod offline;

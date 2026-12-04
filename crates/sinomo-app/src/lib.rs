@@ -204,6 +204,8 @@ pub fn run() -> sui::Result<()> {
     let result = app.run_with_platform_and_handle(platform, move |ui| {
         // Stash a waker so background work (e.g. provider device-login) can refresh the UI.
         shared.borrow_mut().waker = Some(ui.clone());
+        #[cfg(any(windows, target_os = "linux"))]
+        ui::environment_setup::refresh(&shared);
         let (appearance_tx, appearance_rx) = std::sync::mpsc::channel();
         let appearance = {
             let mut state = shared.borrow_mut();

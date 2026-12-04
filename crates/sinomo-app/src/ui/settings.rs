@@ -235,6 +235,9 @@ impl SettingsSection {
             SettingsSection::Appearance => "Choose how Sinomo looks, reads, and renders.",
             SettingsSection::Shortcuts => "See and change the keyboard shortcut of every command.",
             SettingsSection::System => {
+                #[cfg(any(windows, target_os = "linux"))]
+                { "Connection status, environment setup, and diagnostics for this computer." }
+                #[cfg(not(any(windows, target_os = "linux")))]
                 "Connection status, app version, and details for reporting a problem."
             }
             SettingsSection::Credentials => {
@@ -7466,10 +7469,12 @@ fn section_system_body(shared: &Shared, reader: &ThemeReader) -> impl Widget + u
         .row(issue_rows)
         .build(shared, reader);
 
-    Column::new(reader, |_| 16.0)
+    let page = Column::new(reader, |_| 16.0)
         .with_child(connection)
-        .with_child(revealed(attention, has_issues))
-        .with_child(app)
+        .with_child(revealed(attention, has_issues));
+    #[cfg(any(windows, target_os = "linux"))]
+    let page = page.with_child(super::environment_setup::card(shared, reader));
+    page.with_child(app)
         .with_child(diagnostics)
 }
 
