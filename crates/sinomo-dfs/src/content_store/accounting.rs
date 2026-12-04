@@ -430,7 +430,7 @@ impl LocalContentStore {
 
     pub(super) fn write_tracked_staging_bytes(&self, path: &Path, bytes: &[u8]) -> Result<()> {
         let before_len = file_len_if_exists(path)?;
-        write_file_atomic(path, bytes)?;
+        super::fs_ops::install_content_from_reader(path, &mut &bytes[..], true)?;
         let after_len = file_len_if_exists(path)?;
         self.apply_stats_delta(ContentStoreStatsDelta::staging_file_change(
             before_len, after_len,

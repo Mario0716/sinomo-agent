@@ -1,7 +1,7 @@
-use super::{ContentStoreError, Result};
+use super::{ContentStoreError, Result, StagedFile};
 use sinomo_core::storage::durable_file;
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
@@ -123,31 +123,48 @@ pub(super) fn write_reader_to_file<R: Read>(path: &Path, reader: &mut R) -> Resu
     if let Some(parent) = path.parent() {
         create_dir_all(parent.to_owned())?;
     }
-    let mut file = fs::File::create(path).map_err(|source| ContentStoreError::Io {
-        path: path.to_owned(),
-        source,
-    })?;
-    let mut buffer = [0_u8; 64 * 1024];
-    loop {
-        let read = reader
-            .read(&mut buffer)
-            .map_err(|source| ContentStoreError::Io {
-                path: path.to_owned(),
-                source,
-            })?;
-        if read == 0 {
-            break;
+    let file = fs::File::options()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|source| ContentStoreError::Io {
+            path: path.to_owned(),
+            source,
+        })?;
+    let mut stage = StagedFile::new(file);
+    let result = (|| {
+        let mut buffer = [0; 64 * 1024];
+        loop {
+            let read = reader.read(&mut buffer)?;
+            if read == 0 {
+                break;
+            }
+            stage.append(&buffer[..read])?;
         }
-        file.write_all(&buffer[..read])
-            .map_err(|source| ContentStoreError::Io {
-                path: path.to_owned(),
-                source,
-            })?;
+        stage.finish()?.sync_all()
+    })();
+    if result.is_err() {
+        remove_file_if_exists(path).ok();
     }
-    file.sync_all().map_err(|source| ContentStoreError::Io {
+    result.map_err(|source| ContentStoreError::Io {
         path: path.to_owned(),
         source,
     })
+}
+
+pub(super) fn install_content_from_reader(
+    path: &Path,
+    reader: &mut impl Read,
+    overwrite: bool,
+) -> Result<()> {
+    let staged = temporary_path_for(path);
+    write_reader_to_file(&staged, reader)?;
+    let result = durable_file::install_staged_file(&staged, path, overwrite)
+        .map_err(content_durable_file_error);
+    if result.is_err() {
+        remove_file_if_exists(&staged).ok();
+    }
+    result
 }
 
 pub(super) fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {

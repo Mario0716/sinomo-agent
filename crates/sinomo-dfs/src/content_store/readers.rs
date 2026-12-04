@@ -35,20 +35,20 @@ impl Read for BlobFile {
 
 impl BlobReader {
     pub(super) fn new(file: fs::File, size_bytes: u64) -> Self {
-        // Only the complete loose-blob path opts into consumed-page advice.
-        // Inline/shared segment and bounded-range readers stay plain below.
-        Self {
-            file: Some(BlobFile::Streaming(StreamingFileReader::new(file))),
+        Self::with_file(
+            BlobFile::Streaming(StreamingFileReader::immutable(file, size_bytes)),
             size_bytes,
-            remaining_bytes: size_bytes,
-            store_lease: None,
-            inline_generation: None,
-        }
+            size_bytes,
+        )
     }
 
     pub(super) fn with_remaining(file: fs::File, size_bytes: u64, remaining_bytes: u64) -> Self {
+        Self::with_file(BlobFile::Plain(file), size_bytes, remaining_bytes)
+    }
+
+    fn with_file(file: BlobFile, size_bytes: u64, remaining_bytes: u64) -> Self {
         Self {
-            file: Some(BlobFile::Plain(file)),
+            file: Some(file),
             size_bytes,
             remaining_bytes,
             store_lease: None,
@@ -124,6 +124,15 @@ impl BlobRangeReader {
     pub(super) fn new(file: fs::File, offset: u64, size_bytes: u64, remaining_bytes: u64) -> Self {
         Self {
             reader: BlobReader::with_remaining(file, size_bytes, remaining_bytes),
+            offset,
+            snapshot: None,
+        }
+    }
+
+    pub(super) fn loose(file: fs::File, offset: u64, size: u64, remaining: u64) -> Self {
+        let file = BlobFile::Streaming(StreamingFileReader::immutable_range(file, offset, size));
+        Self {
+            reader: BlobReader::with_file(file, size, remaining),
             offset,
             snapshot: None,
         }

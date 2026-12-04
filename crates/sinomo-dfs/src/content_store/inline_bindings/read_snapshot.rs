@@ -134,8 +134,12 @@ impl ContentReadSnapshot {
         let remaining = size_bytes
             .saturating_sub(start)
             .min(u64::try_from(max_bytes).unwrap_or(u64::MAX));
-        Ok(BlobRangeReader::new(file, start, *size_bytes, remaining)
-            .retain_snapshot(Arc::clone(self)))
+        let reader = if *inline {
+            BlobRangeReader::new(file, start, *size_bytes, remaining)
+        } else {
+            BlobRangeReader::loose(file, start, *size_bytes, remaining)
+        };
+        Ok(reader.retain_snapshot(Arc::clone(self)))
     }
 }
 
