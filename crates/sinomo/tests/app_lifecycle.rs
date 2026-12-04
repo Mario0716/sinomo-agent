@@ -788,6 +788,94 @@ fn node_settings_route_to_the_selected_daemon_without_host_access() {
     assert!(wait_for_exit(&mut first_process, Duration::from_secs(15)).success());
 }
 
+#[test]
+fn outstanding_cluster_invitations_survive_restart_and_can_be_revoked() {
+    use sinomo_runtime::cluster::{
+        ClusterInvitationsAction as Action, ClusterInvitationsRequest, decode_cluster_join_invite,
+    };
+    let root = sinomo_testdir::TestDir::new("outstanding-cluster-invitations");
+    let data = SinomoDataDir::new(root.path());
+    data.ensure_root_layout().unwrap();
+    let paths = DaemonPaths::new(&data);
+    let port = available_loopback_port();
+    let start = |name| {
+        let mut process = spawn_helper(&data, port, name);
+        let status = wait_for_owned_status(&mut process, &paths, name);
+        (process, DaemonApiClient::at_address(status.address))
+    };
+    let (mut bootstrap, client) = start("invitations-bootstrap");
+    let initialized = client
+        .cluster_init(ClusterControlInitRequest {
+            cluster_name: "Invitations".into(),
+            node_display_name: None,
+            node_role: None,
+        })
+        .unwrap();
+    assert!(wait_for_exit(&mut bootstrap, Duration::from_secs(15)).success());
+    let (mut process, client) = start("invitations-create");
+    let issued = client.cluster_invite().unwrap();
+    let keep = client.cluster_invite().unwrap();
+    let id = decode_cluster_join_invite(&issued.invite)
+        .unwrap()
+        .invite_id;
+    let other = decode_cluster_join_invite(&keep.invite).unwrap().invite_id;
+    drop(process.stdin.take());
+    assert!(wait_for_exit(&mut process, Duration::from_secs(15)).success());
+
+    let (mut process, client) = start("invitations-manage");
+    let manage = |action| {
+        client.cluster_invitations(ClusterInvitationsRequest {
+            cluster_id: initialized.cluster_id.clone(),
+            action,
+        })
+    };
+    let before = manage(Action::List).unwrap();
+    assert_eq!(before.outstanding.len(), 2);
+    assert!(before.selected.is_none());
+    let shown = manage(Action::Show {
+        invite_id: id.clone(),
+    })
+    .unwrap()
+    .selected
+    .unwrap();
+    assert_eq!(shown.invite, issued.invite);
+    assert_eq!(shown.expires_at, issued.expires_at);
+    for _ in 0..2 {
+        let after = manage(Action::Revoke {
+            invite_id: id.clone(),
+        })
+        .unwrap();
+        assert_eq!(after.outstanding.len(), 1);
+        assert_eq!(after.outstanding[0].invite_id, other);
+        assert!(after.selected.is_none());
+    }
+    assert!(
+        manage(Action::Show {
+            invite_id: id.clone()
+        })
+        .is_err()
+    );
+    drop(process.stdin.take());
+    assert!(wait_for_exit(&mut process, Duration::from_secs(15)).success());
+    let (_process, client) = start("invitations-after-revoke");
+    let selected = client
+        .cluster_invitations(ClusterInvitationsRequest {
+            cluster_id: initialized.cluster_id.clone(),
+            action: Action::Show { invite_id: other },
+        })
+        .unwrap();
+    assert_eq!(selected.outstanding.len(), 1);
+    assert_eq!(selected.selected.unwrap().invite, keep.invite);
+    assert!(
+        client
+            .cluster_invitations(ClusterInvitationsRequest {
+                cluster_id: initialized.cluster_id,
+                action: Action::Show { invite_id: id },
+            })
+            .is_err()
+    );
+}
+
 fn spawn_helper(data_dir: &SinomoDataDir, port: u16, launch_id: &str) -> TestProcess {
     spawn_bound_helper(data_dir, port, launch_id, "127.0.0.1")
 }

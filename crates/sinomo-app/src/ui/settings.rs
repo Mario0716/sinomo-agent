@@ -162,6 +162,10 @@ struct SettingsGroup {
 }
 
 mod invitation_qr;
+mod invitations;
+use sinomo_runtime::cluster::{
+    ClusterInvitationsAction, ClusterInvitationsRequest, ClusterInvitationsResponse,
+};
 mod kit;
 mod node;
 use crate::ui::kit::*;
@@ -313,6 +317,7 @@ pub struct SettingsState {
     pub join_invite: String,
     pub invite_result: Option<AppClusterInvite>,
     qr_task: Option<invitation_qr::Task>,
+    invitations: invitations::Manager,
     pub cluster_action_error: Option<String>,
     pub cluster_action_status: Option<String>,
     pub leave_confirming: bool,
@@ -560,6 +565,7 @@ struct SettingsClusterStructure {
     cluster_id: Option<String>,
     invite: Option<(String, String, String, String)>,
     qr_scanning: bool,
+    invitations: invitations::View,
     leave_confirming: bool,
     join_confirming: bool,
     join_invite: String,
@@ -1056,6 +1062,7 @@ pub(crate) fn settings_structure_key(shared: &Shared) -> SettingsStructureKey {
                 cluster_summary: settings.cluster_summary.clone(),
                 cluster_id: settings.cluster_id.clone(),
                 invite,
+                invitations: settings.invitations.view.clone(),
                 qr_scanning: settings
                     .qr_task
                     .as_ref()
@@ -1361,6 +1368,7 @@ enum SettingsOperation {
         version: String,
         include_all: bool,
     },
+    ManageInvitations(ClusterInvitationsRequest),
     CreateClusterInvite,
     LeaveCluster,
     JoinCluster {
@@ -1388,6 +1396,10 @@ enum SettingsOperationPayload {
     RemoteManagement(Result<RemoteManagementOperationSuccess, String>),
     Skills(Result<SkillOperationSuccess, String>),
     Cluster(Result<ClusterOperationSuccess, String>),
+    Invitations(
+        ClusterInvitationsRequest,
+        Result<ClusterInvitationsResponse, String>,
+    ),
 }
 
 struct ProviderHealthOperationResult {
@@ -1986,6 +1998,7 @@ impl SettingsState {
             join_invite: String::new(),
             invite_result: None,
             qr_task: None,
+            invitations: invitations::Manager::default(),
             cluster_action_error: cluster_status.error,
             cluster_action_status: None,
             leave_confirming: false,
@@ -2119,6 +2132,7 @@ impl SettingsState {
             join_invite: String::new(),
             invite_result: None,
             qr_task: None,
+            invitations: invitations::Manager::default(),
             cluster_action_error: cluster_status.error,
             cluster_action_status: None,
             leave_confirming: false,
@@ -2358,6 +2372,8 @@ impl SettingsState {
             self.slow_operation_tx = None;
         }
         self.provider_refresh_needed = false;
+        self.invitations = Default::default();
+        self.invite_result = None;
         self.provider_refresh_health_invalidation = None;
         self.initial_load_rx = None;
         self.initial_load_started = false;
@@ -2408,6 +2424,10 @@ impl SettingsState {
             self.provider_health = loaded.provider_health;
         }
         if self.server_generations.cluster == result.server_generations.cluster {
+            if self.cluster_id.is_some() && self.cluster_id != loaded.cluster_id {
+                self.invitations = Default::default();
+                self.invite_result = None;
+            }
             self.clustered = loaded.clustered;
             self.cluster_id = loaded.cluster_id;
             self.cluster_node_id = loaded.cluster_node_id;
@@ -2839,6 +2859,10 @@ impl SettingsState {
             SettingsOperation::ActivateSkill { .. } => {
                 self.skill_action_error = None;
                 self.skill_action_status = Some("Activating skill…".to_string());
+            }
+            SettingsOperation::ManageInvitations(_) => {
+                self.invitations.view.error = None;
+                self.invitations.view.confirming = None;
             }
             SettingsOperation::CreateClusterInvite => {
                 self.cluster_action_error = None;
@@ -3297,6 +3321,9 @@ impl SettingsState {
                 SettingsOperationPayload::Skills(Err(error)) => {
                     self.apply_operation_queue_error(&result.scope, error);
                 }
+                SettingsOperationPayload::Invitations(request, reply) => {
+                    invitations::apply(self, request, reply);
+                }
                 SettingsOperationPayload::Cluster(Ok(success)) => {
                     self.server_generations
                         .bump(SettingsOperationDomain::Cluster);
@@ -3310,14 +3337,18 @@ impl SettingsState {
                     match success.effect {
                         ClusterOperationEffect::Invite(invite) => {
                             self.invite_result = Some(invite);
+                            self.invitations.view.showing = None;
+                            self.invitations.refresh_needed = true;
                             self.set_cluster_action_status("Invitation generated");
                         }
                         ClusterOperationEffect::Left => {
+                            self.invitations = Default::default();
                             self.invite_result = None;
                             self.join_confirming = false;
                             self.set_cluster_action_status("Started single-node cluster");
                         }
                         ClusterOperationEffect::Joined => {
+                            self.invitations = Default::default();
                             if self.draft_generations.cluster == result.draft_generation {
                                 self.join_invite.clear();
                                 self.join_confirming = false;
@@ -3349,7 +3380,10 @@ impl SettingsState {
     }
     pub fn open(&mut self, section: SettingsSection) {
         self.invitation_onboarding = false;
-        if section != SettingsSection::Cluster {
+        if section == SettingsSection::Cluster {
+            self.invitations.refresh_needed = true;
+        } else {
+            self.invitations.view.confirming = None;
             self.cancel_invitation_qr();
         }
         if section == SettingsSection::Providers && self.selected != Some(section) {
@@ -3938,6 +3972,7 @@ impl SettingsState {
     }
     /// Return to the menu level (narrow layout).
     fn back_to_menu(&mut self) {
+        self.invitations.view.confirming = None;
         self.cancel_invitation_qr();
         if self.provider_editor.is_some() {
             self.close_provider_editor();
@@ -4515,6 +4550,7 @@ impl SettingsOperation {
                 | SettingsOperation::Vault { .. }
                 | SettingsOperation::TestProviderConnection { .. }
                 | SettingsOperation::TestAgent { .. }
+                | SettingsOperation::ManageInvitations(_)
                 | SettingsOperation::CreateClusterInvite
                 | SettingsOperation::JoinCluster { .. }
                 | SettingsOperation::LeaveCluster
@@ -5097,6 +5133,10 @@ fn execute_settings_operation(
                 Some(skill_mutation_message(&result)),
             )
         })()),
+        SettingsOperation::ManageInvitations(request) => {
+            let reply = backend.manage_cluster_invitations(request.clone());
+            SettingsOperationPayload::Invitations(request, reply)
+        }
         SettingsOperation::CreateClusterInvite => SettingsOperationPayload::Cluster((|| {
             let invite = backend.create_cluster_invite()?;
             Ok(ClusterOperationSuccess {
@@ -6949,11 +6989,12 @@ pub(crate) fn pump_background_operations(shared: &Shared) -> bool {
         );
     }
     let effects = { shared.settings_mut_unpublished().pump_operations() };
+    let invitations_changed = invitations::refresh_if_needed(shared);
     if !effects.changed {
         if refresh_providers {
             return true;
         }
-        return native_changed;
+        return native_changed || invitations_changed;
     }
     for scope in shared.workspace_scopes() {
         if scope.workspace_kind() != Some(crate::state::WorkspaceTabKind::Chat) {
@@ -9511,7 +9552,11 @@ fn section_cluster_body(
                 })
         };
         let invite = settings_projection(shared, "settings cluster invite", |snapshot| {
-            snapshot.cluster.invite.clone()
+            if snapshot.cluster.invitations.showing.is_none() {
+                snapshot.cluster.invite.clone()
+            } else {
+                None
+            }
         });
         let has_invite = derived(
             invite.clone(),
@@ -9531,13 +9576,14 @@ fn section_cluster_body(
             SectionCard::new("Invite a device")
                 .row(
                     SettingRow::new("Invitation")
-                        .help("Creates a one-time link another device uses to join. It expires.")
+                        .help("Devices can use the link until it expires or you revoke it.")
                         .control(generate)
                         .build(shared),
                 )
                 .row(revealed(invite_rows, has_invite))
                 .build(shared, reader),
         );
+        page = page.with_child(invitations::card(shared, reader));
     }
 
     page = page.with_child(cluster_join_card(shared, reader, clustered));
@@ -23714,7 +23760,7 @@ mod tests {
             .with_name("Review migration")
             .expect()
             .to_be_visible()?;
-        for name in ["Scan with camera", "Choose QR image"] {
+        for name in ["Refresh invitations", "Scan with camera", "Choose QR image"] {
             window
                 .get_by_role(sui::SemanticsRole::Button)
                 .with_name(name)

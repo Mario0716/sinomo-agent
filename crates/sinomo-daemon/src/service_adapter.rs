@@ -1603,6 +1603,31 @@ impl sinomo_core::cluster::ClusterControlServiceHost for DaemonClusterControlSer
         })
     }
 
+    fn invitations(
+        &self,
+        request: sinomo_core::cluster::ClusterInvitationsRequest,
+        authority: Option<RemoteClusterControlAuthorityFence>,
+    ) -> sinomo_core::cluster::ClusterControlServiceFuture<
+        '_,
+        sinomo_core::cluster::ClusterInvitationsResponse,
+    > {
+        let paths = self.paths.clone();
+        Box::pin(async move {
+            let runtime = self.runtime()?.clone();
+            run_blocking_service_task(
+                sinomo_core::cluster::CLUSTER_CONTROL_INVITATIONS_ROUTE,
+                "manage cluster invitations",
+                move || {
+                    crate::cluster::handle_daemon_cluster_invitations(
+                        &paths, request, &runtime, authority,
+                    )
+                    .map_err(daemon_error)
+                },
+            )
+            .await
+        })
+    }
+
     fn rename(
         &self,
         request: sinomo_core::cluster::ClusterControlRenameRequest,

@@ -36,6 +36,19 @@ impl RemoteClusterControlAuthorityFence {
         }
     }
 
+    /// Bind a protected read to the same voter, identity and policy evidence as authorization.
+    pub fn verify_snapshot(&self, snapshot: &sinomo_kv::KvSnapshot) -> Result<(), NetworkError> {
+        if self
+            .entries
+            .iter()
+            .all(|entry| snapshot.get(&entry.key) == Some(entry))
+        {
+            Ok(())
+        } else {
+            Err(NetworkError::AuthDenied)
+        }
+    }
+
     fn validate_entries(&self, entries: &[KvEntry; 3]) -> Result<(), NetworkError> {
         let member: ClusterMemberRecord =
             entries[0]

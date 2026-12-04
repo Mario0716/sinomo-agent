@@ -90,6 +90,24 @@ pub struct ClusterLinkInfo {
     pub public_ip: bool,
 }
 
+pub(crate) fn app_invitation(
+    response: cluster::ClusterControlInviteResponse,
+) -> Result<AppClusterInvite, String> {
+    let uri = response.invite;
+    let invite = cluster::decode_cluster_join_invite(&uri).map_err(|error| error.to_string())?;
+    let expires_at = response.expires_at.unwrap_or(invite.expires_at);
+    Ok(AppClusterInvite {
+        join_command: cluster::cluster_join_command(&uri),
+        uri,
+        expires_at: if expires_at == time::OffsetDateTime::UNIX_EPOCH {
+            "Unknown".into()
+        } else {
+            expires_at.format(&Rfc3339).map_err(|e| e.to_string())?
+        },
+        persisted_key: cluster_invitation_key(&invite.invite_id),
+    })
+}
+
 impl Backend {
     pub fn app_cluster_status(&self) -> AppClusterStatus {
         match &self.connection {
@@ -121,20 +139,16 @@ impl Backend {
             .cluster_control_client()?
             .cluster_invite()
             .map_err(|error| error.to_string())?;
-        let uri = response.invite;
-        let invite =
-            cluster::decode_cluster_join_invite(&uri).map_err(|error| error.to_string())?;
-        let expires_at = response.expires_at.unwrap_or(invite.expires_at);
-        Ok(AppClusterInvite {
-            join_command: cluster::cluster_join_command(&uri),
-            uri,
-            expires_at: if expires_at == time::OffsetDateTime::UNIX_EPOCH {
-                "Unknown".into()
-            } else {
-                expires_at.format(&Rfc3339).map_err(|e| e.to_string())?
-            },
-            persisted_key: cluster_invitation_key(&invite.invite_id),
-        })
+        app_invitation(response)
+    }
+
+    pub fn manage_cluster_invitations(
+        &self,
+        request: cluster::ClusterInvitationsRequest,
+    ) -> Result<cluster::ClusterInvitationsResponse, String> {
+        self.cluster_control_client()?
+            .cluster_invitations(request)
+            .map_err(|e| e.to_string())
     }
 
     pub fn join_cluster(&self, invite: &str) -> Result<AppClusterStatus, String> {

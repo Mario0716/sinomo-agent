@@ -775,6 +775,16 @@ impl DaemonApiClient {
         self.call_control_value(CLUSTER_CONTROL_INVITE_ROUTE, request)
     }
 
+    pub fn cluster_invitations(
+        &self,
+        request: sinomo_core::cluster::ClusterInvitationsRequest,
+    ) -> Result<sinomo_core::cluster::ClusterInvitationsResponse, DaemonApiError> {
+        self.call_control_value(
+            sinomo_core::cluster::CLUSTER_CONTROL_INVITATIONS_ROUTE,
+            request,
+        )
+    }
+
     /// Renames a cluster member (the daemon's local node by default).
     pub fn cluster_rename(
         &self,

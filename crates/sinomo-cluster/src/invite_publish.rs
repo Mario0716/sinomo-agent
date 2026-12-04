@@ -576,7 +576,29 @@ fn cluster_invitation_publish_txn_from_authoritative_snapshot(
             ),
         });
     }
+    // A delayed publication must never recreate a revoked link, including when
+    // its first snapshot predates both the original commit and revocation.
+    let state_key = cluster_invitation_state_key(&invite.invite_id);
+    let lifecycle_guard = if let Some(entry) = snapshot.get(&state_key) {
+        if entry
+            .decode::<ClusterInvitationStateRecord>()
+            .map_err(kv_err)?
+            .state
+            != "active"
+        {
+            return Err(NetworkError::InvalidClusterCommand {
+                detail: "cannot republish an inactive invitation".into(),
+            });
+        }
+        KvCompare::ModifyRevisionEquals {
+            key: state_key,
+            revision: entry.modify_revision,
+        }
+    } else {
+        KvCompare::Missing { key: state_key }
+    };
     let mut txn = cluster_invitation_publish_txn_with_snapshot(Some(snapshot), invite)?;
+    txn.compares.push(lifecycle_guard);
     txn.compares.push(KvCompare::ValueEquals {
         key: issuer_key,
         value: issuer_entry.value.clone(),

@@ -59,6 +59,12 @@ pub trait ClusterControlServiceHost: Send + Sync + 'static {
         authority: Option<RemoteClusterControlAuthorityFence>,
     ) -> ClusterControlServiceFuture<'_, ClusterControlInviteResponse>;
 
+    fn invitations(
+        &self,
+        request: crate::ClusterInvitationsRequest,
+        authority: Option<RemoteClusterControlAuthorityFence>,
+    ) -> ClusterControlServiceFuture<'_, crate::ClusterInvitationsResponse>;
+
     fn rename(
         &self,
         request: ClusterControlRenameRequest,
@@ -277,6 +283,10 @@ impl Service for HostedClusterControlService {
                         host.invite(payload, authority).await?,
                     )?;
                 }
+                crate::CLUSTER_CONTROL_INVITATIONS_ROUTE => {
+                    let payload = ctx.decode_request_body(&request).await?;
+                    ctx.respond_value(&route, host.invitations(payload, authority).await?)?;
+                }
                 CLUSTER_CONTROL_RENAME_ROUTE => {
                     let payload: ClusterControlRenameRequest =
                         ctx.decode_request_body(&request).await?;
@@ -370,6 +380,14 @@ mod tests {
             _request: ClusterControlInviteRequest,
             _authority: Option<RemoteClusterControlAuthorityFence>,
         ) -> ClusterControlServiceFuture<'_, ClusterControlInviteResponse> {
+            unused()
+        }
+
+        fn invitations(
+            &self,
+            _: crate::ClusterInvitationsRequest,
+            _: Option<RemoteClusterControlAuthorityFence>,
+        ) -> ClusterControlServiceFuture<'_, crate::ClusterInvitationsResponse> {
             unused()
         }
 

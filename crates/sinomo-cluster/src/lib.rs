@@ -26,6 +26,7 @@ pub use route_hint::{
     apply_cluster_route_hint,
 };
 mod health;
+mod invitations;
 mod invite;
 mod invite_publish;
 mod join_registration;
@@ -140,6 +141,10 @@ pub use control_routes::{
     decode_cluster_control_state_authority_rpc_request_body,
     decode_cluster_control_state_authority_rpc_response_body,
 };
+pub use control_routes::{
+    CLUSTER_CONTROL_INVITATIONS_ROUTE, ClusterInvitationsAction, ClusterInvitationsRequest,
+    ClusterInvitationsResponse,
+};
 pub use control_service::{
     ClusterControlServiceFuture, ClusterControlServiceHost, HostedClusterControlService,
     register_cluster_control_service, validate_remote_cluster_control_authority,
@@ -179,6 +184,7 @@ pub use invite_publish::{
     publish_cluster_invitation_to_quorum_with_host, read_cluster_invitation_for_join_introducer,
     read_cluster_invitation_from_kv,
 };
+pub use invitations::manage_cluster_invitations_with_host;
 pub use join_registration::{
     ClusterJoinReconciliation, ClusterJoinReconciliationHost, ClusterJoinRegistrationAsyncHost,
     ClusterJoinRegistrationDriver, ClusterJoinRegistrationHost,

@@ -15764,6 +15764,115 @@ fn join_authority_fixture_request(
 }
 
 #[test]
+fn outstanding_invitations_exclude_expired_and_fence_revoked_join_and_publication() {
+    let mut fixture = join_authority_fixture("manage_invitations");
+    let request = join_authority_fixture_request(&fixture);
+    let id = fixture.invite.invite_id.clone();
+    let signer = sinomo_node::load_or_create_main_node_identity(&fixture.root).unwrap();
+    let expired = build_cluster_join_invite(
+        &fixture.state,
+        &signer,
+        vec![],
+        60,
+        fixture.now - time::Duration::hours(1),
+    )
+    .unwrap();
+    sync_cluster_invitation_to_local_raft_unchecked(&fixture.paths, &expired).unwrap();
+
+    let cluster = fixture.state.cluster_id.clone();
+    let mut host = RecordingClusterInvitePublishHost::default();
+    let mut manage = |action| {
+        manage_cluster_invitations_with_host(
+            &fixture.paths,
+            &mut fixture.state,
+            ClusterInvitationsRequest {
+                cluster_id: cluster.clone(),
+                action,
+            },
+            &mut host,
+        )
+    };
+    let listed = manage(ClusterInvitationsAction::List).unwrap();
+    assert_eq!(listed.outstanding.len(), 1);
+    assert_eq!(listed.outstanding[0].invite_id, id);
+    assert!(listed.selected.is_none());
+    assert!(
+        manage(ClusterInvitationsAction::Show {
+            invite_id: expired.invite_id
+        })
+        .is_err()
+    );
+    assert!(
+        manage(ClusterInvitationsAction::Revoke { invite_id: id })
+            .unwrap()
+            .outstanding
+            .is_empty()
+    );
+    assert!(read_cluster_invitation_from_kv(&fixture.paths, &fixture.invite.invite_id).is_err());
+    assert!(
+        publish_cluster_invitation_to_quorum_with_host(
+            &fixture.paths,
+            &fixture.state,
+            &fixture.invite,
+            &mut host,
+        )
+        .is_err(),
+        "replaying publication cannot restore the link"
+    );
+    let response = handle_cluster_join_registration_request_with_host(
+        &fixture.paths,
+        request,
+        fixture.now,
+        &mut RecordingJoinRegistrationHost::default(),
+    )
+    .unwrap();
+    assert!(!response.accepted);
+    assert!(
+        read_cluster_kv_current_snapshot(&fixture.paths)
+            .unwrap()
+            .get(&cluster_member_key(&fixture.joined_node_id))
+            .is_none()
+    );
+}
+
+#[test]
+fn late_invitation_publication_cannot_race_revocation() {
+    let mut fixture = join_authority_fixture("invitation_publish_race");
+    let before = read_cluster_kv_current_snapshot(&fixture.paths).unwrap();
+    let signer = sinomo_node::load_or_create_main_node_identity(&fixture.root).unwrap();
+    let invite =
+        build_cluster_join_invite(&fixture.state, &signer, vec![], 60, fixture.now).unwrap();
+    let mut host = RecordingClusterInvitePublishHost::default();
+    publish_cluster_invitation_to_quorum_with_host(
+        &fixture.paths,
+        &fixture.state,
+        &invite,
+        &mut host,
+    )
+    .unwrap();
+    let revoke = ClusterInvitationsRequest {
+        cluster_id: fixture.state.cluster_id.clone(),
+        action: ClusterInvitationsAction::Revoke {
+            invite_id: invite.invite_id.clone(),
+        },
+    };
+    manage_cluster_invitations_with_host(&fixture.paths, &mut fixture.state, revoke, &mut host)
+        .unwrap();
+    // The original publisher planned its write before either later commit.
+    host.authoritative_snapshot = Some(before);
+    assert!(
+        publish_cluster_invitation_to_quorum_with_host(
+            &fixture.paths,
+            &fixture.state,
+            &invite,
+            &mut host
+        )
+        .is_err()
+    );
+    assert!(read_cluster_invitation_from_kv(&fixture.paths, &invite.invite_id).is_err());
+}
+
+#[test]
 fn cluster_join_registration_rejects_stale_persisted_invite() {
     let fixture = join_authority_fixture("join_stale_invite");
     let stale_request = join_authority_fixture_request(&fixture);

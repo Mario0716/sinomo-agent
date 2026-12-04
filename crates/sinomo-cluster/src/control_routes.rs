@@ -24,6 +24,8 @@ pub const CLUSTER_CONTROL_INIT_ROUTE: &str = "/cluster/control/init";
 pub const CLUSTER_CONTROL_JOIN_ROUTE: &str = "/cluster/control/join";
 /// Create and publish a cluster join invite.
 pub const CLUSTER_CONTROL_INVITE_ROUTE: &str = "/cluster/control/invite";
+/// Inspect or revoke outstanding invitations in the specified cluster.
+pub const CLUSTER_CONTROL_INVITATIONS_ROUTE: &str = "/cluster/control/invitations";
 /// Rename a cluster member (defaults to the daemon's local node).
 pub const CLUSTER_CONTROL_RENAME_ROUTE: &str = "/cluster/control/rename";
 /// Change a cluster member's node role.
@@ -43,6 +45,7 @@ pub const CLUSTER_CONTROL_RPC_ROUTES: &[&str] = &[
     CLUSTER_CONTROL_INIT_ROUTE,
     CLUSTER_CONTROL_JOIN_ROUTE,
     CLUSTER_CONTROL_INVITE_ROUTE,
+    CLUSTER_CONTROL_INVITATIONS_ROUTE,
     CLUSTER_CONTROL_RENAME_ROUTE,
     CLUSTER_CONTROL_ROLE_ROUTE,
     CLUSTER_CONTROL_STATE_AUTHORITY_ROUTE,
@@ -85,6 +88,10 @@ pub const CLUSTER_CONTROL_RPC_ROUTE_POLICIES: &[ClusterControlRoutePolicy] = &[
     cluster_control_mutation_policy(CLUSTER_CONTROL_JOIN_ROUTE, ClusterKvRouteAuth::LocalOnly),
     cluster_control_mutation_policy(
         CLUSTER_CONTROL_INVITE_ROUTE,
+        ClusterKvRouteAuth::LocalOrRaftVoter,
+    ),
+    cluster_control_mutation_policy(
+        CLUSTER_CONTROL_INVITATIONS_ROUTE,
         ClusterKvRouteAuth::LocalOrRaftVoter,
     ),
     cluster_control_mutation_policy(
@@ -215,6 +222,28 @@ pub struct ClusterControlInviteResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[serde(with = "sinomo_base::timestamp::option")]
     pub expires_at: Option<OffsetDateTime>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ClusterInvitationsRequest {
+    pub cluster_id: ClusterId,
+    pub action: ClusterInvitationsAction,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "operation", rename_all = "kebab-case")]
+pub enum ClusterInvitationsAction {
+    List,
+    Show { invite_id: ClusterInviteId },
+    Revoke { invite_id: ClusterInviteId },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ClusterInvitationsResponse {
+    pub cluster_id: ClusterId,
+    pub outstanding: Vec<sinomo_node::ClusterInvitationStateRecord>,
+    /// Only an explicit Show returns the portable capability.
+    pub selected: Option<ClusterControlInviteResponse>,
 }
 
 /// Rename a cluster member. Without `node_id` the daemon renames its local
@@ -459,6 +488,7 @@ mod tests {
         }
         for route in [
             CLUSTER_CONTROL_INVITE_ROUTE,
+            CLUSTER_CONTROL_INVITATIONS_ROUTE,
             CLUSTER_CONTROL_RENAME_ROUTE,
             CLUSTER_CONTROL_ROLE_ROUTE,
             CLUSTER_CONTROL_STATE_AUTHORITY_ROUTE,
@@ -531,6 +561,7 @@ mod tests {
     fn replicated_cluster_control_mutations_require_local_or_voter_admin() {
         for route in [
             CLUSTER_CONTROL_INVITE_ROUTE,
+            CLUSTER_CONTROL_INVITATIONS_ROUTE,
             CLUSTER_CONTROL_RENAME_ROUTE,
             CLUSTER_CONTROL_ROLE_ROUTE,
             CLUSTER_CONTROL_REMOVE_ROUTE,

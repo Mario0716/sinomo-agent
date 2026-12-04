@@ -6151,12 +6151,16 @@ impl sinomo_core::cluster::ClusterInvitePublishHost for DaemonClusterInvitePubli
         paths: &ClusterPaths,
         state: &mut ClusterBootstrapState,
     ) -> Result<sinomo_core::kv::KvAuthoritativeRead<KvSnapshot>, Self::Error> {
-        sinomo_core::cluster::ClusterMemberMutationHost::authoritative_cluster_kv_snapshot(
-            &mut self.inner,
-            paths,
-            state,
-        )
-        .map_err(Into::into)
+        let snapshot =
+            sinomo_core::cluster::ClusterMemberMutationHost::authoritative_cluster_kv_snapshot(
+                &mut self.inner,
+                paths,
+                state,
+            )?;
+        if let Some(authority) = &self.inner.remote_control_authority {
+            authority.verify_snapshot(&snapshot.value)?;
+        }
+        Ok(snapshot)
     }
 
     fn commit_cluster_kv_txn_with_quorum(
@@ -6235,6 +6239,23 @@ pub(crate) fn handle_daemon_cluster_control_invite_with_authority_on_runtime(
         cluster_id: Some(invite.cluster_id.clone()),
         expires_at: Some(invite.expires_at),
     })
+}
+
+pub(crate) fn handle_daemon_cluster_invitations(
+    daemon_paths: &DaemonPaths,
+    request: sinomo_core::cluster::ClusterInvitationsRequest,
+    runtime: &tokio::runtime::Handle,
+    authority: Option<RemoteClusterControlAuthorityFence>,
+) -> Result<sinomo_core::cluster::ClusterInvitationsResponse, DaemonError> {
+    let paths = cluster_paths_from_daemon_paths(daemon_paths)?;
+    let mut state = sinomo_core::cluster::read_cluster_state(&paths)?;
+    let mut host = DaemonClusterInvitePublishHost {
+        inner: DaemonClusterMemberMutationHost::new_on_runtime(runtime)
+            .with_remote_control_authority(authority),
+    };
+    sinomo_core::cluster::manage_cluster_invitations_with_host(
+        &paths, &mut state, request, &mut host,
+    )
 }
 
 /// `/cluster/control/rename`: rename a member (the local node by default).
