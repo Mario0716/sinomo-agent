@@ -8,6 +8,9 @@ use preparation::ContentInventoryState;
 mod inline_bindings;
 mod range_patch;
 mod readers;
+mod staged_file;
+use sinomo_core::storage::streaming_file::StreamingFileReader;
+use staged_file::StagedFile;
 
 pub use accounting::{
     ContentStoreQuota, ContentStoreQuotaResource, ContentStoreQuotaUsage, ContentStoreStats,
@@ -32,7 +35,9 @@ use sinomo_core::storage::durable_file;
 use sinomo_core::storage::io_trace;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
-use std::io::{self, Read, Seek, SeekFrom, Write};
+#[cfg(test)]
+use std::io::Write;
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::sync::atomic::AtomicU64;
@@ -69,6 +74,27 @@ const MANIFEST_ABSENCE_OBSERVATION_FORMAT_VERSION: u32 = 1;
 const MANIFEST_ABSENCE_OBSERVATION_DIR: &str = "manifest-absence-observations";
 const VERSION_GC_DELETE_BATCH_SIZE: usize = 1024;
 pub(crate) const INLINE_BLOB_SMALL_LIMIT_BYTES: u64 = 16 * 1024;
+
+/// Resize admission reserves the logical stream size, including on stores
+/// whose backing filesystem allocates sparse regions densely.
+/// An impossible file size is distinct from an otherwise valid allocation
+/// that happens to exceed the caller's remaining space.
+fn check_dense_staging_space(bytes: u64, total: u64, available: u64) -> io::Result<()> {
+    let maximum = total.min(i64::MAX as u64);
+    if bytes > maximum {
+        return Err(io::Error::new(
+            io::ErrorKind::FileTooLarge,
+            format!("dense content length {bytes} exceeds the staging volume file limit {maximum}"),
+        ));
+    }
+    if bytes > available {
+        return Err(io::Error::new(
+            io::ErrorKind::StorageFull,
+            format!("resizing requires {bytes} staging bytes with {available} available"),
+        ));
+    }
+    Ok(())
+}
 
 fn intrinsic_empty_content_hash() -> &'static str {
     static HASH: OnceLock<String> = OnceLock::new();
@@ -150,7 +176,7 @@ pub struct ContentStoreQuarantinedBlob {
 }
 
 impl ContentStoreQuarantinedBlob {
-    pub(crate) fn open_patch_reader(&self) -> Result<fs::File> {
+    pub(crate) fn open_reader(&self) -> Result<StreamingFileReader> {
         // Unix validates the opaque synchronized capability even when the
         // bounded read intentionally selects no payload bytes. The transport
         // also verifies the complete declared digest/length at Main ingress.
@@ -171,10 +197,10 @@ impl ContentStoreQuarantinedBlob {
             != self.size_bytes
         {
             return Err(ContentStoreError::InvalidContentLayout {
-                message: "quarantined patch length changed before transport".into(),
+                message: "quarantined content length changed before transport".into(),
             });
         }
-        Ok(file)
+        Ok(StreamingFileReader::immutable(file, self.size_bytes))
     }
 }
 
@@ -199,7 +225,7 @@ pub struct ContentStoreObjectIngest<'a> {
     expected_hash: Option<String>,
     received_size_bytes: u64,
     hasher: blake3::Hasher,
-    file: Option<fs::File>,
+    file: Option<StagedFile>,
     temporary_path: PathBuf,
     finished: bool,
 }
@@ -243,10 +269,13 @@ impl ContentStoreObjectIngest<'_> {
             .ok_or_else(|| ContentStoreError::InvalidContentLayout {
                 message: "content ingest was already finished".to_string(),
             })?;
-        io_trace::write_all(file, bytes).map_err(|source| ContentStoreError::Io {
-            path: self.temporary_path.clone(),
-            source,
-        })?;
+        if let Err(source) = file.append(bytes) {
+            self.file.take();
+            return Err(ContentStoreError::Io {
+                path: self.temporary_path.clone(),
+                source,
+            });
+        }
         self.hasher.update(bytes);
         self.received_size_bytes = next_size;
         Ok(())
@@ -277,6 +306,10 @@ impl ContentStoreObjectIngest<'_> {
             .ok_or_else(|| ContentStoreError::InvalidContentLayout {
                 message: "content ingest was already finished".to_string(),
             })?;
+        let file = file.finish().map_err(|source| ContentStoreError::Io {
+            path: self.temporary_path.clone(),
+            source,
+        })?;
         let synced_file = durable_file::sync_private_staged_file(&self.temporary_path, file)
             .map_err(content_durable_file_error)?;
         self.finished = true;
@@ -1887,6 +1920,22 @@ impl LocalContentStore {
         self.begin_content_ingest(object_id, version, expected_size_bytes, expected_hash)
     }
 
+    /// A dense private replacement must fit on its staging volume. Admission
+    /// is an early refusal; later allocation and write errors still propagate.
+    pub(crate) fn check_dense_staging_capacity(&self, bytes: u64) -> Result<()> {
+        let io_error = |source| ContentStoreError::Io {
+            path: self.root.clone(),
+            source,
+        };
+        let volume = fs2::statvfs(&self.root).map_err(io_error)?;
+        check_dense_staging_space(bytes, volume.total_space(), volume.available_space())
+            .map_err(io_error)?;
+        self.ensure_quota_delta(ContentStoreQuotaDelta {
+            staging_bytes: bytes,
+            ..Default::default()
+        })
+    }
+
     /// Starts a streamed ingest whose finalized bytes do not reserve an object
     /// version until `bind_quarantined_blob` is called after authorization.
     pub fn begin_quarantined_blob_ingest(
@@ -1919,7 +1968,7 @@ impl LocalContentStore {
             expected_hash: expected_hash.map(ToString::to_string),
             received_size_bytes: 0,
             hasher: blake3::Hasher::new(),
-            file: Some(file),
+            file: Some(StagedFile::new(file)),
             temporary_path,
             finished: false,
         })
@@ -2399,7 +2448,7 @@ impl LocalContentStore {
             .saturating_sub(start)
             .min(u64::try_from(max_bytes).unwrap_or(u64::MAX));
         Ok(
-            BlobRangeReader::new(file, start, size_bytes, remaining_bytes)
+            BlobRangeReader::loose(file, start, size_bytes, remaining_bytes)
                 .retain_store(self.inline_store.clone()),
         )
     }
@@ -3871,10 +3920,7 @@ impl LocalContentStore {
             .join("staging")
             .join("streamed-object-version-patch");
         let tmp_path = temporary_path_for(&staging_anchor);
-        if let Err(error) = write_reader_to_file(&tmp_path, &mut reader) {
-            remove_file_if_exists(&tmp_path).ok();
-            return Err(error);
-        }
+        write_reader_to_file(&tmp_path, &mut reader)?;
         if let Err(error) = self.track_staging_file_created(&tmp_path) {
             remove_file_if_exists(&tmp_path).ok();
             return Err(error);
@@ -4517,7 +4563,7 @@ impl LocalContentStore {
                 create_dir_all(parent.to_owned())?;
             }
             let stream_started = Instant::now();
-            let mut file = fs::OpenOptions::new()
+            let file = fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(&tmp_path)
@@ -4526,13 +4572,20 @@ impl LocalContentStore {
                     source,
                 })?;
             let mut hasher = blake3::Hasher::new();
+            let mut stage = StagedFile::new(file);
             for chunk in bytes.chunks(STREAMED_OBJECT_WRITE_BUFFER_BYTES) {
                 hasher.update(chunk);
-                io_trace::write_all(&mut file, chunk).map_err(|source| ContentStoreError::Io {
-                    path: tmp_path.clone(),
-                    source,
-                })?;
+                stage
+                    .append(chunk)
+                    .map_err(|source| ContentStoreError::Io {
+                        path: tmp_path.clone(),
+                        source,
+                    })?;
             }
+            let file = stage.finish().map_err(|source| ContentStoreError::Io {
+                path: tmp_path.clone(),
+                source,
+            })?;
             io_trace::sync_all(&file).map_err(|source| ContentStoreError::Io {
                 path: tmp_path.clone(),
                 source,
@@ -4657,11 +4710,12 @@ impl LocalContentStore {
             if let Some(parent) = tmp_path.parent() {
                 create_dir_all(parent.to_owned())?;
             }
-            let mut file = fs::File::create(&tmp_path).map_err(|source| ContentStoreError::Io {
+            let file = fs::File::create(&tmp_path).map_err(|source| ContentStoreError::Io {
                 path: tmp_path.clone(),
                 source,
             })?;
             let mut hasher = blake3::Hasher::new();
+            let mut stage = StagedFile::new(file);
             let mut buffer = vec![0_u8; STREAMED_OBJECT_WRITE_BUFFER_BYTES];
             let mut size_bytes = 0_u64;
             let mut captured_bytes = if capture_limit_bytes > 0 {
@@ -4690,12 +4744,12 @@ impl LocalContentStore {
                             ),
                         })?;
                 hasher.update(&buffer[..read]);
-                io_trace::write_all(&mut file, &buffer[..read]).map_err(|source| {
-                    ContentStoreError::Io {
+                stage
+                    .append(&buffer[..read])
+                    .map_err(|source| ContentStoreError::Io {
                         path: tmp_path.clone(),
                         source,
-                    }
-                })?;
+                    })?;
                 if let Some(bytes) = captured_bytes.as_mut() {
                     if bytes.len().saturating_add(read) <= capture_limit_bytes {
                         bytes.extend_from_slice(&buffer[..read]);
@@ -4704,10 +4758,13 @@ impl LocalContentStore {
                     }
                 }
             }
-            file.sync_data().map_err(|source| ContentStoreError::Io {
-                path: tmp_path.clone(),
-                source,
-            })?;
+            stage
+                .finish()
+                .and_then(|f| f.sync_data())
+                .map_err(|source| ContentStoreError::Io {
+                    path: tmp_path.clone(),
+                    source,
+                })?;
             Ok(StreamedObjectVersionFile {
                 path: tmp_path.clone(),
                 hash: format!("{HASH_PREFIX}{}", hasher.finalize().to_hex()),
@@ -6718,9 +6775,23 @@ fn file_content_hash(path: &Path) -> Result<String> {
 }
 
 fn file_content_hash_and_size(path: &Path) -> Result<(String, u64)> {
-    let (hash, size_bytes) =
-        durable_file::file_blake3_hash_and_size(path).map_err(content_durable_file_error)?;
-    Ok((format!("{HASH_PREFIX}{}", hash.to_hex()), size_bytes))
+    let mut file = open_immutable_content_file(path)?;
+    let mut hash = blake3::Hasher::new();
+    let size = io::copy(&mut file, &mut hash).map_err(|source| ContentStoreError::Io {
+        path: path.to_owned(),
+        source,
+    })?;
+    Ok((format!("{HASH_PREFIX}{}", hash.finalize().to_hex()), size))
+}
+
+fn open_immutable_content_file(path: &Path) -> Result<StreamingFileReader> {
+    let to_error = |source| ContentStoreError::Io {
+        path: path.to_owned(),
+        source,
+    };
+    let file = fs::File::open(path).map_err(to_error)?;
+    let size = file.metadata().map_err(to_error)?.len();
+    Ok(StreamingFileReader::immutable(file, size))
 }
 
 fn hash_hex(hash: &str) -> Result<&str> {
@@ -6845,28 +6916,8 @@ fn copy_file_create_new_or_existing(
 }
 
 fn copy_file_create_new(source_path: &Path, target_path: &Path) -> Result<()> {
-    let mut source_file = fs::File::open(source_path).map_err(|source| ContentStoreError::Io {
-        path: source_path.to_owned(),
-        source,
-    })?;
-    let mut target_file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(target_path)
-        .map_err(|source| ContentStoreError::Io {
-            path: target_path.to_owned(),
-            source,
-        })?;
-    io::copy(&mut source_file, &mut target_file).map_err(|source| ContentStoreError::Io {
-        path: target_path.to_owned(),
-        source,
-    })?;
-    target_file
-        .sync_all()
-        .map_err(|source| ContentStoreError::Io {
-            path: target_path.to_owned(),
-            source,
-        })
+    let mut source = open_immutable_content_file(source_path)?;
+    fs_ops::install_content_from_reader(target_path, &mut source, false)
 }
 
 fn write_content_addressed_blob_bytes(hash: &str, blob_path: &Path, bytes: &[u8]) -> Result<()> {
@@ -6914,7 +6965,7 @@ fn write_content_addressed_blob_bytes_prehashed_defer_dir_sync(
     let existing_check_ms = existing_check_started.elapsed().as_millis();
 
     let write_sync_started = Instant::now();
-    let mut file = match fs::OpenOptions::new()
+    let file = match fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(blob_path)
@@ -6949,15 +7000,18 @@ fn write_content_addressed_blob_bytes_prehashed_defer_dir_sync(
             });
         }
     };
-    if let Err(source) = file.write_all(bytes).and_then(|()| file.sync_data()) {
-        drop(file);
+    let result = (|| {
+        let mut stage = StagedFile::new(file);
+        stage.append(bytes)?;
+        stage.finish()?.sync_data()
+    })();
+    if let Err(source) = result {
         remove_file_if_exists(blob_path).ok();
         return Err(ContentStoreError::Io {
             path: blob_path.to_owned(),
             source,
         });
     }
-    drop(file);
     let write_sync_ms = write_sync_started.elapsed().as_millis();
     let deferred_sync_dir = blob_path.parent().map(Path::to_path_buf);
     content_store_perf_trace(format_args!(
@@ -11047,6 +11101,19 @@ mod tests {
         );
 
         cleanup(&root);
+    }
+
+    #[test]
+    fn dense_resize_distinguishes_a_file_limit_from_remaining_space() {
+        assert!(check_dense_staging_space(12, 16, 12).is_ok());
+        assert_eq!(
+            check_dense_staging_space(13, 16, 12).unwrap_err().kind(),
+            io::ErrorKind::StorageFull
+        );
+        assert_eq!(
+            check_dense_staging_space(17, 16, 12).unwrap_err().kind(),
+            io::ErrorKind::FileTooLarge
+        );
     }
 
     #[test]

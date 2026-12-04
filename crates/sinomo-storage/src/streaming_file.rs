@@ -4,6 +4,9 @@
 //! pages, particularly mapped or unwritten dirty pages; this is not a memory
 //! limit or a promise that any page was reclaimed.
 
+#[cfg(target_os = "linux")]
+mod extent;
+
 use std::fs::File;
 #[cfg(target_os = "linux")]
 use std::io::Seek;
@@ -21,6 +24,8 @@ const RELEASE_BYTES: u64 = 8 * 1024 * 1024;
 pub struct StreamingFileReader {
     file: File,
     #[cfg(target_os = "linux")]
+    extent: Option<extent::ExtentCursor>,
+    #[cfg(target_os = "linux")]
     // Current cursor and first not-yet-advised aligned range. An unavailable
     // cursor or read error disables advice without changing Read behavior.
     progress: Option<(u64, u64)>,
@@ -36,10 +41,46 @@ impl StreamingFileReader {
                     .checked_add(RELEASE_BYTES - 1)
                     .map(|rounded| (position, rounded / RELEASE_BYTES * RELEASE_BYTES))
             });
-            Self { file, progress }
+            Self {
+                file,
+                progress,
+                extent: None,
+            }
         }
         #[cfg(not(target_os = "linux"))]
         {
+            Self { file }
+        }
+    }
+
+    /// Read an immutable loose file from the start, releasing consumed pages.
+    pub fn immutable(file: File, size: u64) -> Self {
+        let reader = Self::immutable_range(file, 0, size);
+        #[cfg(target_os = "linux")]
+        let reader = Self {
+            progress: Some((0, 0)),
+            ..reader
+        };
+        reader
+    }
+
+    /// Read a positioned immutable loose file while preserving its hot data
+    /// pages. On Linux, synthesize filesystem holes from their extent offsets.
+    /// The descriptor must already be positioned at `offset`.
+    pub fn immutable_range(file: File, offset: u64, size: u64) -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            // Small, sub-page files cannot cause significant page-cache pressure.
+            let extent = (size >= 4096).then(|| extent::ExtentCursor::new(offset));
+            Self {
+                file,
+                extent,
+                progress: None,
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (offset, size);
             Self { file }
         }
     }
@@ -68,6 +109,12 @@ impl StreamingFileReader {
 
 impl Read for StreamingFileReader {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        #[cfg(target_os = "linux")]
+        let result = match &mut self.extent {
+            Some(cursor) => cursor.read(&self.file, buffer),
+            None => self.file.read(buffer),
+        };
+        #[cfg(not(target_os = "linux"))]
         let result = self.file.read(buffer);
         #[cfg(target_os = "linux")]
         match &result {

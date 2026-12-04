@@ -1746,6 +1746,22 @@ impl DfsMetadataBackend for LocalSobjMetadataBackend {
         Ok(tables.namespace_jobs.get(job_id).cloned())
     }
 
+    fn namespace_job_step_state(
+        &self,
+        _file_system_id: &DfsFileSystemId,
+        _root_path: &str,
+        job_id: &str,
+    ) -> Result<(
+        Option<DfsNamespaceJobRecord>,
+        Vec<DfsPreparedOperationRecord>,
+    )> {
+        let tables = self.current_tables_snapshot()?;
+        Ok((
+            tables.namespace_jobs.get(job_id).cloned(),
+            tables.prepared_updates_for_job(job_id)?,
+        ))
+    }
+
     fn get_namespace_job_receipt(&self, job_id: &str) -> Result<Option<DfsNamespaceJobReceipt>> {
         let tables = self.current_tables_snapshot()?;
         Ok(tables.namespace_job_receipts.get(job_id).cloned())

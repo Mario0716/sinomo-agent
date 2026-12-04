@@ -23,6 +23,55 @@ fn owner_of(cluster: &Cluster, index: usize) -> Arc<MigrationOwner> {
     )
 }
 
+/// The successful unswitched takeover needs a surviving source with the
+/// terminal record for the last setup mkdir. Its caller can return before
+/// that record reaches either replica.
+fn write_namespace_with_surviving_source(cluster: &Cluster, survivors: &[usize]) {
+    use sinomo_dfs::DfsMetadataBackend as _;
+    write_namespace(cluster);
+    let shard = sinomo_dfs::DfsMetadataShardId::new("users");
+    let primary = cluster
+        .native
+        .metadata_shards()
+        .unwrap()
+        .into_iter()
+        .find(|config| config.shard_id == shard.0)
+        .unwrap()
+        .primary_node_id;
+    let cut = cluster
+        .native
+        .node_metadata(&primary)
+        .unwrap()
+        .metadata_prefix_proof(&shard)
+        .unwrap()
+        .expect("users primary's setup prefix");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        if survivors.iter().any(|&index| {
+            let node = &cluster.nodes[index];
+            assert_ne!(node, &primary);
+            cluster
+                .native
+                .node_metadata(node)
+                .ok()
+                .and_then(|copy| {
+                    copy.historical_metadata_prefix_proof(&shard, cut.journal_sequence)
+                        .ok()
+                        .flatten()
+                })
+                .as_ref()
+                == Some(&cut)
+        }) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no surviving users copy reached {cut:?}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// `observers` judge node `lost` as `reach`.
 fn judge(cluster: &Cluster, observers: &[usize], lost: usize, reach: PeerReach) {
     for observer in observers {
@@ -593,7 +642,7 @@ fn native_closed_unswitched_shard_with_its_primary_offline_is_taken_over_by_a_ma
             ("users", 1, &[0, 2, 3, 4]),
         ],
     );
-    write_namespace(&cluster);
+    write_namespace_with_surviving_source(&cluster, &[0, 2, 3]);
     hold(&mut cluster, &["users"]);
     let fs = cluster.fs.clone();
     close(&owner_of(&cluster, 0), &fs, "users");
@@ -656,7 +705,7 @@ fn native_concurrent_takeover_candidates_convert_once_without_replacing_each_oth
             ("users", 1, &[0, 2]),
         ],
     );
-    write_namespace(&cluster);
+    write_namespace_with_surviving_source(&cluster, &[0, 2]);
     hold(&mut cluster, &["users"]);
     let fs = cluster.fs.clone();
     close(&owner_of(&cluster, 0), &fs, "users");
@@ -836,7 +885,7 @@ fn native_a_takeover_proceeds_with_its_primary_departed() {
             ("users", 1, &[0, 2]),
         ],
     );
-    write_namespace(&cluster);
+    write_namespace_with_surviving_source(&cluster, &[0, 2]);
     hold(&mut cluster, &["users"]);
     let fs = cluster.fs.clone();
     close(&owner_of(&cluster, 0), &fs, "users");

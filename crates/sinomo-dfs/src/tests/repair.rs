@@ -2755,24 +2755,22 @@ fn repair_command_conflicting_receipt_does_not_commit_visible_metadata() {
     )
     .expect("seed conflicting receipt");
 
+    let command = DfsRepairReplicaCommand {
+        background_repair: false,
+        request_id: "dfs_net_req_repair_cmd_conflict".to_string(),
+        intent_id: "dfs_intent_repair_cmd_conflict".to_string(),
+        file_system_id: sifs_file_system_id(),
+        object_id: object_id.clone(),
+        expected_base_version: Some(version_1.clone()),
+        version: version_2.clone(),
+        content_hash,
+        bytes: bytes.to_vec(),
+        object_metadata: None,
+        authority_shard: None,
+        receipt_generation: 0,
+    };
     let event = dfs
-        .handle_repair_replica(
-            owner,
-            DfsRepairReplicaCommand {
-                background_repair: false,
-                request_id: "dfs_net_req_repair_cmd_conflict".to_string(),
-                intent_id: "dfs_intent_repair_cmd_conflict".to_string(),
-                file_system_id: sifs_file_system_id(),
-                object_id: object_id.clone(),
-                expected_base_version: Some(version_1.clone()),
-                version: version_2.clone(),
-                content_hash,
-                bytes: bytes.to_vec(),
-                object_metadata: None,
-                authority_shard: None,
-                receipt_generation: 0,
-            },
-        )
+        .handle_repair_replica(owner.clone(), command.clone())
         .expect("repair command response event");
     assert!(
         matches!(
@@ -2795,6 +2793,25 @@ fn repair_command_conflicting_receipt_does_not_commit_visible_metadata() {
     assert!(
         !object.current_locations.contains(&replica),
         "rejected repair command must not add the local replica to visible locations"
+    );
+    let mut ingest = dfs
+        .content
+        .begin_quarantined_blob_ingest(bytes.len() as u64, Some(&command.content_hash))
+        .unwrap();
+    ingest.write_chunk(bytes).unwrap();
+    let blob = ingest.finish_quarantined().unwrap();
+    let mut streamed = command;
+    streamed.bytes.clear();
+    let refused = dfs
+        .handle_repair_replica_content(owner, streamed, Some(blob))
+        .unwrap();
+    assert!(matches!(
+        refused,
+        NetworkedDfsServiceEvent::RepairRejected { .. }
+    ));
+    assert!(
+        matches!(dfs.content.read_manifest(object_id.as_str(), version_2.as_str()),
+        Err(ContentStoreError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound)
     );
     let backend_object = dfs
         .metadata_backend()
@@ -6415,5 +6432,89 @@ fn fetch_receipt_completion_sends_untracked_routed_write_response() {
     );
     drop(published);
     drop(writer);
+    runtime.close().unwrap();
+}
+
+#[test]
+fn ordinary_replica_repair_streams_the_body_before_admitting_its_receipt() {
+    let path = "/services/streamed-repair";
+    let (runtime, owner, nodes, core, policy) =
+        native_owned_repair_fixture("streamed-ordinary-replica-repair", path, 1, 2, false);
+    drop(core);
+    let mut writer = runtime.client(&owner).expect("registered Main client");
+    let replica = nodes.iter().find(|node| **node != owner).unwrap().clone();
+    let streamed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let observed = Arc::clone(&streamed);
+    let hook = crate::runtime_host::install_daemon_dfs_pre_dispatch_test_hook(
+        runtime.data_dir(&replica),
+        Arc::new(move |point, command, _| {
+            if matches!(
+                point,
+                crate::runtime_host::DaemonDfsPreDispatchTestPoint::ContentStoreCacheAccess
+            ) && let Some(command) = command
+                && let DfsNetworkMessage::RepairReplica(repair) = &command.routed_message.message
+            {
+                assert!(
+                    repair.bytes.is_empty(),
+                    "the command head must not carry the repair body"
+                );
+                observed.store(true, std::sync::atomic::Ordering::Release);
+            }
+            Ok(())
+        }),
+    );
+    let options = DfsWriteOptions {
+        policy,
+        replica_candidates: nodes,
+        wait_for_commit: true,
+        foreground_replica_repair: false,
+    };
+    writer
+        .posix_write_file(path, b"original prefix", options.clone())
+        .unwrap();
+    let mut bytes = b"original prefix".to_vec();
+    bytes.resize(196_613, 0);
+    let created = writer
+        .posix_truncate_file_with_operation_id(
+            path,
+            bytes.len() as u64,
+            options,
+            "streamed-repair-resize",
+        )
+        .unwrap();
+    drop(writer);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let receipts = runtime
+            .node_metadata(&owner)
+            .unwrap()
+            .receipts_for_version(&created.object_id, &created.version)
+            .unwrap();
+        if receipts.iter().any(|receipt| {
+            receipt.replica_node_id == replica && receipt.content_hash == created.content_hash
+        }) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "replica did not acknowledge the original version"
+        );
+        runtime
+            .maintenance_tick(&owner, sinomo_core::network::DEFAULT_NETWORK_TIMEOUT)
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        streamed.load(std::sync::atomic::Ordering::Acquire),
+        "ordinary repair must enter streamed content ingest"
+    );
+    let source = LocalContentStore::open_for_inspection(
+        runtime.data_dir(&replica).dfs_dir().join("content"),
+    );
+    let (_, actual) = source
+        .read_object_version(created.object_id.as_str(), created.version.as_str())
+        .unwrap();
+    assert_eq!(actual, bytes);
+    drop(hook);
     runtime.close().unwrap();
 }

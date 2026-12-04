@@ -701,19 +701,23 @@ mod provider_lifecycle_tests {
         let runtime = shared_owner(&context, scope.shutdown_receiver()).unwrap();
         assert_ne!(runtime.authority.data_root, context.data_dir_root());
         let lifecycle = scope.shutdown_receiver();
-        let provider = storage_preparation_provider(&context, &mut scope, lifecycle).unwrap().provider;
+        let binding = storage_preparation_provider(&context, &mut scope, lifecycle).unwrap();
+        let provider = binding.provider;
+        let mut changed = binding.readiness;
         let physical = context.data_dir().dfs_dir().canonicalize().unwrap();
-        for _ in 0..4096 {
-            if provider(&physical, &DfsStoragePreparationScope::LocalState, 4).unwrap()
-                == sinomo_dfs::DfsStoragePreparation::Ready
+        block_native(&native.runtime_handle(), async {
+            let deadline = tokio::time::Instant::now() + sinomo_core::network::DEFAULT_NETWORK_TIMEOUT;
+            while provider(&physical, &DfsStoragePreparationScope::LocalState, 4)?
+                != sinomo_dfs::DfsStoragePreparation::Ready
             {
-                break;
+                tokio::time::timeout_at(deadline, changed.changed())
+                    .await
+                    .map_err(|_| error("aliased local-state preparation did not become ready"))?
+                    .map_err(error)?;
             }
-        }
-        assert_eq!(
-            provider(&physical, &DfsStoragePreparationScope::LocalState, 4).unwrap(),
-            sinomo_dfs::DfsStoragePreparation::Ready
-        );
+            Ok::<_, MetadataBackendError>(())
+        })
+        .unwrap();
         // A sibling physical root is never admitted as this provider's source.
         assert!(
             provider(

@@ -188,6 +188,8 @@ impl From<DfsPosixError> for FuseMountedMutationError {
             DfsPosixError::Dfs(DfsError::PredecessorFinished { .. }) => {
                 "dfs-posix-predecessor-finished"
             }
+            DfsPosixError::Dfs(DfsError::ContentFileTooLarge { .. }) => "dfs-content-file-too-large",
+            DfsPosixError::Dfs(DfsError::InsufficientContentSpace { .. }) => "dfs-content-no-space",
             DfsPosixError::Dfs(_) => "dfs-posix-dfs-error",
             DfsPosixError::Metadata(_) => "dfs-posix-metadata-error",
         };
@@ -5455,6 +5457,8 @@ fn errno_for_posix_error(error: DfsPosixError) -> libc::c_int {
         DfsPosixError::NotSymlink { .. } => libc::EINVAL,
         DfsPosixError::MissingParent { .. } => libc::ENOENT,
         DfsPosixError::InvalidPath { .. } => libc::EINVAL,
+        DfsPosixError::Dfs(DfsError::ContentFileTooLarge { .. }) => libc::EFBIG,
+        DfsPosixError::Dfs(DfsError::InsufficientContentSpace { .. }) => libc::ENOSPC,
         DfsPosixError::PendingWrite { .. } => libc::EAGAIN,
         DfsPosixError::SymlinkContentPending { .. } => libc::EAGAIN,
         DfsPosixError::Conflict { .. } => libc::ESTALE,
@@ -6038,6 +6042,22 @@ mod errno_tests {
                 required_receipts: 2,
             }),
             libc::EAGAIN
+        );
+    }
+
+    #[test]
+    fn exhausted_content_capacity_is_reported_as_no_space() {
+        let error = FuseMountedMutationError::from(DfsPosixError::Dfs(
+            DfsError::InsufficientContentSpace {
+                message: "staging quota".into(),
+            },
+        ));
+        assert_eq!(error.errno, libc::ENOSPC);
+        assert_eq!(
+            errno_for_posix_error(DfsPosixError::Dfs(DfsError::ContentFileTooLarge {
+                message: "file limit".into()
+            })),
+            libc::EFBIG
         );
     }
 

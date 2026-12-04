@@ -26,6 +26,12 @@ mod fresh_admission_native_tests;
 #[cfg(test)]
 mod prestage_native_tests;
 
+/// A complete replacement carried in memory or in an unbound private file.
+pub(crate) enum DfsWriteBody {
+    Bytes(Vec<u8>),
+    Quarantined(ContentStoreQuarantinedBlob),
+}
+
 /// Internal write execution choices. Content identity and the consumed input
 /// remain explicit parameters of the byte, reader and manifest entry points.
 #[derive(Clone, Debug, Default)]
@@ -2955,7 +2961,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 authority_shard,
                 command: Some(command),
                 attachment_bytes,
-                patch_attachment: None,
+                file_attachment: None,
                 follow: None,
                 remote_intent_id: None,
                 durable_receipts: 0,
@@ -3230,7 +3236,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         canonical_request_id: &str,
         record: &DfsMetadataShardConfig,
     ) -> Result<(Result<bool, DfsError>, PreviousRoutedWriteState), DfsError> {
-        let Some((mut command, attachment_bytes, patch_attachment)) = self
+        let Some((mut command, attachment_bytes, file_attachment)) = self
             .writes
             .pending_routed_writes
             .get(canonical_request_id)
@@ -3238,7 +3244,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 Some((
                     pending.command.clone()?,
                     pending.attachment_bytes.clone(),
-                    pending.patch_attachment.clone(),
+                    pending.file_attachment.clone(),
                 ))
             })
         else {
@@ -3271,7 +3277,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             .pending_routed_writes
             .get_mut(canonical_request_id)
         {
-            pending.patch_attachment = patch_attachment.clone();
+            pending.file_attachment = file_attachment.clone();
         }
         let unknown_node = |error| match error {
             NetworkError::UnknownNode { .. } => Ok(false),
@@ -3293,9 +3299,9 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                     )
                     .map(|()| true)
                     .or_else(unknown_node)
-            } else if let Some(attachment) = patch_attachment {
+            } else if let Some(attachment) = file_attachment {
                 let routed = service.next_dfs_routed_message(&primary, message);
-                let body = DfsOutboundAttachment::from_quarantined_patch(attachment.0)?;
+                let body = DfsOutboundAttachment::from_quarantined_blob(attachment.0)?;
                 service
                     .transport
                     .send_routed_call(&primary, DfsRoutedCall::with_attachment(routed, body))
@@ -3362,6 +3368,29 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         shard: DfsMetadataShardConfig,
         options: DfsDistributedWriteOptions,
     ) -> Result<NetworkedDfsWriteOutcome, DfsError> {
+        self.route_distributed_body(
+            request,
+            expected_base_version,
+            DfsWriteBody::Bytes(bytes),
+            desired_replica_nodes,
+            policy,
+            object,
+            shard,
+            options,
+        )
+    }
+
+    fn route_distributed_body(
+        &mut self,
+        request: DfsWriteRequest,
+        expected_base_version: Option<DfsVersion>,
+        body: DfsWriteBody,
+        desired_replica_nodes: Vec<NodeId>,
+        policy: DfsReplicationPolicy,
+        object: DfsObjectMetadata,
+        shard: DfsMetadataShardConfig,
+        options: DfsDistributedWriteOptions,
+    ) -> Result<NetworkedDfsWriteOutcome, DfsError> {
         let touch_parent_on_create = options.touch_parent_on_create;
         let exclusive_create = options.creation.is_exclusive();
         let foreground_replica_repair = options.repair == DfsWriteRepair::Foreground;
@@ -3373,7 +3402,11 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         let trace_requester = request.requesting_node_id.clone();
         let trace_object_id = request.object_id.clone();
         let trace_version = request.target_version.clone();
-        let trace_bytes = bytes.len() as u64;
+        let reader_attachment = matches!(&body, DfsWriteBody::Quarantined(_));
+        let trace_bytes = match &body {
+            DfsWriteBody::Bytes(bytes) => bytes.len() as u64,
+            DfsWriteBody::Quarantined(blob) => blob.size_bytes,
+        };
         let trace_desired_count = desired_replica_nodes.len();
         let trace_policy_min = policy.min_commit_replicas;
         let trace_policy_desired = policy.desired_replicas;
@@ -3409,11 +3442,30 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         // empty manifest/hash through the normal content-store path. Empty
         // content is intrinsic and needs neither a blob file nor a pre-catalog
         // content reservation.
-        let bytes = bytes::Bytes::from(bytes);
-        let attachment = if bytes.is_empty() {
-            None
-        } else {
-            Some(DfsOutboundAttachment::from_shared_bytes_with_transport_integrity(bytes.clone()))
+        let (attachment, retry_bytes, retry_file) = match body {
+            DfsWriteBody::Bytes(bytes) if !bytes.is_empty() => {
+                let bytes = bytes::Bytes::from(bytes);
+                (
+                    Some(
+                        DfsOutboundAttachment::from_shared_bytes_with_transport_integrity(
+                            bytes.clone(),
+                        ),
+                    ),
+                    Some(bytes),
+                    None,
+                )
+            }
+            DfsWriteBody::Quarantined(blob) if blob.size_bytes > 0 => {
+                let blob = std::sync::Arc::new(blob);
+                (
+                    Some(DfsOutboundAttachment::from_quarantined_blob(
+                        std::sync::Arc::clone(&blob),
+                    )?),
+                    None,
+                    Some(crate::service_state::OwnedRoutedFileAttachment(blob)),
+                )
+            }
+            _ => (None, None, None),
         };
         let command = DfsDistributedWriteCommand {
             wait_for_commit: options.dispatch == DfsWriteDispatch::AwaitCommit
@@ -3453,9 +3505,16 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             primary_node_id.clone(),
             shard.clone(),
             command,
-            (!bytes.is_empty()).then_some(bytes),
+            retry_bytes,
         )?;
-        // The body and pending redirect state share one payload allocation.
+        if let Some(file) = retry_file {
+            self.writes
+                .pending_routed_writes
+                .get_mut(&request_id)
+                .expect("tracked routed write")
+                .file_attachment = Some(file);
+        }
+        // The call and redirect state retain the same original input.
         // Dispatch it before returning even for a logically detached metadata
         // request; queueing it would require persisting or cloning the complete
         // payload on the requester, defeating direct streamed ingest.
@@ -3467,7 +3526,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         };
         let send_elapsed = send_started.elapsed();
         dfs_perf_trace(format_args!(
-            "routed-write-send node={} requester={} primary={} request={} object={} version={} bytes={} reader_attachment=false owned_attachment={} desired={} policy_min={} policy_desired={} capture_ms=0 metadata_seq_ms={} send_ms={} total_ms={} sent={}",
+            "routed-write-send node={} requester={} primary={} request={} object={} version={} bytes={} reader_attachment={} owned_attachment={} desired={} policy_min={} policy_desired={} capture_ms=0 metadata_seq_ms={} send_ms={} total_ms={} sent={}",
             self.node_id,
             trace_requester,
             primary_node_id,
@@ -3475,7 +3534,8 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             trace_object_id,
             trace_version,
             trace_bytes,
-            trace_bytes > 0,
+            reader_attachment,
+            trace_bytes > 0 && !reader_attachment,
             trace_desired_count,
             trace_policy_min,
             trace_policy_desired,
@@ -3494,6 +3554,63 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             follow,
         )?;
         Ok(outcome)
+    }
+
+    /// Publish a resized immutable version with the original base CAS. A
+    /// mounted caller streams a private file to Main even when this node is
+    /// excluded from the final holder set. Only the primary may bind it.
+    pub(crate) fn write_replacement_body(
+        &mut self,
+        request: DfsWriteRequest,
+        base: DfsVersion,
+        body: DfsWriteBody,
+        desired: Vec<NodeId>,
+        policy: DfsReplicationPolicy,
+        options: DfsDistributedWriteOptions,
+    ) -> Result<NetworkedDfsWriteOutcome, DfsError> {
+        let blob = match body {
+            DfsWriteBody::Bytes(bytes) => {
+                return self.write_distributed_bytes_with_base(
+                    request,
+                    Some(base),
+                    bytes,
+                    desired,
+                    policy,
+                    options,
+                );
+            }
+            DfsWriteBody::Quarantined(blob) => blob,
+        };
+        let object = self.current_object_for_write_request(&request)?;
+        if let Some(shard) = self.select_metadata_shard_for_object(&object)?
+            && (shard.primary_node_id != self.node_id
+                || self.transport.delegates_local_namespace_authority())
+        {
+            return self.route_distributed_body(
+                request,
+                Some(base),
+                DfsWriteBody::Quarantined(blob),
+                desired,
+                policy,
+                object,
+                shard,
+                options,
+            );
+        }
+        let hash = blob.content_hash.clone();
+        let size = blob.size_bytes;
+        self.apply_distributed_manifest(
+            request,
+            Some(base),
+            hash,
+            size,
+            Some(blob),
+            None,
+            desired,
+            policy,
+            vec![self.node_id.clone()],
+            options,
+        )
     }
 
     pub(crate) fn publish_packed_range_write(
@@ -3629,7 +3746,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         if let Some(held) = self.mounted_held_routed_write(&request_id, &shard) {
             return held;
         }
-        let (hash, size, attachment, attachment_bytes, patch_attachment) = match source {
+        let (hash, size, attachment, attachment_bytes, file_attachment) = match source {
             DfsPatchSource::Bytes(bytes) => {
                 let bytes = bytes::Bytes::copy_from_slice(bytes);
                 let hash = crate::content_store::content_hash(&bytes);
@@ -3650,9 +3767,9 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 (
                     blob.content_hash.clone(),
                     blob.size_bytes,
-                    DfsOutboundAttachment::from_quarantined_patch(std::sync::Arc::clone(&blob))?,
+                    DfsOutboundAttachment::from_quarantined_blob(std::sync::Arc::clone(&blob))?,
                     None,
-                    Some(crate::service_state::OwnedRoutedPatchAttachment(blob)),
+                    Some(crate::service_state::OwnedRoutedFileAttachment(blob)),
                 )
             }
         };
@@ -3718,7 +3835,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             attachment_bytes,
         )?;
         if let Some(pending) = self.writes.pending_routed_writes.get_mut(&request_id) {
-            pending.patch_attachment = patch_attachment;
+            pending.file_attachment = file_attachment;
         }
         let sent = self
             .transport

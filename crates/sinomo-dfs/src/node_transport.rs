@@ -10108,6 +10108,9 @@ impl NetworkedDfsService<DfsNodeTransport> {
                     DfsNetworkMessage::StageBlob(command) => self
                         .handle_preingested_stage_blob(routed.source_node_id, command, blob)
                         .map(|event| vec![event]),
+                    DfsNetworkMessage::RepairReplica(command) => self
+                        .handle_repair_replica_content(routed.source_node_id, command, Some(blob))
+                        .map(|event| vec![event]),
                     DfsNetworkMessage::StageRetainedBlob(command) => self
                         .handle_stage_retained_blob(routed.source_node_id, command, Some(blob))
                         .map(|event| vec![event]),

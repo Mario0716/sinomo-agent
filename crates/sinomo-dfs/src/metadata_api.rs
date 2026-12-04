@@ -2598,6 +2598,16 @@ pub trait DfsMetadataBackend: std::fmt::Debug + Send {
 
     fn get_namespace_job(&self, job_id: &str) -> Result<Option<DfsNamespaceJobRecord>>;
 
+    /// Read the job and outstanding prepares over its row from one coordinator
+    /// shard snapshot. A resumed driver must settle those original bodies
+    /// before planning another step from the visible checkpoint.
+    fn namespace_job_step_state(
+        &self,
+        file_system_id: &DfsFileSystemId,
+        root_path: &str,
+        job_id: &str,
+    ) -> Result<(Option<DfsNamespaceJobRecord>, Vec<crate::DfsPreparedOperationRecord>)>;
+
     /// Fetch compact terminal namespace-job evidence by durable job id.
     fn get_namespace_job_receipt(&self, job_id: &str) -> Result<Option<DfsNamespaceJobReceipt>>;
 

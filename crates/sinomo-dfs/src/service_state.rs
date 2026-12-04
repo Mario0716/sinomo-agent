@@ -1243,16 +1243,16 @@ pub(crate) struct PendingMetadataAuthorityProbe {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct OwnedRoutedPatchAttachment(
+pub(crate) struct OwnedRoutedFileAttachment(
     pub(crate) std::sync::Arc<crate::content_store::ContentStoreQuarantinedBlob>,
 );
 
-impl PartialEq for OwnedRoutedPatchAttachment {
+impl PartialEq for OwnedRoutedFileAttachment {
     fn eq(&self, other: &Self) -> bool {
         std::sync::Arc::ptr_eq(&self.0, &other.0)
     }
 }
-impl Eq for OwnedRoutedPatchAttachment {}
+impl Eq for OwnedRoutedFileAttachment {}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct PendingRoutedWrite {
@@ -1272,9 +1272,9 @@ pub(crate) struct PendingRoutedWrite {
     /// Shared byte attachment for a corroborated authority redirect. A wire
     /// head alone cannot replay an attachment-backed write.
     pub(crate) attachment_bytes: Option<bytes::Bytes>,
-    /// Actual immutable reader capture retained only for an unresolved patch.
+    /// Immutable staged body retained for an unresolved patch or replacement.
     /// It is content DATA, not a metadata version or publication receipt.
-    pub(crate) patch_attachment: Option<OwnedRoutedPatchAttachment>,
+    pub(crate) file_attachment: Option<OwnedRoutedFileAttachment>,
     /// Evidence that the shard record is changing, held with the retry body
     /// while the call that owns this write waits for the newer record.
     pub(crate) follow: Option<RoutedWriteFollow>,

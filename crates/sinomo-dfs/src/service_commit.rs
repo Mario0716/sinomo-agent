@@ -1538,6 +1538,15 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         object: &DfsObjectMetadata,
         size_bytes: Option<u64>,
     ) -> Result<(), DfsError> {
+        self.put_visible_object_and_version_with_operation_id(object, size_bytes, None)
+    }
+
+    pub(crate) fn put_visible_object_and_version_with_operation_id(
+        &mut self,
+        object: &DfsObjectMetadata,
+        size_bytes: Option<u64>,
+        operation_id: Option<String>,
+    ) -> Result<(), DfsError> {
         let mut object = object.clone();
         normalize_current_locations(&mut object.current_locations);
         if self.publish_namespace_membership_change(&object)? { return Ok(()); }
@@ -1545,9 +1554,10 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             &object,
             size_bytes.or(self.object_content_size_hint(&object)?),
         );
+        let replay = operation_id.is_some();
         let scope = self.metadata_effect_scope_for_object(
             &object,
-            format!("object-metadata:{}", sinomo_core::Id::generate()),
+            operation_id.unwrap_or_else(|| format!("object-metadata:{}", sinomo_core::Id::generate())),
         )?;
         let _execution = self.acquire_prepared_execution(&scope)?;
         let backend = self
@@ -1556,6 +1566,38 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             .ok_or_else(|| DfsError::Metadata {
                 message: "visible publication requires a current backend".into(),
             })?;
+        if replay && let Some(original) = backend.recorded_operation_digest(&scope.operation_id)? {
+            if original.file_system_id != scope.file_system_id || original.shard_id != scope.shard_id {
+                return Err(DfsError::Metadata {
+                    message: "named object publication changed its authority".into(),
+                });
+            }
+            if backend.committed_prepared_operation(&original)?.is_some() {
+                return Ok(());
+            }
+            let record = backend
+                .prepared_operation_record(&scope.operation_id)?
+                .ok_or_else(|| DfsError::Metadata {
+                    message: "named object publication has no recoverable body".into(),
+                })?;
+            if record.digest == original
+                && self.recover_one_prepared_operation(record)?
+                && self
+                    .metadata_backend
+                    .as_ref()
+                    .expect("current backend")
+                    .committed_prepared_operation(&original)?
+                    .is_some()
+            {
+                return Ok(());
+            }
+            return Err(DfsError::Distributed {
+                message: format!(
+                    "named object publication {} has no committed outcome",
+                    scope.operation_id
+                ),
+            });
+        }
         let current = backend.get_object_on_shard(&scope.shard_id, &object.object_id)?;
         let occupant = backend.get_object_by_path_on_shard(
             &scope.shard_id,

@@ -32,6 +32,7 @@ use crate::{
 };
 use sinomo_core::node::NodeId;
 
+mod adopted_checkpoint;
 mod closed_storage_parks;
 mod destination_reservation;
 #[cfg(any(test, feature = "test-support"))]
@@ -713,7 +714,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             &source.version,
         );
         let job = match self.namespace_job(&job_id)? {
-            Some(job) => job,
+            Some(job) => return self.drive_cross_shard_namespace_job(job),
             None => {
                 super::metadata::updated_namespace_link_count(&source, 0)?;
                 let destination = self.lookup_sifs_path_direct_distributed_synced(to)?;
@@ -1487,7 +1488,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         frame_object: &DfsObjectMetadata,
         old_path: &str,
         job: Option<&DfsNamespaceJobRecord>,
-    ) -> Result<()> {
+    ) -> Result<Option<DfsNamespaceJobRecord>> {
         let old_path = normalize_posix_path(old_path)?;
         let target_path = normalize_posix_path(&frame_object.path)?;
         let phase_key = job.map(|job| {
@@ -1513,7 +1514,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 job,
                 &transfer_id,
                 outcome,
-            );
+            ).map(|()| None);
         }
         let prepared_source = phase_key
             .as_ref()
@@ -1582,6 +1583,14 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         }
         let current_path = normalize_posix_path(&current.path)?;
         if current_path == target_path {
+            if current.version != frame_object.version
+                && let Some(job) = job
+                && let Some(successor) = self.committed_child_adoption_checkpoint(
+                    job, frame_object, &old_path, &current,
+                )?
+            {
+                return Ok(Some(successor));
+            }
             // The target may have become authoritative just before a crash,
             // while the physical source family and pins were still retained.
             // Recover from the explicit old-path shard; the destination-side
@@ -1592,7 +1601,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 None,
                 Some(frame_object),
                 job,
-            );
+            ).map(|()| None);
         }
         if current_path != old_path {
             return Err(DfsPosixError::InvalidPath {
@@ -1610,7 +1619,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
             Some(&current),
             None,
             job,
-        )
+        ).map(|()| None)
     }
 
     /// Adopt `moved` at its destination's primary. The destination then
@@ -3234,8 +3243,35 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         mut job: DfsNamespaceJobRecord,
         max_steps: usize,
     ) -> Result<DfsNamespaceJobRecord> {
-        // Another driver may have stepped the job before this one claimed it.
-        if let Some(current) = self.namespace_job(&job.job_id)? {
+        // A previous driver can leave a prepared checkpoint even after it
+        // releases the step claim. Its frame owns its planned child versions.
+        // Settle that exact body before reading a frame to run.
+        let step_state = |service: &Self| -> Result<_> {
+            Ok(service
+                .metadata_backend
+                .as_ref()
+                .ok_or_else(|| DfsError::Metadata {
+                    message: "cross-shard job requires durable metadata".into(),
+                })?
+                .namespace_job_step_state(&job.file_system_id, &job.root_path, &job.job_id)?)
+        };
+        let (mut current, pending) = step_state(self)?;
+        if !pending.is_empty() {
+            for record in pending {
+                self.recover_one_prepared_operation(record)?;
+            }
+            let (settled, remaining) = step_state(self)?;
+            if !remaining.is_empty() {
+                return Err(DfsPosixError::Dfs(DfsError::Distributed {
+                    message: format!(
+                        "namespace job {} still has a prepared checkpoint",
+                        job.job_id
+                    ),
+                }));
+            }
+            current = settled;
+        }
+        if let Some(current) = current {
             job = current;
             self.record_job_answers(&job.answer_entries);
         }
@@ -3246,8 +3282,6 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         let mut steps = 0usize;
         while !job.pending_frames.is_empty() {
             if steps >= max_steps {
-                job.updated_at = time::OffsetDateTime::now_utc();
-                self.persist_namespace_job(&job)?;
                 return Ok(job);
             }
             let owns_parent_plan = job.directory_move_counts()?.is_some_and(|counts| counts.parent_participants.is_some());
@@ -3413,8 +3447,19 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                     ..
                 } => {
                     let _ = destination_primary_node_id;
-                    self.run_cross_shard_adopt_for_job(&moved_object, &old_path, Some(&job))
-                        .inspect(|()| self.record_moved_entry_answer(&moved_object, None))
+                    match self.run_cross_shard_adopt_for_job(&moved_object, &old_path, Some(&job)) {
+                        Ok(Some(saved)) => {
+                            self.persist_namespace_job(&saved)?;
+                            self.record_job_answers(&saved.answer_entries);
+                            job = saved;
+                            continue;
+                        }
+                        Ok(None) => {
+                            self.record_moved_entry_answer(&moved_object, None);
+                            Ok(())
+                        }
+                        Err(error) => Err(error),
+                    }
                 }
                 DfsNamespaceJobFrame::CrossShardComplete {
                     moved_object,
@@ -3463,7 +3508,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                     {
                         Ok(())
                     } else {
-                        self.touch_parent_directory_if_local_primary(&source_root)
+                        self.touch_directory_move_parent(&job, &source_root)
                     }
                 }),
                 DfsNamespaceJobFrame::CrossShardHardlinkAdopt {
@@ -3610,8 +3655,17 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                     // Transport or internal failure: the saga stays running
                     // (and the path stays locked) so maintenance resumes it.
                     job.pending_frames.push(frame.clone());
-                    job.updated_at = time::OffsetDateTime::now_utc();
-                    self.persist_namespace_job(&job)?;
+                    // Child adoption and finalization leave their original
+                    // frame durable until success. Rewriting it here would
+                    // timestamp an unchanged retry or restore a stale frame.
+                    if !matches!(
+                        frame,
+                        DfsNamespaceJobFrame::CrossShardAdopt { .. }
+                            | DfsNamespaceJobFrame::CrossShardDirFinish { .. }
+                    ) {
+                        job.updated_at = time::OffsetDateTime::now_utc();
+                        self.persist_namespace_job(&job)?;
+                    }
                     if let Some(parked) = self.park_refused_namespace_step(&job, &frame, &error)? {
                         return Err(parked);
                     }
@@ -3662,6 +3716,34 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         job.completed_at = Some(now);
         self.persist_namespace_job(&job)?;
         Ok(job)
+    }
+
+    /// The last directory-move frame may yield after the parent timestamp is
+    /// prepared or committed, before the job advances. Every driver finishes
+    /// the same parent update.
+    fn touch_directory_move_parent(
+        &mut self,
+        job: &DfsNamespaceJobRecord,
+        source_root: &str,
+    ) -> Result<()> {
+        let Some(parent) = crate::posix_path::parent_posix_path(source_root) else {
+            return Ok(());
+        };
+        if self.routed_namespace_primary_for_path(&parent)?.is_some() {
+            return Ok(());
+        }
+        let _plan = self.namespace_execution.begin_independent_planning();
+        self.clear_metadata_lookup_cache();
+        self.publish_from_current_rows(|service| {
+            let object = service.directory_modified_metadata(&parent)?;
+            let operation_id = Self::cross_shard_job_phase_operation_id(job, "touch-source-parent");
+            service.put_visible_object_and_version_with_operation_id(
+                &object,
+                None,
+                Some(operation_id),
+            )?;
+            Ok(())
+        })
     }
 
     /// The source-side half of a cross-shard move, applied after the
