@@ -132,15 +132,20 @@ impl TableReader {
     }
 }
 
-/// A bounded write-behind interval. The WAL already owns these exact
-/// decisions; retained operations are used only if a second handle needs
-/// the ordinary incremental table stream before the next checkpoint.
+// Amortize table-log appends without making one foreground write encode
+// a whole checkpoint interval. WAL bytes estimate the batch size; ordinary
+// records leave headroom for the last operation in a compact u16 document.
+const PRIVATE_PROJECTION_BATCH_BYTES: u64 = 32 * 1024;
+
+/// Journaled operations since the last complete batch in the table log.
+/// A joining reader or a checkpoint may need this suffix before it fills.
 #[derive(Clone, Debug, Default)]
 pub(super) struct BufferedProjection {
     pub(super) bytes: u64,
     ops: Vec<DfsMetadataTableOp>,
     proof: Option<DfsMetadataPrefixProof>,
 }
+
 impl BufferedProjection {
     fn push(&mut self, op: DfsMetadataTableOp, bytes: u64, proof: &DfsMetadataPrefixProof) {
         self.bytes = self.bytes.saturating_add(bytes);
@@ -208,7 +213,7 @@ impl LocalSobjMetadataBackend {
             .map(|r| r.private(&self.root))
             .transpose()?
             .flatten();
-        if guard.is_none() {
+        if guard.is_none() || self.buffered_projection.bytes >= PRIVATE_PROJECTION_BATCH_BYTES {
             self.publish_buffered_projection()?;
         }
         Ok(guard)
