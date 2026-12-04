@@ -529,6 +529,18 @@ view, mount settings, and reconciliation activity out of the everyday file
 list. Disaster-recovery operations such as clearing fenced placement authority
 remain explicit operator commands; they are not ordinary Files actions.
 
+On Windows and Linux, **Settings > System > Environment setup** checks the
+components for simple-native SIFS workspaces on the computer running the app.
+If a prerequisite needs attention at startup, choose **Review setup** to see
+the proposed changes, or **Later** to dismiss the prompt for this session.
+**Confirm setup** starts the listed actions and Sinomo checks the results.
+Git and the Rust compiler have separate, optional setup actions.
+
+Windows uses Client for NFS for an [NFS-backed workspace](../nfs-architecture.md).
+Linux checks bubblewrap, `fusermount3`, and `/dev/fuse`. Package setup uses
+APT, DNF, or pacman where available. Use **Recheck** after changing device
+access, installing tools manually, or completing a requested Windows restart.
+
 On supported desktop platforms, an operator can also mount a subtree through
 the host filesystem:
 

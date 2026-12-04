@@ -159,6 +159,11 @@ impl BackgroundWorkController {
         }
 
         let update_changed = crate::updates::pump(&self.shared);
+        #[cfg(any(windows, target_os = "linux"))]
+        let update_changed = {
+            let environment = self.shared.borrow().environment.clone();
+            (!chat_only && environment.pump()) || update_changed
+        };
         let appearance_changed = !chat_only && self.shared.pump_system_appearance();
         let layout_changed = update_changed
             || appearance_changed
@@ -831,9 +836,11 @@ fn build_shell_body(shared: Shared, ready: bool) -> WidgetPod {
         .app_update
         .select_named("app update restart surface", |v| usize::from(v.busy));
     let tabs = super::dock::workspace_body(&shared);
+    let body = Flex::vertical().with_child(crate::updates::banner(shared.clone()));
+    #[cfg(any(windows, target_os = "linux"))]
+    let body = body.with_child(crate::ui::environment_setup::banner(&shared));
     WidgetPod::new(
-        Flex::vertical()
-            .with_child(crate::updates::banner(shared))
+        body
             .align_items(Alignment::Stretch)
             .with_item(
                 SwitchView::new()

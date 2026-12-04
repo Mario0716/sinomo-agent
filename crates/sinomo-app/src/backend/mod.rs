@@ -12,6 +12,8 @@ pub mod app_config;
 pub mod chat_engine;
 pub mod cluster;
 pub mod config;
+#[cfg(any(windows, target_os = "linux"))]
+pub(crate) mod environment;
 pub mod modules;
 pub mod mounts;
 pub mod observe;

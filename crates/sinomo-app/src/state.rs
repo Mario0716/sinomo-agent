@@ -369,6 +369,8 @@ pub struct AppState {
     pub(crate) reports: crate::ui::reports::ReportHost,
     pub(crate) window_placement: crate::restoration::WindowPlacement,
     pub(crate) updates: crate::updates::AppUpdates,
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(crate) environment: Rc<crate::ui::environment_setup::EnvironmentSetup>,
     pub active_tab: Tab,
     pub(crate) workspace_tabs: Vec<Rc<WorkspaceTab>>,
     /// The state of every chat tab. Chats live here rather than inside their tabs so a
@@ -446,6 +448,8 @@ impl AppState {
             #[cfg(all(feature="desktop", any(target_os="linux",target_os="windows",target_os="macos")))]
             reports: crate::ui::reports::ReportHost::new(&data_dir),
             updates: crate::updates::AppUpdates::default(),
+            #[cfg(any(windows, target_os = "linux"))]
+            environment: Default::default(),
             window_placement: crate::restoration::load(&data_dir)
                 .ok()
                 .flatten()
@@ -498,6 +502,8 @@ impl AppState {
             #[cfg(all(feature="desktop", any(target_os="linux",target_os="windows",target_os="macos")))]
             reports: crate::ui::reports::ReportHost::new(&data_dir),
             updates: crate::updates::AppUpdates::default(),
+            #[cfg(any(windows, target_os = "linux"))]
+            environment: Default::default(),
             window_placement: crate::restoration::WindowPlacement::default(),
             active_tab: Tab::Sinomo,
             workspace_tabs: Vec::new(),

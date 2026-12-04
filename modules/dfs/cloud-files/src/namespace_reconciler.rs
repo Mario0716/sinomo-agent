@@ -190,6 +190,10 @@ pub enum CloudFilesNamespaceAction {
 }
 
 impl CloudFilesNamespaceAction {
+    fn is_mount_root_directory_upsert(&self, root: &str) -> bool {
+        matches!(self, Self::Upsert { path, kind, .. } if path == root && kind == "directory")
+    }
+
     fn paths(&self) -> Vec<&str> {
         match self {
             Self::Upsert { path, .. } | Self::Remove { path, .. } => vec![path],
@@ -248,6 +252,16 @@ pub struct CloudFilesNamespaceConflict {
     pub action: CloudFilesNamespaceAction,
     pub local_states: BTreeMap<String, CloudFilesLocalPathState>,
     pub detail: String,
+}
+
+impl CloudFilesNamespaceConflict {
+    fn is_legacy_mount_root_placeholder_conflict(&self, root: &str) -> bool {
+        self.action.is_mount_root_directory_upsert(root)
+            && self.local_states.len() == 1
+            && matches!(self.local_states.get(root),
+                Some(CloudFilesLocalPathState::Dirty { detail })
+                    if detail == "Cloud Files placeholder is not in sync")
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
@@ -3151,6 +3165,11 @@ impl CloudFilesNamespaceReconciler {
             .retain(|_, conflict| !legacy_ancestor_conflict_fanout(&conflict.detail));
         let migrated_ancestor_conflict_fanout =
             state.startup_conflicts.len() != startup_conflicts_before_migration;
+        let prior_conflict_count = state.conflicts.len();
+        state
+            .conflicts
+            .retain(|_, conflict| !conflict.is_legacy_mount_root_placeholder_conflict(&root));
+        let removed_root_conflict = state.conflicts.len() != prior_conflict_count;
         let legacy_manifest = std::mem::take(&mut state.legacy_manifest);
         let (manifest_store, manifest, replay_removed_manifest, migrated_legacy_manifest) =
             CloudFilesManifestStore::open(&reconciliation_dir, legacy_manifest)?;
@@ -3193,6 +3212,7 @@ impl CloudFilesNamespaceReconciler {
         if !reconciler.state_path.exists()
             || migrated_legacy_manifest
             || migrated_ancestor_conflict_fanout
+            || removed_root_conflict
             || projection_summary_changed
         {
             reconciler.persist()?;
@@ -3897,6 +3917,11 @@ impl CloudFilesNamespaceReconciler {
                 progress.reconciled_local_operation_ids.push(operation_id);
                 continue;
             }
+            // Registration owns the mount directory. Only its children have
+            // projected identities for which the CFAPI in-sync bit is evidence.
+            if action.is_mount_root_directory_upsert(&self.root) {
+                continue;
+            }
             let local_states = self.local_states_for_action(&action, effects)?;
             if local_states
                 .values()
@@ -4186,6 +4211,11 @@ impl CloudFilesNamespaceReconciler {
         let Some(inflight) = self.state.inflight_effect.clone() else {
             return Ok(());
         };
+        if inflight.action.is_mount_root_directory_upsert(&self.root) {
+            let previous = self.state.clone();
+            finish_inflight_state(&mut self.state)?;
+            return self.persist_or_restore(previous);
+        }
         let mut completed = self.state.clone();
         finish_inflight_state(&mut completed)?;
         ensure_state_fits(&completed)?;
@@ -6719,6 +6749,132 @@ mod tests {
     fn open_reconciler(root: &TestRoot) -> CloudFilesNamespaceReconciler {
         CloudFilesNamespaceReconciler::open(&root.data_dir(), "mount-a", "/services")
             .expect("open reconciler")
+    }
+
+    fn directory_upsert(path: &str, id: &str, sequence: u64) -> CloudFilesNamespaceFeedEvent {
+        CloudFilesNamespaceFeedEvent::Upsert {
+            path: path.into(),
+            object_id: "directory-object".into(),
+            version: "directory-version".into(),
+            kind: "directory".into(),
+            content_hash: None,
+            content_size_bytes: None,
+            provenance: provenance(id, sequence, None),
+        }
+    }
+
+    #[test]
+    fn mount_root_directory_upsert_advances_cursor_and_preserves_child_conflict() {
+        for mounted_root in ["/", "/services"] {
+            let data = TestRoot::new("mount-root-directory");
+            let open = || {
+                CloudFilesNamespaceReconciler::open(&data.data_dir(), "mount-a", mounted_root)
+                    .unwrap()
+            };
+            let mut reconciler = open();
+            let child = "/services/report.txt";
+            let mut effects = FakeEffects::default();
+            for path in [mounted_root, child] {
+                effects.states.insert(
+                    path.into(),
+                    CloudFilesLocalPathState::Dirty {
+                        detail: "Cloud Files placeholder is not in sync".into(),
+                    },
+                );
+            }
+            let events = vec![
+                directory_upsert(mounted_root, "root-update", 1),
+                upsert("child-update", 2, None),
+            ];
+            let progress = reconciler
+                .reconcile_batch(batch(0, 2, events), &mut effects)
+                .unwrap();
+            assert!(progress.cursor_advanced);
+            assert_eq!(progress.conflicts_recorded, 1);
+            assert_eq!(effects.conflicts[0].event_id, "child-update");
+            assert!(effects.applied.is_empty());
+            drop(reconciler);
+            let reopened = open();
+            assert_eq!(reopened.cursor_for(&cursor(0)).unwrap(), Some(&cursor(2)));
+            assert!(reopened.conflicts().contains_key("child-update"));
+            assert!(!reopened.manifest().contains_key(mounted_root));
+        }
+    }
+
+    #[test]
+    fn open_retires_only_mount_root_directory_conflict_with_legacy_placeholder_evidence() {
+        let data = TestRoot::new("legacy-root-conflict");
+        let mut reconciler = open_reconciler(&data);
+        let root = "/services";
+        let dirty = CloudFilesLocalPathState::Dirty {
+            detail: "Cloud Files placeholder is not in sync".into(),
+        };
+        for (id, path, evidence) in [
+            ("legacy-root", root, dirty.clone()),
+            ("dirty-child", "/services/child", dirty),
+            (
+                "pending-root",
+                root,
+                CloudFilesLocalPathState::Pending {
+                    operation_id: "local-op".into(),
+                },
+            ),
+        ] {
+            let (_, action) = event_action(&directory_upsert(path, id, 1), root).unwrap();
+            reconciler.state.conflicts.insert(
+                id.into(),
+                CloudFilesNamespaceConflict {
+                    event_id: id.into(),
+                    action,
+                    local_states: BTreeMap::from([(path.into(), evidence)]),
+                    detail: "remote namespace change intersects a dirty or pending local path"
+                        .into(),
+                },
+            );
+        }
+        reconciler.persist().unwrap();
+        drop(reconciler);
+
+        let reopened = open_reconciler(&data);
+        let persisted = load_reconciliation_state(reopened.state_path())
+            .unwrap()
+            .unwrap();
+        assert_eq!(persisted.conflicts, *reopened.conflicts());
+        assert_eq!(
+            persisted
+                .conflicts
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["dirty-child", "pending-root"]
+        );
+    }
+
+    #[test]
+    fn inflight_mount_root_directory_upsert_finishes_without_a_placeholder() {
+        let data = TestRoot::new("inflight-root-upsert");
+        let mut reconciler = open_reconciler(&data);
+        let event = directory_upsert("/services", "root-update", 1);
+        let (_, action) = event_action(&event, "/services").unwrap();
+        reconciler.state.inflight_effect = Some(CloudFilesPendingNamespaceEffect {
+            event_id: "root-update".into(),
+            shard_key: cursor(0).shard_key().unwrap(),
+            journal_sequence: 1,
+            action,
+            resolving_conflict_event_id: None,
+        });
+        reconciler.persist().unwrap();
+        drop(reconciler);
+
+        let mut reopened = open_reconciler(&data);
+        let mut effects = FakeEffects::default();
+        reopened
+            .reconcile_batch(batch(0, 1, vec![event]), &mut effects)
+            .unwrap();
+        assert!(effects.applied.is_empty());
+        assert!(reopened.state.inflight_effect.is_none());
+        assert!(reopened.manifest().is_empty());
+        assert_eq!(reopened.cursor_for(&cursor(0)).unwrap(), Some(&cursor(1)));
     }
 
     #[test]
