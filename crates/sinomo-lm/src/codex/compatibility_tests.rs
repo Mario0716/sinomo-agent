@@ -21,7 +21,15 @@ fn request(model: &str) -> CodexModelRequest {
 
 #[test]
 fn new_models_use_responses_lite() {
-    for model in ["gpt-6.1-sol", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna"] {
+    for model in [
+        "gpt-6.2-sol",
+        "gpt-6.2-astra",
+        "gpt-6.1-terra",
+        "gpt-6.1-sol",
+        "gpt-6-astra",
+        "gpt-6-sol",
+        "gpt-6-luna",
+    ] {
         let payload = openai_responses_codex_payload(&request(model));
         assert!(payload.get("instructions").is_none());
         assert!(payload.get("tools").is_none());
@@ -103,6 +111,9 @@ fn catalog_exposes_models_efforts_and_tiers_without_claiming_account_access() {
     assert_eq!(
         crate::provider_known_model_ids("codex"),
         vec![
+            "gpt-6.2-sol",
+            "gpt-6.2-astra",
+            "gpt-6.1-terra",
             "gpt-6.1-sol",
             "gpt-6-astra",
             "gpt-6-sol",
@@ -343,7 +354,7 @@ fn model_discovery_and_lite_custom_tool_continuation_work_over_http() {
     let (base_url, server) = test_server(|listener| {
         let mut stream = accept_expected(&listener, "model discovery");
         let (headers, _) = read_http_request_parts(&mut stream);
-        assert!(headers.starts_with("GET /models?client_version=0.155.0 "));
+        assert!(headers.starts_with("GET /models?client_version=0.173.0 "));
         let catalog = serde_json::json!({"models":[{"slug":"gpt-6-astra", "visibility":"list", "priority":1}]}).to_string();
         write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{catalog}", catalog.len()).unwrap();
         for turn in 0..2 {

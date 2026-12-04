@@ -190,7 +190,7 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let account = a
+        let (account, _) = a
             .service
             .connect_provider(
                 db.as_ref(),

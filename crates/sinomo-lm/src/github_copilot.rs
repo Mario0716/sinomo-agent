@@ -82,6 +82,25 @@ impl GitHubCopilotProvider {
         self.config.token_store_path.clone()
     }
 
+    pub(crate) fn signed_in_user(&self, token: &str) -> Result<(u64, String), String> {
+        #[derive(Deserialize)]
+        struct User {
+            id: u64,
+            login: String,
+        }
+        let user: User = self
+            .http
+            .get("https://api.github.com/user")
+            .headers(github_oauth_headers())
+            .bearer_auth(token)
+            .timeout(std::time::Duration::from_secs(15))
+            .send()
+            .and_then(|response| response.error_for_status())
+            .and_then(|response| response.json())
+            .map_err(|_| "Could not retrieve the signed-in GitHub account.".to_owned())?;
+        Ok((user.id, user.login))
+    }
+
     pub fn device_login_start(&self) -> Result<GitHubDeviceCode, LanguageModelError> {
         let url = format!(
             "https://{}/login/device/code",

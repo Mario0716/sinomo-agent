@@ -624,6 +624,7 @@ mod tests {
             let id = provider.id();
             let model = crate::effective_model_name(id, crate::PROVIDER_DEFAULT_MODEL);
             let mut account = ProviderAccountConfig {
+                login_identity: None,
                 node_account: None,
                 provider: id.into(),
                 account: "work".into(),
@@ -720,6 +721,57 @@ mod migration_tests {
     use super::*;
     use serde_json::json;
     use sinomo_runtime::config::ConfigWriteTarget;
+    #[test]
+    fn named_codex_model_discovery_uses_the_selected_vault_binding() {
+        let tmp = sinomo_testdir::TestDir::new("named-codex-model-discovery");
+        let data = SinomoDataDir::new(&tmp);
+        let reference = ItemRef {
+            item: Id::generate(),
+            owner_key: [7; 32],
+        };
+        let other = ItemRef {
+            item: Id::generate(),
+            owner_key: [5; 32],
+        };
+        let doc = json!({"accounts":[
+            {"provider":"codex","account":"work","credential_ref":reference.encode()},
+            {"provider":"codex","account":"default","credential_ref":other.encode()}
+        ]});
+        crate::model_config_store()
+            .unwrap()
+            .set(
+                &data,
+                None,
+                crate::LM_PROVIDER_CONFIG_KEY,
+                doc,
+                ConfigWriteTarget::Local,
+            )
+            .unwrap();
+        let _host = ModelVaultHost::bind(
+            &data,
+            Arc::new(move |call| {
+                assert_eq!(call.reference, reference);
+                assert!(matches!(
+                    call.action,
+                    VaultAction::OAuth {
+                        provider: RenewalProtocol::Codex,
+                        kind: OAuthOperation::Models,
+                        ..
+                    }
+                ));
+                Ok(json!(["account-only-model"]))
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            crate::provider_model_ids_for_named_account(&data, "codex", Some("work")).unwrap(),
+            ["account-only-model"]
+        );
+        assert!(
+            crate::provider_model_ids_for_named_account(&data, "codex", Some("removed")).is_err()
+        );
+    }
+
     #[test]
     fn reading_retained_settings_preserves_the_source_and_new_writes_reject_plaintext() {
         let tmp = sinomo_testdir::TestDir::new("vault-retained-settings");
@@ -1031,7 +1083,11 @@ pub fn acquire_device_credential(
                     .poll_device_credential(&device.device_code)
                     .map_err(failure)?;
                 if let Some(token) = result.access_token {
-                    return Ok(SecretValue::new(serde_json::json!({"github_token":token,"source":"device-login","created_at_unix":crate::unix_timestamp()}).to_string()));
+                    let (id, login) = client.signed_in_user(&token)?;
+                    return Ok(SecretValue::new(serde_json::json!({
+                        "github_token": token, "source": "device-login", "created_at_unix": crate::unix_timestamp(),
+                        "github_user_id": id, "github_login": login
+                    }).to_string()));
                 }
                 match result.error.as_deref() {
                     None | Some("authorization_pending") => (),

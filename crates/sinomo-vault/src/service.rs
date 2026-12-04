@@ -503,12 +503,11 @@ impl VaultService {
                         credential,
                         scopes,
                     } => {
-                        reply.reference = Some(
-                            self.connect_provider(
-                                cluster, &store, &local, target, credential, scopes,
-                            )
-                            .await?,
-                        );
+                        let (reference, account) = self
+                            .connect_provider(cluster, &store, &local, target, credential, scopes)
+                            .await?;
+                        reply.reference = Some(reference);
+                        reply.provider_account = Some(account);
                     }
                     OperatorCommand::Backup {
                         references,

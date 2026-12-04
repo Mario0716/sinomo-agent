@@ -366,7 +366,7 @@ async fn saved_provider_review_observes_withdrawals_and_reapproval_issues_a_fres
         "provider.deepseek.chat".into(),
         "https://fixture.invalid/chat".into(),
     )];
-    let r = owner
+    let (r, _) = owner
         .service
         .connect_provider(
             db.as_ref(),
@@ -414,7 +414,7 @@ async fn saved_provider_review_observes_withdrawals_and_reapproval_issues_a_fres
     let (head, revoked) = authority::resolve(db.as_ref(), &cluster, &r, &owner.node, None)
         .await
         .unwrap();
-    assert_eq!(connect(effect_epoch(&head, &revoked)).await.unwrap(), r);
+    assert_eq!(connect(effect_epoch(&head, &revoked)).await.unwrap().0, r);
     let (head, restored) = authority::resolve(db.as_ref(), &cluster, &r, &owner.node, None)
         .await
         .unwrap();

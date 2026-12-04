@@ -985,6 +985,8 @@ pub enum ChatSessionCommand {
     },
     FetchModels {
         provider: String,
+        #[serde(default)]
+        account: Option<String>,
     },
     FetchAgents,
     RealtimeHandoff {
@@ -1103,6 +1105,8 @@ pub enum ChatEvent {
     },
     Models {
         provider: String,
+        #[serde(default)]
+        account: Option<String>,
         models: Vec<String>,
     },
     Agents {

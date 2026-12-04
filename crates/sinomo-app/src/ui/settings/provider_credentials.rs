@@ -54,7 +54,8 @@ impl Request {
         SettingsOperationPayload::Providers((|| {
             let scopes = sinomo_lm::vault::provider_connection_scopes(&target)?;
             let new = matches!(target.expected, AccountExpectation::New);
-            let (provider, account) = (target.provider.clone(), target.account.clone());
+            let provider = target.provider.clone();
+            let requested_name = target.account.clone();
             let credential = match input {
                 Input::Credential(credential) => credential,
                 Input::Authorization { login, code } => {
@@ -72,7 +73,7 @@ impl Request {
                     ))
                 }
             };
-            sinomo_client::vault::manage(
+            let reply = sinomo_client::vault::manage(
                 &backend.data_dir,
                 passphrase,
                 OperatorCommand::ConnectProvider {
@@ -84,6 +85,7 @@ impl Request {
             let refresh_error = |e: String| {
                 format!("Credential connected. Refresh Providers to reload the account. {e}")
             };
+            let account = reply.provider_account.unwrap_or(requested_name);
             mark_provider_health_stale(backend.config.as_ref(), &provider, &account)
                 .map_err(&refresh_error)?;
             let effect = if new {
@@ -163,9 +165,7 @@ impl SettingsState {
     fn new_provider_target(&self) -> ProviderAccountTarget {
         ProviderAccountTarget {
             provider: self.provider_add_provider().into(),
-            account: sinomo_runtime::api::lm::normalize_provider_account_name(Some(
-                &self.provider_add_account,
-            )),
+            account: self.provider_add_account.trim().into(),
             base: trimmed(&self.provider_add_base_url),
             model: trimmed(&self.provider_add_model),
             openrouter_upstreams: self.provider_add_upstreams.clone(),
@@ -258,7 +258,8 @@ fn run(s: &Shared) {
             return;
         }
         let duplicate = st.provider_editor.as_ref().is_some_and(|e| {
-            matches!(e.target.expected, AccountExpectation::New)
+            e.mode == Mode::NewKey
+                && matches!(e.target.expected, AccountExpectation::New)
                 && st
                     .provider_forms
                     .iter()
@@ -274,7 +275,7 @@ fn run(s: &Shared) {
             }
             if duplicate {
                 return Err(
-                    "An account with this name already exists. Choose another name under Advanced."
+                    "This name is in use. Leave the account name empty to assign one automatically."
                         .into(),
                 );
             }
@@ -345,13 +346,13 @@ pub(super) fn view(s: &Shared, r: &ThemeReader, adding: bool) -> impl Widget + u
             .fill_width(true)
             .max_width(650.0);
         if adding
-            && let Some(form) = settings
-                .provider_forms
-                .iter()
-                .find(|f| f.provider == e.target.provider && f.account == e.target.account)
+            && let Some(form) = settings.provider_forms.iter().find(|f| {
+                f.provider == e.target.provider
+                    && (e.target.account.is_empty() || f.account == e.target.account)
+            })
         {
             let state = s.clone();
-            let (provider, account) = (e.target.provider.clone(), e.target.account.clone());
+            let (provider, account) = (form.provider.clone(), form.account.clone());
             let needs_sign_in = e.mode == Mode::SignIn
                 && (form.credential_ref.is_none()
                     || form.chat_access == Some(vault::provider::ChatAccess::Missing));
@@ -360,14 +361,10 @@ pub(super) fn view(s: &Shared, r: &ThemeReader, adding: bool) -> impl Widget + u
             } else {
                 "View account access"
             };
-            return WidgetPod::new(
-                body.with_child(primary_label(
+            body = body
+                .with_child(primary_label(
                     &s,
                     format!("{name} · {account} is already configured."),
-                ))
-                .with_child(muted_label(
-                    &s,
-                    "To add another account, enter a different name under Advanced.",
                 ))
                 .with_child(
                     sui::Button::new(action)
@@ -384,8 +381,7 @@ pub(super) fn view(s: &Shared, r: &ThemeReader, adding: bool) -> impl Widget + u
                                 st.edit_credential(index, Mode::SignIn);
                             }
                         }),
-                ),
-            );
+                );
         }
         if !adding {
             body = body.with_child(crate::ui::provider_icons::with_label(
@@ -529,17 +525,6 @@ pub(super) fn view(s: &Shared, r: &ThemeReader, adding: bool) -> impl Widget + u
             }
             let waker = state.borrow().waker.clone();
             let mut st = state.settings_mut();
-            if st.provider_forms.iter().any(|f| {
-                matches!(target.expected, AccountExpectation::New)
-                    && f.provider == target.provider
-                    && f.account == target.account
-            }) {
-                st.provider_credential_error(
-                    "An account with this name already exists. Choose another name under Advanced."
-                        .into(),
-                );
-                return;
-            }
             let Some(e) = &mut st.provider_editor else {
                 return;
             };
@@ -962,7 +947,7 @@ mod tests {
         {
             let mut st = shared.settings_mut();
             let login = st.device_login.as_mut().expect("device login started");
-            assert_eq!((&*login.provider, &*login.account), ("codex", "default"));
+            assert_eq!((&*login.provider, &*login.account), ("codex", ""));
             // Deliver a synthetic provider reply through the real event pump.
             let (tx, rx) = mpsc::channel();
             login.rx = rx;
@@ -1017,6 +1002,32 @@ mod tests {
         }
         app.run_until_idle()?;
         choose("Claude")?;
+        // An existing account is visible alongside the direct new sign-in.
+        window
+            .get_by_role(sui::SemanticsRole::Link)
+            .with_name("Open Claude sign-in")
+            .expect()
+            .to_be_visible()?;
+        assert!(
+            shared
+                .settings()
+                .provider_editor
+                .as_ref()
+                .unwrap()
+                .target
+                .account
+                .is_empty()
+        );
+        assert!(
+            shared
+                .settings()
+                .provider_editor
+                .as_ref()
+                .unwrap()
+                .target
+                .model
+                .is_none()
+        );
         button("Sign in to this account").click()?;
         window
             .get_by_role(sui::SemanticsRole::Link)

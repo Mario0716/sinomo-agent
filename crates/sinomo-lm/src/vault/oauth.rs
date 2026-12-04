@@ -112,9 +112,8 @@ pub fn refresh_credential<'a>(
             Provider::Claude => {
                 let old: ClaudeOAuthTokens =
                     serde_json::from_str(credential.expose_secret()).map_err(|_| Error::Invalid)?;
-                let refreshed =
-                    crate::claude::tokens_from_oauth_response(&reply, Some(old.refresh_token))
-                        .map_err(|_| Error::Uncertain)?;
+                let refreshed = crate::claude::tokens_from_oauth_response(&reply, Some(&old))
+                    .map_err(|_| Error::Uncertain)?;
                 serde_json::to_string(&refreshed).map_err(|_| Error::Invalid)?
             }
             Provider::GoogleCloud => {

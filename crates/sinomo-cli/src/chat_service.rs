@@ -1513,10 +1513,17 @@ impl HostedChatService {
                 events.push(wire::ChatEvent::Agents { agents, warning });
                 return accepted;
             }
-            wire::ChatSessionCommand::FetchModels { provider } => {
-                let models = sinomo_lm::provider_available_model_ids(provider).unwrap_or_default();
+            wire::ChatSessionCommand::FetchModels { provider, account } => {
+                let data = sinomo_runtime::local::SinomoDataDir::new(journal.data_dir());
+                let models = sinomo_lm::provider_model_ids_for_named_account(
+                    &data,
+                    provider,
+                    account.as_deref(),
+                )
+                .unwrap_or_default();
                 events.push(wire::ChatEvent::Models {
                     provider: provider.clone(),
+                    account: account.clone(),
                     models,
                 });
                 return accepted;
@@ -3557,9 +3564,18 @@ fn run_worker_command_cancellable(
                 }),
             }
         }
-        wire::ChatSessionCommand::FetchModels { provider } => {
-            let models = sinomo_lm::provider_available_model_ids(&provider).unwrap_or_default();
-            events.push(wire::ChatEvent::Models { provider, models });
+        wire::ChatSessionCommand::FetchModels { provider, account } => {
+            let models = sinomo_lm::provider_model_ids_for_named_account(
+                chat.data_dir(),
+                &provider,
+                account.as_deref(),
+            )
+            .unwrap_or_default();
+            events.push(wire::ChatEvent::Models {
+                provider,
+                account,
+                models,
+            });
         }
         wire::ChatSessionCommand::FetchAgents => {}
         wire::ChatSessionCommand::RealtimeHandoff {

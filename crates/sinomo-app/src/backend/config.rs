@@ -251,8 +251,8 @@ pub fn set_bool(client: &dyn ConfigClient, key: &str, value: bool) -> Result<(),
 /// The provider accounts offered in the chat composer: exactly the accounts configured and
 /// enabled in the cluster's `lm.providers` configuration (resolved cluster-over-local,
 /// the same registry the Settings tab reads). Returns an empty list when the cluster
-/// has no providers configured. Model lists are seeded with each account's configured default
-/// model when available and otherwise fetched on demand from `sinomo-lm`.
+/// has no providers configured. Each catalog starts with its effective default and includes
+/// offline suggestions, per-model settings and the last account-specific discovery.
 pub fn cluster_provider_summaries(client: &dyn ConfigClient) -> Vec<ProviderSummary> {
     let Some(config) = load_provider_config(client) else {
         return Vec::new();
@@ -265,6 +265,7 @@ pub fn cluster_provider_summaries(client: &dyn ConfigClient) -> Vec<ProviderSumm
         *counts.entry(provider).or_default() += 1;
     }
 
+    let health = load_provider_health(client);
     let mut summaries: Vec<ProviderSummary> = Vec::new();
     for account in config.accounts.iter().filter(|account| account.enabled) {
         let provider =
@@ -273,6 +274,32 @@ pub fn cluster_provider_summaries(client: &dyn ConfigClient) -> Vec<ProviderSumm
         if sinomo_lm::TaskDelegate::for_provider(&provider).is_some() {
             continue;
         }
+        let mut models = vec![sinomo_runtime::api::lm::effective_model_name(
+            &provider,
+            account
+                .default_model
+                .as_deref()
+                .filter(|m| !m.trim().is_empty())
+                .unwrap_or(sinomo_runtime::api::lm::PROVIDER_DEFAULT_MODEL),
+        )];
+        let stored = health
+            .accounts
+            .get(&provider_health_account_key(&provider, &account_name));
+        models.push(provider_default_model(&provider));
+        models.extend(sinomo_lm::provider_known_model_ids(&provider));
+        models.extend(
+            account
+                .model_options
+                .iter()
+                .map(|entry| entry.model.clone()),
+        );
+        models.extend(
+            stored
+                .into_iter()
+                .flat_map(|snapshot| snapshot.models.iter().cloned()),
+        );
+        let mut seen = std::collections::HashSet::new();
+        models.retain(|m| !m.trim().is_empty() && seen.insert(m.clone()));
         summaries.push(ProviderSummary {
             shared_account_id: account.node_account.as_ref().map(|s| s.id.clone()),
             id: provider.clone(),
@@ -282,12 +309,7 @@ pub fn cluster_provider_summaries(client: &dyn ConfigClient) -> Vec<ProviderSumm
                 &account_name,
                 counts.get(&provider).copied().unwrap_or(0),
             ),
-            models: vec![account.default_model.clone().unwrap_or_else(|| {
-                sinomo_runtime::api::lm::effective_model_name(
-                    &provider,
-                    sinomo_runtime::api::lm::PROVIDER_DEFAULT_MODEL,
-                )
-            })],
+            models,
             capabilities: provider_capabilities(&provider),
         });
     }
@@ -1044,6 +1066,7 @@ pub fn migrate_legacy_device_login_provider_accounts(
         upsert_provider_account_config(
             &mut config,
             ProviderAccountConfig {
+                login_identity: None,
                 node_account: None,
                 provider: provider.to_string(),
                 account: DEFAULT_PROVIDER_ACCOUNT.to_string(),
@@ -1284,8 +1307,25 @@ pub fn provider_forms(client: &dyn ConfigClient) -> Vec<ProviderForm> {
                 .filter(|s| s.provider == provider && s.account == account_name)
                 .map(|s| s.model.clone()),
             enabled: account.enabled,
-            supports_reasoning: model_supports_reasoning_effort(&provider, &default_model),
-            known_models: sinomo_lm::provider_known_model_ids(&provider),
+            supports_reasoning: model_supports_reasoning_effort(
+                &provider,
+                &sinomo_runtime::api::lm::effective_model_name(
+                    &provider,
+                    account
+                        .default_model
+                        .as_deref()
+                        .unwrap_or(sinomo_runtime::api::lm::PROVIDER_DEFAULT_MODEL),
+                ),
+            ),
+            known_models: sinomo_lm::provider_known_model_ids(&provider)
+                .into_iter()
+                .chain(
+                    account
+                        .model_options
+                        .iter()
+                        .map(|entry| entry.model.clone()),
+                )
+                .collect(),
             default_model,
             api_base_url: account.api_base_url.clone().unwrap_or_default(),
             reasoning_effort: account
@@ -1570,7 +1610,7 @@ pub fn run_provider_device_login(
     target: sinomo_runtime::api::vault::provider::ProviderAccountTarget,
     passphrase: sinomo_runtime::api::vault::SecretValue,
     on_prompt: impl FnOnce(String, String),
-) -> Result<(), String> {
+) -> Result<String, String> {
     use sinomo_runtime::api::vault::{RenewalProtocol, SecretValue, OperatorCommand};
     let protocol =
         RenewalProtocol::from_provider(&target.provider).ok_or("Unsupported provider sign-in.")?;
@@ -1582,7 +1622,8 @@ pub fn run_provider_device_login(
     let token = sinomo_lm::vault::acquire_device_credential(protocol, on_prompt)?;
     use sinomo_runtime::api::vault::provider::ProviderCredential;
     let scopes = sinomo_lm::vault::provider_connection_scopes(&target)?;
-    sinomo_client::vault::manage(
+    let requested_name = target.account.clone();
+    let reply = sinomo_client::vault::manage(
         data,
         passphrase,
         OperatorCommand::ConnectProvider {
@@ -1591,7 +1632,7 @@ pub fn run_provider_device_login(
             credential: ProviderCredential::New(token),
         },
     )?;
-    Ok(())
+    Ok(reply.provider_account.unwrap_or(requested_name))
 }
 
 /// Toggle a provider account enabled/disabled in `lm.providers`.
@@ -1658,11 +1699,39 @@ pub fn set_provider_model(
     provider: &str,
     account: &str,
     model: &str,
-) -> Result<(), String> {
-    let model = model.trim().to_string();
-    update_provider_account(client, provider, account, move |account| {
-        account.default_model = (!model.is_empty()).then_some(model);
-    })
+) -> Result<sinomo_runtime::config::ConfigWriteResult, String> {
+    let mut config = editable_provider_config(client)?;
+    let selected = config
+        .accounts
+        .iter_mut()
+        .find(|candidate| {
+            normalize_model_provider(&candidate.provider).as_deref() == Some(provider)
+                && normalize_provider_account_name(Some(&candidate.account)) == account
+        })
+        .ok_or("Provider account was removed.")?;
+    let model = optional_trimmed(model)
+        .map(|model| sinomo_runtime::api::lm::normalize_model_id_for_provider(provider, &model));
+    if config.default_provider.as_deref().and_then(normalize_model_provider).as_deref() == Some(provider)
+        && normalize_provider_account_name(config.default_account.as_deref()) == account
+        && config.default_model == selected.default_model
+    {
+        config.default_model.clone_from(&model);
+    }
+    selected.default_model = model;
+    let value = serde_json::to_value(config).map_err(|e| e.to_string())?;
+    client
+        .set(LM_PROVIDER_CONFIG_KEY, value, ConfigWriteTarget::Auto)
+        .map_err(|e| e.to_string())
+}
+
+impl ConfigItem {
+    pub fn apply_write(&mut self, write: sinomo_runtime::config::ConfigWriteResult) {
+        self.source = source_label(write.source);
+        self.value = compact(&write.value);
+        self.edit_value = editable_repr(self.edit_kind, &write.value);
+        self.bool_value = write.value.as_bool();
+        self.raw_value = write.value;
+    }
 }
 
 /// Set a provider account as the configured chat default in `lm.providers`.
@@ -1966,6 +2035,7 @@ pub fn set_provider_api_key(
         .ok_or("Enter a vault item reference for this provider account.")?
         .encode();
     update_provider_account(client, provider, account, move |account| {
+        account.login_identity = None;
         account.credential_ref = Some(reference);
         account.api_key = None;
     })
@@ -2010,6 +2080,7 @@ pub fn add_provider_account(
         None
     };
     let account_config = ProviderAccountConfig {
+        login_identity: None,
         node_account: None,
         provider: provider.clone(),
         account: account_name.clone(),
@@ -2044,6 +2115,7 @@ fn update_provider_account(
         })
         .cloned()
         .unwrap_or_else(|| ProviderAccountConfig {
+            login_identity: None,
             node_account: None,
             provider: provider.clone(),
             account: account_name.clone(),

@@ -160,6 +160,9 @@ pub struct ProviderAccountConfig {
     pub api_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_ref: Option<String>,
+    /// Provider-scoped digest of the signed-in user and workspace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_identity: Option<String>,
     #[serde(default = "provider_account_enabled_default")]
     pub enabled: bool,
     #[serde(
@@ -547,6 +550,16 @@ pub fn provider_health_account_key(provider: &str, account: &str) -> String {
         normalize_model_provider(provider).unwrap_or_else(|| provider.trim().to_string());
     let account = normalize_provider_account_name(Some(account));
     format!("{provider}:{account}")
+}
+
+pub fn unused_provider_account_name(label: &str, taken: impl Fn(&str) -> bool) -> String {
+    if !taken(label) {
+        return label.to_owned();
+    }
+    (2..)
+        .map(|n| format!("{label} ({n})"))
+        .find(|candidate| !taken(candidate))
+        .expect("account names have a free suffix")
 }
 
 pub fn normalize_provider_account_name(account: Option<&str>) -> String {

@@ -113,6 +113,102 @@ pub(super) fn pump(shared: &Shared) -> bool {
     changed
 }
 
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct CatalogAccount {
+    provider: String,
+    account: String,
+    credential: Option<String>,
+    base: String,
+}
+impl From<&ProviderForm> for CatalogAccount {
+    fn from(form: &ProviderForm) -> Self {
+        Self {
+            provider: form.provider.clone(),
+            account: form.account.clone(),
+            credential: form.credential_ref.clone(),
+            base: form.api_base_url.clone(),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct ModelDiscovery {
+    catalogs: BTreeMap<CatalogAccount, Vec<String>>,
+    pending: Option<(CatalogAccount, mpsc::Receiver<Vec<String>>)>,
+}
+
+impl ModelDiscovery {
+    pub(super) fn models(&self, form: &ProviderForm) -> &[String] {
+        self.catalogs
+            .get(&CatalogAccount::from(form))
+            .map_or(&[], Vec::as_slice)
+    }
+}
+
+/// Fetch each visible account once per visit. A model edit leaves this worker alone.
+pub(super) fn pump_model_discovery(shared: &Shared) -> bool {
+    if shared.active_tab() != Tab::Settings {
+        return false;
+    }
+    let wake = shared.borrow().waker.clone();
+    let mut st = shared.settings_mut_unpublished();
+    if st.selected != Some(SettingsSection::Providers)
+        || st.provider_add_open
+        || st.provider_editor.is_some()
+    {
+        return false;
+    }
+    let mut changed = false;
+    if let Some((key, rx)) = &st.model_discovery.pending {
+        let models = match rx.try_recv() {
+            Ok(models) => models,
+            Err(mpsc::TryRecvError::Empty) => return false,
+            Err(_) => Vec::new(),
+        };
+        let key = key.clone();
+        st.model_discovery.pending = None;
+        if !models.is_empty()
+            && st
+                .provider_forms
+                .iter()
+                .any(|f| CatalogAccount::from(f) == key)
+        {
+            st.model_discovery.catalogs.insert(key, models);
+            changed = true;
+        }
+    }
+    let target = st
+        .provider_forms
+        .iter()
+        .filter(|f| f.enabled && f.signed_in && TaskDelegate::for_provider(&f.provider).is_none())
+        .filter(|f| {
+            f.credential_ref.is_none()
+                || f.chat_access
+                    == Some(sinomo_runtime::api::vault::provider::ChatAccess::Authorized)
+        })
+        .map(CatalogAccount::from)
+        .find(|key| !st.model_discovery.catalogs.contains_key(key));
+    if let Some(key) = target {
+        let data = st.data_dir.clone();
+        let (tx, rx) = mpsc::channel();
+        st.model_discovery.catalogs.insert(key.clone(), Vec::new());
+        st.model_discovery.pending = Some((key.clone(), rx));
+        thread::spawn(move || {
+            let models = sinomo_lm::provider_model_ids_for_named_account(
+                &data,
+                &key.provider,
+                Some(&key.account),
+            )
+            .unwrap_or_default();
+            let _ = tx.send(models);
+            if let Some(wake) = wake {
+                wake.wake();
+            }
+        });
+    }
+    changed
+}
+
 pub(super) fn label(
     form: &ProviderForm,
     answers: &BTreeMap<Id, bool>,
