@@ -1826,11 +1826,9 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
         .entered();
         let configured_file_system = self.refresh_file_history_for_publication(base_object)?;
         drop(history_span);
-        let mut planning_span = Some(
-            tracing::trace_span!(target: "sinomo.perf", "dfs.commit.phase",
+        let planning_span = tracing::trace_span!(target: "sinomo.perf", "dfs.commit.phase",
             stage = "dfs.commit.phase", phase = "plan")
-            .entered(),
-        );
+        .entered();
         let prepare_started = Instant::now();
         let durable_nodes: BTreeSet<NodeId> = match named_holders.as_ref() {
             Some(named) => named.clone(),
@@ -2127,6 +2125,7 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                             message: "write retry differs from its immutable preparation".into(),
                         });
                     }
+                    drop(planning_span);
                     self.commit_stored_prepared_operation(&digest)?
                 } else {
                     let transaction =
@@ -2190,24 +2189,26 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                         &committed_object,
                         &transaction,
                     );
+                    let payload = DfsPreparedOperationPayload::for_namespace_transaction(
+                        DfsPreparedOperationScope {
+                            file_system_id: intent.file_system_id.clone(),
+                            shard_id,
+                            owner_epoch: selected_shard.as_ref().map_or(0, |shard| shard.epoch),
+                            operation_id,
+                        },
+                        expected_object_versions,
+                        expected_path_occupants,
+                        transaction,
+                        receipts.clone(),
+                        Some(pending_intent_record.clone()),
+                        Some(intent_record.clone()),
+                        durable_nodes.iter().cloned().collect(),
+                        None,
+                        completion,
+                    )?;
+                    drop(planning_span);
                     self.publish_prepared_operation_with_file_system(
-                        DfsPreparedOperationPayload::for_namespace_transaction(
-                            DfsPreparedOperationScope {
-                                file_system_id: intent.file_system_id.clone(),
-                                shard_id,
-                                owner_epoch: selected_shard.as_ref().map_or(0, |shard| shard.epoch),
-                                operation_id,
-                            },
-                            expected_object_versions,
-                            expected_path_occupants,
-                            transaction,
-                            receipts.clone(),
-                            Some(pending_intent_record.clone()),
-                            Some(intent_record.clone()),
-                            durable_nodes.iter().cloned().collect(),
-                            None,
-                            completion,
-                        )?,
+                        payload,
                         configured_file_system.as_ref(),
                     )?
                 };
@@ -2257,7 +2258,6 @@ impl<T: DfsMessageTransport> NetworkedDfsService<T> {
                 }
             }
         }
-        drop(planning_span);
         let prepare_ms = prepare_started.elapsed().as_millis();
         let backend_started = Instant::now();
         self.record_message_committed_work(DfsMessageCommittedWork {
