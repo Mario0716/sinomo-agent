@@ -286,13 +286,33 @@ fn native_private_interval_reopens_before_background_snapshot_install() {
         &runtime.runtime_handle(),
     )
     .unwrap();
-    browser
-        .write_file(crate::DaemonDfsBrowserWriteFileRequest {
-            path: "/services/checkpoint-private.bin".into(),
-            bytes: vec![37; 4096],
-        })
-        .unwrap();
     let shard = DfsMetadataShardId::new(&config.shard_id);
+    let live_root = crate::local_dfs_metadata_shard_path(runtime.data_dir(primary), &shard);
+    let log = crate::metadata_table_store::metadata_table_path(&live_root);
+    let log_len = || match std::fs::metadata(&log) {
+        Ok(metadata) => metadata.len(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(error) => panic!("inspect materialized log: {error}"),
+    };
+    let mut previous = log_len();
+    let mut batches = 0;
+    for value in 0..96 {
+        browser
+            .write_file(crate::DaemonDfsBrowserWriteFileRequest {
+                path: format!("/services/checkpoint-private-{value}.bin"),
+                bytes: vec![value; 4096],
+            })
+            .unwrap();
+        let current = log_len();
+        if current > previous {
+            batches += 1;
+        }
+        previous = current;
+    }
+    assert!(
+        batches >= 2,
+        "publish intermediate cuts before the full checkpoint"
+    );
     let root = sinomo_testdir::TestDir::new("private-checkpoint-copy");
     copy_native_shard(&runtime, &config, root.path());
     drop(browser);
@@ -302,6 +322,19 @@ fn native_private_interval_reopens_before_background_snapshot_install() {
         backend.buffered_projection.bytes > 0,
         "native WAL has an authored private interval"
     );
+    for value in 0..96 {
+        let object = backend
+            .get_object_by_path(
+                &config.file_system_id,
+                &format!("/services/checkpoint-private-{value}.bin"),
+            )
+            .unwrap()
+            .expect("published batches and the private suffix survive reopen");
+        assert_eq!(
+            object.content_hash,
+            Some(crate::content_hash(&vec![value; 4096]))
+        );
+    }
     let expected = backend.tables.clone();
     let prefix = backend.prefix_proof.clone();
     let interrupted = sinomo_testdir::TestDir::new("rotated-private-cut");
