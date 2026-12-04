@@ -1414,6 +1414,15 @@ pub trait DfsControlPlaneKvClient: std::fmt::Debug + Send {
         }
     }
 
+    /// Ordinary shard-list routing after a decoded projection miss. This read
+    /// may use a complete publication at the client's observed revision.
+    fn metadata_shard_entries(
+        &self,
+        file_system_id: &DfsFileSystemId,
+    ) -> Result<Vec<KvEntry>, KvError> {
+        self.range_prefix(&format!("{}/", metadata_shards_prefix(file_system_id)))
+    }
+
     /// Establish one authoritative, complete view of a bounded prefix.
     ///
     /// Unlike [`Self::range_prefix`], this method is an authority capability:
@@ -1716,6 +1725,18 @@ where
                 detail: "control-plane KV client lock poisoned".to_string(),
             })?
             .range_prefix(prefix)
+    }
+
+    fn metadata_shard_entries(
+        &self,
+        file_system_id: &DfsFileSystemId,
+    ) -> Result<Vec<KvEntry>, KvError> {
+        self.inner
+            .lock()
+            .map_err(|_| KvError::Serialization {
+                detail: "control-plane KV client lock poisoned".to_string(),
+            })?
+            .metadata_shard_entries(file_system_id)
     }
 
     fn cached_metadata_shards(
@@ -4064,10 +4085,7 @@ impl<'a> DfsControlPlaneStore<'a> {
         }
         let entries = tracing::trace_span!(target: "sinomo.perf", "dfs.control_plane.shards",
             stage = "dfs.control_plane.shards", phase = "read_prefix")
-        .in_scope(|| {
-            self.kv
-                .range_prefix(&format!("{}/", metadata_shards_prefix(file_system_id)))
-        })?;
+        .in_scope(|| self.kv.metadata_shard_entries(file_system_id))?;
         let mut shards: Vec<DfsMetadataShardConfig> =
             tracing::trace_span!(target: "sinomo.perf", "dfs.control_plane.shards",
                 stage = "dfs.control_plane.shards", phase = "decode", entries = entries.len())

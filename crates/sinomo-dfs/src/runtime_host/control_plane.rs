@@ -313,6 +313,37 @@ impl DaemonDfsControlPlaneKvClient {
         }))
     }
 
+    #[tracing::instrument(level = "trace", target = "sinomo.perf", name = "dfs.control_plane.shards",
+        skip_all, fields(stage = "dfs.control_plane.shards", phase = "resolve_revision_lag",
+                         minimum = minimum.0, source = tracing::field::Empty))]
+    pub(super) async fn shard_entries_at_least(
+        &self,
+        authority: &Arc<DaemonDfsMetadataAuthorityGeneration>,
+        prefix: &str,
+        minimum: KvRevision,
+        read: impl std::future::Future<Output = Result<Vec<KvEntry>, KvError>> + Send,
+    ) -> Result<Vec<KvEntry>, KvError> {
+        tokio::pin!(read);
+        let publication = authority.ready_configuration_snapshot_at_least_async(minimum);
+        tokio::select! {
+            biased;
+            Ok(snapshot) = publication => {
+                if snapshot.revision().is_some_and(|r| r >= self.observed_revision())
+                    && let Some(entries) = snapshot.entries(prefix)
+                {
+                    tracing::Span::current().record("source", "publication");
+                    return Ok(entries.to_vec());
+                }
+            }
+            result = &mut read => {
+                tracing::Span::current().record("source", "read_index");
+                return result;
+            }
+        }
+        tracing::Span::current().record("source", "read_index");
+        read.await
+    }
+
     fn published_entries(
         snapshot: &sinomo_dfs::DfsConfigurationSnapshot,
         keys: &[String],
@@ -836,6 +867,36 @@ impl sinomo_dfs::DfsControlPlaneKvClient for DaemonDfsControlPlaneKvClient {
             return Ok(None);
         };
         snapshot.metadata_shards(file_system_id)
+    }
+
+    fn metadata_shard_entries(
+        &self,
+        file_system_id: &DfsFileSystemId,
+    ) -> Result<Vec<KvEntry>, KvError> {
+        let prefix = format!("{}/", crate::metadata_shards_prefix(file_system_id));
+        if let Some(authority) = &self.retained_metadata_authority
+            && let Some(snapshot) = self.snapshot_for_read()?
+        {
+            let minimum = self.observed_revision();
+            if snapshot.revision().is_some_and(|r| r < minimum) {
+                // The publication and ReadIndex can progress independently.
+                // Use the original read budget even when the local delta never arrives.
+                let read = async {
+                    self.fetch_authoritative_prefix_async(prefix.clone())
+                        .await
+                        .map(|r| r.value)
+                };
+                return block_on_dfs_cluster_future(&self.runtime, async {
+                    Ok(self
+                        .shard_entries_at_least(authority, &prefix, minimum, read)
+                        .await)
+                })?;
+            }
+            if let Some(entries) = snapshot.entries(&prefix) {
+                return Ok(entries.to_vec());
+            }
+        }
+        Ok(self.fetch_authoritative_prefix(&prefix)?.value)
     }
 
     /// Nothing read through this client is retained, so it has nothing to

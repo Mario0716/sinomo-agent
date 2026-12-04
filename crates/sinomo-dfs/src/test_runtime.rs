@@ -6306,6 +6306,13 @@ impl DfsControlPlaneKvClient for ProbedNormalControlPlane {
         self.probe.prefix_reads.fetch_add(1, Ordering::SeqCst);
         self.inner.range_prefix(prefix)
     }
+    fn metadata_shard_entries(
+        &self,
+        file_system_id: &DfsFileSystemId,
+    ) -> Result<Vec<sinomo_core::kv::KvEntry>, sinomo_core::kv::KvError> {
+        self.probe.prefix_reads.fetch_add(1, Ordering::SeqCst);
+        self.inner.metadata_shard_entries(file_system_id)
+    }
     fn cached_metadata_shards(
         &self,
         file_system_id: &DfsFileSystemId,
