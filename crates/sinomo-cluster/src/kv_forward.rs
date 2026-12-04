@@ -660,9 +660,19 @@ fn forward_cluster_kv_txn_to_state_authority_node_with_host(
         "source" => "authoritative_snapshot"
     )
     .increment(1);
-    let remaining = forwarded_cluster_kv_txn_remaining(deadline, timeout)?;
-    let snapshot =
-        fetch_cluster_kv_snapshot_from_node_with_host(state, target_node_id, remaining, host)?;
+    // The transaction already has a receipt. Retry only its supporting read on
+    // the responding authority, within the original transaction deadline.
+    let snapshot = loop {
+        let remaining = forwarded_cluster_kv_txn_remaining(deadline, timeout)?;
+        let read =
+            fetch_cluster_kv_snapshot_from_node_with_host(state, target_node_id, remaining, host);
+        forwarded_cluster_kv_txn_remaining(deadline, timeout)?;
+        if let Some(delay) = crate::kv_txn_quorum::forwarded_snapshot_busy_delay(&read, deadline) {
+            std::thread::sleep(delay);
+        } else {
+            break read?;
+        }
+    };
     let result =
         materialize_forwarded_cluster_kv_txn_response_from_snapshot(request, response, snapshot)?;
     forwarded_cluster_kv_txn_remaining(deadline, timeout)?;
@@ -1956,19 +1966,23 @@ where
         "source" => "authoritative_snapshot"
     )
     .increment(1);
-    let remaining = forwarded_cluster_kv_txn_remaining(deadline, timeout)?;
-    let snapshot = tokio::time::timeout(
-        remaining,
-        fetch_cluster_kv_snapshot_from_node_async_with_host(
-            paths,
-            state,
-            target_node_id,
+    let snapshot = loop {
+        let remaining = forwarded_cluster_kv_txn_remaining(deadline, timeout)?;
+        let read = tokio::time::timeout(
             remaining,
-            host,
-        ),
-    )
-    .await
-    .map_err(|_| forwarded_cluster_kv_txn_timeout(timeout))??;
+            fetch_cluster_kv_snapshot_from_node_async_with_host(
+                paths, state, target_node_id, remaining, host,
+            ),
+        )
+        .await
+        .map_err(|_| forwarded_cluster_kv_txn_timeout(timeout))?;
+        forwarded_cluster_kv_txn_remaining(deadline, timeout)?;
+        if let Some(delay) = crate::kv_txn_quorum::forwarded_snapshot_busy_delay(&read, deadline) {
+            tokio::time::sleep(delay).await;
+        } else {
+            break read?;
+        }
+    };
     let result =
         materialize_forwarded_cluster_kv_txn_response_from_snapshot(request, response, snapshot)?;
     forwarded_cluster_kv_txn_remaining(deadline, timeout)?;
@@ -2720,6 +2734,7 @@ mod tests {
 
     struct CommittedResponseHost {
         calls: usize,
+        busy_snapshot_once: bool,
         mismatch_request_id: bool,
     }
 
@@ -2742,6 +2757,11 @@ mod tests {
             self.calls = self.calls.saturating_add(1);
             let required_quorum = sinomo_kv::cluster_kv_raft_quorum_size_for_state(state);
             if request.route == sinomo_kv::CLUSTER_KV_AUTHORITATIVE_SNAPSHOT_ROUTE {
+                if std::mem::take(&mut self.busy_snapshot_once) {
+                    return Err(NetworkError::ClusterReadOnly {
+                        detail: "local Raft admission is busy and no authority accepted the forwarded snapshot read; local election was skipped".into(),
+                    });
+                }
                 let snapshot = KvSnapshot {
                     revision: KvRevision(1),
                     compacted_revision: KvRevision(0),
@@ -2966,6 +2986,7 @@ mod tests {
             }
             CommittedResponseHost {
                 calls: 0,
+                busy_snapshot_once: false,
                 mismatch_request_id: false,
             }
             .call_node_object_rpc(state, target_node_id, request, timeout)
@@ -3492,6 +3513,7 @@ mod tests {
         let target = state.members[1].node_id.clone();
         let mut host = CommittedResponseHost {
             calls: 0,
+            busy_snapshot_once: false,
             mismatch_request_id: false,
         };
         let request = KvTxnRequest::generated(test_txn());
@@ -3550,6 +3572,7 @@ mod tests {
         let target = state.members[1].node_id.clone();
         let mut host = CommittedResponseHost {
             calls: 0,
+            busy_snapshot_once: true,
             mismatch_request_id: false,
         };
         let request = KvTxnRequest::generated(test_txn());
@@ -3566,8 +3589,8 @@ mod tests {
         .expect("cold local cache falls back to the authority snapshot");
 
         assert_eq!(
-            host.calls, 2,
-            "a cold local snapshot must remain cold and use the bounded authority fetch"
+            host.calls, 3,
+            "send one transaction and retry only the busy confirmation read"
         );
         assert_eq!(result.request_id, request.request_id);
         assert_eq!(result.snapshot.revision, KvRevision(1));
@@ -3714,6 +3737,7 @@ mod tests {
         let target = state.members[1].node_id.clone();
         let mut host = CommittedResponseHost {
             calls: 0,
+            busy_snapshot_once: false,
             mismatch_request_id: true,
         };
         let request = KvTxnRequest::generated(test_txn());

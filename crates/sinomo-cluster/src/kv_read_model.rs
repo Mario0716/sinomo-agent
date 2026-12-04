@@ -22,6 +22,78 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Instant;
 use time::OffsetDateTime;
 
+/// Supply the origin of a member KV request when the Raft forwarding partition
+/// omits this installation. Only the local identity may be added to the routed
+/// view. Destinations and the consensus state that selected them keep their fence.
+pub fn member_kv_routing_state<'a>(
+    paths: &ClusterPaths,
+    state: &'a sinomo_base::ClusterBootstrapState,
+    route: &str,
+) -> Result<std::borrow::Cow<'a, sinomo_base::ClusterBootstrapState>, NetworkError> {
+    use sinomo_kv::ClusterKvRouteAuth;
+    use sinomo_node::{cluster_capability_policy_key, cluster_member_key};
+    use std::borrow::Cow;
+
+    let Some(route_policy) = sinomo_kv::cluster_kv_rpc_route_policy(route) else {
+        return Ok(Cow::Borrowed(state));
+    };
+    if route_policy.auth != ClusterKvRouteAuth::LocalOrClusterMember
+        || state
+            .members
+            .iter()
+            .any(|member| member.node_id == state.local_node_id)
+    {
+        return Ok(Cow::Borrowed(state));
+    }
+    let local = &state.local_node_id;
+    let keys = [
+        cluster_member_key(local),
+        cluster_capability_policy_key(local),
+    ];
+    let read = sinomo_kv::read_cluster_kv_resident_local_entries(&paths.kv_paths(), local, &keys)
+        .map_err(kv_err)?;
+    let [Some(member), Some(policy)] = read.value.as_slice() else {
+        return Err(NetworkError::AuthDenied);
+    };
+    let mut member: ClusterMemberRecord = member.decode().map_err(kv_err)?;
+    let policy: ClusterCapabilityPolicyRecord = policy.decode().map_err(kv_err)?;
+    let data_dir = paths.root.parent().ok_or(NetworkError::ClusterOrphan)?;
+    let identity =
+        sinomo_node::load_main_node_identity(data_dir).map_err(|e| NetworkError::Io {
+            operation: "read KV request origin identity".into(),
+            detail: e.to_string(),
+        })?;
+    if member.cluster_id != state.cluster_id
+        || member.node_id != *local
+        || !member.state.is_authorized()
+        || member.node_public_key != identity.public_key
+        || policy.cluster_id != state.cluster_id
+        || policy.node_id != *local
+        || !route_policy.required_capabilities.iter().all(|required| {
+            policy.capabilities.iter().any(|c| c.as_str() == *required)
+                && policy
+                    .allowed_capabilities
+                    .iter()
+                    .any(|c| c.as_str() == *required)
+        })
+    {
+        return Err(NetworkError::AuthDenied);
+    }
+    // The origin can lag unrelated KV commits indefinitely. It authenticates
+    // as itself; the receiving authority checks the signer and fences writes.
+    // This routing-only record cannot make the caller a consensus participant.
+    member.role = sinomo_base::ClusterMemberRole::NonVoting;
+    member.state = sinomo_base::ClusterMemberState::NonVoting;
+    member.capabilities = policy.capabilities;
+    member.allowed_capabilities = policy.allowed_capabilities;
+    member
+        .endpoints
+        .retain(|endpoint| endpoint.node_id == *local);
+    let mut routed = state.clone();
+    routed.members.push(member);
+    Ok(Cow::Owned(routed))
+}
+
 const MAX_CLUSTER_DIRECTORY_PROJECTION_CACHE_ENTRIES: usize = 128;
 
 static CLUSTER_DIRECTORY_PROJECTION_CACHE_CLOCK: AtomicU64 = AtomicU64::new(1);

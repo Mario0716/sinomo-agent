@@ -4932,7 +4932,8 @@ mod tests {
             &[CONFIG_GET_ROUTE]
         }
         fn route_categories(&self) -> Vec<ServiceRoute> {
-            vec![ServiceRoute::new(CONFIG_GET_ROUTE, "config").with_auth_scope("admin")]
+            vec![ServiceRoute::new(CONFIG_GET_ROUTE, "config")
+                .with_auth_scope("local-or-cluster-member")]
         }
         fn handle(&self, mut ctx: ServiceContext, request: ObjectRpcRequest) -> ServiceFuture<'_> {
             Box::pin(async move {
@@ -5946,10 +5947,11 @@ mod tests {
         );
         call(DaemonSignerAuthority::Voter)
             .expect("cluster config authority does not require host access");
+        call(DaemonSignerAuthority::Member)
+            .expect("an enrolled member can configure another node");
         assert!(matches!(
-            call(DaemonSignerAuthority::Member)
-                .expect_err("ordinary membership is not config admin authority"),
-            DaemonError::AuthDenied
+            call(DaemonSignerAuthority::JoinCandidate),
+            Err(DaemonError::AuthDenied)
         ));
 
         let store = sinomo_core::node::LocalNodePermissionStore::new(data_dir.root());

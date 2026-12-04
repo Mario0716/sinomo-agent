@@ -1210,9 +1210,6 @@ pub(crate) fn cluster_invite_with_paths(
     normalize_cluster_invite_options(&mut options)?;
     paths.ensure()?;
     let state = read_cluster_state(paths)?;
-    if !sinomo_runtime::kv::cluster_kv_raft_local_is_voter(&state) {
-        return Err(cluster_invite_requires_voter_error(paths, &state));
-    }
     let now = OffsetDateTime::now_utc();
     let invite = build_cluster_invite(&state, &options, paths, now)?;
     if !cluster_invite_has_remote_usable_introducer(&invite) {
@@ -1249,51 +1246,13 @@ pub(crate) fn publish_cluster_invitation(
     state: &ClusterBootstrapState,
     invite: &ClusterJoinInvite,
 ) -> Result<(), CliError> {
-    match cluster::publish_cluster_invitation_to_quorum_with_host(
+    cluster::publish_cluster_invitation_to_quorum_with_host(
         paths,
         state,
         invite,
         &mut CliClusterInvitePublishHost,
     )
     .map(|_| ())
-    {
-        Ok(()) => Ok(()),
-        Err(CliError::ClusterReadOnly { .. })
-            if !sinomo_runtime::kv::cluster_kv_raft_local_is_voter(state) =>
-        {
-            publish_cluster_invitation_via_voter(paths, state, invite)
-        }
-        Err(error) => Err(error),
-    }
-}
-
-pub(crate) fn publish_cluster_invitation_via_voter(
-    paths: &ClusterPaths,
-    state: &ClusterBootstrapState,
-    _invite: &ClusterJoinInvite,
-) -> Result<(), CliError> {
-    Err(cluster_invite_requires_voter_error(paths, state))
-}
-
-fn cluster_invite_requires_voter_error(
-    paths: &ClusterPaths,
-    state: &ClusterBootstrapState,
-) -> CliError {
-    let targets = network::ClusterEndpointSelector::new(paths, state)
-        .select(network::ClusterEndpointSelectionPurpose::InvitePublish);
-    CliError::ClusterReadOnly {
-        detail: format!(
-            "local node is not a voter; create the invite on a voter node or restore voter connectivity{}",
-            if targets.is_empty() {
-                String::new()
-            } else {
-                format!(
-                    " (best known voter target: {} via {:?})",
-                    targets[0].address, targets[0].transport
-                )
-            }
-        ),
-    }
 }
 
 pub(crate) fn build_cluster_invite(
@@ -3110,15 +3069,17 @@ impl cluster::ClusterKvSnapshotRefreshHost for CliClusterKvSnapshotRefreshHost {
             Some(state.cluster_id.clone()),
             "cluster kv snapshot refresh signing",
         );
+        let routing_state =
+            cluster::member_kv_routing_state(&self.paths, state, &request.route)?;
         let mut client = network::ClusterObjectRpcClient::routed_from_fenced_bootstrap_state(
             &mut host,
             &self.paths,
-            state,
+            &routing_state,
         )?;
         let result = runtime.block_on(async {
             let result = client
                 .call_target(
-                    state,
+                    &routing_state,
                     target_node_id,
                     network::ObjectRpcCall::value(request.clone()),
                     cluster::main_daemon_cluster_rpc_options(

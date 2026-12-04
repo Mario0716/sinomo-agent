@@ -2683,6 +2683,21 @@ fn forwarded_snapshot_read_admission_is_busy(error: &NetworkError) -> bool {
             && detail.contains("forwarded snapshot read"))
 }
 
+pub(crate) fn forwarded_snapshot_busy_delay<T>(
+    result: &Result<T, NetworkError>,
+    deadline: Instant,
+) -> Option<Duration> {
+    if !result
+        .as_ref()
+        .err()
+        .is_some_and(forwarded_snapshot_read_admission_is_busy)
+    {
+        return None;
+    }
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    (!remaining.is_zero()).then(|| remaining.min(LOCAL_READ_INDEX_BUSY_RETRY_INTERVAL))
+}
+
 fn validate_complete_forwarded_read(
     read: KvAuthoritativeRead<CompleteReadValue>,
     projection: &CompleteReadProjection,
@@ -2827,16 +2842,10 @@ where
         remaining_authoritative_read_budget(deadline, "authoritative KV snapshot forwarding")?;
         // The receiver remains fail-fast when already forwarded. The origin
         // owns this bounded, read-only re-probe; busy is not stale leadership.
-        let retry_remaining = retry_deadline.saturating_duration_since(Instant::now());
-        if !result
-            .as_ref()
-            .err()
-            .is_some_and(forwarded_snapshot_read_admission_is_busy)
-            || retry_remaining.is_zero()
-        {
+        let Some(delay) = forwarded_snapshot_busy_delay(&result, retry_deadline) else {
             return result;
-        }
-        tokio::time::sleep(retry_remaining.min(LOCAL_READ_INDEX_BUSY_RETRY_INTERVAL)).await;
+        };
+        tokio::time::sleep(delay).await;
     }
 }
 

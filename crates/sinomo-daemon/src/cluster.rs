@@ -1917,17 +1917,16 @@ pub(crate) async fn call_node_object_rpc_with_cluster_paths_async_on_runtime(
     }
 
     let mut host = DaemonObjectRpcAsyncHost::new(runtime, true).with_cluster_paths(paths);
-    // KV authority forwarding already carries the exact Raft membership fence
-    // in `state`; remote dispatch must retain it rather than recursively
-    // consulting the KV-backed dynamic route directory.
+    let routing_state =
+        sinomo_core::cluster::member_kv_routing_state(paths, state, &call.request.route)?;
     let mut client = sinomo_core::network::ClusterObjectRpcClient::routed_from_fenced_bootstrap_state_with_connectivity(
         &mut host,
         paths,
-        state,
+        &routing_state,
         sinomo_core::network::cluster_directory_for(paths),
     )?;
     client
-        .call_target(state, target_node_id, call, options)
+        .call_target(&routing_state, target_node_id, call, options)
         .await
 }
 
@@ -6151,12 +6150,12 @@ impl sinomo_core::cluster::ClusterInvitePublishHost for DaemonClusterInvitePubli
         paths: &ClusterPaths,
         state: &mut ClusterBootstrapState,
     ) -> Result<sinomo_core::kv::KvAuthoritativeRead<KvSnapshot>, Self::Error> {
-        let snapshot =
-            sinomo_core::cluster::ClusterMemberMutationHost::authoritative_cluster_kv_snapshot(
-                &mut self.inner,
-                paths,
-                state,
-            )?;
+        // The owner-runtime read handles a busy remote ReadIndex within the caller's deadline.
+        let runtime = self.inner.runtime.clone();
+        let read = sinomo_core::cluster::ClusterMemberMutationAsyncHost::authoritative_cluster_kv_snapshot_async(
+            &mut self.inner, paths, state,
+        );
+        let snapshot = block_on_cluster_network_future_on_owner_runtime(&runtime, read)?;
         if let Some(authority) = &self.inner.remote_control_authority {
             authority.verify_snapshot(&snapshot.value)?;
         }
@@ -6169,13 +6168,11 @@ impl sinomo_core::cluster::ClusterInvitePublishHost for DaemonClusterInvitePubli
         state: &mut ClusterBootstrapState,
         request: sinomo_core::kv::KvTxnRequest,
     ) -> Result<sinomo_core::kv::ClusterKvTxnCommitResult, Self::Error> {
-        sinomo_core::cluster::ClusterMemberMutationHost::commit_cluster_kv_txn_with_quorum(
-            &mut self.inner,
-            paths,
-            state,
-            request,
-        )
-        .map_err(Into::into)
+        let runtime = self.inner.runtime.clone();
+        let commit = sinomo_core::cluster::ClusterMemberMutationAsyncHost::commit_cluster_kv_txn_with_quorum_async(
+            &mut self.inner, paths, state, request,
+        );
+        block_on_cluster_network_future_on_owner_runtime(&runtime, commit).map_err(Into::into)
     }
 }
 
@@ -6189,11 +6186,6 @@ pub(crate) fn handle_daemon_cluster_control_invite_with_authority_on_runtime(
     let paths = cluster_paths_from_daemon_paths(daemon_paths)?;
     paths.ensure()?;
     let state = daemon_cluster_control_state(&paths)?;
-    if !sinomo_core::kv::cluster_kv_raft_local_is_voter(&state) {
-        return Err(DaemonError::ClusterReadOnly {
-            detail: "local node is not a voter; create the invite on a voter node or restore voter connectivity".to_string(),
-        });
-    }
     let ttl_seconds = request
         .ttl_seconds
         .unwrap_or(DAEMON_CLUSTER_CONTROL_INVITE_TTL_SECONDS);

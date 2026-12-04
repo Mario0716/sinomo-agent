@@ -15836,6 +15836,159 @@ fn outstanding_invitations_exclude_expired_and_fence_revoked_join_and_publicatio
 }
 
 #[test]
+fn invitation_settings_check_the_observers_current_membership_and_key() {
+    let fixture = join_authority_fixture("invitation_observer");
+    let root = sinomo_testdir::TestDir::new("invitation-observer-identity");
+    let paths = ClusterPaths::new(&SinomoDataDir::new(&root));
+    let identity = sinomo_node::load_or_create_main_node_identity(&root).unwrap();
+    let mut state = fixture.state.clone();
+    state.local_node_id = NodeId::generate();
+    let mut observer = ClusterMemberRecord::local_non_voting(
+        state.cluster_id.clone(),
+        state.local_node_id.clone(),
+        "observer",
+        identity.public_key,
+        fixture.now,
+    );
+    let mut store =
+        InProcessKvStore::restore(read_cluster_kv_current_snapshot(&fixture.paths).unwrap())
+            .unwrap();
+    let mut list = |record: &ClusterMemberRecord| {
+        store
+            .put(
+                cluster_member_key(&record.node_id),
+                sinomo_kv::encode_kv_value(record).unwrap(),
+                None,
+            )
+            .unwrap();
+        let mut host = RecordingClusterInvitePublishHost {
+            authoritative_snapshot: Some(store.snapshot().unwrap()),
+            ..Default::default()
+        };
+        let request = ClusterInvitationsRequest {
+            cluster_id: state.cluster_id.clone(),
+            action: ClusterInvitationsAction::List,
+        };
+        manage_cluster_invitations_with_host(&paths, &mut state, request, &mut host)
+    };
+    assert_eq!(
+        list(&observer).unwrap().outstanding[0].invite_id,
+        fixture.invite.invite_id
+    );
+    observer.state = ClusterMemberState::Removed;
+    assert!(matches!(list(&observer), Err(NetworkError::AuthDenied)));
+    observer.state = ClusterMemberState::NonVoting;
+    observer.node_public_key = "replacement-key".into();
+    assert!(matches!(list(&observer), Err(NetworkError::AuthDenied)));
+}
+
+#[test]
+fn observer_kv_routing_adds_only_the_committed_local_origin() {
+    let fixture = join_authority_fixture("observer_kv_route");
+    let mut fenced = fixture.state.clone();
+    let observer = fenced.local_node_id.clone();
+    let voter = ClusterMemberRecord::local_voter(
+        fenced.cluster_id.clone(),
+        NodeId::generate(),
+        "voter",
+        "test-voter-key",
+        fixture.now,
+    );
+    let mut config = ClusterKvRaftConfigRecord::from(&fenced);
+    config.voters = vec![voter.node_id.clone()];
+    append_cluster_raft_command(
+        &fixture.paths,
+        &observer,
+        KvCommand::Op(
+            KvOp::put_serde(sinomo_kv::cluster_kv_raft_config_key(), &config, None).unwrap(),
+        ),
+    )
+    .unwrap();
+    fenced.members = vec![voter];
+
+    let routed =
+        member_kv_routing_state(&fixture.paths, &fenced, sinomo_kv::CLUSTER_KV_TXN_ROUTE).unwrap();
+    assert_eq!(routed.members.len(), 2);
+    assert_eq!(routed.members[0], fenced.members[0]);
+    let origin = &routed.members[1];
+    assert_eq!(origin.node_id, observer);
+    assert_eq!(
+        origin.node_public_key,
+        fixture.state.members[0].node_public_key
+    );
+    assert!(!origin.has_raft_vote());
+    let expected_members = routed.members.clone();
+    assert_eq!(fenced.members.len(), 1);
+
+    let raft = member_kv_routing_state(
+        &fixture.paths,
+        &fenced,
+        sinomo_kv::CLUSTER_RAFT_APPEND_ROUTE,
+    )
+    .unwrap();
+    assert_eq!(raft.members, fenced.members);
+    fenced.kv_revision += 10_000;
+    let behind =
+        member_kv_routing_state(&fixture.paths, &fenced, sinomo_kv::CLUSTER_KV_TXN_ROUTE).unwrap();
+    assert_eq!(behind.members, expected_members);
+    let replacement = sinomo_testdir::TestDir::new("unregistered-observer-key");
+    sinomo_node::load_or_create_main_node_identity(replacement.path()).unwrap();
+    std::fs::copy(
+        sinomo_node::NodeIdentityPaths::new(replacement.path()).main,
+        sinomo_node::NodeIdentityPaths::new(fixture.root.path()).main,
+    )
+    .unwrap();
+    assert!(matches!(
+        member_kv_routing_state(&fixture.paths, &fenced, sinomo_kv::CLUSTER_KV_TXN_ROUTE),
+        Err(NetworkError::AuthDenied)
+    ));
+    let mut removed = fixture.state.members[0].clone();
+    removed.state = ClusterMemberState::Removed;
+    fenced.members.push(removed);
+    let routed =
+        member_kv_routing_state(&fixture.paths, &fenced, sinomo_kv::CLUSTER_KV_TXN_ROUTE).unwrap();
+    assert_eq!(
+        routed.members, fenced.members,
+        "an explicitly removed origin stays removed"
+    );
+}
+
+#[test]
+fn invitation_revoke_is_fenced_against_concurrent_member_removal() {
+    let mut fixture = join_authority_fixture("revoking_member_removed");
+    let before = read_cluster_kv_current_snapshot(&fixture.paths).unwrap();
+    let mut member = fixture.state.members[0].clone();
+    member.state = ClusterMemberState::Removed;
+    append_cluster_raft_command(
+        &fixture.paths,
+        &member.node_id,
+        KvCommand::Op(KvOp::put_serde(cluster_member_key(&member.node_id), &member, None).unwrap()),
+    )
+    .unwrap();
+    let request = ClusterInvitationsRequest {
+        cluster_id: fixture.state.cluster_id.clone(),
+        action: ClusterInvitationsAction::Revoke {
+            invite_id: fixture.invite.invite_id.clone(),
+        },
+    };
+    let mut host = RecordingClusterInvitePublishHost {
+        authoritative_snapshot: Some(before),
+        ..Default::default()
+    };
+    assert!(
+        manage_cluster_invitations_with_host(
+            &fixture.paths,
+            &mut fixture.state,
+            request,
+            &mut host
+        )
+        .is_err()
+    );
+    assert_eq!(host.commits, 1);
+    assert!(read_cluster_invitation_from_kv(&fixture.paths, &fixture.invite.invite_id).is_ok());
+}
+
+#[test]
 fn late_invitation_publication_cannot_race_revocation() {
     let mut fixture = join_authority_fixture("invitation_publish_race");
     let before = read_cluster_kv_current_snapshot(&fixture.paths).unwrap();

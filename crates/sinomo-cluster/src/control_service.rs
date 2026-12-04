@@ -1,19 +1,19 @@
 //! Hosted cluster-control object-RPC service.
 
 use crate::{
-    CLUSTER_CONTROL_ADMIN_CAPABILITY, CLUSTER_CONTROL_INIT_ROUTE, CLUSTER_CONTROL_INVITE_ROUTE,
-    CLUSTER_CONTROL_JOIN_ROUTE, CLUSTER_CONTROL_LEAVE_ROUTE, CLUSTER_CONTROL_REMOVE_ROUTE,
-    CLUSTER_CONTROL_RENAME_ROUTE, CLUSTER_CONTROL_ROLE_ROUTE, CLUSTER_CONTROL_RPC_ROUTE_POLICIES,
-    CLUSTER_CONTROL_RPC_ROUTES, ClusterControlInitRequest, ClusterControlInitResponse,
-    ClusterControlInviteRequest, ClusterControlInviteResponse, ClusterControlJoinRequest,
-    ClusterControlJoinResponse, ClusterControlLeaveRequest, ClusterControlLeaveResponse,
-    ClusterControlRemoveRequest, ClusterControlRemoveResponse, ClusterControlRenameRequest,
-    ClusterControlRenameResponse, ClusterControlRoleRequest, ClusterControlRoleResponse,
-    ClusterMemberRecord, RemoteClusterControlAuthorityFence, cluster_control_rpc_route_policy,
+    CLUSTER_CONTROL_INIT_ROUTE, CLUSTER_CONTROL_INVITE_ROUTE, CLUSTER_CONTROL_JOIN_ROUTE,
+    CLUSTER_CONTROL_LEAVE_ROUTE, CLUSTER_CONTROL_REMOVE_ROUTE, CLUSTER_CONTROL_RENAME_ROUTE,
+    CLUSTER_CONTROL_ROLE_ROUTE, CLUSTER_CONTROL_RPC_ROUTE_POLICIES, CLUSTER_CONTROL_RPC_ROUTES,
+    ClusterControlInitRequest, ClusterControlInitResponse, ClusterControlInviteRequest,
+    ClusterControlInviteResponse, ClusterControlJoinRequest, ClusterControlJoinResponse,
+    ClusterControlLeaveRequest, ClusterControlLeaveResponse, ClusterControlRemoveRequest,
+    ClusterControlRemoveResponse, ClusterControlRenameRequest, ClusterControlRenameResponse,
+    ClusterControlRoleRequest, ClusterControlRoleResponse, RemoteClusterControlAuthorityFence,
+    cluster_control_rpc_route_policy,
 };
 use sinomo_kv::{
-    ClusterKvRaftConfigRecord, ClusterKvRouteAuth, KvAuthoritativeRead, KvAuthorityBasis,
-    KvSnapshot, cluster_kv_raft_config_key,
+    ClusterKvRouteAuth, KvAuthoritativeRead, KvAuthorityBasis, KvSnapshot,
+    cluster_kv_raft_config_key,
 };
 use sinomo_network::{NetworkError, ObjectRpcRequest};
 use sinomo_service::{
@@ -114,9 +114,18 @@ fn deny_remote_authority(reason: &str) -> ServiceError {
     ServiceError::Network(NetworkError::AuthDenied)
 }
 
+/// Validate a voter-only administration request. Hosted routes use the scope in their descriptor.
 pub fn validate_remote_cluster_control_authority(
     snapshot: &KvSnapshot,
     signer: &ServiceSigner,
+) -> Result<RemoteClusterControlAuthorityFence, ServiceError> {
+    remote_cluster_control_authority(snapshot, signer, ClusterKvRouteAuth::LocalOrRaftVoter)
+}
+
+fn remote_cluster_control_authority(
+    snapshot: &KvSnapshot,
+    signer: &ServiceSigner,
+    scope: ClusterKvRouteAuth,
 ) -> Result<RemoteClusterControlAuthorityFence, ServiceError> {
     let ServiceSigner::Remote {
         node_id,
@@ -134,52 +143,23 @@ pub fn validate_remote_cluster_control_authority(
     let member_entry = snapshot
         .get(&member_key)
         .ok_or_else(|| deny_remote_authority("signer member is absent"))?;
-    let member: ClusterMemberRecord = member_entry.decode()?;
-    if member.node_id != node_id || member.node_public_key != *public_key || !member.has_raft_vote()
-    {
-        return Err(deny_remote_authority(
-            "signer voter identity is stale, demoted, or revoked",
-        ));
-    }
-
     let config_entry = snapshot
         .get(&cluster_kv_raft_config_key())
         .ok_or_else(|| deny_remote_authority("committed Raft config is absent"))?;
-    let config: ClusterKvRaftConfigRecord = config_entry.decode()?;
-    if config.cluster_id != member.cluster_id || !config.voters.contains(&node_id) {
-        return Err(deny_remote_authority(
-            "signer is not a voter in the committed Raft config",
-        ));
-    }
-
     let policy_entry = snapshot
         .get(&sinomo_node::cluster_capability_policy_key(&node_id))
         .ok_or_else(|| deny_remote_authority("signer capability policy is absent"))?;
-    let policy: sinomo_node::ClusterCapabilityPolicyRecord = policy_entry.decode()?;
-    let advertises_required = policy
-        .capabilities
-        .iter()
-        .any(|capability| capability.as_str() == CLUSTER_CONTROL_ADMIN_CAPABILITY);
-    let allows_required = policy
-        .allowed_capabilities
-        .iter()
-        .any(|capability| capability.as_str() == CLUSTER_CONTROL_ADMIN_CAPABILITY);
-    if policy.cluster_id != member.cluster_id
-        || policy.node_id != node_id
-        || !advertises_required
-        || !allows_required
-    {
-        return Err(deny_remote_authority(
-            "signer capability policy does not grant cluster.control.admin",
-        ));
-    }
-    Ok(RemoteClusterControlAuthorityFence::new(
+    RemoteClusterControlAuthorityFence::new(
         node_id,
         public_key.clone(),
         member_entry.clone(),
         config_entry.clone(),
         policy_entry.clone(),
-    ))
+    )
+    .for_remote_scope(scope)
+    .map_err(|_| {
+        deny_remote_authority("current membership or capability policy denies the request")
+    })
 }
 
 async fn authorize_request(
@@ -218,7 +198,7 @@ async fn authorize_request(
             "fresh current-term quorum authority could not be established",
         ));
     }
-    validate_remote_cluster_control_authority(&authoritative.value, signer).map(Some)
+    remote_cluster_control_authority(&authoritative.value, signer, policy.auth).map(Some)
 }
 
 fn disposition(route: &str) -> ServiceDisposition {

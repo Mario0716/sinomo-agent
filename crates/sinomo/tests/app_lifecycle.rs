@@ -635,7 +635,8 @@ fn node_settings_route_to_the_selected_daemon_without_host_access() {
     };
     use sinomo_runtime::config::{ConfigClient, ConfigWriteTarget};
     use sinomo_runtime::module::{
-        MODULE_NODE_CONFIG_KEY, ModuleRuntimeConfig, ModuleRuntimeConfigEntry,
+        MODULE_CLUSTER_CONFIG_KEY, MODULE_NODE_CONFIG_KEY, ModuleRuntimeConfig,
+        ModuleRuntimeConfigEntry,
     };
     use sinomo_runtime::network::ObjectRpcRequest;
     let root = sinomo_testdir::TestDir::new("selected-node-settings");
@@ -705,7 +706,7 @@ fn node_settings_route_to_the_selected_daemon_without_host_access() {
         .unwrap();
     assert!(wait_for_exit(&mut bootstrap_second, Duration::from_secs(15)).success());
     let mut second_process = spawn_cluster_settings_helper(&second, second_port, "settings-second");
-    wait_for_owned_status(
+    let second_status = wait_for_owned_status(
         &mut second_process,
         &DaemonPaths::new(&second),
         "settings-second",
@@ -714,7 +715,7 @@ fn node_settings_route_to_the_selected_daemon_without_host_access() {
     let local = sinomo_client::NodeConfigClient::new(
         first.clone(),
         &first_status.address,
-        initialized.node_id,
+        initialized.node_id.clone(),
         Duration::from_secs(5),
     );
     let remote = sinomo_client::NodeConfigClient::new(
@@ -740,6 +741,65 @@ fn node_settings_route_to_the_selected_daemon_without_host_access() {
             }
         }
     }
+    assert_eq!(
+        second_status.cluster.as_ref().unwrap().member_role,
+        sinomo_runtime::core::ClusterMemberRole::Learner,
+    );
+    let learner_config = sinomo_client::NodeConfigClient::new(
+        second.clone(),
+        &second_status.address,
+        joined.node_id.clone(),
+        Duration::from_secs(15),
+    );
+    let initial = learner_config.get(MODULE_CLUSTER_CONFIG_KEY).unwrap().value;
+    let mut config = ModuleRuntimeConfig::default();
+    config
+        .set("module.observe", ModuleRuntimeConfigEntry::enabled(true))
+        .unwrap();
+    let value = serde_json::to_value(config).unwrap();
+    assert_ne!(initial, value);
+    learner_config
+        .set(
+            MODULE_CLUSTER_CONFIG_KEY,
+            value.clone(),
+            ConfigWriteTarget::Cluster,
+        )
+        .expect("write cluster-wide Settings from the learner");
+    assert_eq!(local.get(MODULE_CLUSTER_CONFIG_KEY).unwrap().value, value);
+    learner_config
+        .set(
+            MODULE_CLUSTER_CONFIG_KEY,
+            initial,
+            ConfigWriteTarget::Cluster,
+        )
+        .unwrap();
+
+    let voter_settings_from_learner = sinomo_client::NodeConfigClient::new(
+        second.clone(),
+        &second_status.address,
+        initialized.node_id.clone(),
+        Duration::from_secs(15),
+    );
+    let before = local.get(MODULE_NODE_CONFIG_KEY).unwrap().value;
+    voter_settings_from_learner
+        .set(
+            MODULE_NODE_CONFIG_KEY,
+            value.clone(),
+            ConfigWriteTarget::Local,
+        )
+        .unwrap();
+    assert_eq!(local.get(MODULE_NODE_CONFIG_KEY).unwrap().value, value);
+    voter_settings_from_learner
+        .set(MODULE_NODE_CONFIG_KEY, before, ConfigWriteTarget::Local)
+        .unwrap();
+
+    verify_member_invitations(
+        &second,
+        &second_status,
+        &initialized,
+        &DaemonApiClient::at_address(format!("127.0.0.1:{first_port}")),
+        &SinomoDataDir::new(root.join("third")),
+    );
     let local_before = local.get(MODULE_NODE_CONFIG_KEY).unwrap().value;
     let mut configuration = ModuleRuntimeConfig::default();
     configuration
@@ -758,22 +818,51 @@ fn node_settings_route_to_the_selected_daemon_without_host_access() {
         local.get(MODULE_NODE_CONFIG_KEY).unwrap().value,
         local_before
     );
-    let observations: sinomo_runtime::module::ModuleObservationsResponse = first_client
-        .object_rpc_to_target_from_data_dir(
-            &first,
-            &joined.node_id,
-            ObjectRpcRequest::encode_body(
-                sinomo_runtime::module::MODULE_OBSERVATIONS_ROUTE,
-                sinomo_runtime::module::MODULE_UI_RPC_CATEGORY,
-                &sinomo_runtime::module::ModuleObservationsRequest::default(),
+    let observations: sinomo_runtime::module::ModuleObservationsResponse =
+        DaemonApiClient::at_address(&second_status.address)
+            .object_rpc_to_target_from_data_dir(
+                &second,
+                &initialized.node_id,
+                ObjectRpcRequest::encode_body(
+                    sinomo_runtime::module::MODULE_OBSERVATIONS_ROUTE,
+                    sinomo_runtime::module::MODULE_UI_RPC_CATEGORY,
+                    &sinomo_runtime::module::ModuleObservationsRequest::default(),
+                )
+                .unwrap(),
+                Duration::from_secs(5),
             )
-            .unwrap(),
-            Duration::from_secs(5),
-        )
-        .expect("remote module observations do not require host access")
-        .decode_body()
-        .unwrap();
+            .expect("remote module observations do not require host access")
+            .decode_body()
+            .unwrap();
     assert!(observations.native_rust.is_ok());
+    let change = first_client
+        .cluster_state_authority(
+            sinomo_runtime::cluster::ClusterControlStateAuthorityRequest {
+                node_id: joined.node_id.clone(),
+                role: sinomo_runtime::core::ClusterMemberRole::NonVoting,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        change.role,
+        sinomo_runtime::core::ClusterMemberRole::NonVoting
+    );
+    verify_member_invitations(
+        &second,
+        &second_status,
+        &initialized,
+        &DaemonApiClient::at_address(format!("127.0.0.1:{first_port}")),
+        &SinomoDataDir::new(root.join("fourth")),
+    );
+    learner_config
+        .set(
+            MODULE_CLUSTER_CONFIG_KEY,
+            value.clone(),
+            ConfigWriteTarget::Cluster,
+        )
+        .expect("write cluster settings as a non-voting member");
+    assert_eq!(local.get(MODULE_CLUSTER_CONFIG_KEY).unwrap().value, value);
+
     for directory in [&first, &second] {
         assert!(
             !sinomo_runtime::node::LocalNodePermissionStore::new(directory.root())
@@ -786,6 +875,101 @@ fn node_settings_route_to_the_selected_daemon_without_host_access() {
     assert!(wait_for_exit(&mut second_process, Duration::from_secs(15)).success());
     drop(first_process.stdin.take());
     assert!(wait_for_exit(&mut first_process, Duration::from_secs(15)).success());
+}
+
+fn verify_member_invitations(
+    data: &SinomoDataDir,
+    issuer: &sinomo_runtime::api::DaemonStatus,
+    initialized: &sinomo_runtime::cluster::ClusterControlInitResponse,
+    authority_client: &DaemonApiClient,
+    joiner: &SinomoDataDir,
+) {
+    use sinomo_runtime::cluster::{
+        CLUSTER_CONTROL_INVITATIONS_ROUTE, CLUSTER_CONTROL_RPC_CATEGORY,
+        ClusterControlInviteRequest, ClusterControlJoinRequest, ClusterInvitationsAction as Action,
+        ClusterInvitationsRequest, ClusterInvitationsResponse, decode_cluster_join_invite,
+    };
+    use sinomo_runtime::network::ObjectRpcRequest;
+    let issuer_client = DaemonApiClient::at_address(format!("127.0.0.1:{}", issuer.port));
+    let issued = issuer_client
+        .cluster_invite_with_request(ClusterControlInviteRequest {
+            introducers: vec![issuer.address.clone()],
+            ..Default::default()
+        })
+        .expect("create invitation from member Settings");
+    let id = decode_cluster_join_invite(&issued.invite)
+        .unwrap()
+        .invite_id;
+    let request = |action| ClusterInvitationsRequest {
+        cluster_id: initialized.cluster_id.clone(),
+        action,
+    };
+    let list = issuer_client
+        .cluster_invitations(request(Action::List))
+        .unwrap();
+    assert!(list.outstanding.iter().any(|invite| invite.invite_id == id
+        && invite.issuer_node_id == issuer.cluster.as_ref().unwrap().node_id));
+    let show = request(Action::Show {
+        invite_id: id.clone(),
+    });
+    assert_eq!(
+        issuer_client
+            .cluster_invitations(show.clone())
+            .unwrap()
+            .selected
+            .unwrap()
+            .invite,
+        issued.invite
+    );
+    // A member may also address the invitation service of another node.
+    let shown: ClusterInvitationsResponse = issuer_client
+        .object_rpc_to_target_from_data_dir(
+            data,
+            &initialized.node_id,
+            ObjectRpcRequest::encode_body(
+                CLUSTER_CONTROL_INVITATIONS_ROUTE,
+                CLUSTER_CONTROL_RPC_CATEGORY,
+                &show,
+            )
+            .unwrap(),
+            Duration::from_secs(15),
+        )
+        .unwrap()
+        .decode_body()
+        .unwrap();
+    assert_eq!(shown.selected.as_ref().unwrap().invite, issued.invite);
+    joiner.ensure_root_layout().unwrap();
+    let mut joiner_process = spawn_cluster_settings_helper(
+        joiner,
+        available_loopback_port(),
+        "settings-join-through-member",
+    );
+    let joiner_status = wait_for_owned_status(
+        &mut joiner_process,
+        &DaemonPaths::new(joiner),
+        "settings-join-through-member",
+    );
+    let accepted = DaemonApiClient::at_address(joiner_status.address)
+        .with_timeout(Duration::from_secs(30))
+        .cluster_join(ClusterControlJoinRequest {
+            invite: shown.selected.as_ref().unwrap().invite.clone(),
+            node_display_name: Some("Joining device".into()),
+            node_role: None,
+        })
+        .expect("join a new device through the member-issued invitation");
+    assert_eq!(accepted.cluster_id, initialized.cluster_id);
+    assert!(wait_for_exit(&mut joiner_process, Duration::from_secs(15)).success());
+
+    issuer_client
+        .cluster_invitations(request(Action::Revoke {
+            invite_id: id.clone(),
+        }))
+        .unwrap();
+    let after = authority_client
+        .cluster_invitations(request(Action::List))
+        .unwrap();
+    assert!(after.outstanding.iter().all(|entry| entry.invite_id != id));
+    assert!(authority_client.cluster_invitations(show).is_err());
 }
 
 #[test]

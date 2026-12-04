@@ -76,9 +76,9 @@ const fn cluster_control_mutation_policy(
     }
 }
 
-/// Auth policy table for cluster-control mutations. Identity-changing
-/// operations remain node-local consent decisions; replicated administration
-/// may also be requested by a freshly authorized Raft voter.
+/// Identity changes require a local operator. Authorized members can manage
+/// invitations and node settings. Remote removal and Raft membership changes
+/// require voter administration.
 pub const CLUSTER_CONTROL_RPC_ROUTE_POLICIES: &[ClusterControlRoutePolicy] = &[
     cluster_control_mutation_policy(
         crate::CLUSTER_CONTROL_ROUTE_HINT_ROUTE,
@@ -88,19 +88,19 @@ pub const CLUSTER_CONTROL_RPC_ROUTE_POLICIES: &[ClusterControlRoutePolicy] = &[
     cluster_control_mutation_policy(CLUSTER_CONTROL_JOIN_ROUTE, ClusterKvRouteAuth::LocalOnly),
     cluster_control_mutation_policy(
         CLUSTER_CONTROL_INVITE_ROUTE,
-        ClusterKvRouteAuth::LocalOrRaftVoter,
+        ClusterKvRouteAuth::LocalOrClusterMember,
     ),
     cluster_control_mutation_policy(
         CLUSTER_CONTROL_INVITATIONS_ROUTE,
-        ClusterKvRouteAuth::LocalOrRaftVoter,
+        ClusterKvRouteAuth::LocalOrClusterMember,
     ),
     cluster_control_mutation_policy(
         CLUSTER_CONTROL_RENAME_ROUTE,
-        ClusterKvRouteAuth::LocalOrRaftVoter,
+        ClusterKvRouteAuth::LocalOrClusterMember,
     ),
     cluster_control_mutation_policy(
         CLUSTER_CONTROL_ROLE_ROUTE,
-        ClusterKvRouteAuth::LocalOrRaftVoter,
+        ClusterKvRouteAuth::LocalOrClusterMember,
     ),
     cluster_control_mutation_policy(
         CLUSTER_CONTROL_STATE_AUTHORITY_ROUTE,
@@ -558,13 +558,19 @@ mod tests {
     }
 
     #[test]
-    fn replicated_cluster_control_mutations_require_local_or_voter_admin() {
+    fn replicated_settings_and_membership_changes_use_their_declared_authority() {
         for route in [
             CLUSTER_CONTROL_INVITE_ROUTE,
             CLUSTER_CONTROL_INVITATIONS_ROUTE,
             CLUSTER_CONTROL_RENAME_ROUTE,
             CLUSTER_CONTROL_ROLE_ROUTE,
+        ] {
+            let policy = cluster_control_rpc_route_policy(route).expect("route policy");
+            assert_eq!(policy.auth, ClusterKvRouteAuth::LocalOrClusterMember);
+        }
+        for route in [
             CLUSTER_CONTROL_REMOVE_ROUTE,
+            CLUSTER_CONTROL_STATE_AUTHORITY_ROUTE,
         ] {
             let policy = cluster_control_rpc_route_policy(route).expect("route policy");
             assert_eq!(policy.auth, ClusterKvRouteAuth::LocalOrRaftVoter);

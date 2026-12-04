@@ -19,6 +19,7 @@ pub struct RemoteClusterControlAuthorityFence {
     signer_node_id: NodeId,
     signer_public_key: String,
     entries: [KvEntry; 3],
+    requires_vote: bool,
 }
 
 impl RemoteClusterControlAuthorityFence {
@@ -33,10 +34,24 @@ impl RemoteClusterControlAuthorityFence {
             signer_node_id,
             signer_public_key,
             entries: [member, config, capability_policy],
+            requires_vote: true,
         }
     }
 
-    /// Bind a protected read to the same voter, identity and policy evidence as authorization.
+    pub(super) fn for_remote_scope(
+        mut self,
+        scope: sinomo_kv::ClusterKvRouteAuth,
+    ) -> Result<Self, NetworkError> {
+        self.requires_vote = match scope {
+            sinomo_kv::ClusterKvRouteAuth::LocalOrRaftVoter => true,
+            sinomo_kv::ClusterKvRouteAuth::LocalOrClusterMember => false,
+            _ => return Err(NetworkError::AuthDenied),
+        };
+        self.validate_entries(&self.entries)?;
+        Ok(self)
+    }
+
+    /// Bind a protected read to the same membership and policy evidence as authorization.
     pub fn verify_snapshot(&self, snapshot: &sinomo_kv::KvSnapshot) -> Result<(), NetworkError> {
         if self
             .entries
@@ -70,9 +85,11 @@ impl RemoteClusterControlAuthorityFence {
                 })?;
         if member.node_id != self.signer_node_id
             || member.node_public_key != self.signer_public_key
-            || !member.has_raft_vote()
+            || !member.state.is_authorized()
+            || sinomo_node::cluster_member_is_legacy_shadow_daemon(&member)
             || config.cluster_id != member.cluster_id
-            || !config.voters.contains(&self.signer_node_id)
+            || (self.requires_vote
+                && (!member.has_raft_vote() || !config.voters.contains(&self.signer_node_id)))
             || policy.cluster_id != member.cluster_id
             || policy.node_id != self.signer_node_id
             || !policy

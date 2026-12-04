@@ -144,6 +144,10 @@ These dimensions must not be collapsed into one status. An offline member stays
 trusted until explicitly removed. A reachable observer does not gain a vote. A
 descriptive role such as workstation or mobile does not determine authority.
 
+Users can configure node and cluster settings and manage invitations from any
+authorized member. The cluster routes operations that need quorum to the
+current state authority.
+
 Small clusters should normally use an odd number of reliable authority nodes.
 Mobile and intermittently connected nodes usually replicate or observe state
 without being required for quorum. Authority changes are themselves

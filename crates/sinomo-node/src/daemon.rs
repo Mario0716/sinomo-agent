@@ -85,10 +85,9 @@ pub fn main_daemon_capabilities(role: &ClusterMemberRole) -> Vec<CapabilityName>
     ];
     if matches!(role, ClusterMemberRole::Voter) {
         capabilities.push(CapabilityName::new("cluster.kv.vote").expect("static capability"));
-        capabilities.push(
-            CapabilityName::new(CLUSTER_CONTROL_ADMIN_CAPABILITY).expect("static capability"),
-        );
     }
+    capabilities
+        .push(CapabilityName::new(CLUSTER_CONTROL_ADMIN_CAPABILITY).expect("static capability"));
     capabilities
 }
 

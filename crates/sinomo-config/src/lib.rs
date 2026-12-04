@@ -1192,15 +1192,14 @@ impl Service for ConfigService {
     }
 
     fn route_categories(&self) -> Vec<ServiceRoute> {
+        let member_route = |route| {
+            ServiceRoute::new(route, CONFIG_RPC_CATEGORY).with_auth_scope("local-or-cluster-member")
+        };
         vec![
-            ServiceRoute::new(CONFIG_CATALOG_ROUTE, CONFIG_RPC_CATEGORY).with_auth_scope("admin"),
-            ServiceRoute::new(CONFIG_SEARCH_ROUTE, CONFIG_RPC_CATEGORY).with_auth_scope("admin"),
-            ServiceRoute::new(CONFIG_GET_ROUTE, CONFIG_RPC_CATEGORY)
-                .with_auth_scope("admin")
-                .with_concurrency_limit(8),
-            ServiceRoute::new(CONFIG_SET_ROUTE, CONFIG_RPC_CATEGORY)
-                .with_auth_scope("admin")
-                .with_concurrency_limit(8),
+            member_route(CONFIG_CATALOG_ROUTE),
+            member_route(CONFIG_SEARCH_ROUTE),
+            member_route(CONFIG_GET_ROUTE).with_concurrency_limit(8),
+            member_route(CONFIG_SET_ROUTE).with_concurrency_limit(8),
         ]
     }
 

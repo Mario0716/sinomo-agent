@@ -290,7 +290,7 @@ mod tests {
                 .any(|capability| { capability.as_str() == CLUSTER_CONTROL_ADMIN_CAPABILITY })
         );
         assert!(
-            !learner_capabilities
+            learner_capabilities
                 .iter()
                 .any(|capability| { capability.as_str() == CLUSTER_CONTROL_ADMIN_CAPABILITY })
         );
@@ -308,30 +308,25 @@ mod tests {
     }
 
     #[test]
-    fn applying_raft_roles_keeps_control_admin_policy_voter_only() {
+    fn settings_capability_survives_raft_role_changes() {
         let now = time::OffsetDateTime::UNIX_EPOCH;
         let cluster_id = Id::from_legacy_named("cluster_control_policy").expect("cluster");
         let node_id = Id::from_legacy_named("node_control_policy").expect("node");
-        let mut member =
-            ClusterMemberRecord::local_non_voting(cluster_id, node_id, "node", "pk", now);
+        let mut member = ClusterMemberRecord::local_non_voting(cluster_id, node_id, "node", "pk", now);
 
-        apply_cluster_raft_role(&mut member, sinomo_base::ClusterMemberRole::Voter, now);
+        use sinomo_base::ClusterMemberRole::{Learner, NonVoting, Voter};
+        for role in [Voter, Learner, NonVoting] {
+            apply_cluster_raft_role(&mut member, role.clone(), now);
+            let advertises = |name| member.capabilities.iter().any(|cap| cap.as_str() == name);
+            assert!(advertises(CLUSTER_CONTROL_ADMIN_CAPABILITY));
+            assert_eq!(advertises("cluster.kv.vote"), role == Voter);
+            assert_eq!(member.allowed_capabilities, member.capabilities);
+        }
         assert!(
-            member
-                .capabilities
+            !shadow_daemon_capabilities()
                 .iter()
-                .any(|capability| { capability.as_str() == CLUSTER_CONTROL_ADMIN_CAPABILITY })
+                .any(|cap| cap.as_str() == CLUSTER_CONTROL_ADMIN_CAPABILITY)
         );
-        assert_eq!(member.allowed_capabilities, member.capabilities);
-
-        apply_cluster_raft_role(&mut member, sinomo_base::ClusterMemberRole::Learner, now);
-        assert!(
-            !member
-                .capabilities
-                .iter()
-                .any(|capability| { capability.as_str() == CLUSTER_CONTROL_ADMIN_CAPABILITY })
-        );
-        assert_eq!(member.allowed_capabilities, member.capabilities);
     }
 
     #[test]

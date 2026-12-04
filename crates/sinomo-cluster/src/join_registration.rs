@@ -1831,6 +1831,7 @@ pub async fn handle_cluster_join_registration_request_async_with_host(
     // request has returned: every admission transaction compares the Raft
     // generation and invitation/member state, and a concurrent mutation
     // returns the newer authoritative snapshot for the normal retry path.
+    let started_from_cache = cached_authoritative.is_some();
     let mut authoritative = if let Some(authoritative) = cached_authoritative {
         authoritative
     } else {
@@ -1957,6 +1958,16 @@ pub async fn handle_cluster_join_registration_request_async_with_host(
         }
         let preparation = preparation_result?;
         let (prepared, txn, lifecycle_change_id) = match preparation {
+            AuthoritativeClusterJoinAdmissionPreparation::Rejected(_)
+                if started_from_cache && admission_attempt == 1 =>
+            {
+                // Rejections have no transaction compares. An invitation or member
+                // may have been published since the previous join filled the cache.
+                authoritative = host
+                    .authoritative_cluster_kv_snapshot_async(paths, &mut commit_state)
+                    .await?;
+                continue;
+            }
             AuthoritativeClusterJoinAdmissionPreparation::Rejected(response) => {
                 return Ok(response);
             }

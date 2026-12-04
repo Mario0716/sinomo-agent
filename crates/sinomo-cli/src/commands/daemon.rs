@@ -1013,15 +1013,17 @@ impl CliClusterControlPlaneTransport {
         let options = cluster::main_daemon_cluster_rpc_options(
             network::ClusterObjectRpcOptions::default().with_overall_timeout(timeout),
         );
+        let routing_state =
+            cluster::member_kv_routing_state(&self.cluster_paths, state, &request.route)?;
         let mut client = network::ClusterObjectRpcClient::routed_from_fenced_bootstrap_state(
             &mut host,
             &self.cluster_paths,
-            state,
+            &routing_state,
         )?;
         let result = runtime.block_on(async {
             let result = client
                 .call_target(
-                    state,
+                    &routing_state,
                     target_node_id,
                     network::ObjectRpcCall::value(request.clone()),
                     options,

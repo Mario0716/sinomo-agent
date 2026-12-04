@@ -6,10 +6,7 @@ use crate::{
     ClusterInvitationsResponse, encode_cluster_join_invite,
 };
 use sinomo_base::{ClusterBootstrapState, ClusterJoinInvite, ClusterMemberRecord};
-use sinomo_kv::{
-    ClusterKvRaftConfigRecord, KvAuthorityBasis, KvCompare, KvEntry, KvOp, KvSnapshot, KvTxn,
-    KvTxnRequest, cluster_kv_raft_config_key,
-};
+use sinomo_kv::{KvAuthorityBasis, KvCompare, KvEntry, KvOp, KvSnapshot, KvTxn, KvTxnRequest};
 use sinomo_network::{ClusterPaths, NetworkError};
 use sinomo_node::{
     ClusterId, ClusterInvitationStateRecord, cluster_invitation_key, cluster_invitation_state_key,
@@ -79,7 +76,7 @@ fn outstanding(
 }
 
 fn revoke_txn(
-    config: &KvEntry,
+    member: &KvEntry,
     entry: &KvEntry,
     mut record: ClusterInvitationStateRecord,
     now: OffsetDateTime,
@@ -89,8 +86,8 @@ fn revoke_txn(
     Ok(KvTxn {
         compares: vec![
             KvCompare::ValueEquals {
-                key: config.key.clone(),
-                value: config.value.clone(),
+                key: member.key.clone(),
+                value: member.value.clone(),
             },
             KvCompare::ValueEquals {
                 key: entry.key.clone(),
@@ -126,18 +123,29 @@ pub fn manage_cluster_invitations_with_host<H: ClusterInvitePublishHost>(
         .into());
     }
     let mut snapshot = read.value;
-    let config_entry = snapshot
-        .get(&cluster_kv_raft_config_key())
-        .ok_or_else(|| invalid("committed cluster configuration is missing"))?;
-    let config: ClusterKvRaftConfigRecord = config_entry.decode().map_err(kv_err)?;
-    if config.cluster_id != request.cluster_id || state.cluster_id != request.cluster_id {
+    if state.cluster_id != request.cluster_id {
         return Err(invalid("cluster changed; refresh the invitations").into());
     }
-    if !config.voters.contains(&state.local_node_id) {
-        return Err(NetworkError::ClusterReadOnly {
-            detail: "manage invitations on a voter node".into(),
-        }
-        .into());
+    let data_dir = paths
+        .root
+        .parent()
+        .ok_or_else(|| invalid("cluster directory has no parent"))?;
+    let identity =
+        sinomo_node::load_main_node_identity(data_dir).map_err(|error| NetworkError::Io {
+            operation: "read local member identity".into(),
+            detail: error.to_string(),
+        })?;
+    let member_entry = snapshot
+        .get(&cluster_member_key(&state.local_node_id))
+        .ok_or(NetworkError::AuthDenied)?;
+    let member: ClusterMemberRecord = member_entry.decode().map_err(kv_err)?;
+    if member.cluster_id != request.cluster_id
+        || member.node_id != state.local_node_id
+        || member.node_public_key != identity.public_key
+        || !member.state.is_authorized()
+        || sinomo_node::cluster_member_is_legacy_shadow_daemon(&member)
+    {
+        return Err(NetworkError::AuthDenied.into());
     }
     let now = OffsetDateTime::now_utc();
     let mut selected = None;
@@ -164,7 +172,7 @@ pub fn manage_cluster_invitations_with_host<H: ClusterInvitePublishHost>(
             if record.state != "active" {
                 return Err(invalid("invitation is no longer active").into());
             }
-            let txn = revoke_txn(config_entry, entry, record, now)?;
+            let txn = revoke_txn(member_entry, entry, record, now)?;
             let result =
                 host.commit_cluster_kv_txn_with_quorum(paths, state, KvTxnRequest::generated(txn))?;
             if !result.txn_response.is_some_and(|reply| reply.succeeded) {

@@ -203,7 +203,7 @@ pub use kv_local_store::{
     read_cluster_kv_latest_observed_snapshot,
     read_cluster_kv_latest_observed_snapshot_arc_if_present, read_cluster_kv_local_snapshot,
 };
-pub use kv_read_model::KvClusterDirectory;
+pub use kv_read_model::{KvClusterDirectory, member_kv_routing_state};
 pub use kv_read_model::{
     read_cluster_connectivity_graph_from_kv, read_cluster_members_from_kv,
     read_cluster_members_from_snapshot, read_cluster_node_statuses_from_kv,

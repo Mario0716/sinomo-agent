@@ -530,7 +530,7 @@ pub fn module_observations_route() -> ServiceRoute {
         "sinomo_api::module::ModuleObservationsRequest",
         "sinomo_api::module::ModuleObservationsResponse",
     )
-    .with_auth_scope("admin")
+    .with_auth_scope("local-or-cluster-member")
     .observable("module.observations.read", "read")
 }
 
