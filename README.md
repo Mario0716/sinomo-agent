@@ -6,8 +6,8 @@
 
 **A local-first, distributed runtime for continuously operating AI systems.**
 
-Run agents, models, memory, tools, and shared files across your own devices,
-under one explicit trust and authority model.
+One runtime that spans your own devices. A single machine is a complete
+cluster, and every device you add extends it.
 
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 [![Rust 1.95+](https://img.shields.io/badge/rust-1.95%2B-orange.svg)](docs/user/getting-started.md#1-check-the-requirements)
@@ -30,9 +30,9 @@ under one explicit trust and authority model.
 ## What Is Sinomo?
 
 Sinomo is a local-first, distributed runtime for continuously operating AI
-systems. It brings agents, models, durable memory, tools, shared files,
-perception, devices, and controlled software updates into one explicit trust
-and authority model.
+systems. It runs agents, models, durable memory, tools, shared files,
+perception, devices, and controlled software updates as one system across the
+machines you own.
 
 A single machine is a complete one-node Sinomo cluster. Additional trusted
 devices extend the same runtime while keeping data placement, device ownership,
@@ -41,54 +41,67 @@ privacy, availability, and final effect authority explicit.
 Sinomo is the runtime around model providers; it is not itself a hosted model
 service or a general-purpose distributed database.
 
-## Highlights
+## One Runtime Across Your Devices
+
+```mermaid
+flowchart LR
+    subgraph cluster["One Sinomo cluster"]
+        direction LR
+        workstation["Workstation<br/>Sinomo node"]
+        server["Home server<br/>Sinomo node"]
+        laptop["Laptop<br/>Sinomo node"]
+        workstation <--> server
+        server <--> laptop
+        workstation <--> laptop
+    end
+
+    shared["Shared by every node<br/>identity · cluster KV · routing · services · DFS/SIFS · policy · rollout"]
+
+    cluster --- shared
+```
+
+Adding a server, phone, workstation, or sensor extends the same cluster; it
+does not move the installation into a separate centralized mode.
 
 | | |
 |---|---|
-| **One runtime, three surfaces** | A CLI, terminal interface, and graphical app over the same local runtime. |
-| **Durable agents** | Model-backed agents with tools, skills, sessions, cancellation, steering, context assembly, and compaction. |
-| **Explicit cluster state** | Local versus authoritative cluster state backed by reactive Raft. |
-| **Typed networking** | Routed typed object RPC, service discovery, and direct or relayed transports. |
+| **Cluster control plane** | Explicit local versus authoritative cluster state backed by reactive Raft. |
+| **Networking** | Routed typed object RPC, service discovery, and direct or relayed transports. |
 | **SIFS shared files** | A shared versioned filesystem with per-object placement policy. |
+| **Durable agents** | Durable model-backed agents with tools, skills, sessions, cancellation, steering, context assembly, and compaction. |
 | **Inspectable memory** | Indexed-file memory with inspectable source evidence and rebuildable indexes. |
-| **Node-local authority** | Policy and permission boundaries for host, device, and remote effects stay on the owning node. |
-| **Controlled change** | Sandbox, module, build, evaluation, rollout, activation, and recovery paths. |
-| **Built to be observed** | Structured operational events, logs, metrics, traces, profiling, integration harnesses, and executable Quint specifications. |
+| **Rollout and recovery** | Sandbox, module, build, evaluation, rollout, activation, and recovery paths. |
+| **Node-local policy** | Policy and permission boundaries for host, device, and remote effects. |
+| **Observability** | Structured operational events, logs, metrics, traces, profiling, integration harnesses, and executable Quint specifications. |
+| **Three surfaces** | A CLI, terminal interface, and graphical app over the same local runtime. |
 
 <table>
   <tr>
-    <td width="50%"><img src="docs/assets/readme/app-files-dark.png" alt="The Files view listing a SIFS folder with replica counts per entry"></td>
     <td width="50%"><img src="docs/assets/readme/app-cluster-dark.png" alt="The Cluster topology view showing three nodes on one LAN"></td>
+    <td width="50%"><img src="docs/assets/readme/app-files-dark.png" alt="The Files view listing a SIFS folder with replica counts per entry"></td>
   </tr>
   <tr>
+    <td align="center"><sub>Cluster topology across your devices</sub></td>
     <td align="center"><sub>Shared files with per-object placement</sub></td>
-    <td align="center"><sub>Cluster topology across trusted devices</sub></td>
   </tr>
 </table>
 
-## Trust Model
+## Architecture
 
-Discovery never grants trust, model output never grants tool authority, and
-building an artifact never grants activation authority. The node that owns a
-device, secret, file, or host capability performs the final check.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/architecture-dark.svg">
+  <img src="docs/assets/readme/architecture-light.svg" alt="Sinomo architecture: R0 foundation, R1 trusted runtime, R2 services, and applications, each with its key crates grouped by function">
+</picture>
 
-```mermaid
-flowchart TD
-    inputs["Inputs and devices"]
-    requests["Typed events and object requests"]
-    control["Reactive / interactive / deliberative control"]
-    work["Agents, models, memory, tools, actions"]
-    effects["Versioned files, durable evidence, and authorized effects"]
+The workspace is layered into rings. R0 is the distributed foundation every
+node shares, R1 is the trusted runtime on each node, R2 holds the agent
+services, and the applications sit on top. Lower rings never depend on higher
+ones, and the build enforces that direction.
 
-    inputs --> requests --> control
-    control --> work
-    control --> effects
-    work --> effects
-
-    foundation["Shared foundation<br/>identity · cluster KV · routing · services · DFS/SIFS · policy · rollout"]
-
-    effects ~~~ foundation
-```
+A request can be served by a local or a remote service. Discovery never grants
+trust, model output never grants tool authority, and building an artifact never
+grants activation authority. The node that owns a device, secret, file, or host
+capability performs the final check.
 
 Read the [system overview](docs/system-overview.md) for the complete mental
 model and [architecture](docs/architecture.md) for normative boundaries.
