@@ -1,9 +1,9 @@
-# Sinomo Build Service Architecture
+# Sinomo Agent Build Service Architecture
 
 ## Scope
 
 This document defines the cluster service that turns authorized immutable
-source inputs into Sinomo binary and module artifacts. It describes the authority
+source inputs into Sinomo Agent binary and module artifacts. It describes the authority
 boundary, scheduling contract, artifact flow, and failure behavior. Command
 syntax and implementation inventories belong elsewhere.
 

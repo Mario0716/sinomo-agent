@@ -982,7 +982,7 @@ Rust gates.
 The first external baseline is implemented by
 `modules/benchmark/sinomo-benchmarks/agent/run_longmemeval_s.py`. It streams the
 pinned cleaned LongMemEval-S dataset, builds and queries the real indexed-file
-store, and can optionally run the Sinomo reader. Its `--retriever memory-tools`
+store, and can optionally run the Sinomo Agent reader. Its `--retriever memory-tools`
 mode instead exercises the agent's `session_history_search` and
 `memory_search` note tools over an in-memory VFS. Every question receives a
 fresh disposable data directory, corpus, workspace, home, and environment; no

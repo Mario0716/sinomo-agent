@@ -1,8 +1,8 @@
 <div align="center">
 
-<img src="crates/sinomo-app/assets/logo.svg" width="128" alt="Sinomo logo">
+<img src="crates/sinomo-app/assets/logo.svg" width="128" alt="Sinomo Agent logo">
 
-# Sinomo
+# Sinomo Agent
 
 **A local-first, distributed runtime for continuously operating AI systems.**
 
@@ -22,14 +22,14 @@ cluster, and every device you add extends it.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/app-chat-dark.png">
-  <img src="docs/assets/readme/app-chat-light.png" width="860" alt="The Sinomo desktop app showing an agent conversation">
+  <img src="docs/assets/readme/app-chat-light.png" width="860" alt="The Sinomo Agent desktop app showing an agent conversation">
 </picture>
 
 </div>
 
-## What Is Sinomo?
+## What Is Sinomo Agent?
 
-Sinomo is a local-first, distributed runtime for continuously operating AI
+Sinomo Agent is a local-first, distributed runtime for continuously operating AI
 systems. It runs agents, models, durable memory, tools, shared files,
 perception, devices, and controlled software updates as one system across the
 machines you own.
@@ -38,7 +38,7 @@ A single machine is a complete one-node Sinomo cluster. Additional trusted
 devices extend the same runtime while keeping data placement, device ownership,
 privacy, availability, and final effect authority explicit.
 
-Sinomo is the runtime around model providers; it is not itself a hosted model
+Sinomo Agent is the runtime around model providers; it is not itself a hosted model
 service or a general-purpose distributed database.
 
 ## One Runtime Across Your Devices
@@ -90,7 +90,7 @@ does not move the installation into a separate centralized mode.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/architecture-dark.svg">
-  <img src="docs/assets/readme/architecture-light.svg" alt="Sinomo architecture: R0 foundation, R1 trusted runtime, R2 services, and applications, each with its key crates grouped by function">
+  <img src="docs/assets/readme/architecture-light.svg" alt="Sinomo Agent architecture: R0 foundation, R1 trusted runtime, R2 services, and applications, each with its key crates grouped by function">
 </picture>
 
 The workspace is layered into rings. R0 is the distributed foundation every
@@ -111,7 +111,7 @@ model and [architecture](docs/architecture.md) for normative boundaries.
 The workspace requires Rust 1.95 or newer and Git. The cross-platform CLI does
 not require the graphical application's desktop libraries.
 
-Sinomo stores local state under `~/.sinomo` by default. To create a separate
+Sinomo Agent stores local state under `~/.sinomo` by default. To create a separate
 persistent installation, choose and export `SINOMO_DATA_DIR` before installing.
 
 **1. Build, package, and install** from a clean committed checkout at the
@@ -191,7 +191,7 @@ literature notes are indexed in [docs/README.md](docs/README.md).
 ## Project Status
 
 > [!NOTE]
-> Sinomo is an active pre-1.0 system. Interfaces can change between versions.
+> Sinomo Agent is an active pre-1.0 system. Interfaces can change between versions.
 
 | Area | State |
 |---|---|
@@ -218,7 +218,7 @@ the cluster bridge. See [workspace and trust rings](docs/developer/workspace-and
 
 ## Contributing
 
-Sinomo welcomes focused fixes, documentation, tests, formal models, benchmarks,
+Sinomo Agent welcomes focused fixes, documentation, tests, formal models, benchmarks,
 new adapters, and carefully scoped subsystem improvements. Start with
 [CONTRIBUTING.md](CONTRIBUTING.md), and read the owning architecture document
 before a cross-crate change.

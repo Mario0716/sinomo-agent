@@ -1,6 +1,6 @@
-# Contributing to Sinomo
+# Contributing to Sinomo Agent
 
-Sinomo welcomes focused fixes, documentation, tests, formal models,
+Sinomo Agent welcomes focused fixes, documentation, tests, formal models,
 benchmarks, new adapters, and carefully scoped subsystem improvements. The
 system crosses distributed storage, networking, policy, agents, media, and
 host effects, so a small change can cross an important authority boundary.
@@ -41,7 +41,7 @@ maps common changes to their supported seams.
 - Discovery, membership, model output, and artifact production never grant
   effect or activation authority by themselves.
 
-Sinomo is pre-1.0. A deliberate breaking change can be appropriate, but it
+Sinomo Agent is pre-1.0. A deliberate breaking change can be appropriate, but it
 must update all in-tree callers, tests, examples, schemas, and documentation in
 the same change. Do not leave compatibility shims unless the migration itself
 is an accepted requirement.

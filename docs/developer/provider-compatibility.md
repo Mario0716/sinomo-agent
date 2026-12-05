@@ -1,6 +1,6 @@
 # Language-model provider compatibility
 
-This reference covers Sinomo's model providers, configuration, wire protocols,
+This reference covers Sinomo Agent's model providers, configuration, wire protocols,
 tools, and compatibility boundaries. Hosted media interfaces retain their
 existing APIs.
 
@@ -21,7 +21,7 @@ existing APIs.
 
 | Provider | Discovery and defaults | Request and response handling |
 | --- | --- | --- |
-| Codex | Authenticated `/models` with bundled capability defaults; default `gpt-6.1-sol` | [Responses Lite, native tools, and model controls](#codex). Sinomo owns tool execution and delegation. |
+| Codex | Authenticated `/models` with bundled capability defaults; default `gpt-6.1-sol` | [Responses Lite, native tools, and model controls](#codex). Sinomo Agent owns tool execution and delegation. |
 | OpenAI | Authenticated `/models`; suggestions include GPT-6.2 Sol/Astra, GPT-6.1 Sol/Terra, GPT-6 Astra/Sol/Luna and GPT-5.6; default `gpt-6.1-sol`; hosted web search defaults to `gpt-6-luna` | Responses preserves message roles, custom tool input, encrypted reasoning and native calls. GPT-6 uses the documented effort values and omits unsupported sampling controls. |
 | Anthropic / Claude subscription | Paginated Models API; default `claude-sonnet-5-5`; suggestions include Opus 5.5; current Claude 5 families use a 1M context limit | Native tool declarations, tool results, streamed JSON arguments and signed thinking blocks. Both credential modes share the Messages codec and Claude 5.5 validation. |
 | Gemini | Paginated Models API, filtered to `generateContent` models; default `gemini-3.8-flash` | Native function calls/results, thought signatures, function IDs and thinking controls. Thought text stays separate from answer text; output usage includes thought tokens. |
@@ -36,7 +36,7 @@ existing APIs.
 | Ollama / LM Studio | Existing installed/local model discovery and defaults retained | Both Responses paths preserve native calls and continuation state. |
 
 Saved `codex-cli`, `claude-code`, and `github-copilot-cli` selections use the
-`codex`, `claude`, and `github-copilot` model transports and their Sinomo
+`codex`, `claude`, and `github-copilot` model transports and their Sinomo Agent
 sign-ins. Tools follow the same runtime grants as other model requests.
 
 Builds with the off-by-default `scripted-provider` feature also accept the
@@ -48,12 +48,12 @@ Live discovery determines availability. Built-in lists are configuration
 suggestions, and an explicitly configured custom model stays selectable.
 Discovery errors are surfaced instead of returning an invented one-model
 catalog. API-key discovery respects the selected account's base URL, inline
-credential, or supplied Sinomo data directory. Pagination stays on the original
+credential, or supplied Sinomo Agent data directory. Pagination stays on the original
 endpoint, encodes cursors, and rejects repeated cursors.
 
 ## Protocol ownership and continuation
 
-The providers translate wire protocols. Sinomo continues to authorize and
+The providers translate wire protocols. Sinomo Agent continues to authorize and
 execute tools, manage cancellation, and own durable sessions and compaction.
 
 `LanguageModelProviderContinuation` stores transport-private assistant items
@@ -111,7 +111,7 @@ The direct `codex` provider uses these upstream source contracts:
 
 ### Model discovery and configuration
 
-Sinomo requests the Codex catalog with `client_version=0.173.0` and the
+Sinomo Agent requests the Codex catalog with `client_version=0.173.0` and the
 selected account’s credential.
 
 The bundled metadata in `crates/sinomo-lm/src/codex/models.json` contains only
@@ -145,7 +145,7 @@ subscription backend, independently of OpenAI API context limits. Reasoning
 resolves it through `multi_agent_reasoning_effort`, falling back to `max` or
 the highest non-ultra catalog level, as upstream does. Codex also attaches
 delegation behavior to Ultra; selecting it in the direct provider does not
-change Sinomo's agent orchestration.
+change Sinomo Agent's agent orchestration.
 Known-model effort/tier mismatches return an
 explicit error before a Responses request; `flex` is allowed as in upstream,
 `fast` maps to `priority`, and `default` omits the service-tier override.
@@ -169,7 +169,7 @@ metadata selects Lite. Both formats support JSON function tools and grammar
 custom tools, including the workspace `apply_patch` tool, and plain-text
 freeform tools. Function declarations explicitly use `strict: false` so optional
 arguments retain their runtime defaults. Custom calls reach
-Sinomo's normal tool adapter; replay restores raw inputs and uses
+Sinomo Agent's normal tool adapter; replay restores raw inputs and uses
 `custom_tool_call_output`. Default namespace calls map to the existing local
 tool names; foreign namespaces retain their qualifier to avoid collisions.
 
@@ -180,7 +180,7 @@ the same naming convention; provider-owned continuation items retain their wire
 identity. The OpenAI API adapter uses the same translation. `functions` is the
 reserved default namespace; register its tools with unqualified names.
 
-Sinomo's `tool_search` accepts `limit` (preferred when both are present) and the
+Sinomo Agent's `tool_search` accepts `limit` (preferred when both are present) and the
 existing `max_results`, bounded to 1–50. Results include input/output schemas.
 Successful search and describe receipts in the retained tool transcript expose
 matching executable tools on the next model request. Context assembly and
@@ -192,21 +192,21 @@ discovery, not the hosted Responses `tool_search` protocol.
 
 The tool integration preserves these runtime distinctions:
 
-| Codex tool surface | Sinomo behavior |
+| Codex tool surface | Sinomo Agent behavior |
 | --- | --- |
 | Function and custom tools, namespaces | Supported by the direct OpenAI and Codex adapters. |
 | `apply_patch` | Existing grammar tool through workspace write policy. |
 | Deferred tool discovery | Search/describe now load live tool schemas for direct invocation. |
-| `exec_command` / `write_stdin` | Sinomo retains its `run_command` and sandbox lifecycle; no PTY-session compatibility alias. |
+| `exec_command` / `write_stdin` | Sinomo Agent retains its `run_command` and sandbox lifecycle; no PTY-session compatibility alias. |
 | JavaScript `exec` / `wait` | Requires a code-mode execution service; not advertised by the direct provider. |
-| User input, delegation, plugins, hosted search/images | Owned by Sinomo's runtime bridges and registered tools, not imported from Codex. |
+| User input, delegation, plugins, hosted search/images | Owned by Sinomo Agent's runtime bridges and registered tools, not imported from Codex. |
 
-Sinomo retains ownership of prompts, tool execution, policy, cancellation,
+Sinomo Agent retains ownership of prompts, tool execution, policy, cancellation,
 compaction, and durable sessions. Codex's code-mode executor, delegated agents,
 plugin runtime, and WebSocket connection management are not imported into the
 provider. HTTP streaming is an upstream-supported transport. Existing hosted
 search, image generation/editing, realtime media, credentials, and usage paths
-remain available through their Sinomo interfaces.
+remain available through their Sinomo Agent interfaces.
 
 
 ## DeepSeek
@@ -266,13 +266,13 @@ by default. Explicit toolset selections remain authoritative. The registered
 
 Reads use granted workspace roots; writes stay within the primary workspace.
 Absolute write paths are translated only within that root and then pass through
-the same validated transaction planner as Sinomo's other editing tools.
+the same validated transaction planner as Sinomo Agent's other editing tools.
 Cancellation, file-write enablement, surface permissions, and evidence apply.
 Unused null parameters are ignored. Truncated views are marked
 `<response clipped>`. The combined descriptor conservatively requires both
 read and write capabilities; read-only agents can use `read_file`/`list_files`.
 
-Sinomo retains its own shell, jobs, delegation, and tool-discovery services.
+Sinomo Agent retains its own shell, jobs, delegation, and tool-discovery services.
 This integration does not advertise the harness's persistent `bash`, PTC
 `run_code`, account-login, or Files/image-upload services as implemented tools.
 
@@ -287,7 +287,7 @@ These are direct API-key providers; subscription or coding-agent OAuth credentia
 | `grok` (`xai`, `x-ai`) | `grok-4.7` | `https://api.x.ai/v1` | `SINOMO_GROK_API_KEY`, `XAI_API_KEY`, `GROK_API_KEY` |
 | `kimi` (`moonshot`, `moonshot-ai`) | `kimi-k3` | `https://api.moonshot.ai/v1` | `SINOMO_KIMI_API_KEY`, `MOONSHOT_API_KEY`, `KIMI_API_KEY` |
 
-API keys, custom endpoints, and model options can also be configured per Sinomo
+API keys, custom endpoints, and model options can also be configured per Sinomo Agent
 provider account. The providers appear in desktop settings and CLI completion.
 `sinomo providers auth grok --account work` and
 `sinomo providers auth kimi --account work` use the existing credential flow.
@@ -353,7 +353,7 @@ tool names are deterministically mapped to API-compatible aliases, then restored
 before dispatch. Native continuation retains the original wire names. OpenAI
 custom/freeform declarations are not sent to these providers.
 
-Sinomo owns tool execution and permissions. Hosted search, code execution,
+Sinomo Agent owns tool execution and permissions. Hosted search, code execution,
 image/video services, Kimi Formula tools, and vendor subscription clients are
 not implicitly activated by selecting a model. This change covers the existing
 text/reasoning/function-tool request boundary.

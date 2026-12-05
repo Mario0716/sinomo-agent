@@ -29,7 +29,7 @@ aggregate totals can cover different amounts of history after retention.
 
 Missing units mean **unreported**, not zero. Cache-read and cache-write counts
 are subsets of total input; reasoning is a subset of output. Do not add these
-subsets to their totals. Retries count additional dispatched Sinomo transport attempts;
+subsets to their totals. Retries count additional dispatched Sinomo Agent transport attempts;
 opaque provider command harnesses may not expose their internal retry counts.
 
 ## Configure Accounting

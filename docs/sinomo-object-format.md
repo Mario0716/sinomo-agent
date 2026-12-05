@@ -2,7 +2,7 @@
 
 ## Overview
 
-Sinomo Object is the binary format Sinomo uses to exchange and store structured data. It carries the data model of JSON, with ordered objects, lists, strings and numbers, and adds what a binary format can: typed numbers, binary identifiers and timestamps, raw bytes, and structures whose encoding is their memory.
+Sinomo Object is the binary format Sinomo Agent uses to exchange and store structured data. It carries the data model of JSON, with ordered objects, lists, strings and numbers, and adds what a binary format can: typed numbers, binary identifiers and timestamps, raw bytes, and structures whose encoding is their memory.
 
 Fast encoding and decoding come first. The format is designed around:
 

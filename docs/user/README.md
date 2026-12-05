@@ -1,6 +1,6 @@
 # User and Operator Guide
 
-This section explains how to install, use, and operate the current Sinomo
+This section explains how to install, use, and operate the current Sinomo Agent
 system. It assumes no knowledge of the Rust crates.
 
 ## Choose a Starting Point
@@ -54,6 +54,6 @@ brackets or square-bracketed optional notation literally into a shell.
 - A shadow daemon is a recovery endpoint for the same installation, not a
   second cluster member.
 
-Sinomo is under active development. Back up important state, keep the binary
+Sinomo Agent is under active development. Back up important state, keep the binary
 and documentation from the same revision, and preserve diagnostic evidence
 when reporting a problem.

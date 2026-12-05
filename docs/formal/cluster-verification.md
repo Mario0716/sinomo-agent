@@ -1,6 +1,6 @@
 # Cluster Formal Verification
 
-This reference explains Sinomo's executable Quint specifications and how to run
+This reference explains Sinomo Agent's executable Quint specifications and how to run
 them. The models cover bounded slices of KV/Raft, adversarial networking,
 membership, integrated system guarantees, and DFS metadata and replication.
 

@@ -9,14 +9,14 @@ remains broader than current behavior.
 
 ## Question
 
-At the research date, Sinomo's memory design was record-centric. The proposed
+At the research date, Sinomo Agent's memory design was record-centric. The proposed
 redesign had one core concept: memories are indexed files. A memory should be a
 durable file or file-like object, while chunks, embeddings, summaries,
 entities, and heterogeneous relations are derived indexes over those files.
 
 The closest motivating implementation is
 [codebase-memory-mcp](https://github.com/DeusData/codebase-memory-mcp), but the
-target Sinomo design should generalize beyond code to Markdown, logs,
+target Sinomo Agent design should generalize beyond code to Markdown, logs,
 transcripts, screenshots, PDFs, structured data, configuration, and future media
 types. It should also allow relation types to be heterogeneous and model
 defined, not only a fixed code-structure edge taxonomy.
@@ -45,7 +45,7 @@ Several lines of work cover major pieces of the idea:
 - Multimodal RAG systems such as RAG-Anything show how file-derived entities and
   cross-modal relations can work beyond text.
 
-The most promising Sinomo shape is: keep memory files as the durable substrate,
+The most promising Sinomo Agent shape is: keep memory files as the durable substrate,
 store indexes as derived and rebuildable artifacts, and make every relation edge
 carry source anchors, extractor identity, model/version metadata, confidence,
 validity, and visibility.
@@ -77,7 +77,7 @@ versions.
 
 ## Literature Map
 
-| Work | Primary substrate | Relation or index style | Useful idea for Sinomo | Main gap |
+| Work | Primary substrate | Relation or index style | Useful idea for Sinomo Agent | Main gap |
 | --- | --- | --- | --- | --- |
 | [Semantic File Systems](https://web.mit.edu/6.826/www/notes/HO13.pdf) | Files | File-type transducers extract attributes; virtual directories are queries | Treat files as objects with automatically extracted semantic attributes | Pre-LLM, mostly attribute search rather than rich agent memory |
 | [Haystack](https://ceur-ws.org/Vol-55/huynh.pdf) and [Semex](https://lunadong.com/publication/semex_cidr.pdf) | Personal information objects | RDF-like objects and typed associations across documents, email, contacts, tasks | Generic personal memory graph across heterogeneous artifacts | Older ontology-driven systems, not modern model-derived relation extraction |
@@ -99,7 +99,7 @@ versions.
 [Semantic File Systems](https://web.mit.edu/6.826/www/notes/HO13.pdf)
 (Gifford et al., SOSP 1991) is the cleanest historical ancestor of indexed file
 memory. The system keeps ordinary files, runs file-type-specific transducers to
-extract attributes, and exposes query-like virtual directories. For Sinomo, the
+extract attributes, and exposes query-like virtual directories. For Sinomo Agent, the
 important lesson is the separation between durable file content and derived
 semantic access paths. The modern version would replace only-path hierarchy with
 file anchors, embeddings, relation edges, and model-derived metadata.
@@ -111,7 +111,7 @@ The focused follow-up note
 [Semantic Filesystem Catalogs for Indexed Memory](semantic_filesystem_catalogs_for_indexed_memory.md)
 compares filesystem-integrated, sidecar, and hybrid catalog designs and proposes
 the low-level DFS catalog, logical change feed, and exact-revision boundary for
-Sinomo.
+Sinomo Agent.
 
 ### Haystack and Semex
 
@@ -139,7 +139,7 @@ relies on the MCP client or coding agent as the intelligence layer. The related
 as repeated grep/file-reading waste and reports large token savings from a
 queryable code graph.
 
-For Sinomo, this is the best concrete pattern for:
+For Sinomo Agent, this is the best concrete pattern for:
 
 - a derived graph artifact that lives beside or near the source corpus;
 - cheap structural queries before reading raw files;
@@ -148,7 +148,7 @@ For Sinomo, this is the best concrete pattern for:
 
 The main limitation is domain specificity. The node and edge model is centered
 on software: files, modules, classes, functions, imports, calls, routes, tests,
-and related code facts. A Sinomo memory system should keep this as one extractor
+and related code facts. A Sinomo Agent memory system should keep this as one extractor
 family, not as the universal memory schema.
 
 ### Code Intelligence Indexes
@@ -161,7 +161,7 @@ model](https://kythe.io/docs/kythe-storage.html) is especially useful because it
 distinguishes persistent storage entries from serving indexes, uses stable node
 identifiers, and treats schema labels as extensible.
 
-The transfer to Sinomo is architectural, not domain-specific:
+The transfer to Sinomo Agent is architectural, not domain-specific:
 
 - analyzers emit appendable, portable index artifacts;
 - source anchors matter as much as extracted nodes;
@@ -181,7 +181,7 @@ This is the closest work to "files are the substrate" in a modern LLM setting.
 It supports the idea that file operations themselves should become semantic and
 agent-friendly. However, LSFS appears more focused on semantic file management
 and retrieval APIs than on a durable heterogeneous relation graph over arbitrary
-memory files. Sinomo can borrow the file-system API framing while pushing the
+memory files. Sinomo Agent can borrow the file-system API framing while pushing the
 relation model further.
 
 ### GraphRAG, LightRAG, and PathRAG
@@ -213,7 +213,7 @@ is useful as a practical relation-extraction pattern. It can attach entity and
 relation nodes to chunks, use LLM extractors for triples, preserve implicit
 chunk-to-document paths, and persist graph/vector stores.
 
-The lesson for Sinomo is to make model-defined relations a first-class extractor
+The lesson for Sinomo Agent is to make model-defined relations a first-class extractor
 output, but to avoid letting the library's chunk abstraction become the durable
 memory model. Chunks should be anchors or index entries over files.
 
@@ -226,7 +226,7 @@ updates. The [Zep paper](https://arxiv.org/html/2501.13956v1) describes a
 dynamic temporal knowledge graph with episode, semantic entity, and community
 subgraphs.
 
-This is one of the strongest precedents for Sinomo's relation layer. It points
+This is one of the strongest precedents for Sinomo Agent's relation layer. It points
 to several required fields for memory relations:
 
 - source provenance;
@@ -235,7 +235,7 @@ to several required fields for memory relations:
 - learned relation/entity types under governance;
 - hybrid retrieval over graph, text, and time.
 
-The difference is substrate. In Sinomo's proposed design, the source episode
+The difference is substrate. In Sinomo Agent's proposed design, the source episode
 should usually be a memory file or file anchor, not an opaque memory object.
 
 ### Cognee and Mem0
@@ -258,7 +258,7 @@ flattening everything into text chunks. It uses a dual-graph design for textual
 semantics and cross-modal structure, with attention to tables, figures,
 equations, captions, layout, and surrounding context.
 
-This is the best match for Sinomo's "generic file types beyond code" requirement.
+This is the best match for Sinomo Agent's "generic file types beyond code" requirement.
 For indexed file memory, it implies that anchors should be typed by medium:
 
 - line ranges for text;
@@ -268,7 +268,7 @@ For indexed file memory, it implies that anchors should be typed by medium:
 - image regions and OCR spans for screenshots;
 - time ranges for audio/video transcripts.
 
-## Design Implications for Sinomo
+## Design Implications for Sinomo Agent
 
 ### 1. File as Source of Truth
 
@@ -282,7 +282,7 @@ This compatibility-layer recommendation is superseded. The adopted
 without indefinite dual reads or dual writes; this paragraph is retained to
 show the option considered at the research stage.
 
-This gives Sinomo a clean rebuild story: if an extractor improves, the system can
+This gives Sinomo Agent a clean rebuild story: if an extractor improves, the system can
 recompute chunks, embeddings, entities, summaries, and relation edges without
 rewriting the source memory.
 
@@ -334,7 +334,7 @@ The edge label can be model defined, but governance should distinguish:
 
 ### 4. Extractor Families
 
-Sinomo should treat extractors as plugins or modules with typed outputs.
+Sinomo Agent should treat extractors as plugins or modules with typed outputs.
 Suggested initial families:
 
 - text and Markdown: headings, sections, links, TODOs, summaries, entities;

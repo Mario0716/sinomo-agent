@@ -18,7 +18,7 @@ agent runtime layer.
 
 ## Design Position
 
-Sinomo should feel like one continuous agent to users, but the implementation is
+Sinomo Agent should feel like one continuous agent to users, but the implementation is
 a cluster-aware runtime around model turns, durable internal session state, tool
 orchestration, and async task control. The main agent must not block live
 interaction just because slow work is in progress. Tool calls, command
@@ -129,7 +129,7 @@ is a directory whose required `SKILL.md` starts with YAML frontmatter containing
 experimental `allowed-tools` fields are preserved. `scripts/`, `references/`,
 `assets/`, and other regular files remain relative resources in the same
 package. Catalog metadata, active pointers, and conflict records are SOBJ files.
-Sinomo built-ins and module-declared skills are provider-managed sources and can
+Sinomo Agent built-ins and module-declared skills are provider-managed sources and can
 be reconciled automatically into SIFS. User, agent, and evolution skills are
 override sources and must not be overwritten silently by provider updates.
 
@@ -150,7 +150,7 @@ SIFS path, version, content hash, base hash, status, and manifest path so
 `skill_search` and `skill_describe` can disclose metadata and provenance without
 loading skill instructions into prompt context.
 
-Upstream updates for Sinomo or module skills auto-replace only clean
+Upstream updates for Sinomo Agent or module skills auto-replace only clean
 provider-managed versions from the same source. When a user, agent, or
 evolution override exists, the catalog records either a three-way merge
 candidate or an open conflict. Resolution modes preserve the Hermes-style
@@ -186,7 +186,7 @@ commands such as `/skill list` and `/skill activate ...` retain their CLI
 meaning.
 
 The experimental `allowed-tools` field is descriptive metadata. It does not
-grant a capability, change the current tool surface, or bypass Sinomo policy,
+grant a capability, change the current tool surface, or bypass Sinomo Agent policy,
 workspace, sandbox, device, network, or host authority checks.
 
 When the host registry is configured with a local data directory, `skill_update`
@@ -535,11 +535,11 @@ individual tool names:
 ## MCP Tools
 
 Agent packages may declare bounded Streamable HTTP MCP servers under
-`tool_runtime.mcp_servers`. Sinomo connects to each enabled server, discovers
+`tool_runtime.mcp_servers`. Sinomo Agent connects to each enabled server, discovers
 its tools, and registers namespaced tools such as `mcp__docs__search` in the
 ordinary `AgentToolRegistry`. The same executor is consequently available to
 turn-based chat and realtime voice; MCP is not a second tool implementation
-path and does not bypass Sinomo's tool-surface or execution checks.
+path and does not bypass Sinomo Agent's tool-surface or execution checks.
 
 An agent package can contain a runtime fragment like:
 
@@ -563,7 +563,7 @@ An agent package can contain a runtime fragment like:
 ### Protocol eras
 
 MCP revision `2026-07-28` removed the `initialize` handshake and protocol-level
-sessions. Sinomo's client speaks both generations and `protocol_era` selects
+sessions. Sinomo Agent's client speaks both generations and `protocol_era` selects
 which:
 
 - `auto` (the default) opens with `server/discover`, the RPC every stateless
@@ -582,7 +582,7 @@ Stateless requests carry `io.modelcontextprotocol/protocolVersion`,
 `Mcp-Method`, `Mcp-Name`, and any `x-mcp-header`-annotated tool arguments into
 `Mcp-Param-*` request headers so intermediaries can route without parsing
 bodies. Header values that are not plain visible ASCII travel Base64-wrapped in
-the specification's `=?base64?…?=` sentinel. Sinomo declares no client
+the specification's `=?base64?…?=` sentinel. Sinomo Agent declares no client
 capabilities: it provides no roots, sampling, or elicitation, so a server that
 answers with an `input_required` result — the multi round-trip request pattern —
 is reported as an error rather than driven. A tool whose `x-mcp-header`
@@ -626,7 +626,7 @@ hosted on different servers.
 
 Session migration is an explicit operation. It moves session ownership and
 resumable session state, not arbitrary local resources. Host-local files that
-are not in SIFS become unavailable after migration, and Sinomo does not attempt
+are not in SIFS become unavailable after migration, and Sinomo Agent does not attempt
 local-resource transfer. The placement generation changes atomically so routers
 can reject stale ownership information. The session model implements this
 transition (`AgentSession::migrate_to_server`), but no control route performs

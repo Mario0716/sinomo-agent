@@ -1,4 +1,4 @@
-# Sinomo Glossary
+# Sinomo Agent Glossary
 
 This glossary defines terms used across the user, developer, and research
 documentation. Specialist architecture documents may refine a definition for
@@ -102,7 +102,7 @@ model-facing projection.
 ## I
 
 **Installation**
-Sinomo software operating with one persistent data directory on a machine. It
+Sinomo Agent software operating with one persistent data directory on a machine. It
 can run in the foreground or through managed boot integration and contributes
 one normal cluster node.
 
@@ -128,7 +128,7 @@ history for a shard and epoch.
 
 **Model provider**
 An adapter to a local or external language/realtime model system. Providers do
-not own Sinomo's tool authority or durable sessions.
+not own Sinomo Agent's tool authority or durable sessions.
 
 **Model session**
 Internal state for turns, context, tool calls, cancellation, steering,
@@ -149,7 +149,7 @@ and capabilities. A node's display name or role does not grant authority.
 ## O
 
 **Object RPC**
-Sinomo's typed local and routed command mechanism, supporting value and
+Sinomo Agent's typed local and routed command mechanism, supporting value and
 streaming bodies. Domain crates own request meaning; the network layer owns
 transport and routing.
 
@@ -187,7 +187,7 @@ A local recovery and supervision process. It does not represent another node,
 vote, own normal DFS data, or accept ordinary workload placement.
 
 **SIFS**
-Sinomo's default shared filesystem, implemented through DFS with per-object or
+Sinomo Agent's default shared filesystem, implemented through DFS with per-object or
 per-subtree placement policy.
 
 **Skill**

@@ -1,15 +1,15 @@
-# Sinomo System Architecture Proposal
+# Sinomo Agent System Architecture Proposal
 
 Status: historical proposal, superseded by the current architecture.
 
-This proposal captures the early high-level design intent for Sinomo. The
+This proposal captures the early high-level design intent for Sinomo Agent. The
 detailed, current architecture lives in [architecture.md](../architecture.md).
 When this proposal and the architecture differ, the architecture is the source
 of truth.
 
 ## Vision
 
-Sinomo should be built as an individual AI entity runtime, not as a single monolithic model loop or a thin chat surface. The runtime should support continuous perception, durable memory, situated action, slower reflection, and controlled self-evolution without letting any one path block the others.
+Sinomo Agent should be built as an individual AI entity runtime, not as a single monolithic model loop or a thin chat surface. The runtime should support continuous perception, durable memory, situated action, slower reflection, and controlled self-evolution without letting any one path block the others.
 
 The core design idea is a three-speed, event-centric multimodal system:
 
@@ -23,7 +23,7 @@ The core design idea is a three-speed, event-centric multimodal system:
 
 ## Runtime Shape
 
-Sinomo should run first on a serious local workstation or small server, with the same architecture able to expand across nearby trusted nodes. A single-machine deployment should be a special case of the distributed node model, not a separate design.
+Sinomo Agent should run first on a serious local workstation or small server, with the same architecture able to expand across nearby trusted nodes. A single-machine deployment should be a special case of the distributed node model, not a separate design.
 
 The core runtime should be realistic for self-hosted hardware:
 
@@ -37,7 +37,7 @@ Model providers and module implementations can change over time. The event contr
 
 ## Design Principles
 
-1. **Perception is always on.** Ingestion and perception continue while Sinomo thinks, speaks, runs tools, or executes long jobs.
+1. **Perception is always on.** Ingestion and perception continue while Sinomo Agent thinks, speaks, runs tools, or executes long jobs.
 2. **Events are the canonical substrate.** Services communicate through structured events with time, provenance, confidence, salience, evidence, and routing metadata.
 3. **Timing and content are separate decisions.** The system decides when to speak, interrupt, alert, wait, or escalate separately from what to say or do.
 4. **Reasoning runs at multiple speeds.** Fast reactive behavior, ordinary interaction, and slow deliberation should be separate cooperating loops.
@@ -65,9 +65,9 @@ The event/world-state plane is the architectural center. Perception produces eve
 
 ## Self-Evolution Direction
 
-Sinomo should improve herself through controlled live mutation rather than direct rewriting of trusted runtime code. The first auto-evolution target should be low-risk R3 modules, while R0/R1 contracts are designed from the beginning for continuity checks, standby handoff, and rollback.
+Sinomo Agent should improve herself through controlled live mutation rather than direct rewriting of trusted runtime code. The first auto-evolution target should be low-risk R3 modules, while R0/R1 contracts are designed from the beginning for continuity checks, standby handoff, and rollback.
 
-Human-guided long-horizon evolution should be framed as flexible campaign execution. Starting from an objective, Sinomo proposes staged evaluations, delegates open-ended implementation agents, evaluates candidate bundles, rolls out evidence-backed changes, and adapts failed work into easier or diagnostic tasks. When the objective exposes deeper blockers, the campaign may also improve Sinomo's own foundation.
+Human-guided long-horizon evolution should be framed as flexible campaign execution. Starting from an objective, Sinomo Agent proposes staged evaluations, delegates open-ended implementation agents, evaluates candidate bundles, rolls out evidence-backed changes, and adapts failed work into easier or diagnostic tasks. When the objective exposes deeper blockers, the campaign may also improve Sinomo Agent's own foundation.
 
 The evolution loop should be explicit:
 
@@ -91,7 +91,7 @@ The fast path should stay small and deterministic. The interactive path should b
 
 ## Memory Direction
 
-Sinomo should not rely on one giant context window. The event log provides the replayable timeline, while memory tiers provide different working sets:
+Sinomo Agent should not rely on one giant context window. The event log provides the replayable timeline, while memory tiers provide different working sets:
 
 - **hot memory** for immediate live context,
 - **warm episodic memory** for continuity when crossing model-session, chat, channel, and task boundaries,
@@ -105,7 +105,7 @@ The detailed long-horizon memory design is maintained in
 
 ## Safety Direction
 
-Sinomo should act freely inside explicit runtime envelopes. The node or device affected by an action is responsible for final local enforcement.
+Sinomo Agent should act freely inside explicit runtime envelopes. The node or device affected by an action is responsible for final local enforcement.
 
 The runtime should record both successful and blocked actions as structured events. Supervisors can review incidents after the fact and adjust policy, but ordinary low-latency behavior should not depend on inline approval prompts.
 

@@ -1,23 +1,23 @@
-# Sinomo System Overview
+# Sinomo Agent System Overview
 
 This page gives users, operators, developers, and contributors a shared mental
-model of Sinomo. It describes the system as a whole without requiring knowledge
+model of Sinomo Agent. It describes the system as a whole without requiring knowledge
 of the Rust workspace. Developers who need normative boundaries should continue
 with the [architecture overview](architecture.md).
 
 ## In One Sentence
 
-Sinomo is a local-first runtime that lets one or more trusted devices operate
+Sinomo Agent is a local-first runtime that lets one or more trusted devices operate
 AI agents, models, memory, tools, files, and updates as one distributed system
 without making a hosted service the hidden owner of the system's state.
 
-A laptop running Sinomo is already a complete one-node cluster. Adding a
+A laptop running Sinomo Agent is already a complete one-node cluster. Adding a
 server, phone, workstation, or sensor extends that same cluster: it does not
 move the installation into a separate centralized mode.
 
 ## What the System Provides
 
-Sinomo brings several concerns that are often implemented as unrelated
+Sinomo Agent brings several concerns that are often implemented as unrelated
 applications into one governed runtime:
 
 - model-backed agents with durable sessions, cancellation, steering, and
@@ -34,7 +34,7 @@ applications into one governed runtime:
 - structured logs, metrics, traces, operational events, diagnostics, and
   executable formal models.
 
-Sinomo is the runtime and trust boundary around these capabilities. It is not a
+Sinomo Agent is the runtime and trust boundary around these capabilities. It is not a
 model provider, a general-purpose database, or a promise that every file is
 replicated to every device.
 
@@ -67,7 +67,7 @@ the request again before applying the effect.
 
 ### Installation, node, and cluster
 
-An **installation** is the Sinomo software plus one persistent data directory.
+An **installation** is the Sinomo Agent software plus one persistent data directory.
 It contributes one normal **node** to one **cluster**. The cluster is a trust
 domain with an identity, authorized membership, and a replicated control plane.
 
@@ -100,7 +100,7 @@ authority.
 
 ### Cluster KV, DFS, and local state
 
-Sinomo separates data by authority and scale:
+Sinomo Agent separates data by authority and scale:
 
 | State | Normal owner | Why |
 |---|---|---|
@@ -182,7 +182,7 @@ provider integration, the first local text/Markdown indexed-file memory slice,
 modules and sandboxes, rollout, observability, integration harnesses, and
 executable formal specifications.
 
-Sinomo remains an actively developed pre-1.0 system. Higher-level agent,
+Sinomo Agent remains an actively developed pre-1.0 system. Higher-level agent,
 multimodal, memory, placement, self-evolution, and evaluation behavior continues
 to evolve, and some protocol hardening is tracked explicitly as future work.
 Do not infer production readiness or an implemented guarantee from a proposal.
@@ -195,7 +195,7 @@ The documentation uses these evidence classes:
 - **Reference or executable specification:** a precise format, schema, model,
   or test surface.
 - **Plan:** active or historical delivery work, not current behavior by itself.
-- **Research note:** literature or design evidence, not a Sinomo guarantee.
+- **Research note:** literature or design evidence, not a Sinomo Agent guarantee.
 
 Start with the [documentation index](README.md) to follow the path for your
 audience, and use the [glossary](glossary.md) when a system term is unfamiliar.

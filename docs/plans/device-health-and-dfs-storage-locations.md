@@ -26,7 +26,7 @@ The work is complete when:
 - a remote mutation requires both voter/admin authority and the target node's
   locally enabled `remote-management` permission;
 - every configured content location is bound to a stable volume identity and a
-  Sinomo ownership marker before it stores data;
+  Sinomo Agent ownership marker before it stores data;
 - DFS reads, writes, restart recovery, accounting, scrub, and reconciliation
   work across multiple locations on one node;
 - multiple locations on one node never count as multiple replicas or failure
@@ -398,7 +398,7 @@ Reject:
 - nested, duplicate, or overlapping content locations;
 - overlap with KV/Raft, DFS metadata, staging, configuration, credentials,
   daemon state, permission state, or SIFS exposure roots;
-- nonempty directories without a matching Sinomo ownership marker;
+- nonempty directories without a matching Sinomo Agent ownership marker;
 - unsupported or read-only filesystems;
 - network or removable media without explicit future opt-in;
 - insufficient reserve or invalid quota arithmetic; and

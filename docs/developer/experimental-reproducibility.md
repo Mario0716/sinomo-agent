@@ -1,6 +1,6 @@
 # Experimental Reproducibility
 
-This guide defines the minimum experiment record for Sinomo. Individual
+This guide defines the minimum experiment record for Sinomo Agent. Individual
 benchmark READMEs can impose stricter dataset, containment, or reporting
 requirements.
 
@@ -16,7 +16,7 @@ cargo --version
 ```
 
 Record the lockfile and any local patch. A commit hash does not describe a dirty
-worktree. If source is imported into Sinomo's managed rollout checkout, record
+worktree. If source is imported into Sinomo Agent's managed rollout checkout, record
 both the operator checkout and immutable source/build identity reported by the
 build service.
 
@@ -59,7 +59,7 @@ At minimum, retain:
 
 - operating system, kernel, architecture, and filesystem;
 - CPU model/count, memory, accelerators, and relevant power limits;
-- node count, node roles, consensus authority set, and Sinomo versions;
+- node count, node roles, consensus authority set, and Sinomo Agent versions;
 - storage medium, mount options, free space, and cache/warmup policy;
 - network topology, bandwidth/latency shaping, relays, and failure injection;
 - provider, account class, model identifier, endpoint, and model options;

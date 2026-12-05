@@ -47,7 +47,7 @@ Wayland uses the session bus and desktop portals. The Linux provider requires
 the PipeWire runtime library. See [Wayland setup](../../modules/desktop/app-use/README.md#linux-wayland)
 for build dependencies and portal prerequisites.
 See the provider's [Android setup](../../modules/desktop/app-use/README.md#android)
-for APK packaging and native artifact activation. On Android, open Sinomo's
+for APK packaging and native artifact activation. On Android, open Sinomo Agent's
 **Settings → Host access** for this device and enable **Remote management**.
 Under **Device sharing**, choose **Manage App Use**. Open **Android accessibility
 service** to enable Sinomo App Use in Android, then return and choose **Agent access**
@@ -56,14 +56,14 @@ These grants survive agent sessions and app switches. Disabling Accessibility in
 Android Settings or revoking App Use access locally removes access; neither
 changes a separate screen-sharing session. Android OS consent does not enable
 Remote Management automatically. App Use input and semantic actions cannot
-operate Sinomo's own consent controls or approve its screen-sharing dialog.
+operate Sinomo Agent's own consent controls or approve its screen-sharing dialog.
 
 For continuous screen video, start screen sharing separately and grant viewing
 and stop access to that share. The OS dialog authorizes the whole default display.
 Sharing continues with no viewers, after agent disconnects, and while other apps
 are foreground. Only an explicit user/authorized-agent stop, Android interruption,
 or fatal capture error ends it. Android requires a fresh OS grant after a
-projection ends; Sinomo never caches or replays that token.
+projection ends; Sinomo Agent never caches or replays that token.
 
 The linked `module.app-use` host service exposes the shared tools and media
 routes. Its existing Settings/CLI enablement controls apply:
@@ -288,7 +288,7 @@ Attach in category `media` using:
 
 `/app-use/capture` produces one continuous object-RPC body. The OS DLL keeps a
 bounded latest-frame slot and supplies timestamped raw BGRA samples through the
-native ABI output callback as bounded SOBJ byte blobs. Sinomo's shared media path
+native ABI output callback as bounded SOBJ byte blobs. Sinomo Agent's shared media path
 performs resizing/encoding and network transmission. Use
 `sinomo_video::stream::VideoStreamReader`, `RemoteVideoSource` or
 `forward_to_realtime`; consumers cancel abandoned bodies with `cancel_on_drop()`.

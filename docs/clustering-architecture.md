@@ -1,4 +1,4 @@
-# Sinomo Clustering Architecture
+# Sinomo Agent Clustering Architecture
 
 This document defines the developer architecture for Sinomo cluster identity,
 membership, control-plane state, and failure behavior. Operators should use the

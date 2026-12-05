@@ -8,7 +8,7 @@ every other feature depend on the incident's last failing test.
 
 ## Preserve the requirements through implementation changes
 
-Sinomo requires outage tolerance and W/N separation: W is commit durability and
+Sinomo Agent requires outage tolerance and W/N separation: W is commit durability and
 N is desired placement. Roaming devices need not remain online, and repair must
 resume after reconnection. An implementation restriction does not replace these
 requirements merely because it appears in code or tests.
@@ -208,7 +208,7 @@ use the existing fixture archive/finalize tooling instead of globally retaining
 every successful temporary directory until inodes run out.
 
 Choose idle-measurement scope before building the collector. Whole-host activity
-includes unrelated workloads. Current native acceptance concerns Sinomo
+includes unrelated workloads. Current native acceptance concerns Sinomo Agent
 main/shadow and attributable helpers, detached work and writeback; Docker gates
 cover service containers. Incomplete attribution is a measurement blocker, not
 evidence that the protocol is faulty or permission to loosen limits.

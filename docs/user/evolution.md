@@ -85,7 +85,7 @@ explicit BLAKE3 digest.
 
 The repository workflow also projects its candidates into goal revision
 graphs. Without `--repo` or a repository in the evolution settings, `propose`
-targets the Sinomo source checkout managed for rollout rather than the current
+targets the Sinomo Agent source checkout managed for rollout rather than the current
 working directory:
 
 ```sh

@@ -1,6 +1,6 @@
 # Workspace and Trust Rings
 
-Sinomo's Cargo workspace is organized by authority, not only by feature. Every
+Sinomo Agent's Cargo workspace is organized by authority, not only by feature. Every
 package declares `[package.metadata.sinomo] ring = ...`, and
 `crates/sinomo-core/tests/workspace_ring_boundaries.rs` enforces dependency
 direction.

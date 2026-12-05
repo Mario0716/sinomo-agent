@@ -4,7 +4,7 @@
 
 For a prebuilt desktop installation, use the Windows setup executable or Linux
 installer AppImage from the CI `dist/installers/` artifacts. Windows registers
-Sinomo in Installed Apps. On Linux, make the AppImage executable in your file
+Sinomo Agent in Installed Apps. On Linux, make the AppImage executable in your file
 manager and open it; the installer uses native desktop dialogs and requires a
 working desktop portal. No terminal setup is needed after opening the installer.
 
@@ -57,7 +57,7 @@ processes. Explicit reinstall validates and re-enables retained deployment data.
 
 ## Source Installation
 
-This guide builds Sinomo from the repository, installs it for the current user,
+This guide builds Sinomo Agent from the repository, installs it for the current user,
 creates a one-node cluster, configures a model provider, and runs a first
 interaction.
 
@@ -79,7 +79,7 @@ workflows.
 
 ## 2. Choose the Persistent Data Directory
 
-Sinomo uses `~/.sinomo` by default. To keep an evaluation or development
+Sinomo Agent uses `~/.sinomo` by default. To keep an evaluation or development
 installation separate, set an absolute path before installing:
 
 ```sh
@@ -231,7 +231,7 @@ cluster. To join another installation, follow the
 ## 5. Configure a Model Provider
 
 `sinomo models help` lists the model provider IDs. Enter an API key or sign in
-from a trusted cluster member. Sinomo sets up vault custody automatically.
+from a trusted cluster member. Sinomo Agent sets up vault custody automatically.
 Local Ollama and LM Studio runtimes can run without credentials.
 
 Connect and test the selected provider:
@@ -245,7 +245,7 @@ sinomo providers test "$PROVIDER"
 
 Under **Chat and models**, **OpenRouter** takes an API key and an optional
 comma-separated list of upstream provider slugs, such as `anthropic,google-vertex`.
-Sinomo sends that list with this account’s chat requests. A blank list uses the
+Sinomo Agent sends that list with this account’s chat requests. A blank list uses the
 key’s normal gateway routing. Edit **Allowed upstream providers** in the account’s
 advanced settings. For restrictions on every use of a key, configure
 [OpenRouter guardrails](https://openrouter.ai/docs/guides/features/guardrails/overview).
@@ -267,7 +267,7 @@ directory. A provider CLI or operating-system credential store may retain
 additional state elsewhere; back up or revoke it through that owning system.
 Use **Settings → Credentials** or `sinomo vault help` to manage private items,
 approved replicas and workload grants. Replicas exchange encrypted items over
-protected Sinomo routes. An agent can use a grant from a node that holds no
+protected Sinomo Agent routes. An agent can use a grant from a node that holds no
 copy. Keep vault passphrases and upstream credentials out of SIFS and chat.
 
 For an installation with retained provider keys, follow the
@@ -299,7 +299,7 @@ Sinomo CLI login** lets you reuse a login saved there.
 Remote sign-in requires remote management on the execution node. An operator
 enables it locally in that node's Settings. Running a delegated task uses the
 account's own device grant. Each CLI manages its credentials under its own
-Sinomo profile on the execution node. A shared account can have independent
+Sinomo Agent profile on the execution node. A shared account can have independent
 logins on several nodes. An available CLI-reported identity helps match them.
 Confirm the shared ID when linking another login. Codex matches the email and
 ChatGPT workspace reported by the CLI. Antigravity can report its
@@ -314,7 +314,7 @@ corresponding official CLI. A Sinomo agent can list available accounts and call
 tools. The CLI runs the task's agent loop. Codex uses app-server dynamic tools.
 Claude Code and Antigravity use MCP. Tool requests return to the
 calling Sinomo agent, where the session's tool plan and workspace grants apply.
-The CLI command accepts a task and an optional comma-separated list of Sinomo tools
+The CLI command accepts a task and an optional comma-separated list of Sinomo Agent tools
 to expose from the current workspace. It returns the answer and reported usage.
 Profile and tool isolation depend on the execution host's OS permissions.
 
@@ -339,7 +339,7 @@ sinomo agent run --provider ollama --account work --model "$MODEL" --prompt "Sum
 sinomo agent run --session "$SESSION_ID" --prompt "Continue"
 ```
 
-Sinomo tries the local node first, then other linked nodes that authorize the
+Sinomo Agent tries the local node first, then other linked nodes that authorize the
 requesting device and report the selected model. Each session stays on its
 original execution node. Hosted turns use that node's agent sandbox. A folder
 mounted on the requesting device must be shared explicitly before it can be

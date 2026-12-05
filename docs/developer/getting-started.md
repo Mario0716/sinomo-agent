@@ -34,7 +34,7 @@ A sibling SUI checkout is not required for an ordinary build.
 ## Isolate Runtime State
 
 Never point development commands at a production or personally important
-Sinomo data directory. Choose and verify a fresh persistent isolated root
+Sinomo Agent data directory. Choose and verify a fresh persistent isolated root
 before starting a daemon or initializing a cluster:
 
 ```sh
@@ -120,7 +120,7 @@ provisioned shell runner tagged `windows` with a clean CI account. Packaging run
 a silent install/uninstall smoke test that checks directory choices, CLI launch,
 live main/shadow RPC, startup registration, cross-uninstallation, PATH restoration,
 default data retention, explicit data deletion and `--no-start`. It refuses to
-touch an existing registered Sinomo installation.
+touch an existing registered Sinomo Agent installation.
 The Linux job uses the desktop build
 libraries declared in `.gitlab-ci.yml`, plus the AppImage packaging tools.
 `APPIMAGE_EXTRACT_AND_RUN=1` allows packaging tools to run without FUSE in CI.

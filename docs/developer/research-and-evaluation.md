@@ -1,6 +1,6 @@
 # Research and Evaluation
 
-Sinomo is both a working runtime and a research platform for local-first,
+Sinomo Agent is both a working runtime and a research platform for local-first,
 distributed, continuously operating AI systems. This developer-facing guide
 helps contributors and experiment authors separate implemented mechanisms,
 architectural requirements, executable evidence, and open research questions.
@@ -12,7 +12,7 @@ For experiment reporting, use the
 
 ## Research Position
 
-Sinomo explores a system in which models, agents, perception, memory, tools,
+Sinomo Agent explores a system in which models, agents, perception, memory, tools,
 files, devices, and software updates operate across a trusted personal cluster
 without relying on one cloud coordinator as the hidden source of authority.
 
@@ -31,7 +31,7 @@ establish a publishable performance, quality, availability, or safety result.
 
 ## How to Read Evidence
 
-Sinomo documentation and artifacts use different evidence classes:
+Sinomo Agent documentation and artifacts use different evidence classes:
 
 | Class | What it supports | What it does not support |
 |---|---|---|
@@ -42,7 +42,7 @@ Sinomo documentation and artifacts use different evidence classes:
 | Target-hardening model | A precise desired property and counterexample boundary | Current production conformance |
 | Docker or real-cluster harness | Process, disk, route, restart, and topology behavior in the recorded setup | Other platforms, arbitrary scale, or exhaustive faults |
 | Benchmark | A measured operating point with recorded inputs and environment | A general claim without baselines, variance, and replication |
-| Research note | Literature and design evidence | Adopted Sinomo behavior |
+| Research note | Literature and design evidence | Adopted Sinomo Agent behavior |
 | Plan | Intended work or retained implementation history | Current behavior unless independently verified |
 
 The [formal verification guide](../formal/cluster-verification.md) documents
@@ -64,7 +64,7 @@ experiment; record that source identity in its result artifacts.
 | Realtime multimodal interaction | Audio/video/device surfaces, realtime provider calls, MiniCPM/PyTorch integration, and MCU/MineStudio adapters | Runtime tests and benchmark-specific vision/action/duplex harnesses | Latency bands are targets, not measured service-level guarantees; benchmark adapters are not a complete perception stack |
 | Capability-safe modules and sandboxes | Typed service routes, node-local permissions, module lifecycle, VFS boundary, a development simple-native backend, and the WASIX runtime module | Backend tests, toolchain verifiers, module replay, policy/architecture tests | Simple-native is not a containment boundary; native dylibs remain trusted; a component-model Wasm backend is future work |
 
-The broad “Sinomo architecture” is too large for one falsifiable research
+The broad “Sinomo Agent architecture” is too large for one falsifiable research
 claim. A strong study selects one row, states a narrow hypothesis, compares
 against credible baselines, and links every result to an exact artifact.
 
@@ -133,7 +133,7 @@ multimodal systems, streaming perception, long-horizon agents, and interactive
 computer use.
 
 Research notes can motivate a hypothesis or baseline choice. A recommendation
-becomes a Sinomo decision only when adopted by architecture or implemented and
+becomes a Sinomo Agent decision only when adopted by architecture or implemented and
 tested. Older notes may preserve options that the current architecture later
 rejected; cite both the note and the adopted decision when discussing that
 history.
@@ -157,7 +157,7 @@ The [plans index](../plans/README.md) is the explicit backlog/history boundary.
 When a planned mechanism is implemented, update its plan status, architecture,
 conformance tests, and this maturity matrix together.
 
-## Referencing Sinomo
+## Referencing Sinomo Agent
 
 There is no repository-defined DOI or canonical academic citation at present.
 For reproducibility, identify:

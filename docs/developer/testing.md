@@ -1,6 +1,6 @@
 # Testing and Validation
 
-Sinomo uses several evidence layers because a unit test cannot establish
+Sinomo Agent uses several evidence layers because a unit test cannot establish
 cluster behavior and a live cluster run cannot exhaustively explore a protocol
 state machine. Choose the smallest relevant layer while iterating, then add the
 layers required by the changed boundary.
@@ -248,7 +248,7 @@ and the normal native installer activates it only in the fresh test data directo
 No OS implementation is linked into the fixture host. Background and raw cases
 use the same control tool with an explicit session mode.
 
-The launcher requires `ffmpeg` and `ffprobe` on PATH and an existing Sinomo Codex
+The launcher requires `ffmpeg` and `ffprobe` on PATH and an existing Sinomo Agent Codex
 credential. `-Credentials` can select another stored credential file. It reads
 the token without copying it into the result bundle, checks expiry before each
 model request, disables credential refresh, and stops the suite on missing,
@@ -263,7 +263,7 @@ test-support adapter. No daemon, cluster, operator workspace or distributed
 settings are required or changed. This exercises the local agent-to-device
 path; it does not establish cross-node routing behavior.
 
-Both modes observe the continuous shared Sinomo media stream and wait for a
+Both modes observe the continuous shared Sinomo Agent media stream and wait for a
 post-action frame before requesting the next model response. Responses mode
 sends a native image with each request. Realtime mode uses one persistent
 `RealtimeModelProvider` connection behind the same `AgentSessionRuntime`, with
@@ -336,7 +336,7 @@ retains its MP4, frame timeline, exact model observations, agent trace, RPC
 receipts, independent application-state assertions and `ffprobe` validation.
 The report attaches files with MIME type, size and BLAKE3 digest, including on
 failure. `source.json` records the binary hash, Git revision and dirty-source
-hashes. MP4 recording uses FFmpeg only as an artifact sink after Sinomo's shared
+hashes. MP4 recording uses FFmpeg only as an artifact sink after Sinomo Agent's shared
 encoder and media transport; repeated latest frames preserve recording time
 and are declared in its metadata. Failed runs are retained, and reusing an
 existing run directory is rejected.

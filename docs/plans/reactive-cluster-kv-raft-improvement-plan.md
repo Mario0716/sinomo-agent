@@ -6,7 +6,7 @@ identified below.
 
 ## Context
 
-Sinomo's intended cluster shape is reactive and passive. A cluster may be made of
+Sinomo Agent's intended cluster shape is reactive and passive. A cluster may be made of
 home PCs, laptops, and mobile devices where no node is guaranteed to be online
 continuously. The KV/Raft layer therefore converges through the operation or
 state transition that made work necessary. It has no generic maintenance task,
@@ -281,7 +281,7 @@ quorum, stale local cache, and routing failure.
 ### 13. Full joint consensus
 
 Do not start here unless membership churn proves unsafe. A disciplined
-learner-catch-up-promotion lifecycle may be enough for Sinomo's near-term
+learner-catch-up-promotion lifecycle may be enough for Sinomo Agent's near-term
 cluster model.
 
 ### 14. ReadIndex everywhere
@@ -368,5 +368,5 @@ no-quorum/no-effect witness and bounded verification of the corrected relation;
 commands and toolchain configuration are described in the
 [formal verification guide](../formal/cluster-verification.md).
 
-This slice preserves Sinomo's passive design while addressing the most important
+This slice preserves Sinomo Agent's passive design while addressing the most important
 correctness and recovery gaps first.

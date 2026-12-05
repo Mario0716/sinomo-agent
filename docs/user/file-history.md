@@ -136,7 +136,7 @@ recovery destinations are in SIFS.
 
 ## Use the App
 
-Select a Sinomo file in **Files** and open **History & issues**:
+Select a Sinomo Agent file in **Files** and open **History & issues**:
 
 - **Save version** captures the current content under the name you type, or
   under the current date and time when the name is empty.

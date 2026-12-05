@@ -1,4 +1,4 @@
-# Sinomo Network Architecture
+# Sinomo Agent Network Architecture
 
 This document defines the normative contracts between direct transports,
 connectivity tracking, node routing, and object RPC. These are separate layers
@@ -15,7 +15,7 @@ recorded in the developer
 
 ## Purpose
 
-Sinomo networking has one fundamental responsibility: establish an efficient
+Sinomo Agent networking has one fundamental responsibility: establish an efficient
 communication path from one authorized node to another. Adjacent-peer identity
 is established once by transports that provide authentication. Object RPC uses
 that established path without signing, hashing, or encrypting each call.
@@ -645,7 +645,7 @@ must not silently extend an operation deadline.
 
 ## Protocol Names and Evolution
 
-There is no global "Sinomo network protocol version." Independently released
+There is no global "Sinomo Agent network protocol version." Independently released
 contracts evolve independently:
 
 - each direct transport versions its own handshake and capabilities;

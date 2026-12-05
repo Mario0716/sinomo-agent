@@ -1,6 +1,6 @@
 # Extension Points
 
-Sinomo favors typed extension seams over parallel frameworks. This guide maps
+Sinomo Agent favors typed extension seams over parallel frameworks. This guide maps
 common contributions to their current owner and registration path. Inspect the
 representative implementation with CodeGraph before copying it; signatures can
 evolve during the pre-1.0 period.
@@ -572,7 +572,7 @@ on the node that owns it. Store secret values in the [credential vault](../stora
 
 The Settings app groups values by App, Node, and Cluster ownership. Node pages
 share an explicit target selected from cluster membership, and configuration
-requests use that node's main daemon through Sinomo object RPC. Ordinary
+requests use that node's main daemon through Sinomo Agent object RPC. Ordinary
 configuration keeps its cluster administrative authorization and does not require
 remote-management permission. Owners must mark configuration that controls host
 effects with `ConfigDefinition::with_remote_host_management()`; its remote writes

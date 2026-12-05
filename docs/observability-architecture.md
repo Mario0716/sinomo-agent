@@ -1,6 +1,6 @@
 # Observability Architecture
 
-Sinomo observability is owned by `sinomo-observe`. The crate provides the shared
+Sinomo Agent observability is owned by `sinomo-observe`. The crate provides the shared
 runtime surface for process-local logging, tracing, metrics capture, bounded
 trace reads, and live trace control. Other crates should instrument their own
 behavior, but cluster-wide observation should flow through the observe routes
@@ -311,7 +311,7 @@ refreshes an immutable OpenMetrics snapshot, so Prometheus scrapes do not each
 trigger cluster RPC or DFS/KV snapshot scans. Partial fan-out remains
 scrapeable: reachable node series are retained, per-target `target_up` reports
 failures, and `collection_success` distinguishes a complete collection from a
-partial one. Prometheus or Grafana owns durable history; Sinomo does not embed a
+partial one. Prometheus or Grafana owns durable history; Sinomo Agent does not embed a
 time-series database.
 
 ## Metrics Model

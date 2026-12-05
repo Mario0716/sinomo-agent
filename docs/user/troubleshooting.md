@@ -5,7 +5,7 @@ help or subsystem architecture when a repair changes authority.
 
 ## Collect a Baseline
 
-Record the command, timestamp, host, Sinomo version, and selected data directory.
+Record the command, timestamp, host, Sinomo Agent version, and selected data directory.
 Start with the [routine health baseline](operations.md#routine-health-baseline),
 then capture the additional evidence that remains available:
 
@@ -213,10 +213,10 @@ first. See the
 [Windows Cloud Files architecture](../cloud-files-architecture.md) for the
 ownership and recovery state machine.
 
-## Windows Explorer Does Not Show a Sinomo File Status
+## Windows Explorer Does Not Show a Sinomo Agent File Status
 
 The standard Cloud Files availability and in-sync badges come from CFAPI. The
-additional Sinomo labels appear only for outstanding local writeback, retry,
+additional Sinomo Agent labels appear only for outstanding local writeback, retry,
 conflict, or failure state; a healthy completed file deliberately has no custom
 label. Add the **Status** column in Explorer when the current layout does not
 show it.
@@ -224,7 +224,7 @@ show it.
 If a pending operation is visible in `sinomo dfs mount --status --json` but no
 custom label appears, inspect the daemon log for `Cloud Files Explorer custom
 status` or `Cloud Files Explorer status update`. Custom-property registration
-is ancillary, so its failure does not stop hydration or writeback and Sinomo
+is ancillary, so its failure does not stop hydration or writeback and Sinomo Agent
 does not poll or repeatedly write merely to recover decoration. Record the
 Windows version, exact build, mount path, affected item, and log message before
 remounting with a corrected build.

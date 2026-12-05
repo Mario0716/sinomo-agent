@@ -450,7 +450,7 @@ runtime acceptance or activation authority.
 
 Use the standard performance acceptance, per-node I/O, node-window and coverage
 tables. Measure timings directly. Stabilized quietness requires zero physical
-writes, including during maintenance, across Sinomo main/shadow and attributable
+writes, including during maintenance, across Sinomo Agent main/shadow and attributable
 helpers, delegated work, final I/O and writeback. Time-only freshness stays in
 memory; persistence requires semantic change. Incomplete ownership or network
 coverage remains unqualified, and unrelated whole-host activity is diagnostic.

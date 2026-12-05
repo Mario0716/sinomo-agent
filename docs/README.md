@@ -1,10 +1,10 @@
-# Sinomo Documentation
+# Sinomo Agent Documentation
 
 This is the entry point for understanding, using, operating, developing, and
-studying Sinomo. Choose an audience path below instead of reading the docs tree
+studying Sinomo Agent. Choose an audience path below instead of reading the docs tree
 in filename order.
 
-If Sinomo is new to you, begin with the [system overview](system-overview.md)
+If Sinomo Agent is new to you, begin with the [system overview](system-overview.md)
 and keep the [glossary](glossary.md) nearby. Architecture pages are normative
 system boundaries; plans and research notes are not descriptions of current
 behavior by themselves.
@@ -17,7 +17,7 @@ Start with the [user and operator guide](user/README.md).
 |---|---|
 | Build, install, initialize, configure a provider, and run a first interaction | [Getting started](user/getting-started.md) |
 | Use the TUI, app, agents, models, memory, skills, SIFS, and voice | [Everyday use](user/everyday-use.md) |
-| Manage processes, health, observation, backups, permissions, and incidents | [Operating Sinomo](user/operations.md) |
+| Manage processes, health, observation, backups, permissions, and incidents | [Operating Sinomo Agent](user/operations.md) |
 | Create, join, inspect, migrate, leave, or recover a cluster | [Cluster operations](user/cluster-operations.md) |
 | Build, stage, activate, diagnose, or recover an update | [Rollout operations](user/rollout-operations.md) |
 | Create, inspect, and control metric-driven evolution goals | [Evolution goals](user/evolution.md) |

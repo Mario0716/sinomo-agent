@@ -1,6 +1,6 @@
-# Sinomo Storage Architecture
+# Sinomo Agent Storage Architecture
 
-This document defines how Sinomo records ownership and format expectations for
+This document defines how Sinomo Agent records ownership and format expectations for
 files in the local data directory. It describes the storage contract, not a
 catalogue of every current path.
 
@@ -134,7 +134,7 @@ approved holder before publishing its reference through quorum. Cluster KV
 holds the signed authority and ciphertext digest. The credential, private
 label, grant descriptions and unwrapping keys stay out of KV and SIFS.
 Approved holders synchronize encrypted revisions over end-to-end protected
-Sinomo routes, including through relays.
+Sinomo Agent routes, including through relays.
 
 An unlocked holder checks current membership, placement and permission before
 using a credential. With quorum available, a current holder can serve an

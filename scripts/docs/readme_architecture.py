@@ -300,7 +300,7 @@ def render(theme: dict) -> str:
     return (
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="{min_x:.1f} {min_y:.1f} {width:.1f} {height:.1f}" '
         f'width="{width:.0f}" height="{height:.0f}" role="img" aria-labelledby="title desc">\n'
-        "<title id=\"title\">Sinomo architecture</title>\n"
+        "<title id=\"title\">Sinomo Agent architecture</title>\n"
         '<desc id="desc">Four trust rings stacked bottom to top: R0 foundation, R1 trusted runtime, '
         "R2 services, and applications, each showing its key crates grouped by function.</desc>\n"
         + "\n".join(body)

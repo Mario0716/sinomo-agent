@@ -1,8 +1,8 @@
-# Sinomo Memory Architecture
+# Sinomo Agent Memory Architecture
 
 ## Purpose
 
-This document defines Sinomo's long-horizon memory architecture. The core
+This document defines Sinomo Agent's long-horizon memory architecture. The core
 model is **indexed files**: durable files and file-like objects are memory;
 catalogs, chunks, embeddings, summaries, entities, relations, and serving
 indexes are projections over versioned file content.
@@ -137,7 +137,7 @@ The old record subsystem (`DurableMemoryStore`) is still compiled into
 - Preserve provenance, freshness, confidence, and policy through every
   derivation and retrieval result.
 - Work on one node without required server infrastructure and distribute
-  indexing and retrieval through normal Sinomo service, network, DFS, and
+  indexing and retrieval through normal Sinomo Agent service, network, DFS, and
   policy paths.
 - Expose working, episodic, semantic, long-term, procedural, and archival
   memory as bounded views over the same file substrate.
@@ -213,7 +213,7 @@ inventing continuity.
 Every connector declares a version-retention capability:
 
 - `native-versioned`: the source can reopen an exact historical version;
-- `snapshot-capable`: Sinomo may selectively pin authorized bytes into a
+- `snapshot-capable`: Sinomo Agent may selectively pin authorized bytes into a
   content-addressed or managed versioned file;
 - `current-only`: a verified handle is stable only for the current extraction
   lease and old bytes may disappear after mutation or deletion.
@@ -304,7 +304,7 @@ exact evidence even when it follows that lineage.
 
 ### Explicit Roots
 
-Sinomo does not recursively adopt every ambient host path. An `IndexRoot`
+Sinomo Agent does not recursively adopt every ambient host path. An `IndexRoot`
 names a connector, namespace selector, scope assignments, inclusion and ignore
 rules, resource budgets, indexing priority, and policy reference. Roots may be
 created for a user library, a repository, an SIFS subtree, session archives, or
@@ -449,7 +449,7 @@ Facts without evidence anchors may describe only catalog or runtime objects
 whose authoritative references are carried explicitly. A model-generated fact
 must identify the model and prompt/configuration fingerprint. Reproducibility
 does not require a hosted model to return identical tokens forever; it requires
-Sinomo to know exactly which derivation produced the stored generation and to
+Sinomo Agent to know exactly which derivation produced the stored generation and to
 replace it safely.
 
 Current: `IndexFact` is a reduced form (`fact_id`, `anchor_id`, `predicate`,
@@ -546,7 +546,7 @@ The system distinguishes:
 - source or event time;
 - media time within an audio, video, or animated scene;
 - fact valid time, when the assertion is claimed to hold;
-- observed time, when Sinomo learned or extracted it;
+- observed time, when Sinomo Agent learned or extracted it;
 - index time, when a serving generation became visible.
 
 Intervals are half-open where the domain permits it. Temporal queries state
@@ -701,7 +701,7 @@ Indexing follows this logical sequence:
     emit index events.
 
 Advancing a change-feed checkpoint is coupled durably with applying the catalog
-delta or enqueueing its idempotent jobs. After a crash, Sinomo either sees the
+delta or enqueueing its idempotent jobs. After a crash, Sinomo Agent either sees the
 committed work or replays the logical change; it cannot acknowledge a source
 change and silently lose its indexing work.
 

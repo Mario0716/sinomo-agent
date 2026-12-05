@@ -1,12 +1,12 @@
-# Realtime model architecture for Sinomo
+# Realtime model architecture for Sinomo Agent
 
 ## Question
 
-What model architecture should Sinomo consider for the realtime part of the system, and how should slower LLMs be bridged with fast audio/video models?
+What model architecture should Sinomo Agent consider for the realtime part of the system, and how should slower LLMs be bridged with fast audio/video models?
 
 ## Short answer
 
-Sinomo should not put a slow frontier LLM directly on the realtime audio/video path. The realtime part should be a small set of always-on streaming models and policy heads that maintain hot state, detect salience, decide timing, and produce compact event packets. Slower LLMs should consume those packets asynchronously through the event/world-state layer, then return plans, answers, memory updates, or action proposals.
+Sinomo Agent should not put a slow frontier LLM directly on the realtime audio/video path. The realtime part should be a small set of always-on streaming models and policy heads that maintain hot state, detect salience, decide timing, and produce compact event packets. Slower LLMs should consume those packets asynchronously through the event/world-state layer, then return plans, answers, memory updates, or action proposals.
 
 The practical architecture is:
 
@@ -98,7 +98,7 @@ Suggested contents:
 
 - Last 2-10 seconds of VAD/ASR state.
 - Last few visual observations and screen OCR deltas.
-- Current speaker, user activity, and whether Sinomo is speaking.
+- Current speaker, user activity, and whether Sinomo Agent is speaking.
 - Current task and active action target.
 - Interruptibility and cancellation state.
 - Top salient entities and unresolved questions.
@@ -107,7 +107,7 @@ This should be local and in-memory first. Durable event logging can happen sligh
 
 ### 3. Trigger and turn-taking policy
 
-The trigger model decides when Sinomo should act, speak, stay silent, interrupt, or escalate. This should be separate from the model that writes the content.
+The trigger model decides when Sinomo Agent should act, speak, stay silent, interrupt, or escalate. This should be separate from the model that writes the content.
 
 Start with rules plus a tiny learned policy later.
 
@@ -259,13 +259,13 @@ Evidence handle examples:
 - `event://evt_id`
 - `memory://record_id`
 
-This lets Sinomo keep raw data local and expose only the right amount of context.
+This lets Sinomo Agent keep raw data local and expose only the right amount of context.
 
 ## Candidate model stack options
 
-### Option A: Hosted realtime front-end plus Sinomo runtime
+### Option A: Hosted realtime front-end plus Sinomo Agent runtime
 
-Use a hosted realtime speech/video-capable model for low-latency conversation, while Sinomo owns event logging, trigger policy, memory, tool execution, and slow reasoning orchestration.
+Use a hosted realtime speech/video-capable model for low-latency conversation, while Sinomo Agent owns event logging, trigger policy, memory, tool execution, and slow reasoning orchestration.
 
 Good for:
 
@@ -283,7 +283,7 @@ Risk:
 Likely stack:
 
 - OpenAI Realtime API or Gemini Live API for realtime voice/video session.
-- Sinomo gateway mirrors session events into the local event log.
+- Sinomo Agent gateway mirrors session events into the local event log.
 - Fast local perception still runs for safety, UI state, and action grounding.
 - Slow LLM/planner can be remote or local.
 
@@ -296,7 +296,7 @@ Good for:
 - Privacy and self-hosting.
 - Fine-grained control.
 - Incremental improvement.
-- Works well with Sinomo's event architecture.
+- Works well with Sinomo Agent's event architecture.
 
 Risk:
 
@@ -332,9 +332,9 @@ Risk:
 Likely role:
 
 - Use the omni model as one realtime participant, not the whole brain.
-- Keep Sinomo's event layer, trigger policy, memory, and action sandbox outside it.
+- Keep Sinomo Agent's event layer, trigger policy, memory, and action sandbox outside it.
 
-## Recommended path for Sinomo
+## Recommended path for Sinomo Agent
 
 Start with a hybrid of Option A and Option B:
 
@@ -345,7 +345,7 @@ Start with a hybrid of Option A and Option B:
 5. Route hard/slow work to an async deliberation service.
 6. Later, test open omni models behind the same `sinomo-voice` / `sinomo-fusion` interfaces.
 
-This avoids betting Sinomo on one model vendor or one end-to-end model architecture.
+This avoids betting Sinomo Agent on one model vendor or one end-to-end model architecture.
 
 ## Model responsibilities by latency
 
@@ -358,7 +358,7 @@ This avoids betting Sinomo on one model vendor or one end-to-end model architect
 | Interactive agent | 300 ms-2 s | fast LLM/VLM | answer, clarify, short actions | long branch search |
 | Deliberative agent | 2 s+ | stronger LLM/planner | planning, research, synthesis, memory | hot-path safety or barge-in |
 
-## Implementation implications for Sinomo crates
+## Implementation implications for Sinomo Agent crates
 
 Add the bridge contract early in `sinomo-core`:
 

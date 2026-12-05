@@ -9,7 +9,7 @@ remain the normative design and delivery documents.
 
 ## Question
 
-Sinomo memory treats files and immutable file versions as its durable source of
+Sinomo Agent memory treats files and immutable file versions as its durable source of
 truth while catalogs, lexical indexes, embeddings, relation graphs, and routing
 structures are rebuildable derived state. The initial local connector discovers
 files itself and records a memory-owned catalog.
@@ -89,10 +89,10 @@ same.
 | [GNOME LocalSearch](https://gnome.pages.gitlab.gnome.org/localsearch/overview.html) | A filesystem monitor synchronizes a sidecar RDF store; a restricted helper extracts file content | Semantic databases can be disposable, sandboxed projections rather than storage authority | Sidecars must reconcile when monitoring is incomplete or their database is lost |
 | [Spyglass](https://www.usenix.org/conference/fast-09/spyglass-fast-scalable-metadata-search-large-scale-storage-systems) | Snapshot-based incremental collection, namespace-local partitions, signature routing, and versioned indexes | Storage snapshots and namespace locality make very large metadata indexes practical | Search authorization and index placement are separate hard problems |
 | [DelveFS](https://www.salkhordeh.de/files/pdfs/delvefs-cluster2020.pdf) | Object-store events feed a local RocksDB projection that presents rule-defined semantic filesystem views | Object storage can own raw events while a derived database owns semantic views | Event lag and eventual consistency must be visible rather than reported as complete results |
-| [Amazon S3 Metadata](https://docs.aws.amazon.com/AmazonS3/latest/userguide/metadata-tables-overview.html) | S3 maintains read-only journal and live-inventory tables for object versions; external engines query them | A storage service can expose current inventory and changes as a reusable low-level facility | Inventory refresh is eventual and the documented tables do not provide Sinomo's required atomic snapshot/feed handoff |
+| [Amazon S3 Metadata](https://docs.aws.amazon.com/AmazonS3/latest/userguide/metadata-tables-overview.html) | S3 maintains read-only journal and live-inventory tables for object versions; external engines query them | A storage service can expose current inventory and changes as a reusable low-level facility | Inventory refresh is eventual and the documented tables do not provide Sinomo Agent's required atomic snapshot/feed handoff |
 | [WinFS](https://learn.microsoft.com/en-us/archive/msdn-magazine/2004/january/winfs-lets-users-search-and-manage-files-based-on-content) | Typed items, schemas, properties, relationships, transactions, and SQL views share one storage model | Deep integration enables expressive cross-object queries and stable identities | Storage correctness becomes coupled to schema, database, and semantic evolution |
 
-The closest pattern for Sinomo is the combination of Spotlight and Spyglass:
+The closest pattern for Sinomo Agent is the combination of Spotlight and Spyglass:
 authoritative storage supplies exact identity, snapshots, and changes; a
 separate service performs extraction and maintains query-oriented indexes.
 S3 Metadata is a current object-storage example of the same authority split.
@@ -140,7 +140,7 @@ duplication is intentional: it gives memory fast local joins, transactions, job
 coalescing, and query routing without placing read-heavy semantic workloads on
 DFS metadata primaries.
 
-## Comparison for Sinomo
+## Comparison for Sinomo Agent
 
 | Concern | Memory-owned database only | DFS owns semantic indexes | Recommended hybrid |
 | --- | --- | --- | --- |
@@ -162,7 +162,7 @@ policy changes. That cost is justified when more than one service benefits from
 authoritative enumeration or when roots are too large for repeated crawling.
 It is not justification for pushing content interpretation into DFS.
 
-## Recommended Sinomo Boundary
+## Recommended Sinomo Agent Boundary
 
 ### DFS-Owned Facilities
 
@@ -220,9 +220,9 @@ A future FUSE or UI view may present memory queries as virtual folders. That
 view should be a client of the memory retrieval service, not a new DFS source of
 truth.
 
-## Current Sinomo Substrate
+## Current Sinomo Agent Substrate
 
-Sinomo already has most of the physical ingredients needed for the proposed
+Sinomo Agent already has most of the physical ingredients needed for the proposed
 facade:
 
 - [`DfsMetadataBackend`](../../crates/sinomo-dfs/src/metadata_api.rs) exposes

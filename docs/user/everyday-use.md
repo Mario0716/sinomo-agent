@@ -260,7 +260,7 @@ sinomo models options set --provider codex --model gpt-6.1-sol --reasoning-effor
 
 Service tiers affect account usage. Use `service_tier=default` to return to the
 default tier. In the direct provider, `ultra` selects Codex's underlying model
-effort (normally `max`); Sinomo controls agent delegation. See
+effort (normally `max`); Sinomo Agent controls agent delegation. See
 [Codex provider compatibility](../developer/provider-compatibility.md#codex)
 for the source comparison and supported request formats.
 
@@ -294,11 +294,11 @@ Providers → Add provider → Choose provider**. From the CLI, run
 - For an API-key provider, enter the key for the selected account.
 
 Leave the account name empty to use the identity returned at sign-in. For an
-API key, Sinomo assigns a provider name with a suffix when needed. Signing in
+API key, Sinomo Agent assigns a provider name with a suffix when needed. Signing in
 again updates the matching account. For Codex, each user and workspace pair
 can have its own credential. Use **Advanced** for a custom name, model or endpoint. Review the
 capabilities and expand **Exact destinations** to inspect the addresses before
-connecting. Sinomo stores the credential in the vault and connects it to the
+connecting. Sinomo Agent stores the credential in the vault and connects it to the
 account. **Manage in Credentials** opens the linked item. Its **Used by provider
 accounts** section shows which accounts share it. Deleting that item keeps
 their configurations and requires each account to reconnect. See
@@ -367,7 +367,7 @@ edits, patches, and audited command execution use the granted folders as their
 roots, while tool calls and captured command output appear in the
 conversation's **Tool activity** expander.
 
-The main agent can also inspect and update registered Sinomo configuration,
+The main agent can also inspect and update registered Sinomo Agent configuration,
 read cluster health, and use available module, integration, and remote-node
 tools. Operations that affect another node still require that node's explicit
 local permission; selecting the main agent does not bypass those checks.
@@ -439,7 +439,7 @@ policy are appropriate for those secrets.
 
 ## Skills
 
-Sinomo uses the open
+Sinomo Agent uses the open
 [Agent Skills format](https://agentskills.io/home). A skill is a directory with
 a required `SKILL.md` and optional `scripts/`, `references/`, `assets/`, or
 other resources:
@@ -457,14 +457,14 @@ sinomo skill export "$SKILL_ID" --output /path/to/exports
 Inspect imported instructions and resources before activation. A skill can
 guide an agent but cannot grant host, network, filesystem, device, secret, or
 rollout permissions. In particular, the experimental `allowed-tools`
-frontmatter field does not override Sinomo authority checks.
+frontmatter field does not override Sinomo Agent authority checks.
 
 ## Shared Files and SIFS
 
 The graphical app exposes the SIFS namespace in **Files**. Use **Locations** to
-move between Sinomo and this device, then use the visible **New**, **Import**,
+move between Sinomo Agent and this device, then use the visible **New**, **Import**,
 and item-action controls for everyday work. Copy, move, and download dialogs
-offer common Sinomo destinations or the native folder picker, while retaining
+offer common Sinomo Agent destinations or the native folder picker, while retaining
 an editable exact path for less common destinations.
 
 Use **File view** in the toolbar to choose **Details**, **Small icons**, **Medium
@@ -477,7 +477,7 @@ The app remembers the view and sort order on this device and uses them for every
 file browser you open afterwards.
 
 On desktop, choose **Open externally** from a writable SIFS file’s selection
-menu, or from its document view after saving your edits. Sinomo opens the
+menu, or from its document view after saving your edits. Sinomo Agent opens the
 file through a live, writable local mount when that mount covers the path.
 Otherwise it opens a working copy of the selected version (up to 32 MiB).
 For a managed working copy, set `SINOMO_EXTERNAL_EDITOR` to an editor
@@ -493,22 +493,22 @@ active copies on this computer, including copies whose original file is no
 longer visible. Refresh the sheet to update their status. Closing the Files
 tab does not stop syncing.
 Local saves can remain pending while offline. If the remote version changes,
-Sinomo keeps the local file and stops publication on a version conflict.
+Sinomo Agent keeps the local file and stops publication on a version conflict.
 **Reveal working copy** opens its containing directory. **Keep a copy and
 reload remote** preserves the previous local file beside the working copy and
 loads the remote version; reopen or reload it in the external editor as needed.
-When all tracked documents or editor processes close, Sinomo checks the final
+When all tracked documents or editor processes close, Sinomo Agent checks the final
 bytes and removes the synchronized working file. For ordinary launches it
 also follows observable child processes. A fast launcher exit, a chooser
 handoff without a process handle, or an interrupted monitor keeps the path
 available. Close the document and choose **Finish external editing** to
-release it manually, or let Sinomo reclaim it on its first run in a later
-verified OS boot. Reopening Sinomo during the same boot preserves ambiguous
+release it manually, or let Sinomo Agent reclaim it on its first run in a later
+verified OS boot. Reopening Sinomo Agent during the same boot preserves ambiguous
 opens. Offline edits and conflicts remain recoverable until synchronization
 succeeds. Preserved conflict copies remain available. Deleting the working
 file in the editor does not delete the SIFS object.
 
-Select a Sinomo file or folder to manage its availability. The primary choices
+Select a Sinomo Agent file or folder to manage its availability. The primary choices
 are to inherit the folder default, keep copies available across devices, or
 wait for every configured copy before publishing. Replica thresholds, zones,
 node constraints, and policy impact stay under **Advanced settings**; every
@@ -536,7 +536,7 @@ On Windows and Linux, **Settings > System > Environment setup** checks the
 components for simple-native SIFS workspaces on the computer running the app.
 If a prerequisite needs attention at startup, choose **Review setup** to see
 the proposed changes, or **Later** to dismiss the prompt for this session.
-**Confirm setup** starts the listed actions and Sinomo checks the results.
+**Confirm setup** starts the listed actions and Sinomo Agent checks the results.
 Git and the Rust compiler have separate, optional setup actions.
 
 Windows uses Client for NFS for an [NFS-backed workspace](../nfs-architecture.md).
@@ -574,7 +574,7 @@ node, and the read-only live mount status appears on the same page.
 
 File Explorer continues to show Windows' standard Cloud Files availability and
 in-sync badges. For writable mounts it also shows **Waiting to upload**,
-**Uploading**, **Retrying**, **Conflict**, or **Sync failed** while Sinomo has
+**Uploading**, **Retrying**, **Conflict**, or **Sync failed** while Sinomo Agent has
 matching durable work or attention evidence. A successfully completed item
 returns to the normal Windows in-sync status. These properties are pushed only
 when state changes; opening an Explorer folder does not query SIFS or start a
@@ -591,7 +591,7 @@ Windows data paths and recovery model.
 
 Use Chat's attachment chooser to select images or files in Android's document
 picker. The picker grants access to the selected documents; broad storage access
-is not required. Sinomo copies selections into private cache before validating
+is not required. Sinomo Agent copies selections into private cache before validating
 and attaching them. Each selection is limited to 32 files and 128 MiB in total.
 Cancelling the picker leaves the draft unchanged.
 

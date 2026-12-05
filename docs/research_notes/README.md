@@ -1,7 +1,7 @@
 # Research Notes
 
 These notes record literature, external systems, and design options considered
-for Sinomo. They are supporting evidence, not current product or architecture
+for Sinomo Agent. They are supporting evidence, not current product or architecture
 contracts.
 
 - [Channel and multi-agent benchmarks](channel_multi_agent_benchmark_literature.md)

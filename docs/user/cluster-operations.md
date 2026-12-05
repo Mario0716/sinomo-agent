@@ -11,7 +11,7 @@ Command syntax can change with the installed binary. Use
 
 Each machine needs:
 
-- a Sinomo installation;
+- a Sinomo Agent installation;
 - a running main daemon;
 - a distinct, persistent `SINOMO_DATA_DIR`;
 - network reachability to an existing cluster member when joining.
@@ -408,7 +408,7 @@ Android Keystore key. Use `sinomo vault device-unlock` for a configured
 method. The local passphrase authorizes changes, reveal and export.
 
 To opt a headless Unix node into automatic unlock, select a new private file
-in a service-account directory outside the Sinomo data directory.
+in a service-account directory outside the Sinomo Agent data directory.
 
 ```sh
 sinomo vault configure-unlock --key-file /secure/sinomo/unlock.key --unattended

@@ -1,4 +1,4 @@
-# Operating Sinomo
+# Operating Sinomo Agent
 
 This guide covers routine lifecycle, health, observation, data protection, and
 incident handling. Cluster membership and rollout have dedicated guides because
@@ -178,7 +178,7 @@ evolution evidence. Ownership is documented in the
 
 For a raw filesystem backup:
 
-1. Record the Sinomo version, node ID, cluster ID, and data-directory path.
+1. Record the Sinomo Agent version, node ID, cluster ID, and data-directory path.
 2. Stop the main and shadow daemons so the copy is point-in-time consistent.
 3. Copy the complete data directory while preserving permissions and links.
 4. Restart the daemons and run the routine health baseline.

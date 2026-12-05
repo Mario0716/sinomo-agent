@@ -1,6 +1,6 @@
-# Sinomo Architecture
+# Sinomo Agent Architecture
 
-This document is the developer overview of Sinomo's runtime architecture. It
+This document is the developer overview of Sinomo Agent's runtime architecture. It
 defines the system boundaries and invariants that other design documents refine.
 It is not a command reference, implementation inventory, or delivery plan.
 
@@ -12,7 +12,7 @@ live under [plans/](plans/README.md).
 
 ## System Goals
 
-Sinomo is a local-first, distributed runtime for a continuously operating AI
+Sinomo Agent is a local-first, distributed runtime for a continuously operating AI
 system. It combines live perception, structured events, bounded model turns,
 durable memory, situated action, and controlled software evolution.
 
@@ -81,7 +81,7 @@ boundaries; context assembly controls what one model turn sees.
 
 ## Execution Model
 
-Sinomo separates control work by latency and effect. The ranges below are
+Sinomo Agent separates control work by latency and effect. The ranges below are
 design targets used to shape scheduling and cancellation, not measured
 cross-platform service-level guarantees:
 
@@ -318,7 +318,7 @@ behind subsystem interfaces, but external services cannot become hidden sources
 of authority for base-runtime behavior.
 
 The [storage architecture](storage-architecture.md) defines ownership and
-inspection of files in the local Sinomo data directory. The
+inspection of files in the local Sinomo Agent data directory. The
 [memory architecture](memory-architecture.md) defines indexed-file memory,
 automatic maintenance, retrieval, overlays, and multi-agent scope.
 

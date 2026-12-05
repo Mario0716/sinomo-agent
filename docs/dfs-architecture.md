@@ -1,13 +1,13 @@
-# Sinomo DFS Architecture
+# Sinomo Agent DFS Architecture
 
-This document defines the developer architecture for Sinomo's distributed
+This document defines the developer architecture for Sinomo Agent's distributed
 filesystem. It focuses on authority, consistency, placement, recovery, and the
 boundary between control metadata and file content. The [SIFS guide](sifs.md)
 describes the default user-visible namespace.
 
 ## Purpose
 
-Sinomo DFS is a local-first object and metadata layer for workspaces, evidence,
+Sinomo Agent DFS is a local-first object and metadata layer for workspaces, evidence,
 artifacts, service state, and cross-device handoff. It is designed for a small
 trusted cluster whose workstations, home servers, laptops, and mobile devices
 may connect intermittently.

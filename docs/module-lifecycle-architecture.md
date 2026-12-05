@@ -1,8 +1,8 @@
-# Sinomo Module Lifecycle Architecture
+# Sinomo Agent Module Lifecycle Architecture
 
 ## Scope
 
-This document describes the architecture for Sinomo modules as lifecycle units.
+This document describes the architecture for Sinomo Agent modules as lifecycle units.
 It is intentionally not an implementation log, command reference, migration
 plan, or status report.
 
@@ -30,7 +30,7 @@ same execution technology.
 - Once a node is clustered, cluster-owned module desired state is authoritative
   for shared modules. Local state may still hold node-private defaults and
   applied runtime records.
-- Runtime assembly must be deterministic. Sinomo must not discover executable
+- Runtime assembly must be deterministic. Sinomo Agent must not discover executable
   modules by scanning arbitrary directories.
 - Existing behavior may be extended only through versioned extension points
   declared by the subsystem that owns the behavior. A module cannot intercept
@@ -103,7 +103,7 @@ not change the lifecycle vocabulary.
 
 | Backend | Intended Use | Isolation Boundary |
 |---|---|---|
-| `native-rust` | First-party trusted behavior compiled into Sinomo | The Sinomo process and normal Rust type system. |
+| `native-rust` | First-party trusted behavior compiled into Sinomo Agent | The Sinomo Agent process and normal Rust type system. |
 | `native-dylib` | Trusted first-party behavior built as a separate native artifact | Same process as the host; no security boundary. |
 | `declarative` | Prompts, configs, tool descriptors, eval suites, routing rules, policy data | Schema validation and host interpretation. |
 | `sandbox-process` | Tools, adapters, generated prototypes, benchmark runners | Process sandbox, filesystem/network policy, resource limits. |
@@ -198,7 +198,7 @@ rollback state.
 ### Sandbox Process
 
 Sandbox-process modules execute external programs, generated scripts, command
-packages, or tool adapters under the Sinomo sandbox boundary.
+packages, or tool adapters under the Sinomo Agent sandbox boundary.
 
 The host provides containment: filesystem roots, network class, secrets, device
 access, runtime limits, output capture, and cancellation. The module still owns
@@ -461,7 +461,7 @@ Runtime binding is separate. Every static or external implementation provides a
 and requirements; mounting returns a `ComponentScope` that owns services,
 workers, readiness callbacks, and reverse-order compensations. Static factories
 may additionally contribute storage and configuration schemas. These factories
-are deterministic process assembly for a particular Sinomo binary and are not
+are deterministic process assembly for a particular Sinomo Agent binary and are not
 shipped as cluster-desired data.
 
 This split keeps module activation auditable:

@@ -1,6 +1,6 @@
 # Developer Guide
 
-This section is the entry point for building and changing Sinomo. It connects
+This section is the entry point for building and changing Sinomo Agent. It connects
 the repository layout to the stable architecture without duplicating the
 subsystem specifications.
 

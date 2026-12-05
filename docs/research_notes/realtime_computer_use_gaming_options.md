@@ -2,13 +2,13 @@
 
 ## Question
 
-What options are available if Sinomo targets realtime computer-use actions such as gaming, not just audio/video conversation?
+What options are available if Sinomo Agent targets realtime computer-use actions such as gaming, not just audio/video conversation?
 
 ## Short answer
 
 For realtime gaming, do not use a frontier LLM as the direct controller. Current computer-use models are useful for GUI workflows, menus, setup screens, inventory management, and slow desktop tasks, but they are too slow and unreliable for frame-rate gameplay control.
 
-Sinomo should use a hierarchical control stack:
+Sinomo Agent should use a hierarchical control stack:
 
 ```text
 Screen / game telemetry / audio
@@ -56,7 +56,7 @@ Limitations for gaming:
 - Screenshot-action-screenshot loops miss short-lived visual events and are fragile for fast games.
 - Coordinate grounding errors are still common enough to require sandboxing and confirmation layers.
 
-Recommended Sinomo role:
+Recommended Sinomo Agent role:
 
 - Use for launcher setup, settings menus, mod managers, web UIs, account-free test environments, and non-twitch tasks.
 - Do not use as the direct combat/movement/gameplay controller.
@@ -84,11 +84,11 @@ Limitations for gaming:
 - Action spaces are usually clicks, typing, scrolls, and short drags, not continuous joystick/mouse-look policies.
 - Model-call latency is still generally too high for 60 FPS control.
 
-Recommended Sinomo role:
+Recommended Sinomo Agent role:
 
 - UI parsing and grounding for slow surfaces.
 - Inventory, map, menu, settings, launcher, and strategy-game UI actions.
-- Data collection and labeling for Sinomo's own action traces.
+- Data collection and labeling for Sinomo Agent's own action traces.
 - A fallback "visual desktop operator" for non-realtime tasks.
 
 ### 3. Game-engine-native agents
@@ -97,7 +97,7 @@ Examples:
 
 - Unity ML-Agents
 - Unreal Engine Learning Agents
-- Custom plugins/mods for games Sinomo is allowed to control
+- Custom plugins/mods for games Sinomo Agent is allowed to control
 
 Strengths:
 
@@ -112,10 +112,10 @@ Limitations:
 - Not generally available for closed commercial games.
 - Training and environment design take real engineering time.
 
-Recommended Sinomo role:
+Recommended Sinomo Agent role:
 
 - Primary path for self-hosted game worlds, robotics-like simulations, custom game agents, testing environments, and research sandboxes.
-- Best route if Sinomo eventually has her own interactive world or training arena.
+- Best route if Sinomo Agent eventually has her own interactive world or training arena.
 
 ### 4. RL / imitation-learning environments
 
@@ -140,10 +140,10 @@ Limitations:
 - Policies often overfit to the environment unless deliberately trained for robustness.
 - Reward design and data collection are hard.
 
-Recommended Sinomo role:
+Recommended Sinomo Agent role:
 
 - Train and evaluate fast local controllers.
-- Build benchmark suites for Sinomo's realtime action architecture.
+- Build benchmark suites for Sinomo Agent's realtime action architecture.
 - Learn reusable skills that the LLM can later select or compose.
 
 ### 5. Direct screen capture plus virtual input
@@ -171,9 +171,9 @@ Limitations:
 
 - Screen pixels are lower quality state than game telemetry.
 - Input injection can be blocked by OS integrity levels, anti-cheat systems, permissions, or game policies.
-- Online competitive games often prohibit automation. Sinomo should avoid ToS-violating or unfair play contexts.
+- Online competitive games often prohibit automation. Sinomo Agent should avoid ToS-violating or unfair play contexts.
 
-Recommended Sinomo role:
+Recommended Sinomo Agent role:
 
 - Local sandbox/offline game control.
 - Data collection from user demonstrations.
@@ -198,7 +198,7 @@ Realtime controller
   -> 20-120 Hz
 ```
 
-This is the recommended Sinomo architecture.
+This is the recommended Sinomo Agent architecture.
 
 Why:
 
@@ -222,7 +222,7 @@ Useful techniques:
 Recommended for:
 
 - Repeated gameplay mechanics.
-- Games where Sinomo can observe human play.
+- Games where Sinomo Agent can observe human play.
 - Building a reusable "motor prior" for computer use.
 
 ### C. RL policy in an instrumented environment
@@ -276,7 +276,7 @@ Each skill owns its own observation needs, action space, timeout, and success/fa
 
 This matches the strongest lesson from Voyager-style agents: store reusable executable skills, not just text memories.
 
-## Recommended MVP for Sinomo
+## Recommended MVP for Sinomo Agent
 
 ### MVP 1: Realtime desktop action harness
 
@@ -298,7 +298,7 @@ Use this to collect synchronized:
 - OCR/UI observations,
 - keyboard/mouse/gamepad actions,
 - game state when available,
-- Sinomo decisions,
+- Sinomo Agent decisions,
 - outcome events.
 
 ### MVP 2: Slow GUI computer-use integration
@@ -324,11 +324,11 @@ Train or hand-build a fast controller for one sandbox:
 - ViZDoom scenario,
 - Unity ML-Agents scene,
 - MineDojo/Minecraft task,
-- or a custom Sinomo test environment.
+- or a custom Sinomo Agent test environment.
 
 The LLM should set goals and choose skills. The policy should act every tick.
 
-## Sinomo crate implications
+## Sinomo Agent crate implications
 
 Add or plan these capabilities:
 
@@ -369,7 +369,7 @@ Observation/action harness
   - trace recording and replay
 ```
 
-This gives Sinomo a credible path from normal computer use to realtime game-like action without pretending that today's general computer-use agents can play twitch games directly.
+This gives Sinomo Agent a credible path from normal computer use to realtime game-like action without pretending that today's general computer-use agents can play twitch games directly.
 
 ## Source notes
 

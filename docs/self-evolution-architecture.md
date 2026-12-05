@@ -2,14 +2,14 @@
 
 ## Purpose
 
-Evolution is Sinomo's generic, goal-directed improvement framework. A goal may
+Evolution is Sinomo Agent's generic, goal-directed improvement framework. A goal may
 describe software, a prompt, a model, a dataset, a design, a policy, or any other
 object whose revisions can establish immutable content identity and produce
 evaluatable artifacts. The framework repeatedly proposes revisions, evaluates
 their artifacts against explicit metrics and guardrails, and uses the evidence to
 choose the next branch of work.
 
-Self-evolution is one application of this framework. When the target is Sinomo or
+Self-evolution is one application of this framework. When the target is Sinomo Agent or
 another repository, the same machinery isolates workspaces, evaluates replayable
 evidence, and may hand approved artifacts to the separate rollout authority.
 
@@ -21,7 +21,7 @@ Evolution complements the event-centric distributed runtime in
 [architecture.md](architecture.md). It is another control plane: it consumes
 events, traces, metrics, workspaces, scorecards, policy decisions, and rollout
 telemetry, then emits candidate bundles, artifacts, desired-state changes when
-applicable, and audit events. Sinomo self-mutation is the default target when no
+applicable, and audit events. Sinomo Agent self-mutation is the default target when no
 repository is supplied; `sinomo evolve ... --repo <path>` uses the same
 candidate, verification, and evidence lifecycle for another project. Non-git
 targets provide an equivalent immutable content identity and evaluator contract.
@@ -82,7 +82,7 @@ not prevent the daemon, chat, or unrelated modules from starting.
 
 ## Design Goals
 
-- Keep Sinomo running while it changes itself.
+- Keep Sinomo Agent running while it changes itself.
 - Reuse the candidate/evidence lifecycle for external projects without assuming
   Sinomo-specific rollout material.
 - Make every mutation scoped, replayable, inspectable, and reversible.

@@ -13,7 +13,7 @@ The server binds only to an IP loopback address. NFSv3 AUTH_SYS does not
 authenticate or encrypt clients, so remote binds are rejected rather than
 turning the presentation adapter into a cluster transport. Cluster access,
 authority, replication, repair, pinning, and placement continue to use the
-existing Sinomo paths behind `MountedSifsService`.
+existing Sinomo Agent paths behind `MountedSifsService`.
 
 The default endpoint is `127.0.0.1:111` and the default export is `/sifs`.
 Port 111 is required by Windows Client for NFS discovery and normally requires
@@ -34,7 +34,7 @@ sinomo dfs nfs unmount S:
 
 The mount command invokes the native `mount.exe` directly with no shell or
 PowerShell process and suppresses a child console window. The foreground
-Sinomo process remains active until `dfs nfs unmount` sends UMOUNT and removes
+Sinomo Agent process remains active until `dfs nfs unmount` sends UMOUNT and removes
 the drive mapping. The NFS module can alternatively supervise the native mount
 from the main daemon; the existing `storage.sifs-mount` setting still selects
 Cloud Files on Windows.
