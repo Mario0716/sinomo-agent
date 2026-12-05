@@ -1,4 +1,33 @@
+<div align="center">
+
+<img src="crates/sinomo-app/assets/logo.svg" width="128" alt="Sinomo logo">
+
 # Sinomo
+
+**A local-first, distributed runtime for continuously operating AI systems.**
+
+Run agents, models, memory, tools, and shared files across your own devices,
+under one explicit trust and authority model.
+
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
+[![Rust 1.95+](https://img.shields.io/badge/rust-1.95%2B-orange.svg)](docs/user/getting-started.md#1-check-the-requirements)
+[![Status: pre-1.0](https://img.shields.io/badge/status-pre--1.0-yellow.svg)](#project-status)
+[![Platforms: Windows | Linux](https://img.shields.io/badge/platforms-Windows%20%7C%20Linux-lightgrey.svg)](docs/user/getting-started.md)
+
+[Getting started](docs/user/getting-started.md) ·
+[Documentation](docs/README.md) ·
+[System overview](docs/system-overview.md) ·
+[Architecture](docs/architecture.md) ·
+[Contributing](CONTRIBUTING.md)
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/app-chat-dark.png">
+  <img src="docs/assets/readme/app-chat-light.png" width="860" alt="The Sinomo desktop app showing an agent conversation">
+</picture>
+
+</div>
+
+## What Is Sinomo?
 
 Sinomo is a local-first, distributed runtime for continuously operating AI
 systems. It brings agents, models, durable memory, tools, shared files,
@@ -9,61 +38,112 @@ A single machine is a complete one-node Sinomo cluster. Additional trusted
 devices extend the same runtime while keeping data placement, device ownership,
 privacy, availability, and final effect authority explicit.
 
-Sinomo is an active pre-1.0 system. Its low-level cluster, network, KV/Raft,
-storage, DFS/SIFS, daemon, module, sandbox, and rollout foundations are
-implemented and the overall architecture is stable enough to document as a
-system. Higher-level agent, memory, multimodal, placement, evaluation, and
-self-evolution behavior continues to evolve.
-
-## What Sinomo Provides
-
-- a CLI, terminal interface, and graphical app over the same local runtime;
-- durable model-backed agents with tools, skills, sessions, cancellation,
-  steering, context assembly, and compaction;
-- explicit local versus authoritative cluster state backed by reactive Raft;
-- routed typed object RPC, service discovery, and direct or relayed transports;
-- SIFS, a shared versioned filesystem with per-object placement policy;
-- indexed-file memory with inspectable source evidence and rebuildable indexes;
-- node-local policy and permission boundaries for host, device, and remote
-  effects;
-- sandbox, module, build, evaluation, rollout, activation, and recovery paths;
-- structured operational events, logs, metrics, traces, profiling, integration
-  harnesses, and executable Quint specifications.
-
 Sinomo is the runtime around model providers; it is not itself a hosted model
 service or a general-purpose distributed database.
 
-## Quick Start from Source
+## Highlights
 
-The workspace requires Rust 1.95 or newer and Git.
+| | |
+|---|---|
+| **One runtime, three surfaces** | A CLI, terminal interface, and graphical app over the same local runtime. |
+| **Durable agents** | Model-backed agents with tools, skills, sessions, cancellation, steering, context assembly, and compaction. |
+| **Explicit cluster state** | Local versus authoritative cluster state backed by reactive Raft. |
+| **Typed networking** | Routed typed object RPC, service discovery, and direct or relayed transports. |
+| **SIFS shared files** | A shared versioned filesystem with per-object placement policy. |
+| **Inspectable memory** | Indexed-file memory with inspectable source evidence and rebuildable indexes. |
+| **Node-local authority** | Policy and permission boundaries for host, device, and remote effects stay on the owning node. |
+| **Controlled change** | Sandbox, module, build, evaluation, rollout, activation, and recovery paths. |
+| **Built to be observed** | Structured operational events, logs, metrics, traces, profiling, integration harnesses, and executable Quint specifications. |
 
-Sinomo stores local state under `~/.sinomo` by default. To create a separate
-persistent installation, choose and export `SINOMO_DATA_DIR` before running
-`install`:
+<table>
+  <tr>
+    <td width="50%"><img src="docs/assets/readme/app-files-dark.png" alt="The Files view listing a SIFS folder with replica counts per entry"></td>
+    <td width="50%"><img src="docs/assets/readme/app-cluster-dark.png" alt="The Cluster topology view showing three nodes on one LAN"></td>
+  </tr>
+  <tr>
+    <td align="center"><sub>Shared files with per-object placement</sub></td>
+    <td align="center"><sub>Cluster topology across trusted devices</sub></td>
+  </tr>
+</table>
 
-```sh
-export SINOMO_DATA_DIR="$HOME/.sinomo-dev"
+## Trust Model
+
+Discovery never grants trust, model output never grants tool authority, and
+building an artifact never grants activation authority. The node that owns a
+device, secret, file, or host capability performs the final check.
+
+```mermaid
+flowchart TD
+    inputs["Inputs and devices"]
+    requests["Typed events and object requests"]
+    control["Reactive / interactive / deliberative control"]
+    work["Agents, models, memory, tools, actions"]
+    effects["Versioned files, durable evidence, and authorized effects"]
+
+    inputs --> requests --> control
+    control --> work
+    control --> effects
+    work --> effects
+
+    foundation["Shared foundation<br/>identity · cluster KV · routing · services · DFS/SIFS · policy · rollout"]
+
+    effects ~~~ foundation
 ```
 
-From the repository root, build and install:
+Read the [system overview](docs/system-overview.md) for the complete mental
+model and [architecture](docs/architecture.md) for normative boundaries.
 
-`install` is a deployment transaction, not a read-only setup probe. On an
-existing installation it may stop daemons, replace installed binaries, advance
-managed source from the current checkout, build and install native modules,
-rewrite boot entries, and restart processes. Verify the selected data
-directory, repository, commit, and expected outage before running it.
+## Quick Start from Source
+
+The workspace requires Rust 1.95 or newer and Git. The cross-platform CLI does
+not require the graphical application's desktop libraries.
+
+Sinomo stores local state under `~/.sinomo` by default. To create a separate
+persistent installation, choose and export `SINOMO_DATA_DIR` before installing.
+
+**1. Build, package, and install** from a clean committed checkout at the
+repository root:
 
 ```sh
-cargo build -p sinomo
-cargo run -p sinomo -- install
-cargo run -p sinomo -- cluster init --name workstation
-cargo run -p sinomo -- cluster health
+export SINOMO_DATA_DIR="$HOME/.sinomo-dev"   # optional
+
+TARGET=x86_64-unknown-linux-gnu
+cargo build --locked -p sinomo --target "$TARGET"
+cargo run --locked -p sinomo-installer --bin sinomo-package -- \
+  . "target/$TARGET/debug" "target/$TARGET/debug" "$TARGET" dev
+"target/$TARGET/debug/sinomo" install --add-to-path
+```
+
+<details>
+<summary>Windows (PowerShell)</summary>
+
+```powershell
+$env:SINOMO_DATA_DIR = "$HOME\.sinomo-dev"   # optional
+
+$Target = "x86_64-pc-windows-msvc"
+cargo build --locked -p sinomo --target $Target
+cargo run --locked -p sinomo-installer --bin sinomo-package -- . "target\$Target\debug" "target\$Target\debug" $Target dev
+& "target\$Target\debug\sinomo.exe" install --add-to-path
+```
+
+</details>
+
+> [!IMPORTANT]
+> `install` registers per-user daemon startup and starts the main and shadow
+> daemons. An existing installation is verified instead of overwritten. Check
+> the selected data directory before running it.
+
+**2. Create the one-node cluster.** Start a new shell so `sinomo` is on `PATH`:
+
+```sh
+sinomo cluster init --name workstation
+sinomo cluster health
 ```
 
 Run `cluster init` only for a new data directory. An existing installation
 should start with `sinomo cluster status` instead.
 
-Authenticate a model provider, choose one of its available models, then open
+**3. Connect a model provider**, choose one of its available models, then open
 the terminal interface:
 
 ```sh
@@ -76,36 +156,12 @@ sinomo models default --provider "$PROVIDER" --model "$MODEL"
 sinomo
 ```
 
+`sinomo models help` lists the provider IDs. Local Ollama and LM Studio
+runtimes can run without credentials.
+
 The complete [getting-started guide](docs/user/getting-started.md) explains
-daemon lifecycle, provider choices, the graphical app, health checks, and safe
-next steps.
-
-## System Shape
-
-```text
-inputs and devices
-       |
-       v
-typed events and object requests
-       |
-       v
-reactive / interactive / deliberative control
-       |
-       +---- agents, models, memory, tools, actions
-       |
-       v
-versioned files, durable evidence, and authorized effects
-
-shared foundation:
-identity + cluster KV + routing + services + DFS/SIFS + policy + rollout
-```
-
-Discovery never grants trust, model output never grants tool authority, and
-building an artifact never grants activation authority. The node that owns a
-device, secret, file, or host capability performs the final check.
-
-Read the [system overview](docs/system-overview.md) for the complete mental
-model and [architecture](docs/architecture.md) for normative boundaries.
+the graphical installer, daemon lifecycle, provider choices, the graphical app,
+health checks, and safe next steps.
 
 ## Documentation
 
@@ -118,6 +174,16 @@ model and [architecture](docs/architecture.md) for normative boundaries.
 
 Subsystem architecture, exact formats, formal verification, active plans, and
 literature notes are indexed in [docs/README.md](docs/README.md).
+
+## Project Status
+
+> [!NOTE]
+> Sinomo is an active pre-1.0 system. Interfaces can change between versions.
+
+| Area | State |
+|---|---|
+| Cluster, network, KV/Raft, storage, DFS/SIFS, daemon, module, sandbox, and rollout foundations | Implemented; the overall architecture is stable enough to document as a system |
+| Agent, memory, multimodal, placement, evaluation, and self-evolution behavior | Continues to evolve |
 
 ## Repository Layout
 
@@ -139,11 +205,15 @@ the cluster bridge. See [workspace and trust rings](docs/developer/workspace-and
 
 ## Contributing
 
-Start with [CONTRIBUTING.md](CONTRIBUTING.md). Read the owning architecture
-document before a cross-crate change, use CodeGraph first when the checkout is
-indexed, add evidence at the right layer, and keep generated artifacts and
-credentials out of commits.
+Sinomo welcomes focused fixes, documentation, tests, formal models, benchmarks,
+new adapters, and carefully scoped subsystem improvements. Start with
+[CONTRIBUTING.md](CONTRIBUTING.md), and read the owning architecture document
+before a cross-crate change.
+
+Questions and bug reports are welcome in
+[GitHub issues](https://github.com/sinomo-lab/sinomo-agent/issues).
 
 ## License
 
-Workspace metadata declares dual licensing under MIT or Apache-2.0.
+Licensed under either of the [MIT license](LICENSE-MIT) or the
+[Apache License, Version 2.0](LICENSE-APACHE), at your option.
