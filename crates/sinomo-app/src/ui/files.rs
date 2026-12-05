@@ -1937,6 +1937,16 @@ impl FilesStructureKey {
 }
 
 impl FilesState {
+    /// Seed the per-entry placement facts a listing normally brings, so a headless capture
+    /// can show placement badges without a live SIFS worker.
+    #[doc(hidden)]
+    pub fn seed_entry_metadata_for_capture(&mut self, metadata: Vec<SifsEntryMetadata>) {
+        self.entry_metadata = metadata
+            .into_iter()
+            .map(|metadata| (metadata.path.clone(), metadata))
+            .collect();
+    }
+
     #[cfg(all(feature = "desktop", not(target_os = "android")))]
     pub(crate) fn selected_site_draft(
         &self,

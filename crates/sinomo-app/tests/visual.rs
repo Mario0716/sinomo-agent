@@ -2887,6 +2887,411 @@ fn capture_chat_selection_menu() {
     println!("wrote {}", path.display());
 }
 
+/// Where the README's screenshots live. `SINOMO_APP_SHOTS` redirects them for a trial run.
+fn readme_shots_dir() -> std::path::PathBuf {
+    std::env::var("SINOMO_APP_SHOTS")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| {
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("..")
+                .join("..")
+                .join("docs")
+                .join("assets")
+                .join("readme")
+        })
+}
+
+/// Let the conversation catalog of a fresh data directory finish loading, so a capture shows
+/// the settled sidebar rather than its loading row.
+fn settle_conversation_history(
+    shared: &sinomo_app::state::Shared,
+    app: &TestApp,
+    window: &sui_testing::TestWindow,
+) {
+    for _ in 0..240 {
+        // No window event loop delivers the catalog worker's wake here.
+        if shared.chat_mut().pump_session_list() {
+            shared.publish_chat_signals();
+            refresh_visual_layout(window);
+        }
+        let _ = app.run_until_idle();
+        let loading = window
+            .snapshot_now()
+            .expect("snapshot conversation history")
+            .accessibility
+            .nodes
+            .iter()
+            .any(|node| {
+                node.name
+                    .as_deref()
+                    .is_some_and(|name| name.to_ascii_lowercase().contains("loading"))
+            });
+        if !loading {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    panic!("conversation history did not finish loading");
+}
+
+/// A headless boot has no daemon, so the surfaces that need one report it. The README shows
+/// the app as it looks connected, without those reports.
+fn clear_daemonless_reports(shared: &sinomo_app::state::Shared) {
+    {
+        let mut chat = shared.chat_mut();
+        chat.notice = None;
+        chat.activity.clear();
+    }
+    shared.settings_mut().skill_action_error = None;
+    shared.publish_chat_signals();
+    shared.publish_settings_signals();
+}
+
+/// The screenshots the repository README shows: a chat with tool activity in dark and light,
+/// a SIFS folder with placement badges, and a three-node cluster topology. Every state is seeded, so
+/// the images do not depend on a model provider, a daemon or the operator's own files.
+///
+/// ```sh
+/// cargo test -p sinomo-app --test visual -- --ignored --nocapture capture_readme_screenshots
+/// ```
+#[test]
+#[ignore = "writes the README screenshots; run explicitly with --ignored --nocapture"]
+fn capture_readme_screenshots() {
+    use sinomo_app::backend::cluster::{
+        ClusterEndpointInfo, ClusterLinkInfo, ClusterNodeInfo, ClusterSnapshot,
+    };
+    use sinomo_app::theme::AppThemeMode;
+    use sinomo_app::ui::chat::{
+        ChatMessage, ChatToolActivity, ChatWorkTrace, ChatWorkTraceEntry, ConversationKind,
+        SessionRef,
+    };
+    use sinomo_client::{
+        SifsEntry, SifsEntryMetadata, SifsEntryPlacement, SifsObjectDetails, SifsObjectHealth,
+        SifsPinDetails,
+    };
+
+    let dir = readme_shots_dir();
+    std::fs::create_dir_all(&dir).expect("create README shots dir");
+    let capture = |name: &str, window: &sui_testing::TestWindow| {
+        let shot = window.capture_screenshot().expect("capture screenshot");
+        let path = dir.join(format!("{name}.png"));
+        shot.write_png(&path).expect("write png");
+        println!(
+            "wrote {} ({}x{})",
+            path.display(),
+            shot.width(),
+            shot.height()
+        );
+    };
+
+    let read_file = |step_index: usize, path: &str| ChatToolActivity {
+        credential_request: None,
+        tool_call_id: None,
+        step_index,
+        call_index: Some(0),
+        call_id: Some(format!("readme_read_file_{step_index}")),
+        tool: "read_file".to_string(),
+        input: serde_json::json!({ "path": path }).to_string(),
+        input_preview: path.to_string(),
+        status: "completed".to_string(),
+        process_command: None,
+        process_status: None,
+        exit_code: None,
+        elapsed_ms: Some(12),
+        stdout: String::new(),
+        stderr: String::new(),
+        output_files: Vec::new(),
+    };
+
+    for (mode, name) in [
+        (AppThemeMode::Dark, "app-chat-dark"),
+        (AppThemeMode::Light, "app-chat-light"),
+    ] {
+        let (shared, _cleanup) = boot_with_visual_data_dir(Tab::Sinomo, name);
+        shared.borrow_mut().theme_mode = mode;
+        let runtime = build_runtime(shared.clone()).expect("build runtime");
+        let app = TestApp::from_runtime(runtime).expect("headless test app");
+        let window = app.main_window().expect("main window");
+        settle_conversation_history(&shared, &app, &window);
+
+        seed_chat_providers(&shared);
+        seed_healthy_chat_runtime(&shared);
+        {
+            let now = time::OffsetDateTime::now_utc().unix_timestamp();
+            let mut chat = shared.chat_mut();
+            chat.sessions = vec![
+                SessionRef {
+                    id: "readme-release-notes".to_string(),
+                    title: "Release notes review".to_string(),
+                    kind: ConversationKind::Chat,
+                    updated_unix: now - 4 * 60,
+                    participant_count: 1,
+                    participant_names: Vec::new(),
+                },
+                SessionRef {
+                    id: "readme-release-triage".to_string(),
+                    title: "Release triage".to_string(),
+                    kind: ConversationKind::Channel,
+                    updated_unix: now - 2 * 60 * 60,
+                    participant_count: 2,
+                    participant_names: vec!["main-agent".to_string(), "coding-agent".to_string()],
+                },
+                SessionRef {
+                    id: "readme-backup-plan".to_string(),
+                    title: "Home server backup plan".to_string(),
+                    kind: ConversationKind::Chat,
+                    updated_unix: now - 26 * 60 * 60,
+                    participant_count: 1,
+                    participant_names: Vec::new(),
+                },
+            ];
+            chat.messages = vec![
+                ChatMessage::user(
+                    "Review the release notes draft and tell me what is missing before we publish.",
+                ),
+                ChatMessage::model(
+                    "## Release notes review\n\nThe draft covers shared provider accounts and the \
+                     Files redesign. Three things are still missing:\n\n- Upgrade steps for a \
+                     cluster with more than one node\n- The placement policy that new folders \
+                     start with\n- A link to the troubleshooting guide\n\nCheck the cluster \
+                     before you publish:\n\n```sh\nsinomo cluster health\n```",
+                ),
+            ];
+            chat.messages[1].work_trace = Some(ChatWorkTrace::from_entries(
+                [
+                    read_file(0, "/services/release-notes.md"),
+                    read_file(1, "/services/logs/rollout.log"),
+                ]
+                .into_iter()
+                .map(ChatWorkTraceEntry::Tool)
+                .collect(),
+            ));
+            chat.session_id = "readme-release-notes".to_string();
+            chat.stick_bottom = true;
+            chat.scroll = f32::MAX;
+        }
+        clear_daemonless_reports(&shared);
+        refresh_visual_layout(&window);
+        capture(name, &window);
+    }
+
+    // Files: a SIFS folder whose rows carry placement badges, with one file selected.
+    {
+        let entry = |name: &str, is_dir: bool, size: Option<u64>| SifsEntry {
+            name: name.to_string(),
+            path: format!("/services/{name}"),
+            is_dir,
+            is_link: false,
+            size,
+        };
+        let placement =
+            |name: &str, locations: &[&str], desired_replicas: usize| SifsEntryMetadata {
+                path: format!("/services/{name}"),
+                object_id: format!("obj-{name}"),
+                version: "version-42".to_string(),
+                modified_at_unix_nanos: 1_766_000_030_000_000_000,
+                policy: "replicated-eventual".to_string(),
+                current_locations: locations.iter().map(|node| node.to_string()).collect(),
+                placement: Some(SifsEntryPlacement {
+                    agent_state: "current".to_string(),
+                    desired_replicas,
+                }),
+            };
+        let shared = boot(Tab::Files);
+        {
+            let mut files = shared.files_mut();
+            files.loaded = true;
+            files.loading = false;
+            files.error = None;
+            files.clustered = true;
+            files.node_id = "workstation".to_string();
+            files.path = "/services".to_string();
+            files.entries = vec![
+                entry("logs", true, None),
+                entry("models", true, None),
+                entry("artifact.bin", false, Some(4_194_304)),
+                entry("meeting-recording.webm", false, Some(268_435_456)),
+                entry("release-notes.md", false, Some(8_192)),
+            ];
+            files.entries_total_count = files.entries.len();
+            files.seed_entry_metadata_for_capture(vec![
+                placement("logs", &["workstation", "home-server"], 2),
+                placement("models", &["home-server"], 1),
+                placement("artifact.bin", &["workstation", "home-server"], 2),
+                placement(
+                    "meeting-recording.webm",
+                    &["workstation", "home-server", "laptop"],
+                    3,
+                ),
+                placement("release-notes.md", &["workstation", "home-server"], 2),
+            ]);
+            files.selected = Some(2);
+            files.selected_details = Some(SifsObjectDetails {
+                file_system_id: "sifs".to_string(),
+                object_id: "obj-artifact.bin".to_string(),
+                path: "/services/artifact.bin".to_string(),
+                kind: "file".to_string(),
+                version: "version-42".to_string(),
+                content_hash: Some("sha256:8df4e83a7f2d0c1b".to_string()),
+                size_bytes: Some(4_194_304),
+                link_count: 1,
+                mode: 0o644,
+                uid: 1000,
+                gid: 1000,
+                accessed_at_unix_nanos: 1_766_000_000_000_000_000,
+                modified_at_unix_nanos: 1_766_000_030_000_000_000,
+                created_at_unix_nanos: 1_766_000_000_000_000_000,
+                changed_at_unix_nanos: 1_766_000_030_000_000_000,
+                policy: "replicated-eventual".to_string(),
+                current_locations: vec!["workstation".to_string(), "home-server".to_string()],
+                local_pins: vec![SifsPinDetails {
+                    pinned_by_node_id: "workstation".to_string(),
+                    mode: "content".to_string(),
+                    created_at_unix_nanos: Some(1_766_000_040_000_000_000),
+                }],
+                metadata_shard: None,
+                placement: None,
+                health: Some(SifsObjectHealth {
+                    agent_state: "healthy".to_string(),
+                    version_count: 1,
+                    receipt_count: 2,
+                    intent_count: 0,
+
+                    pending_repair_count: 0,
+                    missing_replica_nodes: Vec::new(),
+                }),
+            });
+            files.details_loading = false;
+            files.details_error = None;
+        }
+        shared.publish_files_signals();
+        let runtime = build_runtime(shared.clone()).expect("build runtime");
+        let app = TestApp::from_runtime(runtime).expect("headless test app");
+        let window = app.main_window().expect("main window");
+        app.run_until_idle().expect("settle files layout");
+        clear_daemonless_reports(&shared);
+        refresh_visual_layout(&window);
+        // The Locations panel lists the capturing machine's own drives and folders.
+        window
+            .get_by_role(sui::SemanticsRole::Button)
+            .with_name("Close Locations")
+            .click()
+            .expect("close the Locations panel");
+        app.run_until_idle()
+            .expect("settle files without Locations");
+        capture("app-files-dark", &window);
+    }
+
+    // Cluster: three members of one cluster, as the workstation sees them.
+    {
+        let node =
+            |id: &str, name: &str, role: &str, platform: &str, address: &str| ClusterNodeInfo {
+                node_id: id.to_string(),
+                display_name: name.to_string(),
+                process: "daemon-main".to_string(),
+                node_role: role.to_string(),
+                member_role: "voter".to_string(),
+                member_state: "voter".to_string(),
+                availability: "online".to_string(),
+                daemon_version: env!("CARGO_PKG_VERSION").to_string(),
+                commit: None,
+                platform: Some(platform.to_string()),
+                pid: None,
+                address: Some(address.to_string()),
+                bind_address: None,
+                rollout: None,
+                observed_at: "now".to_string(),
+                public_reachable: false,
+                endpoints: vec![ClusterEndpointInfo {
+                    endpoint_id: format!("{id}-lan"),
+                    transport: "lan-tcp".to_string(),
+                    address: address.to_string(),
+                    source: "cluster-connectivity".to_string(),
+                    privacy: "lan".to_string(),
+                    priority: 10,
+                    latency_ms: Some(2),
+                    public_ip: false,
+                    reachable: true,
+                }],
+            };
+        let link = |source: &str, target: &str, address: &str, latency_ms: u64| ClusterLinkInfo {
+            source_node_id: source.to_string(),
+            target_node_id: target.to_string(),
+            endpoint_id: format!("{target}-lan"),
+            transport: "lan-tcp".to_string(),
+            address: address.to_string(),
+            privacy: "lan".to_string(),
+            state: "healthy".to_string(),
+            latency_ms: Some(latency_ms),
+            consecutive_failures: 0,
+            public_ip: false,
+        };
+        let shared = boot(Tab::Cluster);
+        shared.cluster_mut().snapshot = ClusterSnapshot {
+            cluster_id: Some("home".to_string()),
+            local_node_id: Some("node-workstation".to_string()),
+            nodes: vec![
+                node(
+                    "node-workstation",
+                    "workstation",
+                    "workstation",
+                    "windows/x86_64",
+                    "10.0.0.4:21353",
+                ),
+                node(
+                    "node-home-server",
+                    "home-server",
+                    "server",
+                    "linux/x86_64",
+                    "10.0.0.5:21353",
+                ),
+                node(
+                    "node-laptop",
+                    "laptop",
+                    "workstation",
+                    "linux/aarch64",
+                    "10.0.0.6:21353",
+                ),
+            ],
+            links: vec![
+                link("node-workstation", "node-home-server", "10.0.0.5:21353", 2),
+                link("node-workstation", "node-laptop", "10.0.0.6:21353", 4),
+                link("node-home-server", "node-laptop", "10.0.0.6:21353", 3),
+            ],
+            source: "daemon connected".to_string(),
+            observed_at: "now".to_string(),
+            warnings: Vec::new(),
+        };
+        shared.publish_cluster_signals();
+        let runtime = build_runtime(shared.clone()).expect("build runtime");
+        let app = TestApp::from_runtime(runtime).expect("headless test app");
+        let window = app.main_window().expect("main window");
+        app.run_until_idle().expect("settle cluster layout");
+        clear_daemonless_reports(&shared);
+        refresh_visual_layout(&window);
+        window
+            .get_by_role(sui::SemanticsRole::Button)
+            .with_name("Topology")
+            .click()
+            .expect("open the cluster topology");
+        shared.cluster_mut().refreshing = false;
+        shared.publish_cluster_signals();
+        app.run_until_idle().expect("settle cluster topology");
+        app.advance_time(0.5).expect("finish topology entrance");
+        app.run_until_idle().expect("paint cluster topology");
+        refresh_visual_layout(&window);
+        // The graph alone, at the window's own aspect ratio so it pairs with the Files shot.
+        let graph = window
+            .capture_screenshot()
+            .expect("capture cluster topology")
+            .crop(sui::Rect::new(0.0, 80.0, 890.0, 500.0))
+            .expect("crop the topology graph");
+        let path = dir.join("app-cluster-dark.png");
+        graph.write_png(&path).expect("write png");
+        println!("wrote {}", path.display());
+    }
+}
+
 fn fixture_vault_reference(name: &str) -> String {
     sinomo_runtime::api::vault::ItemRef {
         item: sinomo_runtime::core::Id::derived("vault-test-account", name.as_bytes()),
