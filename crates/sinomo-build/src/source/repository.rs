@@ -333,7 +333,8 @@ pub(super) fn lock_managed_checkout(repo: &Path) -> Result<fs::File> {
     let path = parent.join(name);
     let file = fs::OpenOptions::new()
         .create(true)
-        .append(true)
+        .truncate(false)
+        .write(true)
         .open(&path)
         .map_err(|source| BuildError::Io {
             path: path.display().to_string(),
