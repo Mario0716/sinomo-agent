@@ -190,7 +190,7 @@ zip = { version = "8.6.0", default-features = false, features = ["deflate"] }
 sinomo-actions = { path = "crates/sinomo-actions" }
 sinomo-video = { path = "crates/sinomo-video", default-features = false }
 sinomo-lm = { path = "crates/sinomo-lm", default-features = false }
-sinomo-runtime = { path = "crates/sinomo-runtime" }
+sinomo-runtime = { path = "crates/sinomo-runtime", default-features = false }
 sinomo-dfs = { path = "crates/sinomo-dfs" }
 sinomo-dfs-nfs = { path = "crates/sinomo-dfs-nfs" }
 sinomo-dfs-attachments = { path = "crates/sinomo-dfs-attachments" }
